@@ -1,0 +1,138 @@
+/**
+ * Provider Abstraction Layer Types
+ *
+ * Defines interfaces for model providers (Anthropic, OpenAI, etc.)
+ * allowing Argus to swap between providers at runtime.
+ */
+
+import type { Tracer } from '../trace/tracer.js';
+
+// ─── Effort Levels ──────────────────────────────────────────────────────────
+
+export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+// ─── Tool Definitions ───────────────────────────────────────────────────────
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  handler: (args: Record<string, unknown>) => Promise<ToolResult>;
+}
+
+export interface ToolResult {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
+}
+
+// ─── Model Call Options ─────────────────────────────────────────────────────
+
+export interface ModelCallOptions {
+  /** The prompt to send (usually contains code + instructions). */
+  prompt: string;
+  /** System prompt for this call. */
+  systemPrompt: string;
+  /** Which model to use (e.g., 'claude-sonnet-4-6', 'gpt-5'). */
+  model: string;
+  /** Identifier for this call (used in span names). */
+  callName: string;
+  /** Tool definitions to make available. */
+  tools?: ToolDefinition[];
+  /** Tools to auto-approve (e.g., 'mcp__argus__report_finding'). */
+  allowedTools?: string[];
+  /** Max turns for the agent loop. Default: 1 (single response). */
+  maxTurns?: number;
+  /** Working directory — enables built-in file tools when set. */
+  cwd?: string;
+  /** Effort level for this call. */
+  effort?: EffortLevel;
+  /** Progress callback for long-running operations. */
+  onProgress?: (phase: string, progress: number, message?: string) => void;
+
+  // ─── Provider-Specific Options (passed through, ignored if unsupported) ────
+
+  /** Resume a previous session by ID (Claude-specific, for prompt caching). */
+  resume?: string;
+  /** Per-call spend cap in USD (Claude-specific). */
+  maxBudgetUsd?: number;
+  /** MCP server configurations (Claude-specific). Passed directly to SDK. */
+  mcpServers?: Record<string, unknown>;
+}
+
+// ─── Model Call Result ──────────────────────────────────────────────────────
+
+export interface ToolCallRecord {
+  toolName: string;
+  input: Record<string, unknown>;
+}
+
+export interface ModelCallResult {
+  /** The text response from the model. */
+  text: string;
+  /** Tool calls made during the response. */
+  toolCalls: ToolCallRecord[];
+  /** Cost of this call in USD. */
+  costUsd: number;
+  /** Token usage. */
+  usage: { input_tokens: number; output_tokens: number };
+  /** Duration in milliseconds. */
+  durationMs: number;
+  /** How the call ended. */
+  stopReason: string | null;
+  /** Session ID for resumable sessions (Anthropic-specific, null for other providers). */
+  sessionId: string | null;
+  /** Number of turns used (Anthropic-specific, 0 for other providers). */
+  numTurns: number;
+}
+
+// ─── Provider Interface ─────────────────────────────────────────────────────
+
+export interface ModelProvider {
+  /** Provider name (e.g., 'anthropic', 'openai'). */
+  readonly name: string;
+
+  /**
+   * Check if this provider supports the given model.
+   * @param model Model identifier (e.g., 'claude-sonnet-4-6')
+   */
+  supportsModel(model: string): boolean;
+
+  /**
+   * Check if this provider supports effort levels.
+   * Anthropic Claude supports effort; OpenAI only for o-series/GPT-5.
+   */
+  supportsEffort(): boolean;
+
+  /**
+   * Check if this provider supports built-in file tools (Read/Grep/Glob).
+   * Only Anthropic SDK has these; others need custom implementations.
+   */
+  supportsBuiltInTools(): boolean;
+
+  /**
+   * Execute a model call.
+   * @param options Call configuration
+   * @param tracer Optional tracer for span logging
+   * @param parentSpanId Optional parent span for tracing
+   */
+  call(
+    options: ModelCallOptions,
+    tracer?: Tracer,
+    parentSpanId?: string,
+  ): Promise<ModelCallResult>;
+}
+
+// ─── Provider Role ──────────────────────────────────────────────────────────
+
+export type ProviderRole = 'recon' | 'hunter' | 'falsifier' | 'validator';
+
+// ─── Router Configuration ───────────────────────────────────────────────────
+
+export type ProviderName = 'anthropic' | 'openai' | 'codex' | 'auto';
+
+export interface RouterConfig {
+  /** Default provider for all roles. */
+  defaultProvider: ProviderName;
+  /** Per-role provider overrides. */
+  providerOverrides?: Partial<Record<ProviderRole, ProviderName>>;
+}

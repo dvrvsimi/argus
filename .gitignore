@@ -1,0 +1,51 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+.claude/
+
+# OS
+.DS_Store
+
+# Test artifacts
+coverage/
+test/
+src/knowledge
+src/v1
+
+
+# Foundry (in test repos)
+**/out/
+**/cache/
+**/artifacts/
+
+# Generated reports
+reports/
+
+# Personal notes and planning docs
+*.txt
+IMPLEMENTATION_PLAN.md
+IMPROVEMENTS.md
+SDK_OPTIMIZATIONS.md
+OPENANT_DEFI_ANALYSIS.md
+openant-analysis.md
+openai-migration.md
+llm-problem.md
+argus-next-phase.md
+test.md
+
+# Misc
+addresses/
+scripts/
+docs/
+claude-code/

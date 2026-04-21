@@ -1,0 +1,42 @@
+{
+  "name": "argus-audit",
+  "version": "2.0.0",
+  "description": "Multi-agent blockchain security auditor with MCP support",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "argus": "dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "tsx src/cli.ts",
+    "start:legacy": "tsx src/orchestrator-v2.ts",
+    "mcp": "tsx src/mcp/server.ts",
+    "dev": "tsx watch src/cli.ts",
+    "test": "vitest run --config vitest.config.ts",
+    "test:prompts": "tsx test/prompt-validator.ts",
+    "lint": "eslint src --ext .ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.2.114",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "chalk": "^5.3.0",
+    "commander": "^12.1.0",
+    "dotenv": "^16.4.0",
+    "glob": "^11.0.0",
+    "jsonrepair": "^3.14.0",
+    "openai": "^5.0.0",
+    "ora": "^8.1.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

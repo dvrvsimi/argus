@@ -1,0 +1,1312 @@
+/**
+ * Argus V2 Orchestrator
+ *
+ * Pipeline:
+ *   Recon (Agent SDK, haiku) → Deterministic Context (no API)
+ *   → Protocol Match (no API) → Context Expansion (no API)
+ *   → Coordinator (V1 hunters × multi-run, Phase 5)
+ *   → Falsification (Phase 3)
+ *   → PoC Generation (existing, kept from v1)
+ *   → Report Generation (with reasoning chains, Phase 4)
+ *   → Verdict Collection (Phase 2, post-audit CLI)
+ *
+ * Authentication: OAuth via `claude login` (Max subscription).
+ * No ANTHROPIC_API_KEY needed.
+ */
+
+import 'dotenv/config';
+import { readFile, readdir, writeFile, mkdir } from 'fs/promises';
+import { resolve, join, relative, dirname } from 'path';
+import { existsSync } from 'fs';
+import { randomUUID } from 'crypto';
+import chalk from 'chalk';
+import { jsonrepair } from 'jsonrepair';
+import { glob } from 'glob';
+
+// Engine
+import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, type EffortLevel } from './engine/sdk-client.js';
+import { initRouterFromEnv } from './providers/index.js';
+
+// Tracing (Phase 1)
+import { Tracer } from './trace/tracer.js';
+
+// Feedback (Phase 2)
+import { VerdictStore } from './feedback/store.js';
+import type { Verdict, VerdictStatus } from './feedback/verdicts.js';
+
+// Falsification (Phase 3)
+import { falsifyAll, type FalsificationContext } from './verify/falsifier.js';
+
+// Coordinator (Phase 5)
+import { runCoordinator } from './agents/coordinator.js';
+
+// Circuit Breaker (Phase 6)
+import { CircuitBreaker } from './breaker/rules.js';
+
+// Metrics
+import { buildAuditMetrics } from './metrics/tracker.js';
+
+// Kept from v1
+import { extractDeterministic } from './context/deterministic.js';
+import { matchProtocol, type ProtocolEntry } from './context/protocol-context.js';
+import { expandContext } from './context/context-expander.js';
+import { detectSemantics, generateHypotheses } from './context/semantic-detector.js';
+import { getPriorFindingsForHunt, formatPriorFindingsContext } from './knowledge/loader.js';
+import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, type DetectedScope } from './context/scope-detector.js';
+import { filterScope } from './scope-filter.js';
+// PoC generator still uses v1 AnthropicLike interface — will be migrated later
+// import { generateAllPoCs, detectFoundry } from './poc/poc-generator.js';
+
+// Types
+import type {
+  FileContent,
+  CodebaseProfile, FindingV2, AuditContext,
+  ChainType, Language, Framework,
+} from './types/index.js';
+
+// ─── Logging ─────────────────────────────────────────────────────────────────
+
+function log(msg: string): void {
+  console.error(msg);
+}
+
+/** Extensions that count as auditable smart contract source code. */
+const CONTRACT_EXTENSIONS = ['.sol', '.rs', '.vy'];
+
+function isContractFile(path: string): boolean {
+  return CONTRACT_EXTENSIONS.some(ext => path.endsWith(ext));
+}
+
+// ─── File Utilities ──────────────────────────────────────────────────────────
+
+/** Directories to skip during file enumeration — never contain auditable source. */
+const SKIP_DIRS = new Set([
+  'node_modules', 'target', '.git', 'build', 'dist',
+  'deployments', 'deployments-zk', // deployment artifacts (duplicate contracts per chain)
+  'forge-std', 'lib',              // vendored dependencies
+]);
+
+async function getAllFiles(dir: string, base: string = dir): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      files.push(...await getAllFiles(fullPath, base));
+    } else {
+      files.push(relative(base, fullPath));
+    }
+  }
+  return files;
+}
+
+// FileContent imported from types/index.ts
+
+async function loadPrompt(name: string): Promise<string> {
+  let baseDir = import.meta.dirname;
+  if (baseDir.includes('/dist/')) {
+    baseDir = baseDir.replace(/\/dist\/src\b/, '/src');
+  }
+  const promptPath = resolve(baseDir, `prompts/${name}.md`);
+  return readFile(promptPath, 'utf-8');
+}
+
+function extractAndRepairJSON(text: string): string {
+  // Strip markdown code fences
+  let cleaned = text.trim();
+  if (cleaned.startsWith('```')) {
+    const lines = cleaned.split('\n');
+    lines.shift();
+    while (lines.length && lines[lines.length - 1].trim().startsWith('```')) lines.pop();
+    cleaned = lines.join('\n');
+  }
+  return jsonrepair(cleaned);
+}
+
+// ─── Recon ───────────────────────────────────────────────────────────────────
+
+interface ReconResult {
+  chain: ChainType;
+  framework: Framework | 'unknown';
+  language: Language;
+  protocolContext?: {
+    type: string | null;
+    architecture: string | null;
+    trustAssumptions: string[] | null;
+    valueLocations: string[] | null;
+    valueMoves: string[] | null;
+  } | null;
+  scope: {
+    inScope: string[];
+    outOfScope: string[];
+    scopeFile: string | null;
+  };
+  invariants?: Array<{
+    property: string;
+    type: string;
+    components: string[];
+    critical: boolean;
+  }>;
+  fileSelection: {
+    priority1: Array<{ path: string; reason: string }>;
+    priority2: Array<{ path: string; reason: string }>;
+    skip: Array<{ path: string; reason: string }>;
+  };
+  programs: Array<{ name: string; entryPoints: string[] }>;
+  hunters: string[];
+}
+
+async function runRecon(
+  repoPath: string,
+  tracer: Tracer,
+  parentSpanId: string,
+  scopeContext?: string,
+  preferredChain?: ChainType,
+  effortProfile: AuditEffort = 'balanced',
+): Promise<ReconResult> {
+  log('\n[RECON] Scanning repository...');
+
+  const spanId = tracer.startSpan('phase', 'recon', parentSpanId);
+  const reconPrompt = await loadPrompt('recon');
+  const allFiles = await getAllFiles(repoPath);
+
+  // Build context: config files + source previews
+  let contextFiles = '';
+  const configFiles = ['Cargo.toml', 'package.json', 'foundry.toml', 'hardhat.config.ts', 'hardhat.config.js'];
+
+  for (const configFile of configFiles) {
+    const configPath = join(repoPath, configFile);
+    if (existsSync(configPath)) {
+      const content = await readFile(configPath, 'utf-8');
+      contextFiles += `\n### ${configFile}\n\`\`\`\n${content}\n\`\`\`\n`;
+    }
+  }
+
+  const sourceFiles = allFiles.filter(f =>
+    f.endsWith('.rs') || f.endsWith('.sol') || f.endsWith('.vy')
+  ).slice(0, 5);
+
+  for (const srcFile of sourceFiles) {
+    try {
+      const content = await readFile(join(repoPath, srcFile), 'utf-8');
+      const preview = content.slice(0, 2000);
+      contextFiles += `\n### ${srcFile} (preview)\n\`\`\`\n${preview}\n\`\`\`\n`;
+    } catch { /* skip unreadable files */ }
+  }
+
+  // Build prompt with optional scope context
+  const scopeSection = scopeContext ? `${scopeContext}\n\n` : '';
+  const chainHintSection = preferredChain
+    ? `## Operator Hint\n\nPrefer ${preferredChain} as the target chain unless the repository clearly contradicts that hint.\n\n`
+    : '';
+  const prompt = `${scopeSection}${chainHintSection}## Repository Structure\n\nFiles found:\n${allFiles.map(f => `- ${f}`).join('\n')}\n\n## Configuration & Source Files\n${contextFiles}\n\nAnalyze this repository and return the recon JSON.`;
+
+  const reconEffort: EffortLevel = effortProfile === 'thorough' ? 'medium' : DEFAULT_EFFORT.recon;
+
+  const result = await agentCallAuto(
+    {
+      prompt,
+      model: resolveModelForRole('recon'),
+      systemPrompt: reconPrompt,
+      callName: 'recon',
+      maxTurns: 1,
+      effort: reconEffort,
+    },
+    tracer,
+    spanId,
+  );
+
+  // Parse the recon response
+  let text = result.text.trim();
+  let recon: ReconResult;
+  try {
+    recon = JSON.parse(extractAndRepairJSON(text)) as ReconResult;
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    log(`[RECON] JSON parse failed: ${msg}, attempting deeper repair...`);
+    recon = JSON.parse(jsonrepair(text)) as ReconResult;
+  }
+
+  // Defaults
+  recon.programs = recon.programs || [];
+  recon.hunters = recon.hunters || [];
+  recon.scope = recon.scope || { inScope: [], outOfScope: [], scopeFile: null };
+  recon.fileSelection = recon.fileSelection || { priority1: [], priority2: [], skip: [] };
+
+  log(`[RECON] Detected: ${recon.chain}/${recon.framework} (${recon.language})`);
+  log(`[RECON] Selected ${recon.fileSelection.priority1.length + recon.fileSelection.priority2.length} files`);
+  if (recon.hunters.length > 0) {
+    log(`[RECON] Hunters: ${recon.hunters.join(', ')}`);
+  }
+
+  tracer.endSpan(spanId, {
+    chain: recon.chain,
+    framework: recon.framework,
+    language: recon.language,
+    files_selected: recon.fileSelection.priority1.length + recon.fileSelection.priority2.length,
+    cost_usd: result.costUsd,
+  });
+
+  return recon;
+}
+
+// ─── Protocol Synthesis (ported from V1) ────────────────────────────────────
+
+async function loadSynthesisExamples(): Promise<string> {
+  const exampleFiles = ['layerzero-v2.json', 'lending-generic.json'];
+  const examples: string[] = [];
+
+  let baseDir = import.meta.dirname;
+  if (baseDir.includes('/dist/')) {
+    baseDir = baseDir.replace(/\/dist\/src\b/, '/src');
+  }
+  const protocolDir = resolve(baseDir, 'knowledge/protocols');
+
+  for (const file of exampleFiles) {
+    try {
+      const raw = await readFile(join(protocolDir, file), 'utf-8');
+      const entry = JSON.parse(raw);
+      const { fingerprint: _fp, _citations: _c, entryPoints: _e, ...rest } = entry;
+      examples.push(`<example protocol="${entry.id}">\n${JSON.stringify(rest, null, 2)}\n</example>`);
+    } catch { /* skip if file not found */ }
+  }
+  return examples.join('\n\n');
+}
+
+/**
+ * When no curated protocol entry matches well (confidence < 0.3), ask the LLM
+ * to synthesize one from README + deps. Uses the recon model (fast, cheap).
+ */
+async function synthesizeProtocolEntry(
+  readmeSnippet: string,
+  dependencies: string[],
+  topLevelDirs: string[],
+  protocolHints: string[],
+  tracer: Tracer,
+  parentSpanId: string,
+): Promise<ProtocolEntry | null> {
+  try {
+    const examples = await loadSynthesisExamples();
+
+    const systemPrompt = `You are a blockchain security researcher analyzing a new protocol that is not in your curated library.
+
+Below are REAL curated protocol entries from the library. Study them carefully — your output must match their structure, specificity, and depth. Pay attention to:
+- How trustModel names specific actors and their powers (not vague "admin can do things")
+- How invariants are concrete properties (not "be secure" but "A payload identified by (srcEid, sender, receiver, nonce) can never be delivered twice")
+- How notABug entries explain WHY the pattern is by design (not just "X is intentional")
+- How auditorHeuristics are phrased as actionable checks (not "is it secure?" but "For every lzReceive entry point: trace backwards to confirm nonce consumption is atomic with state change")
+
+${examples}
+
+Now produce a JSON object for the TARGET protocol with EXACTLY these fields:
+
+{
+  "id": "<kebab-case-id>-synthetic",
+  "displayName": "<Human Name>",
+  "type": "<one of: dex, lending, bridge, oracle, nft, dao, token, staking, vault, unknown>",
+  "trustModel": "<2-3 sentences naming specific actors, trust assumptions, and compromise consequences — match the depth of the examples above>",
+  "invariants": ["<each is a concrete property that MUST hold, phrased like the examples>"],
+  "historicalExploitClasses": ["<exploit classes relevant to this protocol type>"],
+  "notABug": ["<patterns that are BY DESIGN — each must explain WHY, like the examples>"],
+  "auditorHeuristics": ["<actionable checks phrased as 'For every [entry point/function]: [specific check]', like the examples>"]
+}
+
+Rules:
+- invariants: 3-8 items, each concrete and testable
+- notABug: 0-5 items, only include if CONFIDENT — each must explain the design rationale
+- auditorHeuristics: 3-6 items, phrased as "For every [entry point/function]: [specific check]"
+- trustModel: name the actors, their powers, and what compromise of each means
+- Return ONLY the JSON object, no markdown fences, no explanation`;
+
+    const prompt = `## README
+${readmeSnippet || '(no README found)'}
+
+## Dependencies
+${dependencies.slice(0, 30).join(', ')}
+
+## Directory Structure
+${topLevelDirs.join(', ')}
+
+## Detected Hints
+${protocolHints.join(', ') || 'none'}
+
+Produce the protocol entry JSON, matching the quality and specificity of the examples you were shown.`;
+
+    const result = await agentCallAuto(
+      {
+        prompt,
+        model: resolveModelForRole('recon'),
+        systemPrompt,
+        callName: 'protocol-synthesis',
+        maxTurns: 1,
+        effort: DEFAULT_EFFORT.recon,
+      },
+      tracer,
+      parentSpanId,
+    );
+
+    const parsed = JSON.parse(extractAndRepairJSON(result.text)) as Record<string, unknown>;
+
+    const entry: ProtocolEntry = {
+      id: String(parsed.id || 'unknown-synthetic'),
+      displayName: `${String(parsed.displayName || 'Unknown')} [DRAFT — LLM-synthesized, not reviewed]`,
+      type: String(parsed.type || 'unknown'),
+      fingerprint: {},
+      trustModel: String(parsed.trustModel || 'Unknown.'),
+      invariants: Array.isArray(parsed.invariants) ? parsed.invariants.map(String) : [],
+      historicalExploitClasses: Array.isArray(parsed.historicalExploitClasses)
+        ? parsed.historicalExploitClasses.map(String) : [],
+      notABug: Array.isArray(parsed.notABug) ? parsed.notABug.map(String) : [],
+      auditorHeuristics: Array.isArray(parsed.auditorHeuristics)
+        ? parsed.auditorHeuristics.map(String) : [],
+    };
+
+    if (!entry.id.endsWith('-synthetic')) {
+      entry.id = `${entry.id}-synthetic`;
+    }
+
+    return entry;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    log(`[SYNTHESIS] Failed to synthesize protocol entry: ${msg}`);
+    return null;
+  }
+}
+
+// ─── CodebaseProfile Builder ─────────────────────────────────────────────────
+
+function buildCodebaseProfile(recon: ReconResult): CodebaseProfile {
+  return {
+    chain: recon.chain,
+    language: recon.language,
+    framework: recon.framework === 'unknown' ? undefined : recon.framework as Framework,
+    entryPoints: [],
+    contracts: recon.chain === 'evm' ? recon.programs.map(p => ({
+      name: p.name,
+      path: '',
+      isProxy: false,
+      inherits: [],
+    })) : undefined,
+    programs: recon.chain === 'solana' ? recon.programs.map(p => ({
+      name: p.name,
+      path: '',
+      instructions: p.entryPoints,
+    })) : undefined,
+    externalIntegrations: [],
+    accessControlModel: { type: 'none' },
+    upgradeability: { upgradeable: false },
+    securityMechanisms: {
+      reentrancyGuard: false,
+      pausable: false,
+      rateLimit: false,
+      slippageProtection: false,
+    },
+    riskIndicators: [],
+  };
+}
+
+// ─── Report Generation ───────────────────────────────────────────────────────
+
+function generateMarkdownReport(
+  auditId: string,
+  target: string,
+  findings: FindingV2[],
+  profile: CodebaseProfile,
+): string {
+  const lines: string[] = [];
+
+  lines.push(`# Argus V2 Security Audit Report`);
+  lines.push('');
+  lines.push(`**Audit ID:** ${auditId}`);
+  lines.push(`**Target:** ${target}`);
+  lines.push(`**Date:** ${new Date().toISOString().split('T')[0]}`);
+  lines.push(`**Chain:** ${profile.chain} | **Language:** ${profile.language}${profile.framework ? ` | **Framework:** ${profile.framework}` : ''}`);
+  lines.push('');
+
+  // Partition findings into active, demoted, and disproved
+  const active = findings.filter(f => f.falsification?.survived !== false && !f.excluded);
+  const demoted = findings.filter(f => f.falsification?.survived !== false && f.excluded);
+  const disproved = findings.filter(f => f.falsification?.survived === false);
+
+  // Summary
+  const bySeverity: Record<string, number> = {};
+  for (const f of active) {
+    bySeverity[f.severity] = (bySeverity[f.severity] || 0) + 1;
+  }
+
+  lines.push(`## Summary`);
+  lines.push('');
+  lines.push(`| Severity | Count |`);
+  lines.push(`|----------|-------|`);
+  for (const sev of ['critical', 'high', 'medium', 'low', 'info']) {
+    if (bySeverity[sev]) {
+      lines.push(`| ${sev.charAt(0).toUpperCase() + sev.slice(1)} | ${bySeverity[sev]} |`);
+    }
+  }
+  lines.push('');
+  lines.push(`**Total findings:** ${findings.length} raw → ${active.length} confirmed, ${demoted.length} demoted, ${disproved.length} disproved`);
+  lines.push('');
+
+  // Main findings
+  if (active.length > 0) {
+    lines.push(`## Findings`);
+    lines.push('');
+
+    for (const f of active) {
+      renderFinding(f, lines);
+    }
+  }
+
+  // Demoted findings (circuit breaker)
+  if (demoted.length > 0) {
+    lines.push(`## Demoted Findings (${demoted.length})`);
+    lines.push('');
+    lines.push('These findings survived falsification but are demoted by the circuit breaker due to high historical false positive rate for their type. Review manually if the type has been recently fixed.');
+    lines.push('');
+    for (const f of demoted) {
+      lines.push(`### ⚠️ ${f.id}: ${f.type} (${f.severity.toUpperCase()}) — DEMOTED`);
+      lines.push('');
+      lines.push(`**Reason:** ${f.exclusionReason ?? 'high historical FP rate'}`);
+      lines.push(`**File:** ${f.file}${f.function ? ` | **Function:** ${f.function}` : ''}`);
+      lines.push('');
+      lines.push(f.description);
+      lines.push('');
+      lines.push('---');
+      lines.push('');
+    }
+  }
+
+  // Disproved findings
+  if (disproved.length > 0) {
+    lines.push(`## Disproved Findings (${disproved.length})`);
+    lines.push('');
+    lines.push('These findings were reported by hunters but disproved during falsification.');
+    lines.push('');
+    for (const f of disproved) {
+      lines.push(`- **${f.id}** (${f.type}, ${f.severity}) — ${f.falsification?.attempts.filter(a => a.result === 'disproved').map(a => a.description).join('; ') || 'disproved'}`);
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Render a single finding with all V2 fields: corroboration, exploit path,
+ * falsification attempts.
+ */
+function renderFinding(f: FindingV2, lines: string[]): void {
+  lines.push(`### ${f.id}: ${f.type} (${f.severity.toUpperCase()})`);
+  lines.push('');
+
+  // Location + hunter info
+  lines.push(`**File:** ${f.file}${f.function ? ` | **Function:** ${f.function}` : ''}`);
+  const hunterLine = `**Hunter:** ${f.perspective}`;
+  if (f.corroborationCount && f.corroborationCount > 1) {
+    lines.push(`${hunterLine} | **Corroborated by:** ${f.corroborationCount} independent sources`);
+  } else {
+    lines.push(hunterLine);
+  }
+  lines.push('');
+
+  // Description
+  lines.push(f.description);
+  lines.push('');
+
+  // Code snippet
+  if (f.codeSnippet) {
+    lines.push('```');
+    lines.push(f.codeSnippet);
+    lines.push('```');
+    lines.push('');
+  }
+
+  // Structured exploit path (from hunter tool output)
+  if (f.hunterExploitPath) {
+    const ep = f.hunterExploitPath;
+    lines.push('**Exploit Path:**');
+    lines.push(`- Entry: \`${ep.entryPoint}\``);
+    lines.push(`- Sink: \`${ep.sinkOperation}\``);
+    lines.push(`- Attacker control at sink: ${ep.attackerControlAtSink}`);
+    if (ep.economicModel) {
+      lines.push(`- Capital required: ${ep.economicModel.capitalRequired}`);
+      lines.push(`- Extracted value: ${ep.economicModel.extractedValue}`);
+      lines.push(`- Net profit: ${ep.economicModel.netProfit}`);
+    }
+    lines.push('');
+  }
+
+  // Exploit scenario (unstructured steps)
+  if (f.exploitScenario?.length) {
+    lines.push('**Exploit Scenario:**');
+    for (let i = 0; i < f.exploitScenario.length; i++) {
+      lines.push(`${i + 1}. ${f.exploitScenario[i]}`);
+    }
+    lines.push('');
+  }
+
+  if (f.brokenAssumption) {
+    lines.push(`**Broken Assumption:** ${f.brokenAssumption}`);
+    lines.push('');
+  }
+
+  // Falsification result
+  if (f.falsification) {
+    lines.push(`**Falsification:** ${f.falsification.survived ? '✅ SURVIVED' : '❌ DISPROVED'} (${f.falsification.attempts.length} attempts)`);
+    for (const a of f.falsification.attempts) {
+      lines.push(`- [${a.method}] ${a.result}: ${a.description}`);
+    }
+    lines.push('');
+  }
+
+  lines.push(`**Recommendation:** ${f.recommendation}`);
+  lines.push('');
+  lines.push('---');
+  lines.push('');
+}
+
+// ─── Main Audit Function ────────────────────────────────────────────────────
+
+export interface AuditOptions {
+  /** PoC generation options. */
+  poc?: {
+    rpcUrl: string;
+    blockNumber: number;
+    chainId: number;
+    addresses: Record<string, string>;
+  };
+  /** Explicit scope file path (overrides auto-detection). */
+  scopeFile?: string;
+  /** Immunefi bounty URL (e.g., https://immunefi.com/bug-bounty/layerzero/scope/). */
+  immunefiUrl?: string;
+  /** Optional chain hint supplied by a caller such as MCP. */
+  preferredChain?: ChainType;
+  /** Optional include globs relative to repo root. */
+  scope?: string[];
+  /** Optional exclude globs relative to repo root. */
+  exclude?: string[];
+  /** Audit depth profile. */
+  effortProfile?: AuditEffort;
+}
+
+type AuditEffort = 'fast' | 'balanced' | 'thorough';
+
+async function resolveGlobs(repoPath: string, patterns: string[]): Promise<string[]> {
+  if (patterns.length === 0) return [];
+
+  const matched = await glob(patterns, {
+    cwd: repoPath,
+    nodir: true,
+    dot: false,
+    ignore: ['**/node_modules/**', '**/.git/**', '**/dist/**', '**/build/**', '**/target/**'],
+    posix: true,
+  });
+
+  return [...new Set(matched)].sort();
+}
+
+// applyExclusions removed — V2 pipeline applies exclusions directly against
+// selectedPaths before loading, so recon's fileSelection is never mutated.
+
+export interface AuditResult {
+  /** Unique audit identifier. */
+  auditId: string;
+  /** All findings after falsification (includes survived, demoted, disproved). */
+  findings: FindingV2[];
+  /** Findings that survived falsification and aren't demoted. */
+  confirmedFindings: FindingV2[];
+  /** Path to the markdown report. */
+  reportPath: string;
+  /** The full markdown report content. */
+  reportMarkdown: string;
+  /** Total cost in USD. */
+  totalCostUsd: number;
+  /** Duration in milliseconds. */
+  durationMs: number;
+  /** Chain detected. */
+  chain: ChainType;
+  /** Files analyzed count. */
+  filesAnalyzed: number;
+}
+
+export async function audit(
+  repoPath: string,
+  outputPath?: string,
+  _options?: AuditOptions,
+): Promise<AuditResult> {
+  const auditId = randomUUID().slice(0, 8);
+  const startTime = Date.now();
+
+  // Initialize infrastructure
+  initRouterFromEnv(); // Load provider config from env once — reused for all calls
+  const tracer = new Tracer();
+  const verdictStore = new VerdictStore();
+  const breaker = new CircuitBreaker();
+  const effortProfile = _options?.effortProfile ?? 'balanced';
+
+  // Root span
+  const rootSpanId = tracer.startSpan('audit', `audit_${auditId}`);
+
+  log(`\n${chalk.bold('═'.repeat(60))}`);
+  log(chalk.bold(`ARGUS V2 SECURITY AUDIT`));
+  log(`Audit ID: ${auditId}`);
+  log(`Repository: ${repoPath}`);
+  log(`${chalk.bold('═'.repeat(60))}`);
+
+  // Wrap the entire pipeline in try/catch — if any phase throws, we still
+  // end the root span and flush the tracer so partial output is preserved.
+  try {
+    // Refresh circuit breaker from historical verdicts
+    await breaker.refresh(verdictStore);
+    const demotedTypes = breaker.getDemotedTypes();
+    if (demotedTypes.length > 0) {
+      log(`\n[BREAKER] Demoted finding types: ${demotedTypes.join(', ')}`);
+    }
+
+    // ─── Scope Detection (pre-recon) ────────────────────────────────────
+    let detectedScope: DetectedScope | null = null;
+    let excludedPaths = new Set<string>();
+
+    if (_options?.exclude && _options.exclude.length > 0) {
+      const resolvedExcludes = await resolveGlobs(repoPath, _options.exclude);
+      excludedPaths = new Set(resolvedExcludes);
+      log(`\n[SCOPE] Applying ${resolvedExcludes.length} caller-specified exclusions`);
+    }
+
+    // Priority: CLI flags > auto-detection
+    if (_options?.scope && _options.scope.length > 0) {
+      const inScope = await resolveGlobs(repoPath, _options.scope);
+      detectedScope = {
+        platform: 'unknown',
+        source: 'caller scope globs',
+        inScope: inScope.filter((file) => !excludedPaths.has(file)),
+        outOfScope: [...excludedPaths],
+        explicit: true,
+      };
+      log(`\n[SCOPE] Using caller-specified scope globs (${detectedScope.inScope.length} files)`);
+    } else if (_options?.immunefiUrl) {
+      log(`\n[SCOPE] Fetching Immunefi scope from: ${_options.immunefiUrl}`);
+      try {
+        detectedScope = await createImmunefiScope(_options.immunefiUrl, repoPath);
+        if (detectedScope.inScope.length > 0) {
+          detectedScope.inScope = detectedScope.inScope.filter((file) => !excludedPaths.has(file));
+          detectedScope.outOfScope = [...new Set([...detectedScope.outOfScope, ...excludedPaths])];
+          log(`[SCOPE] Matched ${detectedScope.inScope.length} contract files from Immunefi scope`);
+        } else {
+          log(`[SCOPE] WARNING: Immunefi scope fetched but matched 0 source files.`);
+          log(`[SCOPE] This usually means contract names from the bounty page don't match filenames in the repo.`);
+          log(`[SCOPE] Falling through to deterministic file selection — audit may be broader than intended.`);
+          detectedScope = null;
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        log(`[SCOPE] ERROR: Immunefi scope fetch failed: ${msg}`);
+        log(`[SCOPE] Falling through to deterministic file selection.`);
+        detectedScope = null;
+      }
+    } else if (_options?.scopeFile) {
+      try {
+        const content = await readFile(_options.scopeFile, 'utf-8');
+        const parsed = parseScopeTxt(content);
+        detectedScope = {
+          platform: 'unknown',
+          source: _options.scopeFile,
+          inScope: parsed.inScope,
+          outOfScope: [...new Set([...parsed.outOfScope, ...excludedPaths])],
+          explicit: true,
+        };
+        detectedScope.inScope = detectedScope.inScope.filter((file) => !excludedPaths.has(file));
+        log(`\n[SCOPE] Using explicit scope file: ${_options.scopeFile} (${parsed.inScope.length} files)`);
+      } catch (e) {
+        log(`[SCOPE] Warning: Could not read scope file: ${_options.scopeFile}`);
+      }
+    } else {
+      // Auto-detect from repo
+      detectedScope = await detectScope(repoPath);
+      if (detectedScope?.explicit) {
+        log(`\n[SCOPE] Detected ${detectedScope.platform.toUpperCase()} scope: ${detectedScope.inScope.length} in-scope files`);
+      }
+    }
+
+    // ─── Step 1: Filesystem Enumeration (deterministic, no LLM) ────────────
+    // Enumerate every file in the repo BEFORE any LLM runs.
+    // This is the single source of truth for what exists on disk.
+    const allRepoFiles = await getAllFiles(repoPath);
+    const allRepoFileSet = new Set(allRepoFiles);
+
+    // ─── Step 2: Build File Set (scope-first, filesystem-first) ──────────
+    // Priority: explicit scope → all contract files in repo.
+    // The LLM does NOT choose files. It only classifies them later.
+    let selectedPaths: string[];
+
+    if (detectedScope?.explicit && detectedScope.inScope.length > 0) {
+      // Explicit scope: use ONLY these files. Validate they exist on disk.
+      const validScope: string[] = [];
+      const missingScope: string[] = [];
+      for (const p of detectedScope.inScope) {
+        if (allRepoFileSet.has(p)) {
+          validScope.push(p);
+        } else {
+          missingScope.push(p);
+        }
+      }
+      if (missingScope.length > 0) {
+        log(`[SCOPE] ${missingScope.length} scoped paths not found on disk (stale scope?):`);
+        for (const p of missingScope.slice(0, 5)) log(`  ✗ ${p}`);
+        if (missingScope.length > 5) log(`  ... and ${missingScope.length - 5} more`);
+      }
+      selectedPaths = validScope;
+      log(`[FILES] Scope-driven selection: ${selectedPaths.length} files from ${detectedScope.platform}`);
+    } else {
+      // No explicit scope: select all contract source files from the repo.
+      // This is the deterministic fallback — monorepo or not, we grab every
+      // .sol/.rs/.vy file so that downstream phases (protocol match, context
+      // expansion, scope filter) can refine from a complete set.
+      selectedPaths = allRepoFiles.filter(isContractFile);
+      log(`[FILES] No explicit scope — selecting all ${selectedPaths.length} contract files from repo`);
+    }
+
+    // Apply caller exclusions (--exclude flag)
+    if (excludedPaths.size > 0) {
+      const before = selectedPaths.length;
+      selectedPaths = selectedPaths.filter(p => !excludedPaths.has(p));
+      if (before !== selectedPaths.length) {
+        log(`[FILES] Excluded ${before - selectedPaths.length} files via --exclude`);
+      }
+    }
+
+    // ─── Step 3: Load Files From Disk ────────────────────────────────────
+    let loadedFiles: FileContent[] = [];
+    for (const filePath of selectedPaths) {
+      try {
+        const content = await readFile(join(repoPath, filePath), 'utf-8');
+        loadedFiles.push({ path: filePath, content, chars: content.length });
+      } catch (err) {
+        log(`  Warning: Could not load ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    log(`\n[FILES] Loaded ${loadedFiles.length} files (${loadedFiles.reduce((s, f) => s + f.chars, 0).toLocaleString()} chars)`);
+
+    // ─── Step 4: Monorepo Detection (helpful warning, NOT fatal) ─────────
+    if (loadedFiles.length === 0) {
+      const contractsInPackages = allRepoFiles.filter(f =>
+        f.includes('/src/') && isContractFile(f)
+      );
+      const packagesDir = allRepoFiles.find(f => f.startsWith('packages/'));
+
+      if (packagesDir && contractsInPackages.length > 0) {
+        const packageDirs = [...new Set(
+          contractsInPackages.map(f => f.split('/').slice(0, 2).join('/'))
+        )];
+        log(`\n[FILES] This appears to be a monorepo. Found ${contractsInPackages.length} contract files in:`);
+        for (const d of packageDirs.slice(0, 5)) log(`  - ${d}`);
+        if (packageDirs.length > 5) log(`  ... and ${packageDirs.length - 5} more`);
+        log(`\nTip: argus audit ${repoPath}/${packageDirs[0]}`);
+      }
+
+      throw new Error(
+        `No auditable contract files found in ${repoPath}.\n` +
+        `Searched ${allRepoFiles.length} files, found 0 matching ${CONTRACT_EXTENSIONS.join(', ')} after scope filtering.` +
+        (detectedScope?.explicit
+          ? `\nExplicit scope (${detectedScope.platform}) resolved ${detectedScope.inScope.length} paths.`
+          : '')
+      );
+    }
+
+    // ─── Step 5: Recon (LLM classifies, does NOT select files) ───────────
+    // Recon receives the scope context AND the list of files we already loaded.
+    // Its job: detect chain/framework/language, classify priorities, pick hunters.
+    // Its file selection is advisory — we validate and merge, never replace.
+    const scopeContext = detectedScope ? formatScopeForRecon(detectedScope) : undefined;
+    const recon = await runRecon(
+      repoPath,
+      tracer,
+      rootSpanId,
+      scopeContext,
+      _options?.preferredChain,
+      effortProfile,
+    );
+
+    // ─── Step 6: Scope Filter (deterministic, needs recon.chain) ─────────
+    // Remove non-auditable files: tests, benchmarks, proc-macro crates, etc.
+    if (loadedFiles.length > 0) {
+      const scopeResult = await filterScope(loadedFiles, repoPath, recon.chain as 'solana' | 'evm' | 'stellar');
+      if (scopeResult.excluded.length > 0) {
+        log(`[SCOPE FILTER] Excluded ${scopeResult.excluded.length} non-auditable files:`);
+        for (const ex of scopeResult.excluded) log(`  ✗ ${ex.path} — ${ex.reason}`);
+      }
+      loadedFiles = scopeResult.kept;
+    }
+
+    // Validate recon's file selection against filesystem reality.
+    // Hallucinated paths are a warning, never a fatal error.
+    const reconSelected = [...recon.fileSelection.priority1, ...recon.fileSelection.priority2];
+    const reconValid: string[] = [];
+    const reconHallucinated: string[] = [];
+
+    for (const file of reconSelected) {
+      if (allRepoFileSet.has(file.path)) {
+        reconValid.push(file.path);
+      } else {
+        reconHallucinated.push(file.path);
+      }
+    }
+
+    if (reconHallucinated.length > 0) {
+      log(`\n[RECON] Warning: ${reconHallucinated.length} non-existent paths (LLM hallucination, ignored):`);
+      for (const p of reconHallucinated.slice(0, 5)) log(`  ✗ ${p}`);
+      if (reconHallucinated.length > 5) log(`  ... and ${reconHallucinated.length - 5} more`);
+    }
+
+    const hasExplicitScope = Boolean(detectedScope?.explicit && detectedScope.inScope.length > 0);
+
+    // Merge recon-selected files we didn't already load
+    // (recon may find relevant non-contract files: interfaces, configs, etc.)
+    // Explicit scope is authoritative — do not widen the file set afterward.
+    const loadedPathSet = new Set(loadedFiles.map(f => f.path));
+    let reconAdditions = 0;
+    if (!hasExplicitScope) {
+      for (const p of reconValid) {
+        if (!loadedPathSet.has(p) && !excludedPaths.has(p)) {
+          try {
+            const content = await readFile(join(repoPath, p), 'utf-8');
+            loadedFiles.push({ path: p, content, chars: content.length });
+            loadedPathSet.add(p);
+            reconAdditions++;
+          } catch { /* skip unreadable */ }
+        }
+      }
+    }
+    if (reconAdditions > 0) {
+      log(`[RECON] Merged ${reconAdditions} additional files from recon selection`);
+    } else if (hasExplicitScope && reconValid.length > 0) {
+      log(`[SCOPE] Explicit scope active — ignored ${reconValid.length} recon-selected file(s) outside the resolved asset set`);
+    }
+
+    const totalChars = loadedFiles.reduce((sum, f) => sum + f.chars, 0);
+    log(`[FILES] Final file set: ${loadedFiles.length} files (${totalChars.toLocaleString()} chars)`);
+
+    // ─── Deterministic Context (no API call) ─────────────────────────────
+    const deterministicCtx = await extractDeterministic(repoPath, loadedFiles);
+
+    // ─── Protocol Match (no API call) ────────────────────────────────────
+    let protocolMatch = await matchProtocol(deterministicCtx);
+    log(`[CONTEXT] Protocol match: ${protocolMatch.entry.id} (confidence=${protocolMatch.confidence.toFixed(2)})`);
+    log(`[CONTEXT]   reason: ${protocolMatch.matchReason}`);
+    log(`[CONTEXT]   not_a_bug rules: ${protocolMatch.entry.notABug.length}`);
+    log(`[CONTEXT]   historical exploits loaded: ${protocolMatch.relevantExploits.length}`);
+
+    // ─── Protocol Synthesis (low confidence → LLM-generated entry) ───────
+    if (protocolMatch.confidence < 0.3) {
+      log(`[SYNTHESIS] Low confidence match — synthesizing protocol entry from README + code...`);
+      const syntheticEntry = await synthesizeProtocolEntry(
+        deterministicCtx.readmeSnippet || '',
+        deterministicCtx.dependencies,
+        deterministicCtx.topLevelDirs,
+        deterministicCtx.protocolHints,
+        tracer,
+        rootSpanId,
+      );
+      if (syntheticEntry) {
+        log(`[SYNTHESIS] Generated: ${syntheticEntry.id} (type=${syntheticEntry.type})`);
+        log(`[SYNTHESIS]   invariants: ${syntheticEntry.invariants.length}`);
+        log(`[SYNTHESIS]   notABug: ${syntheticEntry.notABug.length}`);
+        log(`[SYNTHESIS]   heuristics: ${syntheticEntry.auditorHeuristics.length}`);
+        protocolMatch = {
+          ...protocolMatch,
+          entry: syntheticEntry,
+          confidence: 0.2,
+          matchReason: `${protocolMatch.matchReason}. Augmented with LLM-synthesized protocol context (DRAFT).`,
+        };
+      } else {
+        log(`[SYNTHESIS] Failed — proceeding with generic/unknown context`);
+      }
+    }
+
+    // ─── Protocol-Aware Scope Correction (from V1) ───────────────────────
+    // The curated protocol profile knows which files are critical
+    // (from aggressiveSearchAreas). Force-add any profile-targeted files
+    // that the deterministic selection or recon missed.
+    if (!hasExplicitScope && protocolMatch.entry.aggressiveSearchAreas && protocolMatch.entry.aggressiveSearchAreas.length > 0) {
+      const profileFiles = protocolMatch.entry.aggressiveSearchAreas.map(a => a.file);
+      let injectedCount = 0;
+
+      for (const profileFile of profileFiles) {
+        const alreadyLoaded = [...loadedPathSet].some(p =>
+          p === profileFile || p.endsWith('/' + profileFile) || p.endsWith('\\' + profileFile)
+        );
+        if (alreadyLoaded) continue;
+
+        // Match by suffix — profile uses short names like "StargateStaking.sol"
+        // but repo may have "peripheral/StargateStaking.sol"
+        const candidates = allRepoFiles.filter(rp =>
+          rp === profileFile || rp.endsWith('/' + profileFile) || rp.endsWith('\\' + profileFile)
+        );
+
+        for (const candidate of candidates) {
+          if (loadedPathSet.has(candidate) || excludedPaths.has(candidate)) continue;
+          try {
+            const content = await readFile(join(repoPath, candidate), 'utf-8');
+            loadedFiles.push({ path: candidate, content, chars: content.length });
+            loadedPathSet.add(candidate);
+            injectedCount++;
+            log(`  + ${candidate} [profile-scope] — targeted by aggressiveSearchAreas`);
+          } catch {
+            log(`  Warning: Could not load profile-targeted file ${candidate}`);
+          }
+        }
+      }
+
+      if (injectedCount > 0) {
+        log(`[SCOPE] Protocol profile injected ${injectedCount} files that were missed`);
+      }
+    } else if (hasExplicitScope && protocolMatch.entry.aggressiveSearchAreas && protocolMatch.entry.aggressiveSearchAreas.length > 0) {
+      log('[SCOPE] Explicit scope active — skipped protocol profile file injection');
+    }
+
+    // ─── Context Expansion (no API call) ─────────────────────────────────
+    const expansion = await expandContext(
+      loadedFiles,
+      allRepoFiles,
+      repoPath,
+      deterministicCtx.callGraph,
+      recon.chain,
+    );
+
+    // ─── Semantic Detection (no API call) ─────────────────────────────────
+    const protocolHints = protocolMatch?.entry?.historicalExploitClasses ?? [];
+    const detectedSemantics = detectSemantics(loadedFiles, protocolHints, protocolMatch?.readmeSnippet);
+    const hypotheses = generateHypotheses(detectedSemantics);
+    if (hypotheses.length > 0) {
+      log(`[SEMANTICS] ${detectedSemantics.length} semantics detected → ${hypotheses.length} vulnerability hypotheses`);
+    }
+
+    // ─── Build Audit Context ─────────────────────────────────────────────
+    const profile = buildCodebaseProfile(recon);
+    const sourceCode = loadedFiles.map(f =>
+      `// === ${f.path} ===\n${f.content}`
+    ).join('\n\n');
+
+    // ─── Cross-Audit Learning: Load Prior Findings ───────────────────────
+    const priorFindings = await getPriorFindingsForHunt(
+      recon.chain,
+      protocolMatch?.entry.type,
+    );
+    const priorFindingsContext = formatPriorFindingsContext(priorFindings);
+    if (priorFindings.length > 0) {
+      log(`[KNOWLEDGE] Loaded ${priorFindings.length} prior findings from similar audits`);
+    }
+
+    const context: AuditContext = {
+      auditId,
+      targetDir: repoPath,
+      repoPath,
+      files: loadedFiles,
+      sourceCode,
+      profile,
+      protocolMatch: protocolMatch ?? null,
+      hypotheses,
+      stateDependencies: expansion.stateDependencies,
+      unresolvedDependencies: expansion.unresolvedDependencies,
+      invariants: recon.invariants,
+      valueLocations: recon.protocolContext?.valueLocations ?? undefined,
+      recon: {
+        chain: recon.chain,
+        framework: recon.framework,
+        language: recon.language,
+        programs: recon.programs,
+        hunters: recon.hunters ?? [],
+      },
+      deterministic: {
+        callGraph: deterministicCtx.callGraph,
+      },
+      priorFindingsContext: priorFindingsContext || undefined,
+    };
+
+    // ─── Phase 5: Coordinator (V1 hunters × multi-run) ──────────────────
+    log(`\n${chalk.bold('[HUNT]')} Running hunters...`);
+    const coordResult = await runCoordinator(context, tracer, rootSpanId, {
+      effortProfile,
+    });
+
+    // Aggregate per-hunter stats for logging
+    const hunterStats = new Map<string, { count: number; cost: number; errors: number }>();
+    for (const hr of coordResult.hunterResults) {
+      const key = hr.hunter;
+      const s = hunterStats.get(key) ?? { count: 0, cost: 0, errors: 0 };
+      s.count += hr.findingsCount;
+      s.cost += hr.costUsd;
+      if (hr.error) s.errors++;
+      hunterStats.set(key, s);
+    }
+    for (const [hunter, s] of hunterStats) {
+      const status = s.errors > 0
+        ? chalk.red(`${s.count} findings, ${s.errors} errors`)
+        : chalk.green(`${s.count} findings`);
+      log(`  [${hunter}] ${status} ($${s.cost.toFixed(4)})`);
+    }
+
+    log(`\n[HUNT] Total: ${coordResult.findings.length} unique findings (${coordResult.totalFindingsRaw} raw) from ${hunterStats.size} hunters`);
+
+    // ─── Phase 3: Falsification ──────────────────────────────────────────
+    log(`\n${chalk.bold('[FALSIFY]')} Attempting to disprove ${coordResult.findings.length} findings...`);
+
+    // Build file content map for targeted source injection (not full dump)
+    const fileContentMap = new Map<string, string>();
+    for (const f of loadedFiles) {
+      fileContentMap.set(f.path, f.content);
+    }
+
+    const falsificationCtx: FalsificationContext = {
+      fileContentMap,
+      repoPath,
+      protocolMatch: protocolMatch ?? undefined,
+      invariants: recon.invariants,
+    };
+
+    const falsifiedFindings = await falsifyAll(
+      coordResult.findings,
+      falsificationCtx,
+      tracer,
+      rootSpanId,
+    );
+
+    const survived = falsifiedFindings.filter(f => f.falsification?.survived !== false);
+    const disproved = falsifiedFindings.length - survived.length;
+    log(`[FALSIFY] ${survived.length} survived, ${disproved} disproved`);
+
+    // Mark demoted findings from circuit breaker
+    let demotedCount = 0;
+    for (const f of survived) {
+      if (breaker.isDemoted(f.type)) {
+        f.excluded = true;
+        f.exclusionReason = 'demoted by circuit breaker (high historical FP rate)';
+        demotedCount++;
+      }
+    }
+    if (demotedCount > 0) {
+      log(`[BREAKER] ${demotedCount} findings flagged as demoted`);
+    }
+
+    // ─── Report Generation ───────────────────────────────────────────────
+    log(`\n${chalk.bold('[REPORT]')} Generating report...`);
+
+    const markdown = generateMarkdownReport(auditId, repoPath, falsifiedFindings, profile);
+
+    // Build severity and type breakdowns
+    const bySeverity: Record<string, number> = {};
+    const byType: Record<string, number> = {};
+    for (const f of survived) {
+      bySeverity[f.severity] = (bySeverity[f.severity] || 0) + 1;
+      byType[f.type] = (byType[f.type] || 0) + 1;
+    }
+
+    // End root span
+    tracer.endSpan(rootSpanId, {
+      target: repoPath,
+      chain: profile.chain,
+      total_findings: survived.length,
+      total_cost_usd: coordResult.totalCostUsd,
+      hunters_used: [...hunterStats.keys()],
+      duration_ms: Date.now() - startTime,
+    });
+
+    // Build metrics
+    const metrics = await buildAuditMetrics(
+      auditId,
+      repoPath,
+      tracer,
+      coordResult.hunterResults,
+      coordResult.totalFindingsRaw,
+      coordResult.findings.length, // deduped count from coordinator
+      survived.length,
+      bySeverity,
+      byType,
+      demotedCount,
+      verdictStore,
+      breaker,
+    );
+
+    // ─── Output ──────────────────────────────────────────────────────────
+    const outputBase = outputPath ?? `reports/${auditId}-report.md`;
+    const outputDir = resolve(dirname(outputBase));
+    if (!existsSync(outputDir)) {
+      await mkdir(outputDir, { recursive: true });
+    }
+
+    const jsonPath = outputBase.replace(/\.\w+$/, '.json');
+    const tracePath = outputBase.replace(/\.\w+$/, '.trace.json');
+    const metricsPath = outputBase.replace(/\.\w+$/, '.metrics.json');
+
+    await writeFile(outputBase, markdown, 'utf-8');
+    await writeFile(jsonPath, JSON.stringify({
+      audit_id: auditId,
+      target: repoPath,
+      timestamp: new Date().toISOString(),
+      findings: falsifiedFindings,
+      hunters: coordResult.hunterResults,
+    }, null, 2), 'utf-8');
+    await tracer.flush(tracePath);
+    await writeFile(metricsPath, JSON.stringify(metrics, null, 2), 'utf-8');
+
+    log(`\n${chalk.bold('═'.repeat(60))}`);
+    log(chalk.bold(`AUDIT COMPLETE`));
+    log(`Findings: ${survived.length} (${disproved} disproved by falsification)`);
+    log(`Cost: $${coordResult.totalCostUsd.toFixed(4)}`);
+    log(`Duration: ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
+    log(`\nReport: ${outputBase}`);
+    log(`Trace:  ${tracePath}`);
+    log(`JSON:   ${jsonPath}`);
+    log(`\nTo add verdicts: argus verdict ${jsonPath}`);
+    log(`${chalk.bold('═'.repeat(60))}`);
+
+    // Return structured result for programmatic use (MCP, etc.)
+    return {
+      auditId,
+      findings: falsifiedFindings,
+      confirmedFindings: survived.filter(f => !f.excluded),
+      reportPath: outputBase,
+      reportMarkdown: markdown,
+      totalCostUsd: coordResult.totalCostUsd,
+      durationMs: Date.now() - startTime,
+      chain: profile.chain,
+      filesAnalyzed: loadedFiles.length,
+    };
+
+  } catch (err) {
+    // Pipeline failed — end root span with error, flush trace for debugging
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    tracer.endSpan(rootSpanId, {
+      target: repoPath,
+      error: errorMsg,
+      duration_ms: Date.now() - startTime,
+    });
+
+    // Best-effort trace flush so partial spans are preserved for debugging.
+    // If tracer was already flushed (error in post-flush output section),
+    // skip — the trace is already saved at the normal path.
+    const hasSpans = tracer.getSpanCount() > 0;
+    if (hasSpans) {
+      const crashTracePath = outputPath
+        ? outputPath.replace(/\.\w+$/, '.crash-trace.json')
+        : `reports/${auditId}-crash-trace.json`;
+      const crashTraceDir = resolve(dirname(crashTracePath));
+      try {
+        if (!existsSync(crashTraceDir)) {
+          await mkdir(crashTraceDir, { recursive: true });
+        }
+        await tracer.flush(crashTracePath);
+        log(`\n[ERROR] Pipeline failed: ${errorMsg}`);
+        log(`[ERROR] Partial trace saved: ${crashTracePath}`);
+      } catch {
+        log(`\n[ERROR] Pipeline failed: ${errorMsg}`);
+        log(`[ERROR] Could not save crash trace`);
+      }
+    } else {
+      log(`\n[ERROR] Pipeline failed: ${errorMsg}`);
+      log(`[ERROR] Trace already flushed to normal output path`);
+    }
+
+    throw err; // re-throw so CLI exit code is non-zero
+  }
+}
+
+// ─── Verdict CLI Subcommand ──────────────────────────────────────────────────
+
+export async function verdictCommand(args: string[]): Promise<void> {
+  const store = new VerdictStore();
+
+  if (args[0] === 'stats') {
+    const stats = await store.getStats();
+    log(`\n${chalk.bold('Argus Verdict Stats')}`);
+    log(`Total verdicts: ${stats.total}`);
+    log(`FP rate: ${(stats.fp_rate * 100).toFixed(1)}%`);
+    log(`Acceptance rate: ${(stats.acceptance_rate * 100).toFixed(1)}%`);
+    log(`Total bounty: $${stats.total_bounty_usd.toLocaleString()}`);
+    log('');
+    log('By status:');
+    for (const [status, count] of Object.entries(stats.by_status)) {
+      if (count > 0) log(`  ${status}: ${count}`);
+    }
+    log('');
+    log('By type (sorted by FP rate):');
+    const sorted = Object.entries(stats.by_type).sort((a, b) => b[1].fp_rate - a[1].fp_rate);
+    for (const [type, s] of sorted) {
+      log(`  ${type}: ${s.total} total, ${(s.fp_rate * 100).toFixed(0)}% FP`);
+    }
+    return;
+  }
+
+  // argus verdict <report.json> --finding <id> --status <status> [--reason <text>]
+  const reportPath = args[0];
+  if (!reportPath || !existsSync(reportPath)) {
+    log('Usage: argus verdict <report.json> --finding <id> --status <status> [--reason <text>]');
+    log('       argus verdict stats');
+    return;
+  }
+
+  let findingId: string | undefined;
+  let status: VerdictStatus | undefined;
+  let reason: string | undefined;
+
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--finding') findingId = args[++i];
+    if (args[i] === '--status') status = args[++i] as VerdictStatus;
+    if (args[i] === '--reason') reason = args[++i];
+  }
+
+  if (!findingId || !status) {
+    log('Required: --finding <id> --status <status>');
+    return;
+  }
+
+  const reportData = JSON.parse(await readFile(reportPath, 'utf-8'));
+  const finding = reportData.findings?.find((f: FindingV2) => f.id === findingId);
+
+  if (!finding) {
+    log(`Finding ${findingId} not found in report`);
+    return;
+  }
+
+  const verdict: Verdict = {
+    finding_id: findingId,
+    audit_id: reportData.audit_id,
+    trace_id: finding.trace_id ?? '',
+    status,
+    reason,
+    timestamp: new Date().toISOString(),
+    finding_type: finding.type,
+  };
+
+  await store.addVerdict(verdict);
+  log(`Verdict recorded: ${findingId} → ${status}`);
+}
+
+// ─── Breaker CLI Subcommand ──────────────────────────────────────────────────
+
+export async function breakerCommand(): Promise<void> {
+  const store = new VerdictStore();
+  const breaker = new CircuitBreaker();
+  await breaker.refresh(store);
+
+  const states = breaker.getAllStates();
+
+  if (states.length === 0) {
+    log('No breaker data yet. Run some audits and add verdicts first.');
+    return;
+  }
+
+  log(`\n${chalk.bold('Circuit Breaker Status')}\n`);
+  for (const s of states) {
+    const statusColor = s.status === 'demoted' ? chalk.red : s.status === 'active' ? chalk.green : chalk.gray;
+    log(`  ${statusColor(s.status.toUpperCase().padEnd(8))} ${s.finding_type}`);
+    log(`    Rejections: ${s.consecutive_rejections} consecutive, ${s.total_rejections} total`);
+    log(`    Confirmations: ${s.total_confirmations}`);
+    log('');
+  }
+}
+
+// Note: CLI entry point is now in src/cli.ts
+// This module exports audit(), verdictCommand(), breakerCommand() for programmatic use

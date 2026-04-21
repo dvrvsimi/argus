@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+/**
+ * Argus CLI
+ *
+ * Multi-agent blockchain security auditor with MCP support.
+ *
+ * Modes:
+ *   - CLI: Direct command-line audit
+ *   - MCP: Model Context Protocol server for Claude Code, Cursor, etc.
+ *
+ * Usage:
+ *   argus audit <path>         Run security audit
+ *   argus mcp                  Start MCP server
+ *   argus verdict              Manage audit verdicts
+ *   argus breaker              View circuit breaker status
+ */
+
+import 'dotenv/config';
+import { Command } from 'commander';
+import { resolve } from 'path';
+import { existsSync } from 'fs';
+import chalk from 'chalk';
+import { getRouter, loadConfigFromEnv } from './providers/index.js';
+import type { ProviderName } from './providers/index.js';
+import { buildAuditOptions, normalizeCommandOptions } from './cli-options.js';
+
+const program = new Command();
+
+program
+  .name('argus')
+  .description('Multi-agent blockchain security auditor with MCP support')
+  .version('2.0.0');
+
+// ─── Audit Command ──────────────────────────────────────────────────────────
+
+program
+  .command('audit <path>')
+  .description('Run security audit on smart contract codebase')
+  .option('-o, --output <file>', 'Write report to file')
+  .option('-s, --scope <file>', 'Use explicit scope file (scope.txt format)')
+  .option('-i, --immunefi <url>', 'Immunefi bounty URL (fetches scope automatically)')
+  .option('-p, --provider <name>', 'Model provider (auto, anthropic, openai, codex)', 'auto')
+  .option('-e, --effort <level>', 'Audit effort (fast, balanced, thorough)', 'balanced')
+  .option('-m, --model <name>', 'Override the default model for all phases')
+  .option('--recon-model <name>', 'Override the recon model')
+  .option('--hunter-model <name>', 'Override the standard hunter model')
+  .option('--hunter-adversarial-model <name>', 'Override the adversarial hunter model')
+  .option('--falsifier-model <name>', 'Override the falsifier model')
+  .option('--validator-model <name>', 'Override the validator model')
+  .action(async (path: string, options) => {
+    const absolutePath = resolve(path);
+
+    if (!existsSync(absolutePath)) {
+      console.error(chalk.red(`Error: Path does not exist: ${absolutePath}`));
+      process.exit(1);
+    }
+
+    // Configure provider if specified
+    if (options.provider && options.provider !== 'anthropic') {
+      const provider = String(options.provider) as ProviderName;
+      const envConfig = loadConfigFromEnv();
+      getRouter({
+        ...envConfig,
+        defaultProvider: provider,
+      });
+      process.env.ARGUS_USE_ROUTER = 'true';
+      process.env.ARGUS_PROVIDER = provider;
+    }
+
+    if (typeof options.model === 'string') process.env.ARGUS_MODEL = options.model;
+    if (typeof options.reconModel === 'string') process.env.ARGUS_RECON_MODEL = options.reconModel;
+    if (typeof options.hunterModel === 'string') process.env.ARGUS_HUNTER_MODEL = options.hunterModel;
+    if (typeof options.hunterAdversarialModel === 'string') process.env.ARGUS_HUNTER_ADVERSARIAL_MODEL = options.hunterAdversarialModel;
+    if (typeof options.falsifierModel === 'string') process.env.ARGUS_FALSIFIER_MODEL = options.falsifierModel;
+    if (typeof options.validatorModel === 'string') process.env.ARGUS_VALIDATOR_MODEL = options.validatorModel;
+
+    // Dynamic import to avoid loading heavy dependencies until needed
+    const orchestrator = await import('./orchestrator-v2.js');
+
+    // Build audit options directly - no normalization
+    const auditOptions: import('./orchestrator-v2.js').AuditOptions = {};
+    if (options.scope) auditOptions.scopeFile = resolve(options.scope);
+    if (options.immunefi) auditOptions.immunefiUrl = options.immunefi;
+    if (options.effort === 'fast' || options.effort === 'balanced' || options.effort === 'thorough') {
+      auditOptions.effortProfile = options.effort;
+    }
+
+    await orchestrator.audit(
+      absolutePath,
+      typeof options.output === 'string' ? options.output : undefined,
+      auditOptions,
+    );
+  });
+
+// ─── MCP Server Command ─────────────────────────────────────────────────────
+
+program
+  .command('mcp')
+  .description('Start MCP server (for Claude Code, Cursor, etc.)')
+  .action(async () => {
+    // Dynamic import to avoid loading MCP deps in CLI mode
+    const { startMcpServer } = await import('./mcp/server.js');
+    await startMcpServer();
+  });
+
+// ─── Verdict Command ────────────────────────────────────────────────────────
+
+program
+  .command('verdict [report]')
+  .description('Manage audit verdicts')
+  .option('-f, --finding <id>', 'Finding ID (e.g., REENT-001)')
+  .option('-s, --status <status>', 'Verdict status (true_positive, false_positive, needs_investigation)')
+  .option('--stats', 'Show verdict statistics')
+  .action(async (report: string | undefined, options) => {
+    // Re-use existing verdict logic from orchestrator
+    const args: string[] = [];
+    if (options.stats) {
+      args.push('stats');
+    } else {
+      if (report) args.push(report);
+      if (options.finding) args.push('--finding', options.finding);
+      if (options.status) args.push('--status', options.status);
+    }
+
+    // Dynamic import
+    const { verdictCommand } = await import('./orchestrator-v2.js');
+    await verdictCommand(args);
+  });
+
+// ─── Breaker Command ────────────────────────────────────────────────────────
+
+program
+  .command('breaker')
+  .description('View circuit breaker status')
+  .action(async () => {
+    const { breakerCommand } = await import('./orchestrator-v2.js');
+    await breakerCommand();
+  });
+
+// ─── Stats Command (alias) ──────────────────────────────────────────────────
+
+program
+  .command('stats')
+  .description('View verdict statistics')
+  .action(async () => {
+    const { verdictCommand } = await import('./orchestrator-v2.js');
+    await verdictCommand(['stats']);
+  });
+
+// Legacy handler removed - was causing option conflicts with subcommands.
+// Use `argus audit <path>` instead of `argus <path>`.
+
+// ─── Parse ──────────────────────────────────────────────────────────────────
+
+program.parse();

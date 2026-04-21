@@ -1,0 +1,154 @@
+/**
+ * Argus MCP Server
+ *
+ * Exposes Argus security auditing capabilities through the Model Context Protocol.
+ * Can be used from Claude Code, Cursor, or any MCP-compatible client.
+ *
+ * Tools:
+ *   - audit_codebase: Run comprehensive smart contract security audit
+ *   - get_finding_details: Get full details for a specific finding
+ *   - search_vulnerability_patterns: Search knowledge base for known patterns
+ *
+ * Resources:
+ *   - argus://audits/{audit_id}/report: Get full markdown report for a completed audit
+ *
+ * Usage:
+ *   $ npx argus mcp
+ *
+ * Configuration (claude_desktop_config.json or .claude/mcp.json):
+ *   {
+ *     "mcpServers": {
+ *       "argus": {
+ *         "command": "npx",
+ *         "args": ["-y", "argus-audit", "mcp"]
+ *       }
+ *     }
+ *   }
+ */
+
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import { auditCodebaseTool, auditCache } from './tools/audit.js';
+import { getFindingDetailsTool } from './tools/findings.js';
+import { searchVulnerabilityPatternsTool } from './tools/knowledge.js';
+
+// ─── Server Instance ────────────────────────────────────────────────────────
+
+const server = new McpServer({
+  name: 'argus',
+  version: '2.0.0',
+  description: 'Multi-agent blockchain security auditor with MCP support',
+});
+
+// ─── Tool Registration ──────────────────────────────────────────────────────
+
+// Audit codebase tool
+server.tool(
+  auditCodebaseTool.name,
+  auditCodebaseTool.description,
+  {
+    path: z.string().describe('Absolute path to the smart contract codebase'),
+    chain: z.enum(['evm', 'solana', 'stellar']).optional().describe('Target blockchain'),
+    scope: z.array(z.string()).optional().describe('Glob patterns for files to include'),
+    exclude: z.array(z.string()).optional().describe('Glob patterns for files to exclude'),
+    effort: z.enum(['fast', 'balanced', 'thorough']).default('balanced').describe('Audit depth'),
+  },
+  async (args) => {
+    const result = await auditCodebaseTool.handler(args);
+    return result;
+  },
+);
+
+// Get finding details tool
+server.tool(
+  getFindingDetailsTool.name,
+  getFindingDetailsTool.description,
+  {
+    audit_id: z.string().describe('The audit ID returned from audit_codebase'),
+    finding_id: z.string().describe('The finding ID (e.g., REENT-001)'),
+  },
+  async (args) => {
+    const result = await getFindingDetailsTool.handler(args);
+    return result;
+  },
+);
+
+// Search vulnerability patterns tool
+server.tool(
+  searchVulnerabilityPatternsTool.name,
+  searchVulnerabilityPatternsTool.description,
+  {
+    query: z.string().describe('Search query (e.g., "reentrancy", "flash loan")'),
+    chain: z.enum(['evm', 'solana', 'stellar']).optional().describe('Filter by blockchain'),
+    limit: z.number().default(10).describe('Max results to return'),
+    include_exploits: z.boolean().default(true).describe('Include real-world exploit examples'),
+  },
+  async (args) => {
+    const result = await searchVulnerabilityPatternsTool.handler(args);
+    return result;
+  },
+);
+
+// ─── Resource Registration ──────────────────────────────────────────────────
+
+// Dynamic resource using ResourceTemplate for forward compatibility with MCP SDK v2
+// Pattern follows: https://github.com/modelcontextprotocol/typescript-sdk
+server.registerResource(
+  'audit-report',
+  new ResourceTemplate('argus://audits/{audit_id}/report', {
+    // List callback to enumerate available audit reports
+    list: async () => {
+      const resources: Array<{ uri: string; name: string }> = [];
+      for (const [auditId] of auditCache.entries()) {
+        resources.push({
+          uri: `argus://audits/${auditId}/report`,
+          name: `Audit Report: ${auditId}`,
+        });
+      }
+      return { resources };
+    },
+  }),
+  {
+    description: 'Get the full markdown report for a completed audit',
+    mimeType: 'text/markdown',
+  },
+  async (uri, params) => {
+    // params.audit_id is extracted from the URI template
+    const auditId = params.audit_id as string;
+    const cachedAudit = auditCache.get(auditId);
+
+    if (!cachedAudit) {
+      throw new Error(`Audit ${auditId} not found in cache`);
+    }
+
+    return {
+      contents: [
+        {
+          uri: uri.href,
+          text: cachedAudit.reportMarkdown ?? 'Report not available',
+          mimeType: 'text/markdown',
+        },
+      ],
+    };
+  },
+);
+
+// ─── Server Startup ─────────────────────────────────────────────────────────
+
+export async function startMcpServer(): Promise<void> {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  console.error('[Argus MCP] Server started on stdio');
+}
+
+// Direct execution
+const isDirectRun =
+  process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.js');
+
+if (isDirectRun) {
+  startMcpServer().catch((err) => {
+    console.error('[Argus MCP] Failed to start:', err);
+    process.exit(1);
+  });
+}

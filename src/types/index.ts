@@ -1,0 +1,421 @@
+// ─── Shared File Content ────────────────────────────────────────────────────
+// Canonical definition — used across orchestrator, hunters, deterministic, etc.
+
+export interface FileContent {
+  /** Relative path within the repo. */
+  path: string;
+  /** Full file content. */
+  content: string;
+  /** Character count (content.length). */
+  chars: number;
+}
+
+// Chain and language detection
+export type ChainType = 'solana' | 'evm' | 'stellar';
+export type Language = 'rust' | 'solidity' | 'vyper';
+export type Framework = 'anchor' | 'native' | 'foundry' | 'hardhat' | 'brownie' | 'soroban';
+
+// Vulnerability types
+export type VulnerabilityType =
+  // EVM-specific
+  | 'reentrancy-classic'
+  | 'reentrancy-cross-function'
+  | 'reentrancy-cross-contract'
+  | 'reentrancy-read-only'
+  | 'flash-loan-governance'
+  | 'flash-loan-oracle'
+  | 'flash-loan-collateral'
+  | 'oracle-spot-price'
+  | 'oracle-twap-manipulation'
+  | 'oracle-staleness'
+  | 'access-control-missing'
+  | 'access-control-bypass'
+  | 'proxy-uninitialized'
+  | 'proxy-storage-collision'
+  | 'proxy-function-clashing'
+  | 'integer-overflow'
+  | 'integer-underflow'
+  | 'unchecked-return'
+  | 'delegatecall-injection'
+  | 'frontrunning'
+  | 'sandwich-attack'
+  | 'mev-extraction'
+  | 'token-fee-on-transfer'
+  | 'token-rebasing'
+  | 'token-first-depositor'
+  | 'token-missing-return'
+  // Solana-specific
+  | 'missing-signer-check'
+  | 'missing-owner-check'
+  | 'pda-validation-missing'
+  | 'pda-bump-seed-canonicalization'
+  | 'account-data-mismatch'
+  | 'account-reinitialization'
+  | 'account-closure-revival'
+  | 'cpi-arbitrary'
+  | 'sysvar-spoofing'
+  | 'type-cosplay'
+  | 'duplicate-mutable-accounts'
+  // Stellar/Soroban-specific (from Scout detectors + Veridise)
+  | 'stellar-missing-auth'
+  | 'stellar-unprotected-upgrade'
+  | 'stellar-wrong-auth-target'
+  | 'stellar-unrestricted-transfer-from'
+  | 'stellar-nondeterministic-auth-args'
+  | 'stellar-zero-address'
+  | 'stellar-dos-unbounded'
+  | 'stellar-dos-instance-storage'
+  | 'stellar-dos-vector-revert'
+  | 'stellar-type-conversion-risk'
+  | 'stellar-ttl-invalidation-bypass'
+  | 'stellar-unsafe-unwrap'
+  | 'stellar-unsafe-expect'
+  | 'stellar-unsafe-map-get'
+  | 'stellar-integer-overflow'
+  | 'stellar-divide-before-multiply'
+  | 'stellar-incorrect-exponentiation'
+  | 'stellar-insufficiently-random'
+  | 'stellar-assert-violation'
+  | 'stellar-unsafe-block'
+  | 'stellar-unprotected-mapping'
+  | 'stellar-panic-error'
+  // Cross-chain
+  | 'bridge-signature-verification'
+  | 'bridge-message-replay'
+  | 'cross-chain-access-control';
+
+export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info';
+
+// ─── Structured Exploit Path (Feature 2: SmartState/PriceSleuth) ────────────
+
+/**
+ * Tracks which variables are attacker-influenced at each step
+ * of the exploit path (SmartState taint model).
+ */
+export interface TaintedVariable {
+  /** Variable name or storage slot */
+  name: string;
+  /** How the attacker controls it */
+  taint_source: 'direct_input' | 'computed_from_tainted' | 'oracle_dependent' | 'state_dependent';
+}
+
+/**
+ * One step in the taint propagation path from entry to sink.
+ */
+export interface ExploitPathStep {
+  step: number;
+  /** Concrete function signature: Contract.function(type1,type2) */
+  function_signature: string;
+  /** file:line — machine-parseable location */
+  location: string;
+  /** What the attacker controls at this step */
+  attacker_control: 'full' | 'partial' | 'none';
+  /** Which variables are tainted (attacker-influenced) at this point */
+  tainted_variables: TaintedVariable[];
+  /** State change caused by this step — concrete, not prose */
+  state_change: string;
+}
+
+/**
+ * Structured exploit path following the SmartState taint propagation model
+ * with PriceSleuth-inspired sink naming and Clockwork Finance economic model.
+ * Machine-parseable for future Foundry PoC generation (ReX readiness).
+ */
+export interface ExploitPath {
+  /** Fully qualified entry: file:line:Contract.function */
+  entry_point: string;
+  /** Ordered taint propagation flow from entry to sink */
+  data_flow: ExploitPathStep[];
+  /** Did tainted data reach the vulnerable sink? */
+  sink_reached: boolean;
+  /** The vulnerable operation (e.g., "token.transfer(attacker, amount)") */
+  sink_operation: string;
+  /** Attacker control level at the sink */
+  attacker_control_at_sink: 'full' | 'partial' | 'none';
+  /** If the path broke, where and why? null if sink_reached=true */
+  path_broken_at: string | null;
+  /** For financial exploits: economic model (Clockwork Finance EV) */
+  economic_model: {
+    /** Capital required (e.g., "flash loan: 100M USDC from Aave V3") */
+    capital_required: string;
+    /** Extracted value */
+    extracted_value: string;
+    /** Cost (gas + fees + flash loan premium) */
+    cost: string;
+    /** Net profit = extracted - cost */
+    net_profit: string;
+  } | null;
+}
+
+export interface CodeLocation {
+  file: string;
+  line: number;
+  endLine?: number;
+  column?: number;
+}
+
+export interface Finding {
+  id: string;
+  type: VulnerabilityType;
+  severity: Severity;
+  confidence: number; // 0.0 - 1.0
+
+  // Location
+  chain: ChainType;
+  file: string;
+  lines: [number, number];
+  function?: string;
+
+  // Evidence
+  source?: CodeLocation;
+  sink?: CodeLocation;
+  dataFlow?: CodeLocation[];
+  codeSnippet: string;
+
+  // Analysis
+  description: string;
+  brokenAssumption?: string;
+  exploitScenario?: string[];
+  prerequisites?: string[];
+
+  // Cross-references
+  relatedFindings?: string[];
+  cweId?: string;
+
+  // Validation status
+  validated: boolean;
+  excluded: boolean;
+  exclusionReason?: string;
+
+  // Remediation
+  recommendation: string;
+  references: string[];
+}
+
+export interface HunterResult {
+  hunterId: string;
+  timestamp: string;
+  duration: number;
+  findings: Finding[];
+  errors?: string[];
+}
+
+// Recon profile types
+export interface EntryPoint {
+  file: string;
+  line: number;
+  name: string;
+  visibility: 'public' | 'external' | 'internal' | 'private';
+  modifiers: string[];
+  parameters: Array<{ name: string; type: string }>;
+  stateChanges: string[];
+  externalCalls: Array<{
+    line: number;
+    target: string;
+    callType: 'call' | 'delegatecall' | 'staticcall' | 'transfer' | 'send';
+  }>;
+}
+
+export interface ExternalIntegration {
+  protocol: string;
+  interfaces: string[];
+  callbacks: string[];
+  assumptions: string[];
+}
+
+export interface CodebaseProfile {
+  chain: ChainType;
+  language: Language;
+  framework?: Framework;
+
+  // Entry points
+  entryPoints: EntryPoint[];
+
+  // For Solana
+  programs?: Array<{
+    name: string;
+    path: string;
+    instructions: string[];
+  }>;
+  pdaDerivations?: Array<{
+    seeds: string[];
+    program: string;
+    location: CodeLocation;
+  }>;
+  cpiCalls?: Array<{
+    source: string;
+    target: string;
+    location: CodeLocation;
+  }>;
+
+  // For EVM
+  contracts?: Array<{
+    name: string;
+    path: string;
+    isProxy: boolean;
+    inherits: string[];
+  }>;
+  proxyPattern?: 'transparent' | 'uups' | 'beacon' | 'diamond' | 'none';
+  storageLayout?: Array<{
+    slot: number;
+    name: string;
+    type: string;
+  }>;
+
+  // Common
+  externalIntegrations: ExternalIntegration[];
+  accessControlModel: {
+    type: 'ownable' | 'access-control' | 'custom' | 'none';
+    roles?: string[];
+  };
+  oracleUsage?: Array<{
+    provider: string;
+    dataFeed: string;
+    usage: string;
+  }>;
+  upgradeability: {
+    upgradeable: boolean;
+    pattern?: string;
+    authority?: string;
+  };
+  securityMechanisms: {
+    reentrancyGuard: boolean;
+    pausable: boolean;
+    rateLimit: boolean;
+    slippageProtection: boolean;
+  };
+  riskIndicators: string[];
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// V2 Extensions
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// ─── Reasoning Chain (Phase 4) ───────────────────────────────────────────────
+// VulAgent (2025): structured hypotheses with triggering conditions
+// reduce FP by 36%. No numeric confidence — LLMs are poorly calibrated
+// (Kadavath et al., 2022).
+
+export interface ReasoningChain {
+  hypothesis: {
+    /** Where this hypothesis came from. */
+    source: 'hunter_discovery' | 'cross_reference' | 'protocol_context' | 'deterministic';
+    /** What triggered this hypothesis. */
+    trigger: string;
+    /** Qualitative — not numeric. */
+    initial_confidence: 'high' | 'medium' | 'low';
+  };
+  /** Concrete code references supporting the finding. */
+  evidence_for: string[];
+  /** Concrete code references that could disprove it. */
+  evidence_against: string[];
+  /** How this hypothesis was resolved. */
+  resolution: 'reported' | 'rejected_by_hunter' | 'rejected_by_falsifier';
+  /** Why it was reported or rejected. */
+  resolution_reason: string;
+}
+
+// ─── Falsification Result (Phase 3) ──────────────────────────────────────────
+// GPTScan (ICSE 2024): falsification framing reduces FP by ~66%.
+
+export type FalsificationMethod =
+  | 'poc_execution'
+  | 'invariant_check'
+  | 'access_control_trace'
+  | 'value_bound_analysis';
+
+export interface FalsificationAttempt {
+  method: FalsificationMethod;
+  description: string;
+  result: 'disproved' | 'inconclusive' | 'confirmed';
+  evidence: string;
+  execution_output?: string;
+}
+
+export interface FalsificationResult {
+  finding_id: string;
+  trace_id: string;
+  survived: boolean;
+  attempts: FalsificationAttempt[];
+}
+
+// ─── V2 Finding Extension ────────────────────────────────────────────────────
+// Extends the base Finding with tracing, reasoning, and falsification data.
+
+export interface FindingV2 extends Finding {
+  /** Links to the span in the trace file. */
+  trace_id: string;
+  /** Audit run that produced this finding. */
+  audit_id: string;
+  /** Which hunter perspective discovered it. */
+  perspective: string;
+  /** Hypothesis reasoning chain (Phase 4). */
+  reasoning?: ReasoningChain;
+  /** Falsification result (Phase 3). */
+  falsification?: FalsificationResult;
+  /** Verdict status from Phase 2 (populated after human review). */
+  verdict_status?: import('../feedback/verdicts.js').VerdictStatus;
+  /** How many independent hunters/rounds reported this same finding. Set during dedup. */
+  corroborationCount?: number;
+  /** Structured exploit path from hunter tool output — used by falsifier for path tracing. */
+  hunterExploitPath?: {
+    entryPoint: string;
+    sinkOperation: string;
+    attackerControlAtSink: 'full' | 'partial';
+    economicModel?: {
+      capitalRequired: string;
+      extractedValue: string;
+      cost: string;
+      netProfit: string;
+    };
+  };
+}
+
+// ─── Audit Context ───────────────────────────────────────────────────────────
+// Passed through the pipeline — everything the coordinator and phases need.
+
+export interface AuditContext {
+  /** Unique ID for this audit run. */
+  auditId: string;
+  /** Target directory being audited. */
+  targetDir: string;
+  /** Absolute path to the repo root (for cwd-based tool access). */
+  repoPath: string;
+  /** Loaded source files with paths and char counts. */
+  files: Array<{ path: string; content: string; chars: number }>;
+  /** Concatenated source code (kept for backward compat / report gen). */
+  sourceCode: string;
+  /** Recon profile from Phase 1. */
+  profile: CodebaseProfile;
+  /** Full protocol match from knowledge base — fed byte-for-byte into buildHunterPreamble(). */
+  protocolMatch: import('../context/protocol-context.js').ProtocolMatch | null;
+  /** Vulnerability hypotheses from semantic detector (graph-traversal). */
+  hypotheses?: import('../context/semantic-detector.js').VulnerabilityHypothesis[];
+  /** State dependency analysis from context expander. */
+  stateDependencies?: import('../context/context-expander.js').StateDependency[];
+  /** Unresolved external dependencies. */
+  unresolvedDependencies?: import('../context/context-expander.js').UnresolvedDependency[];
+  /** Recon-extracted invariants — fed into hunter preamble. */
+  invariants?: Array<{
+    property: string;
+    type: string;
+    components: string[];
+    critical: boolean;
+  }>;
+  /** Where funds/value accumulate — extracted from recon protocolContext. Fed to path-hunter. */
+  valueLocations?: string[];
+  /** Recon result (raw) — chain, framework, hunters selected, programs, etc. */
+  recon: {
+    chain: ChainType;
+    framework: string;
+    language: Language;
+    programs: Array<{ name: string; entryPoints: string[] }>;
+    hunters: string[];
+  };
+  /** Deterministic context (call graph). */
+  deterministic?: {
+    callGraph?: unknown;
+  };
+  /** Prior findings context from past audits (cross-audit learning). */
+  priorFindingsContext?: string;
+}

@@ -1,0 +1,471 @@
+/**
+ * Scope Detection for Bug Bounties & Competitions
+ *
+ * Detects and parses scope files from major platforms:
+ * - Code4rena: scope.txt with file paths
+ * - Sherlock: SCOPE.md with markdown tables
+ * - CodeHawks: scope.txt or README section
+ * - Immunefi: Web page with contract addresses (requires URL)
+ *
+ * Design rule: explicit scope ALWAYS overrides recon's judgment.
+ * If a scope file exists, we use it — recon is only for repos without scope.
+ */
+
+import { readFile } from 'fs/promises';
+import { join } from 'path';
+import { existsSync } from 'fs';
+import { glob } from 'glob';
+
+// ─── Types ───────────────────────────────────────────────────────────────────
+
+export type ScopePlatform = 'code4rena' | 'sherlock' | 'codehawks' | 'immunefi' | 'unknown';
+
+export interface DetectedScope {
+  platform: ScopePlatform;
+  source: string;           // file path or URL
+  inScope: string[];        // file paths (relative to repo root)
+  outOfScope: string[];     // explicitly excluded paths
+  explicit: boolean;        // true if from scope file, false if guessed
+}
+
+// ─── Main Entry Point ────────────────────────────────────────────────────────
+
+/**
+ * Detect scope from repo files. Checks for scope.txt, SCOPE.md, contest.json.
+ * Returns null if no scope file found (recon will decide).
+ */
+export async function detectScope(repoPath: string): Promise<DetectedScope | null> {
+  // Priority order: more specific files first
+  const checks: Array<{
+    file: string;
+    platform: ScopePlatform;
+    parser: (content: string) => { inScope: string[]; outOfScope: string[] };
+  }> = [
+    { file: 'scope.txt', platform: 'code4rena', parser: parseScopeTxt },
+    { file: 'SCOPE.md', platform: 'sherlock', parser: parseScopeMd },
+    { file: 'Scope.md', platform: 'sherlock', parser: parseScopeMd },
+    { file: '.scope', platform: 'unknown', parser: parseScopeTxt },
+  ];
+
+  for (const check of checks) {
+    const filePath = join(repoPath, check.file);
+    if (existsSync(filePath)) {
+      try {
+        const content = await readFile(filePath, 'utf-8');
+        const parsed = check.parser(content);
+
+        // Expand globs to actual files
+        const expanded = await expandScopeGlobs(parsed.inScope, repoPath);
+
+        return {
+          platform: check.platform,
+          source: filePath,
+          inScope: expanded,
+          outOfScope: parsed.outOfScope,
+          explicit: true,
+        };
+      } catch (e) {
+        console.warn(`[SCOPE] Failed to parse ${check.file}:`, e);
+      }
+    }
+  }
+
+  // Check for contest.json (Code4rena v2 format)
+  const contestJson = join(repoPath, 'contest.json');
+  if (existsSync(contestJson)) {
+    try {
+      const content = JSON.parse(await readFile(contestJson, 'utf-8'));
+      if (content.scope && Array.isArray(content.scope)) {
+        const expanded = await expandScopeGlobs(content.scope, repoPath);
+        return {
+          platform: 'code4rena',
+          source: contestJson,
+          inScope: expanded,
+          outOfScope: content.outOfScope || [],
+          explicit: true,
+        };
+      }
+    } catch (e) {
+      console.warn('[SCOPE] Failed to parse contest.json:', e);
+    }
+  }
+
+  return null;
+}
+
+// ─── Parsers ─────────────────────────────────────────────────────────────────
+
+/**
+ * Parse Code4rena scope.txt format.
+ * Format: one file path per line, # for comments, empty lines ignored.
+ * Lines starting with ! are out-of-scope.
+ */
+export function parseScopeTxt(content: string): { inScope: string[]; outOfScope: string[] } {
+  const inScope: string[] = [];
+  const outOfScope: string[] = [];
+
+  for (const line of content.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    if (trimmed.startsWith('!')) {
+      outOfScope.push(trimmed.slice(1).trim());
+    } else {
+      inScope.push(trimmed);
+    }
+  }
+
+  return { inScope, outOfScope };
+}
+
+/**
+ * Parse Sherlock SCOPE.md format.
+ * Format: markdown with tables containing file paths.
+ * Looks for | File | or | Contract | columns.
+ */
+function parseScopeMd(content: string): { inScope: string[]; outOfScope: string[] } {
+  const inScope: string[] = [];
+  const outOfScope: string[] = [];
+
+  // Find markdown tables and extract file paths
+  const lines = content.split('\n');
+  let inTable = false;
+  let fileColumnIndex = -1;
+  let isOutOfScopeSection = false;
+
+  for (const line of lines) {
+    const lower = line.toLowerCase();
+
+    // Track section headers
+    if (lower.includes('out of scope') || lower.includes('out-of-scope')) {
+      isOutOfScopeSection = true;
+    } else if (lower.includes('in scope') || lower.includes('in-scope') ||
+               (lower.startsWith('#') && !lower.includes('out'))) {
+      isOutOfScopeSection = false;
+    }
+
+    // Detect table header
+    if (line.includes('|') && (lower.includes('file') || lower.includes('contract') || lower.includes('path'))) {
+      const columns = line.split('|').map(c => c.trim().toLowerCase());
+      fileColumnIndex = columns.findIndex(c =>
+        c === 'file' || c === 'contract' || c === 'path' || c.includes('file')
+      );
+      inTable = true;
+      continue;
+    }
+
+    // Skip table separator
+    if (line.match(/^\s*\|[\s\-:|]+\|\s*$/)) {
+      continue;
+    }
+
+    // Parse table row
+    if (inTable && line.includes('|') && fileColumnIndex >= 0) {
+      const columns = line.split('|').map(c => c.trim());
+      if (columns[fileColumnIndex]) {
+        // Extract path, handle markdown links
+        let path = columns[fileColumnIndex];
+        const linkMatch = path.match(/\[([^\]]+)\]\([^)]+\)/);
+        if (linkMatch) path = linkMatch[1];
+
+        // Clean up path
+        path = path.replace(/`/g, '').trim();
+        if (path && !path.startsWith('-') && path.includes('/') || path.endsWith('.sol') || path.endsWith('.rs')) {
+          if (isOutOfScopeSection) {
+            outOfScope.push(path);
+          } else {
+            inScope.push(path);
+          }
+        }
+      }
+    }
+
+    // End of table
+    if (inTable && !line.includes('|') && line.trim()) {
+      inTable = false;
+      fileColumnIndex = -1;
+    }
+  }
+
+  // Also look for code blocks with file lists
+  const codeBlockMatch = content.match(/```[^\n]*\n([\s\S]*?)```/g);
+  if (codeBlockMatch) {
+    for (const block of codeBlockMatch) {
+      const blockContent = block.replace(/```[^\n]*\n/, '').replace(/```$/, '');
+      for (const line of blockContent.split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed && (trimmed.endsWith('.sol') || trimmed.endsWith('.rs') || trimmed.includes('/'))) {
+          if (!inScope.includes(trimmed) && !outOfScope.includes(trimmed)) {
+            inScope.push(trimmed);
+          }
+        }
+      }
+    }
+  }
+
+  return { inScope, outOfScope };
+}
+
+// ─── Immunefi Support ────────────────────────────────────────────────────────
+
+/**
+ * Fetch Immunefi scope from community-maintained JSON mirror.
+ *
+ * Immunefi pages are client-side rendered (Next.js RSC), so we can't scrape
+ * directly. Instead, we use the infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial
+ * mirror which is updated daily via bot.
+ *
+ * Data source: https://github.com/infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial
+ * URL pattern: https://cdn.jsdelivr.net/gh/infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial/project/{program-id}.json
+ *
+ * @param immunefiUrl - Full Immunefi URL (e.g., https://immunefi.com/bug-bounty/layerzero/scope/)
+ * @returns Array of contract names from the scope
+ */
+export async function fetchImmunefiScope(immunefiUrl: string): Promise<string[]> {
+  // Extract program ID: immunefi.com/bug-bounty/{id}/... → {id}
+  const match = immunefiUrl.match(/bug-bounty\/([^\/]+)/);
+  if (!match) {
+    throw new Error(`Invalid Immunefi URL: ${immunefiUrl}. Expected format: https://immunefi.com/bug-bounty/{program}/...`);
+  }
+  const programId = match[1];
+
+  // Use actively maintained mirror via jsDelivr CDN
+  const jsonUrl = `https://cdn.jsdelivr.net/gh/infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial/project/${programId}.json`;
+
+  console.log(`[SCOPE] Fetching Immunefi scope for '${programId}' from mirror...`);
+
+  const response = await fetch(jsonUrl);
+  if (!response.ok) {
+    throw new Error(`Immunefi program not found: ${programId}. URL: ${jsonUrl} (status: ${response.status})`);
+  }
+
+  const data = await response.json() as {
+    id: string;
+    project: string;
+    assets: Array<{
+      id?: string;
+      type: string;
+      url?: string;
+      description?: string;  // Contract name is in description, not name
+      isPrimacyOfImpact?: boolean;
+    }>;
+  };
+
+  // Extract contract names from smart_contract assets
+  // The contract name/filename is stored in the `description` field
+  const contractNames = data.assets
+    .filter(a => a.type === 'smart_contract' && !a.isPrimacyOfImpact)
+    .map(a => a.description)
+    .filter((desc): desc is string => Boolean(desc))
+    // Clean up: remove .sol extension for matching, handle parenthetical suffixes like "(EVM)", "(Aptos)"
+    .map(desc => desc.replace(/\.sol$/, '').replace(/\s*\([^)]+\)$/, '').trim());
+
+  console.log(`[SCOPE] Found ${contractNames.length} contracts in Immunefi scope for '${data.project}'`);
+
+  return contractNames;
+}
+
+
+/** Directories that contain deployment artifacts, scripts, or vendored copies — never auditable source. */
+const SCOPE_IGNORE = [
+  '**/node_modules/**',
+  '**/lib/**',
+  '**/forge-std/**',
+  '**/deployments/**',
+  '**/deployments-zk/**',
+  '**/script/**',
+  '**/deploy/**',
+  '**/test/**',
+  '**/mocks/**',
+];
+
+/**
+ * Given multiple glob matches for the same contract name, prefer the canonical
+ * source path (contains /src/) over deployment copies or duplicates.
+ */
+function preferSourcePath(paths: string[]): string {
+  // Prefer paths under a src/ directory (canonical source)
+  const srcPaths = paths.filter(p => /\bsrc\//.test(p));
+  if (srcPaths.length > 0) return srcPaths[0];
+  // Fallback: shortest path (least nested = more likely canonical)
+  return paths.sort((a, b) => a.length - b.length)[0];
+}
+
+/** Common token/chain suffixes used in deployment names but not in source files. Sorted longest-first. */
+const DEPLOYMENT_SUFFIXES = [
+  'Native', 'METIS', 'WETH', 'WBTC', 'mETH', 'EURC', 'USDC', 'USDT', 'ETH', 'DAI',
+].sort((a, b) => b.length - a.length);
+
+/**
+ * Strip deployment suffixes to get base contract name.
+ * e.g., "FeeLibV1ETH" → "FeeLibV1", "StargatePoolUSDT" → "StargatePool"
+ * Checks longest suffixes first to avoid partial matches (mETH before ETH).
+ */
+function stripDeploymentSuffix(name: string): string | null {
+  for (const suffix of DEPLOYMENT_SUFFIXES) {
+    if (name.endsWith(suffix) && name.length > suffix.length) {
+      return name.slice(0, -suffix.length);
+    }
+  }
+  return null;
+}
+
+/**
+ * Match contract names to source files in the repo.
+ * Tries exact filename match first, then base name (stripped suffix), then greps for contract declaration.
+ * Excludes deployment artifacts, test files, and vendored copies.
+ * Deduplicates by preferring src/ paths over deployment copies.
+ */
+export async function matchContractNamesToFiles(
+  contractNames: string[],
+  repoPath: string
+): Promise<string[]> {
+  const matches: string[] = [];
+  console.log(`[SCOPE] Matching ${contractNames.length} contract names against repo: ${repoPath}`);
+
+  for (const name of contractNames) {
+    // Try exact filename match
+    const exactMatches = await glob(`**/${name}.sol`, {
+      cwd: repoPath,
+      ignore: SCOPE_IGNORE,
+    });
+
+    if (exactMatches.length > 0) {
+      const selected = preferSourcePath(exactMatches);
+      console.log(`[SCOPE]   ${name} → ${selected}`);
+      matches.push(selected);
+      continue;
+    }
+
+    // Try stripping deployment suffix (FeeLibV1ETH → FeeLibV1)
+    const baseName = stripDeploymentSuffix(name);
+    if (baseName) {
+      const baseMatches = await glob(`**/${baseName}.sol`, {
+        cwd: repoPath,
+        ignore: SCOPE_IGNORE,
+      });
+      if (baseMatches.length > 0) {
+        const selected = preferSourcePath(baseMatches);
+        console.log(`[SCOPE]   ${name} → ${selected} (base: ${baseName})`);
+        matches.push(selected);
+        continue;
+      }
+    }
+
+    // Try finding contract declaration in source files
+    try {
+      const allSolFiles = await glob('**/*.sol', {
+        cwd: repoPath,
+        ignore: SCOPE_IGNORE,
+      });
+
+      for (const file of allSolFiles) {
+        const content = await readFile(join(repoPath, file), 'utf-8');
+        if (new RegExp(`\\bcontract\\s+${name}\\s*[{\\s]`).test(content)) {
+          console.log(`[SCOPE]   ${name} → ${file} (declaration)`);
+          matches.push(file);
+          break;
+        }
+      }
+    } catch {
+      // Ignore glob/read errors
+    }
+  }
+
+  return [...new Set(matches)];
+}
+
+// ─── Glob Expansion ──────────────────────────────────────────────────────────
+
+/**
+ * Expand glob patterns in scope list to actual file paths.
+ */
+async function expandScopeGlobs(patterns: string[], repoPath: string): Promise<string[]> {
+  const expanded: string[] = [];
+
+  for (const pattern of patterns) {
+    // Check if it's a glob pattern
+    if (pattern.includes('*') || pattern.includes('?')) {
+      const matches = await glob(pattern, {
+        cwd: repoPath,
+        ignore: ['node_modules/**', 'lib/**', 'forge-std/**'],
+      });
+      expanded.push(...matches);
+    } else {
+      // Direct file path — verify it exists
+      const fullPath = join(repoPath, pattern);
+      if (existsSync(fullPath)) {
+        expanded.push(pattern);
+      } else {
+        // Maybe it's relative from a subdir, try to find it
+        const found = await glob(`**/${pattern}`, {
+          cwd: repoPath,
+          ignore: ['node_modules/**', 'lib/**', 'forge-std/**'],
+        });
+        if (found.length > 0) {
+          expanded.push(...found);
+        } else {
+          // Keep it anyway — might be created later or typo in scope file
+          console.warn(`[SCOPE] File not found: ${pattern}`);
+          expanded.push(pattern);
+        }
+      }
+    }
+  }
+
+  return [...new Set(expanded)];
+}
+
+// ─── Formatting for Prompts ──────────────────────────────────────────────────
+
+/**
+ * Format detected scope for injection into recon/hunter prompts.
+ */
+export function formatScopeForRecon(scope: DetectedScope): string {
+  const lines: string[] = [
+    `## Explicit Scope Definition (${scope.platform.toUpperCase()})`,
+    '',
+    `Source: \`${scope.source}\``,
+    '',
+    '**CRITICAL: You MUST audit ONLY the files listed below. Do NOT select other files.**',
+    '',
+    '### In-Scope Files',
+  ];
+
+  for (const file of scope.inScope) {
+    lines.push(`- \`${file}\``);
+  }
+
+  if (scope.outOfScope.length > 0) {
+    lines.push('', '### Out-of-Scope (DO NOT audit)');
+    for (const file of scope.outOfScope) {
+      lines.push(`- \`${file}\``);
+    }
+  }
+
+  lines.push('', '---', '');
+  return lines.join('\n');
+}
+
+/**
+ * Create a DetectedScope from Immunefi URL + repo path.
+ * Fetches contract names from Immunefi mirror, matches to source files in repo.
+ *
+ * @param immunefiUrl - Immunefi bounty URL (e.g., https://immunefi.com/bug-bounty/layerzero/scope/)
+ * @param repoPath - Path to the repository to search
+ */
+export async function createImmunefiScope(
+  immunefiUrl: string,
+  repoPath: string
+): Promise<DetectedScope> {
+  const contractNames = await fetchImmunefiScope(immunefiUrl);
+  const files = await matchContractNamesToFiles(contractNames, repoPath);
+
+  return {
+    platform: 'immunefi',
+    source: immunefiUrl,
+    inScope: files,
+    outOfScope: [],
+    explicit: files.length > 0,
+  };
+}
