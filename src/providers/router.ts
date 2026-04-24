@@ -18,6 +18,7 @@ import type {
 import { AnthropicProvider } from './anthropic.js';
 import { OpenAIProvider } from './openai.js';
 import { CodexProvider } from './codex.js';
+import { ClaudeDirectProvider } from './claude-direct.js';
 import type { Tracer } from '../trace/tracer.js';
 
 // ─── Default Configuration ──────────────────────────────────────────────────
@@ -29,6 +30,8 @@ const DEFAULT_CONFIG: RouterConfig = {
     // falsifier: 'openai',
   },
 };
+
+const warnedCapabilities = new Set<string>();
 
 // ─── Model Router ───────────────────────────────────────────────────────────
 
@@ -43,6 +46,9 @@ export class ModelRouter {
     this.register(new AnthropicProvider());
     this.register(new OpenAIProvider());
     this.register(new CodexProvider());
+    if (process.env.ANTHROPIC_API_KEY) {
+      this.register(new ClaudeDirectProvider());
+    }
   }
 
   /**
@@ -97,14 +103,22 @@ export class ModelRouter {
 
     // Validate provider supports requested features
     if (options.effort && !provider.supportsEffort()) {
-      console.warn(
-        `[Router] Provider '${provider.name}' doesn't support effort levels, ignoring`,
-      );
+      const key = `${provider.name}:effort`;
+      if (!warnedCapabilities.has(key)) {
+        warnedCapabilities.add(key);
+        console.warn(
+          `[Router] Provider '${provider.name}' doesn't support effort levels, ignoring`,
+        );
+      }
     }
     if (options.cwd && !provider.supportsBuiltInTools()) {
-      console.warn(
-        `[Router] Provider '${provider.name}' doesn't have built-in file tools, using custom implementations`,
-      );
+      const key = `${provider.name}:builtin-tools`;
+      if (!warnedCapabilities.has(key)) {
+        warnedCapabilities.add(key);
+        console.warn(
+          `[Router] Provider '${provider.name}' doesn't have built-in file tools, using custom implementations`,
+        );
+      }
     }
 
     // Validate model is supported
@@ -184,6 +198,11 @@ export class ModelRouter {
       // CODEX_THREAD_ID present but binary missing — fall through, don't crash.
     }
 
+    if (process.env.ARGUS_USE_DIRECT_CLAUDE === 'true' && process.env.ANTHROPIC_API_KEY) {
+      const direct = this.providers.get('claude-direct');
+      if (direct) return direct;
+    }
+
     // Claude Code sets CLAUDECODE=1 in its shell environment.
     if (process.env.CLAUDECODE === '1') {
       const anthropic = this.providers.get('anthropic');
@@ -244,14 +263,18 @@ export function resetRouter(): void {
  * Load router configuration from environment variables.
  * Returns undefined if no configuration is set (avoids recreating router).
  *
- * ARGUS_PROVIDER=anthropic|openai|codex|auto
- * ARGUS_RECON_PROVIDER=anthropic|openai|codex
- * ARGUS_HUNTER_PROVIDER=anthropic|openai|codex
- * ARGUS_FALSIFIER_PROVIDER=anthropic|openai|codex
- * ARGUS_VALIDATOR_PROVIDER=anthropic|openai|codex
+ * ARGUS_PROVIDER=anthropic|openai|codex|claude-direct|auto
+ * ARGUS_RECON_PROVIDER=anthropic|openai|codex|claude-direct
+ * ARGUS_HUNTER_PROVIDER=anthropic|openai|codex|claude-direct
+ * ARGUS_FALSIFIER_PROVIDER=anthropic|openai|codex|claude-direct
+ * ARGUS_VALIDATOR_PROVIDER=anthropic|openai|codex|claude-direct
  */
 export function loadConfigFromEnv(): Partial<RouterConfig> | undefined {
-  const defaultProvider = process.env.ARGUS_PROVIDER as ProviderName | undefined;
+  const defaultProvider =
+    (process.env.ARGUS_PROVIDER as ProviderName | undefined) ??
+    (process.env.ARGUS_USE_DIRECT_CLAUDE === 'true' && process.env.ANTHROPIC_API_KEY
+      ? 'claude-direct'
+      : undefined);
   const reconProvider = process.env.ARGUS_RECON_PROVIDER as ProviderName | undefined;
   const hunterProvider = process.env.ARGUS_HUNTER_PROVIDER as ProviderName | undefined;
   const falsifierProvider = process.env.ARGUS_FALSIFIER_PROVIDER as ProviderName | undefined;

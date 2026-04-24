@@ -389,6 +389,8 @@ export interface AuditContext {
   profile: CodebaseProfile;
   /** Full protocol match from knowledge base — fed byte-for-byte into buildHunterPreamble(). */
   protocolMatch: import('../context/protocol-context.js').ProtocolMatch | null;
+  /** Runtime protocol signals inferred from loaded code and deployment-facing structure. */
+  protocolRuntimeSignals?: string[];
   /** Vulnerability hypotheses from semantic detector (graph-traversal). */
   hypotheses?: import('../context/semantic-detector.js').VulnerabilityHypothesis[];
   /** State dependency analysis from context expander. */

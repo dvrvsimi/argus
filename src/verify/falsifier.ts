@@ -19,10 +19,15 @@
  *   - notABug pre-filter (zero-cost disproval before calling model)
  */
 
+import { readFile } from 'fs/promises';
+import { resolve } from 'path';
+import { jsonrepair } from 'jsonrepair';
+
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole } from '../engine/sdk-client.js';
 import type { Tracer } from '../trace/tracer.js';
 import type { FindingV2, FalsificationResult, FalsificationAttempt } from '../types/index.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
+import { buildValidatorContextBlock } from '../context/hunter-preamble.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -30,7 +35,7 @@ import type { ProtocolMatch } from '../context/protocol-context.js';
 export interface FalsificationContext {
   /** File content map — keyed by file path, for targeted injection. */
   fileContentMap: Map<string, string>;
-  /** Repo path for built-in tool access (Read/Grep/Glob). */
+  /** Preserved for compatibility with callers; not used in validator-style mode. */
   repoPath?: string;
   /** Protocol match from knowledge base. */
   protocolMatch?: ProtocolMatch | null;
@@ -41,95 +46,78 @@ export interface FalsificationContext {
     components: string[];
     critical: boolean;
   }>;
+  /** Runtime EVM protocol signals derived from the loaded code/config. */
+  protocolRuntimeSignals?: string[];
 }
 
-// ─── Falsification System Prompt ─────────────────────────────────────────────
+let validatorPromptPromise: Promise<string> | null = null;
 
-/**
- * System prompt for falsification. Built dynamically based on whether
- * built-in tools (Read/Grep/Glob) are available and what protocol context exists.
- */
-function buildFalsifierSystemPrompt(
-  hasToolAccess: boolean,
-  protocolMatch?: ProtocolMatch | null,
-  invariants?: FalsificationContext['invariants'],
-): string {
-  const toolInstructions = hasToolAccess
-    ? `\nYou have access to Read, Grep, and Glob tools. USE THEM to investigate:
-- Grep for the function names, modifiers, and guards mentioned in the finding
-- Read the actual source files to trace execution paths
-- Glob to find related files (tests, interfaces, base contracts)
-Do NOT rely solely on the code snippets provided — search the actual codebase.\n`
-    : '';
-
-  // Protocol context block — gives falsifier knowledge about the protocol's design
-  let protocolBlock = '';
-  if (protocolMatch) {
-    const entry = protocolMatch.entry;
-    const parts: string[] = [];
-
-    if (entry.trustModel && entry.trustModel !== 'Unknown.') {
-      parts.push(
-        `<trust_model>`,
-        entry.trustModel,
-        `</trust_model>`,
-      );
+async function loadValidatorPrompt(): Promise<string> {
+  if (!validatorPromptPromise) {
+    let baseDir = import.meta.dirname;
+    if (baseDir.includes('/dist/')) {
+      baseDir = baseDir.replace(/\/dist\/src\/verify\b/, '/src');
+    } else {
+      baseDir = resolve(baseDir, '..');
     }
+    const promptPath = resolve(baseDir, 'prompts/validator.md');
+    validatorPromptPromise = readFile(promptPath, 'utf-8');
+  }
+  return validatorPromptPromise;
+}
 
-    if (entry.notABug.length > 0) {
-      parts.push(
-        `<not_a_bug>`,
-        `<!-- If the finding's broken assumption or exploit matches one of these patterns, it is BY DESIGN and should be DISPROVED. -->`,
-        ...entry.notABug.map(rule => `  <rule>${rule}</rule>`),
-        `</not_a_bug>`,
-      );
-    }
+function textForDeploymentChecks(finding: FindingV2): string {
+  return [
+    finding.type,
+    finding.description,
+    finding.brokenAssumption ?? '',
+    finding.codeSnippet ?? '',
+    finding.exploitScenario?.join(' ') ?? '',
+    finding.prerequisites?.join(' ') ?? '',
+  ].join(' ').toLowerCase();
+}
 
-    if (invariants?.length) {
-      const criticalInvariants = invariants.filter(i => i.critical);
-      if (criticalInvariants.length > 0) {
-        parts.push(
-          `<protocol_invariants>`,
-          ...criticalInvariants.map(i =>
-            `  <invariant type="${i.type}">${i.property} (components: ${i.components.join(', ')})</invariant>`
-          ),
-          `</protocol_invariants>`,
-        );
-      }
-    }
+function buildDeploymentContextDisproval(
+  finding: FindingV2,
+  ctx: FalsificationContext,
+): FalsificationResult | null {
+  const text = textForDeploymentChecks(finding);
+  const runtimeSignals = ctx.protocolRuntimeSignals ?? [];
+  const isTransferBehaviorFinding =
+    /fee-on-transfer|rebasing|deflationary|taxed token|burn-on-transfer/.test(text) ||
+    /token-fee-on-transfer|token-rebasing/.test(finding.type);
 
-    if (parts.length > 0) {
-      protocolBlock = `\n<protocol_context>\n${parts.join('\n')}\n</protocol_context>\n\nIMPORTANT: If the finding matches a <not_a_bug> rule above, it is by design — DISPROVE it and cite the matching rule.\nIf the finding's exploit targets a trusted actor listed in <trust_model>, verify the trust assumption holds before disproval.\n`;
-    }
+  if (!isTransferBehaviorFinding) return null;
+
+  const conditionalDeploymentPhrases = [
+    'must wait for a pool to be configured',
+    'if the pool accepts user-supplied tokens',
+    'or any such pool',
+    'if the token charges a transfer fee',
+    'if configured with a fee-on-transfer token',
+    'if configured with a rebasing token',
+  ];
+
+  const admitsConditionalDeployment = conditionalDeploymentPhrases.some((phrase) => text.includes(phrase));
+  const hasAmountBasedRuntimeSignal = runtimeSignals.some((signal) =>
+    signal.startsWith('amount_based_inflow_files='),
+  );
+
+  if (!admitsConditionalDeployment || !hasAmountBasedRuntimeSignal) {
+    return null;
   }
 
-  return `You are a security finding falsifier. Your job is NOT to confirm findings — it's to try to DISPROVE them.
-
-You are given a finding that was reported by a security auditor. Your task:
-
-1. Search for mitigating controls (access modifiers, guards, require statements, modifiers)
-2. Trace the actual execution path with concrete values — does the exploit actually work?
-3. If a PoC exists, verify it actually demonstrates the claimed impact
-4. Look for reasons this finding is NOT exploitable
-${toolInstructions}${protocolBlock}
-CRITICAL: You must cite specific code evidence for every claim. Do not write "this looks correct" or "the finding appears valid." If you catch yourself writing an explanation instead of citing code, stop. Cite the code.
-
-RESPONSE FORMAT:
-After your investigation, return a JSON object with this exact structure:
-{
-  "survived": true/false,
-  "attempts": [
-    {
-      "method": "access_control_trace" | "invariant_check" | "value_bound_analysis" | "poc_execution",
-      "description": "What you checked",
-      "result": "disproved" | "inconclusive" | "confirmed",
-      "evidence": "Concrete code reference or execution output"
-    }
-  ],
-  "summary": "One-sentence conclusion"
-}
-
-A finding SURVIVES falsification only if you cannot find evidence against it after exhausting these checks. When in doubt, it survives — we'd rather have a false positive than miss a real bug.`;
+  return {
+    finding_id: finding.id,
+    trace_id: '',
+    survived: false,
+    attempts: [{
+      method: 'invariant_check',
+      description: 'Deployment-context check',
+      result: 'disproved',
+      evidence: 'The claimed exploit depends on an unconfirmed token behavior or alternate deployment configuration rather than the scoped live asset path.',
+    }],
+  };
 }
 
 // ─── notABug Pre-Filter ─────────────────────────────────────────────────────
@@ -222,36 +210,49 @@ export async function falsifyFinding(
     };
   }
 
-  const prompt = buildFalsificationPrompt(finding, ctx);
+  const deploymentDisproval = buildDeploymentContextDisproval(finding, ctx);
+  if (deploymentDisproval) {
+    tracer.endSpan(spanId, {
+      finding_id: finding.id,
+      survived: false,
+      method: 'deployment_context_pre_filter',
+    });
+    return {
+      ...finding,
+      falsification: deploymentDisproval,
+      reasoning: finding.reasoning
+        ? {
+            ...finding.reasoning,
+            evidence_against: [
+              ...finding.reasoning.evidence_against,
+              deploymentDisproval.attempts[0].evidence,
+            ],
+            resolution: 'rejected_by_falsifier',
+            resolution_reason: deploymentDisproval.attempts[0].description,
+          }
+        : undefined,
+    };
+  }
 
-  // Multi-turn with built-in file tools so falsifier can actually investigate.
-  const useBuiltInTools = !!ctx.repoPath;
+  const prompt = buildFalsificationPrompt(finding, ctx);
+  const validatorPrompt = await loadValidatorPrompt();
 
   try {
     const result = await agentCallAuto(
       {
         prompt,
-        model: resolveModelForRole('falsifier'),
-        systemPrompt: buildFalsifierSystemPrompt(
-          useBuiltInTools,
-          ctx.protocolMatch,
-          ctx.invariants,
-        ),
+        model: resolveModelForRole('validator'),
+        systemPrompt: validatorPrompt,
         callName: `falsify_${finding.id}`,
-        maxTurns: useBuiltInTools ? 5 : 1,
-        effort: DEFAULT_EFFORT.falsifier,
-        ...(useBuiltInTools
-          ? {
-              cwd: ctx.repoPath,
-              tools: ['Read', 'Grep', 'Glob'],
-            }
-          : {}),
+        maxTurns: 1,
+        effort: DEFAULT_EFFORT.validator,
       },
       tracer,
       spanId,
     );
 
-    const parsed = parseFalsificationResponse(result.text, finding.id);
+    const parsed = parseValidatorAsFalsification(result.text, finding);
+    const validatedSeverity = mapValidatedSeverity(parsed.validatedSeverity);
 
     tracer.endSpan(spanId, {
       finding_id: finding.id,
@@ -263,6 +264,7 @@ export async function falsifyFinding(
 
     return {
       ...finding,
+      ...(validatedSeverity ? { severity: validatedSeverity } : {}),
       falsification: parsed,
       reasoning: finding.reasoning
         ? {
@@ -374,13 +376,34 @@ export async function falsifyAll(
 function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext): string {
   const parts: string[] = [];
 
-  parts.push('# Finding to Falsify\n');
-  parts.push(`**ID:** ${finding.id}`);
-  parts.push(`**Type:** ${finding.type}`);
-  parts.push(`**Severity:** ${finding.severity}`);
-  parts.push(`**File:** ${finding.file}`);
-  parts.push(`**Function:** ${finding.function ?? 'N/A'}`);
-  parts.push(`**Description:** ${finding.description}`);
+  if (ctx.protocolMatch) {
+    parts.push(buildValidatorContextBlock(ctx.protocolMatch));
+  }
+
+  parts.push('# Finding to Validate\n');
+  parts.push('```json');
+  parts.push(JSON.stringify({
+    id: finding.id,
+    type: finding.type,
+    severity: finding.severity,
+    location: {
+      file: finding.file,
+      line: finding.lines[0],
+      endLine: finding.lines[1],
+      function: finding.function,
+    },
+    evidence: {
+      description: finding.description,
+      codeSnippet: finding.codeSnippet,
+      brokenAssumption: finding.brokenAssumption,
+      exploitScenario: finding.exploitScenario,
+      prerequisites: finding.prerequisites,
+      exploitPath: finding.hunterExploitPath,
+    },
+    recommendation: finding.recommendation,
+    references: finding.references,
+  }, null, 2));
+  parts.push('```');
 
   // Corroboration signal — high-corroboration findings need stronger evidence to disprove
   const corroboration = extractCorroborationCount(finding);
@@ -459,22 +482,7 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
     additionalCount++;
   }
 
-  if (!primaryContent && additionalCount === 0 && ctx.repoPath) {
-    parts.push('(Source files not pre-loaded. Use Read/Grep tools to investigate the actual code.)');
-  }
-
-  parts.push('\nTry to DISPROVE this finding. Specific targets:');
-  parts.push('1. Check each prerequisite above — is it actually achievable on-chain?');
-  parts.push('2. Trace the exploit scenario step-by-step with concrete values');
-  parts.push('3. Search for mitigating controls (guards, modifiers, checks) the hunter may have missed');
-  parts.push('4. If the broken assumption is wrong (the assumption actually holds), the finding is disproved');
-
-  if (exploitPath) {
-    parts.push('5. Trace the structured exploit path from entry to sink — does every hop actually connect?');
-    if (exploitPath.economicModel) {
-      parts.push('6. Validate the economic model — are the capital, extraction, and profit numbers realistic?');
-    }
-  }
+  parts.push('\nValidate this finding against the provided code bundle and return only the validator JSON schema.');
 
   return parts.join('\n');
 }
@@ -535,51 +543,86 @@ function extractReferencedFiles(
 
 // ─── Response Parsing ────────────────────────────────────────────────────────
 
-function parseFalsificationResponse(
-  text: string,
-  findingId: string,
-): FalsificationResult {
-  // Try to extract JSON from the response
-  const jsonMatch = text.match(/\{[\s\S]*"survived"[\s\S]*\}/);
+type ValidatorLikeResult = FalsificationResult & {
+  validatedSeverity?: string | null;
+};
 
-  if (jsonMatch) {
-    try {
-      const parsed = JSON.parse(jsonMatch[0]) as {
-        survived?: boolean;
-        attempts?: Array<{
-          method?: string;
-          description?: string;
-          result?: string;
-          evidence?: string;
-        }>;
-      };
-
-      return {
-        finding_id: findingId,
-        trace_id: '',
-        survived: parsed.survived ?? true,
-        attempts: (parsed.attempts ?? []).map((a) => ({
-          method: (a.method as FalsificationAttempt['method']) ?? 'invariant_check',
-          description: a.description ?? '',
-          result: (a.result as FalsificationAttempt['result']) ?? 'inconclusive',
-          evidence: a.evidence ?? '',
-        })),
-      };
-    } catch {
-      // JSON parsing failed — fall through to text-based parsing
-    }
+function mapValidatedSeverity(
+  severity: string | null | undefined,
+): FindingV2['severity'] | null {
+  if (!severity) return null;
+  if (severity === 'informational') return 'info';
+  if (severity === 'critical' || severity === 'high' || severity === 'medium' || severity === 'low' || severity === 'info') {
+    return severity;
   }
+  return null;
+}
 
-  // Fallback: treat the entire response as evidence, assume survived
-  return {
-    finding_id: findingId,
-    trace_id: '',
-    survived: true,
-    attempts: [{
-      method: 'invariant_check',
-      description: 'Full falsification analysis',
-      result: 'inconclusive',
-      evidence: text.slice(0, 2000),
-    }],
-  };
+function parseValidatorAsFalsification(
+  text: string,
+  finding: FindingV2,
+): ValidatorLikeResult {
+  try {
+    const repaired = jsonrepair(text.trim());
+    const parsed = JSON.parse(repaired) as {
+      verdict?: 'confirmed' | 'false-positive' | 'design-decision' | 'needs-context';
+      validatedSeverity?: string | null;
+      mitigationsChecked?: Array<{ check?: string; result?: string; location?: string | null }>;
+      notes?: string | null;
+      impactAssessment?: string | null;
+      checklistResults?: Record<string, string>;
+    };
+
+    const survived = parsed.verdict === 'confirmed' || parsed.verdict === 'needs-context';
+    const attempts: FalsificationAttempt[] = [];
+
+    for (const mitigation of parsed.mitigationsChecked ?? []) {
+      attempts.push({
+        method: 'invariant_check',
+        description: mitigation.check ?? 'validator mitigation check',
+        result:
+          parsed.verdict === 'confirmed'
+            ? 'confirmed'
+            : parsed.verdict === 'needs-context'
+              ? 'inconclusive'
+              : 'disproved',
+        evidence: [mitigation.result, mitigation.location].filter(Boolean).join(' @ '),
+      });
+    }
+
+    if (attempts.length === 0) {
+      attempts.push({
+        method: 'invariant_check',
+        description: parsed.verdict ?? 'validator verdict',
+        result:
+          parsed.verdict === 'confirmed'
+            ? 'confirmed'
+            : parsed.verdict === 'needs-context'
+              ? 'inconclusive'
+              : 'disproved',
+        evidence: parsed.notes ?? parsed.impactAssessment ?? JSON.stringify(parsed.checklistResults ?? {}).slice(0, 2000),
+      });
+    }
+
+    return {
+      finding_id: finding.id,
+      trace_id: '',
+      survived,
+      attempts,
+      validatedSeverity: parsed.validatedSeverity ?? null,
+    };
+  } catch {
+    return {
+      finding_id: finding.id,
+      trace_id: '',
+      survived: true,
+      attempts: [{
+        method: 'invariant_check',
+        description: 'Validator response parse failed',
+        result: 'inconclusive',
+        evidence: text.slice(0, 2000),
+      }],
+      validatedSeverity: null,
+    };
+  }
 }

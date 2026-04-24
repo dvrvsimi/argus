@@ -22,7 +22,6 @@ import { existsSync } from 'fs';
 import chalk from 'chalk';
 import { getRouter, loadConfigFromEnv } from './providers/index.js';
 import type { ProviderName } from './providers/index.js';
-import { buildAuditOptions, normalizeCommandOptions } from './cli-options.js';
 
 const program = new Command();
 
@@ -39,7 +38,7 @@ program
   .option('-o, --output <file>', 'Write report to file')
   .option('-s, --scope <file>', 'Use explicit scope file (scope.txt format)')
   .option('-i, --immunefi <url>', 'Immunefi bounty URL (fetches scope automatically)')
-  .option('-p, --provider <name>', 'Model provider (auto, anthropic, openai, codex)', 'auto')
+  .option('-p, --provider <name>', 'Model provider (auto, anthropic, claude-direct, openai, codex)', 'auto')
   .option('-e, --effort <level>', 'Audit effort (fast, balanced, thorough)', 'balanced')
   .option('-m, --model <name>', 'Override the default model for all phases')
   .option('--recon-model <name>', 'Override the recon model')

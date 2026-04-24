@@ -1,31 +1,25 @@
 /**
- * Agent SDK query() wrapper.
+ * Model-call entry points used by the audit pipeline.
  *
- * Wraps @anthropic-ai/claude-agent-sdk with argus-specific defaults.
- * Authentication: OAuth via `claude login` (Max subscription).
- * No ANTHROPIC_API_KEY required.
+ * Provider behavior:
+ *   - `agentCall()`: force the Claude Agent SDK / OAuth path
+ *   - `agentCallRouted()`: force the provider router
+ *   - `agentCallAuto()`: choose based on env (`ARGUS_USE_DIRECT_CLAUDE`,
+ *     `ARGUS_USE_ROUTER`, provider overrides)
  *
- * SDK features used:
+ * Common features passed through when supported by the active provider:
  *   - effort: varies by role (low for recon, high for hunters, max for falsifier)
- *   - cwd: repo path for built-in tool access (Read/Grep/Glob)
- *   - tools: built-in tools enabled for multi-turn phases (falsification, hunting)
+ *   - cwd: repo path for built-in or custom file tool access (Read/Grep/Glob)
  *   - maxTurns: 1 for single-shot phases, 5+ for investigative phases
- *   - permissionMode: 'dontAsk' + allowedTools (locked down — only listed tools run)
- *     NOTE: bypassPermissions auto-approves ALL tools including Bash/Write/Edit.
- *     dontAsk + allowedTools = only listed tools approved, everything else denied.
- *   - resume: session reuse for prompt caching across perspectives
- *   - maxBudgetUsd: per-call spend cap (soft cap, checked between turns)
- *
- * Provider Routing:
- *   When USE_ROUTER is enabled (env ARGUS_USE_ROUTER=true), calls are routed
- *   through the provider abstraction layer, allowing runtime switching between
- *   Anthropic, OpenAI, and other providers.
+ *   - resume: provider-specific reuse token where supported
+ *   - maxBudgetUsd: provider-specific spend cap where supported
  */
 
 import type { Tracer } from '../trace/tracer.js';
 import type { McpSdkServerConfig } from './tools.js';
 import {
   getRouter,
+  initRouterFromEnv,
   AnthropicProvider,
   type ProviderRole,
   type ProviderName,
@@ -74,6 +68,13 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
     hunter_adversarial: 'gpt-5',
     validator: 'gpt-5',
     falsifier: 'gpt-5',
+  },
+  'claude-direct': {
+    recon: 'claude-haiku-4-5-20251001',
+    hunter: 'claude-sonnet-4-6',
+    hunter_adversarial: 'claude-opus-4-6',
+    validator: 'claude-sonnet-4-6',
+    falsifier: 'claude-sonnet-4-6',
   },
 };
 
@@ -129,7 +130,7 @@ export function resolveModelForRole(role: ModelRole): string {
 
   const router = getRouter();
   const provider = router.getProviderForRole(modelRoleToProviderRole(role)).name;
-  if (provider === 'openai' || provider === 'codex') {
+  if (provider === 'openai' || provider === 'codex' || provider === 'claude-direct') {
     return PROVIDER_DEFAULT_MODELS[provider][role];
   }
 
@@ -161,7 +162,7 @@ export interface AgentCallOptions {
   tools?: string[];
   /** Effort level for this call. Overrides role-based default. */
   effort?: EffortLevel;
-  /** Resume a previous session by ID (for prompt caching). */
+  /** Provider-specific reuse token, if supported by the active provider. */
   resume?: string;
   /** Per-call spend cap in USD. */
   maxBudgetUsd?: number;
@@ -180,7 +181,7 @@ export interface AgentCallResult {
   usage: { input_tokens: number; output_tokens: number };
   /** Duration in milliseconds. */
   durationMs: number;
-  /** Session ID (for session reuse / prompt caching). */
+  /** Provider-specific session/container identifier, when returned. */
   sessionId: string | null;
   /** How the call ended. */
   stopReason: string | null;
@@ -210,9 +211,9 @@ export function resetAnthropicProvider(): void {
 // ─── Core Call Function ──────────────────────────────────────────────────────
 
 /**
- * Execute a single Agent SDK query() call with retry + exponential backoff.
+ * Execute a single Claude Agent SDK query() call with retry + exponential backoff.
  *
- * Delegates to AnthropicProvider for the actual SDK interaction.
+ * Delegates to AnthropicProvider for the actual Agent SDK interaction.
  * Optionally records tracing spans if a tracer + parentSpanId are provided.
  */
 export async function agentCall(
@@ -227,6 +228,7 @@ export async function agentCall(
   // handles automatically when cwd is set. We need to include them in allowedTools.
   const allAllowedTools = [
     ...(options.allowedTools ?? []),
+    ...(options.cwd ? ['Read', 'Grep', 'Glob'] : []),
     ...(options.tools ?? []),  // built-in tools also need to be in allowed
   ];
 
@@ -273,6 +275,10 @@ export function isRouterEnabled(): boolean {
   return process.env.ARGUS_USE_ROUTER === 'true';
 }
 
+export function isDirectModeEnabled(): boolean {
+  return process.env.ARGUS_USE_DIRECT_CLAUDE === 'true';
+}
+
 /**
  * Infer the provider role from a call name.
  * Used to route calls to the appropriate provider.
@@ -314,6 +320,7 @@ export async function agentCallRouted(
   // for permissionMode: 'dontAsk' to auto-approve them.
   const allAllowedTools = [
     ...(options.allowedTools ?? []),
+    ...(options.cwd ? ['Read', 'Grep', 'Glob'] : []),
     ...(options.tools ?? []),
   ];
 
@@ -352,15 +359,16 @@ export async function agentCallRouted(
 /**
  * Unified entry point that routes based on configuration.
  *
- * When ARGUS_USE_ROUTER=true, uses the provider router.
- * Otherwise, uses direct Anthropic SDK call.
+ * When `ARGUS_USE_DIRECT_CLAUDE=true` or `ARGUS_USE_ROUTER=true`, calls flow
+ * through the provider router. Otherwise, the legacy Claude Agent SDK path is used.
  */
 export async function agentCallAuto(
   options: AgentCallOptions,
   tracer?: Tracer,
   parentSpanId?: string,
 ): Promise<AgentCallResult> {
-  if (isRouterEnabled()) {
+  if (isDirectModeEnabled() || isRouterEnabled()) {
+    initRouterFromEnv();
     return agentCallRouted(options, tracer, parentSpanId);
   }
   return agentCall(options, tracer, parentSpanId);

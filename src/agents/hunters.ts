@@ -82,7 +82,7 @@ export function buildRoundConfigs(config: HunterConfig): RoundConfig[] {
   return [
     {
       round: 1,
-      effortOverride: null, // use hunter default
+      effortOverride: 'low', // cheap first sweep; deeper reasoning starts in later rounds
       directive: '', // fresh sweep — no bias
     },
     {
@@ -94,7 +94,11 @@ export function buildRoundConfigs(config: HunterConfig): RoundConfig[] {
         '(This directive supplements your system prompt — your system prompt\'s attack methodology and procedures remain your primary framework. This directive narrows your search scope for this round.)',
         '',
         'A prior auditor already scanned this code. Their findings and rejected hypotheses are shown in the <prior_audit_context> block above.',
-        'DO NOT re-report anything already found. Instead focus on:',
+        'DO NOT re-report anything already found.',
+        'Every new finding in this round must explicitly build on at least ONE prior item from <prior_audit_context>.',
+        'For each candidate, first choose a prior finding or rejection as your pivot, then explain which assumption you are extending, bypassing, or breaking.',
+        'If your candidate does not depend on a new state interaction, new call path, or a concrete bypass of prior reasoning, drop it.',
+        'Focus on:',
         '- Cross-function and cross-contract interactions the first pass likely treated in isolation',
         '- Second-order effects: state changes from found vulnerabilities that enable NEW attack vectors',
         '- Assumptions marked "safe" in rejected hypotheses — challenge them with concrete counterexamples',
@@ -111,8 +115,12 @@ export function buildRoundConfigs(config: HunterConfig): RoundConfig[] {
         '(This directive supplements your system prompt — your system prompt\'s attack methodology and procedures remain your primary framework. This directive narrows your search scope for this round.)',
         '',
         'Two prior audit passes completed. Their cumulative findings and rejected hypotheses are in <prior_audit_context>.',
-        'DO NOT re-report anything already found. This is the final pass — go where others wouldn\'t:',
-        '- Multi-step attack chains requiring 3+ transactions (setup → trigger → extract)',
+        'DO NOT re-report anything already found.',
+        'This is the final pass: only report attacks that combine multiple state transitions, contradict a prior safety assumption, or require stitching together earlier-round context.',
+        'Every new finding must explicitly cite the prior finding or rejection it extends, composes with, or bypasses.',
+        'Prefer exploit chains with setup -> trigger -> extract structure. If the chain is not meaningfully multi-step, it probably belongs to an earlier round and should be dropped.',
+        'Go where others wouldn\'t:',
+        '- Multi-step attack chains requiring 3+ transactions (setup -> trigger -> extract)',
         '- Protocol composition attacks: what happens when this code interacts with external protocols?',
         '- Business logic flaws that don\'t fit standard vulnerability categories',
         '- Protocol-specific invariant violations: can an attacker reach a state the designers assumed impossible?',

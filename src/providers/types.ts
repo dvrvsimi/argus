@@ -51,11 +51,11 @@ export interface ModelCallOptions {
 
   // ─── Provider-Specific Options (passed through, ignored if unsupported) ────
 
-  /** Resume a previous session by ID (Claude-specific, for prompt caching). */
+  /** Resume token/session ID for providers that support conversational reuse. */
   resume?: string;
-  /** Per-call spend cap in USD (Claude-specific). */
+  /** Per-call spend cap in USD for providers that support it. */
   maxBudgetUsd?: number;
-  /** MCP server configurations (Claude-specific). Passed directly to SDK. */
+  /** Provider-specific MCP server configurations. */
   mcpServers?: Record<string, unknown>;
 }
 
@@ -79,9 +79,9 @@ export interface ModelCallResult {
   durationMs: number;
   /** How the call ended. */
   stopReason: string | null;
-  /** Session ID for resumable sessions (Anthropic-specific, null for other providers). */
+  /** Provider-specific session/container ID when available. */
   sessionId: string | null;
-  /** Number of turns used (Anthropic-specific, 0 for other providers). */
+  /** Number of turns used. */
   numTurns: number;
 }
 
@@ -128,7 +128,7 @@ export type ProviderRole = 'recon' | 'hunter' | 'falsifier' | 'validator';
 
 // ─── Router Configuration ───────────────────────────────────────────────────
 
-export type ProviderName = 'anthropic' | 'openai' | 'codex' | 'auto';
+export type ProviderName = 'anthropic' | 'openai' | 'codex' | 'claude-direct' | 'auto';
 
 export interface RouterConfig {
   /** Default provider for all roles. */

@@ -23,6 +23,7 @@ export type {
 export { AnthropicProvider } from './anthropic.js';
 export { OpenAIProvider } from './openai.js';
 export { CodexProvider } from './codex.js';
+export { ClaudeDirectProvider } from './claude-direct.js';
 
 // Router
 export {

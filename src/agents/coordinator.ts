@@ -23,6 +23,7 @@
 
 import { readFile } from 'fs/promises';
 import { resolve } from 'path';
+import { jsonrepair } from 'jsonrepair';
 
 import {
   resolveHunters,
@@ -38,16 +39,11 @@ import {
   type PriorFinding,
   type PriorRejection,
 } from './hunters.js';
-import { buildHunterPreamble, buildPathHunterPreamble } from '../context/hunter-preamble.js';
+import { buildPathHunterPreamble } from '../context/hunter-preamble.js';
 import type { CallGraph } from '../context/deterministic.js';
 import { agentCallAuto, type AgentCallResult } from '../engine/sdk-client.js';
 import { getRouter } from '../providers/index.js';
-import {
-  createArgusToolServer,
-  createArgusToolDefinitions,
-  createFindingsCollector,
-  type RawFinding,
-} from '../engine/tools.js';
+import { type RawFinding } from '../engine/tools.js';
 import type { Tracer } from '../trace/tracer.js';
 import type { AuditContext, FindingV2 } from '../types/index.js';
 import { inferReasoningFromRawFinding } from '../reasoning/chains.js';
@@ -80,8 +76,6 @@ export interface HunterRunResult {
 }
 
 const ANTHROPIC_PARALLEL_LIMIT = 2;
-const TOOL_CALL_MAX_TURNS = 12;  // Was 3 - too low, hunters need ~10 turns for analysis + multi-finding reports
-
 // ─── Prompt Loading ─────────────────────────────────────────────────────────
 
 /**
@@ -97,6 +91,139 @@ async function loadPrompt(name: string): Promise<string> {
   }
   const promptPath = resolve(baseDir, `prompts/${name}.md`);
   return readFile(promptPath, 'utf-8');
+}
+
+function buildDirectOutputSystemPrompt(prompt: string): string {
+  return `${prompt}
+
+<direct_output_mode>
+The runtime does NOT provide any tools in this mode.
+
+If the prompt text tells you to call report_finding or any other tool, do NOT call a tool. Emit findings directly as compact JSON instead.
+
+Return ONLY valid JSON. No markdown, no prose, no explanation, no XML.
+
+Required output shape:
+{
+  "findings": [
+    {
+      "id": "string",
+      "type": "string",
+      "severity": "critical | high | medium | low | info",
+      "location": {
+        "file": "string",
+        "function": "string or omitted",
+        "line": 123,
+        "endLine": 130
+      },
+      "evidence": {
+        "description": "string",
+        "codeSnippet": "string"
+      },
+      "recommendation": "string",
+      "references": ["optional reference"]
+    }
+  ]
+}
+
+Optional fields only when they materially improve exploitability:
+- evidence.brokenAssumption
+- evidence.exploitScenario
+- evidence.prerequisites
+- exploitPath
+
+If there are no valid findings, return exactly:
+{"findings":[]}
+
+Keep every string concise. Do not repeat code already present in codeSnippet.
+</direct_output_mode>`;
+}
+
+function stripMarkdownFences(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('```')) return trimmed;
+
+  const lines = trimmed.split('\n');
+  lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1].trim().startsWith('```')) {
+    lines.pop();
+  }
+  return lines.join('\n').trim();
+}
+
+function parseDirectHunterFindings(text: string): RawFinding[] {
+  const stripped = stripMarkdownFences(text);
+  if (!stripped) return [];
+
+  const startIdx = Math.min(
+    ...['[', '{']
+      .map((token) => stripped.indexOf(token))
+      .filter((idx) => idx >= 0),
+  );
+  const candidate = Number.isFinite(startIdx) ? stripped.slice(startIdx) : stripped;
+
+  try {
+    const repaired = jsonrepair(candidate);
+    const parsed = JSON.parse(repaired) as unknown;
+    const arr = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { findings?: unknown[] }).findings)
+        ? (parsed as { findings: unknown[] }).findings
+        : [];
+
+    return arr.filter((item): item is RawFinding => {
+      if (!item || typeof item !== 'object') return false;
+      const finding = item as Partial<RawFinding>;
+      return Boolean(
+        finding.id &&
+        finding.type &&
+        finding.severity &&
+        finding.location?.file &&
+        finding.evidence?.description &&
+        finding.evidence?.codeSnippet &&
+        finding.recommendation,
+      );
+    });
+  } catch {
+    return [];
+  }
+}
+
+function buildHunterPayload(
+  priorContext: string,
+  context: AuditContext,
+  codeContent: string,
+): string {
+  const parts: string[] = [];
+
+  if (priorContext) {
+    parts.push(priorContext);
+  }
+
+  parts.push(
+    `<audit_context>
+  <chain>${context.recon.chain}</chain>
+  <framework>${context.recon.framework}</framework>
+  <language>${context.recon.language}</language>
+  <programs>${context.recon.programs.map(p => p.name).join(', ')}</programs>
+  <entry_points>${context.recon.programs.flatMap(p => p.entryPoints).join(', ')}</entry_points>
+</audit_context>`,
+    context.protocolMatch
+      ? `<protocol_context>
+  <protocol>${context.protocolMatch.entry.displayName}</protocol>
+  <type>${context.protocolMatch.entry.type}</type>
+  <trust_model>${context.protocolMatch.entry.trustModel}</trust_model>
+  <invariants>${context.protocolMatch.entry.invariants.join(' | ')}</invariants>
+  <heuristics>${[...context.protocolMatch.entry.auditorHeuristics, ...(context.protocolMatch.runtimeHeuristics ?? [])].join(' | ')}</heuristics>
+  <runtime_signals>${(context.protocolRuntimeSignals ?? []).join(' | ')}</runtime_signals>
+</protocol_context>`
+      : '',
+    `<code_to_audit>
+${codeContent}
+</code_to_audit>`,
+  );
+
+  return parts.join('\n\n');
 }
 
 async function runWithConcurrencyLimit<T>(
@@ -159,6 +286,11 @@ export async function runCoordinator(
   // 1. Resolve hunters from recon
   const allConfigs = resolveHunters(context.recon.hunters, context.profile.chain);
   const { pattern, meta: _meta } = partitionHunters(allConfigs);
+  const reconSelectedHunters = new Set(context.recon.hunters);
+  const prioritizedPatternCount =
+    reconSelectedHunters.size > 0
+      ? pattern.filter((config) => reconSelectedHunters.has(config.type)).length
+      : pattern.length;
 
   // 2. Batch source files
   const batches = batchFiles(context.files);
@@ -170,8 +302,11 @@ export async function runCoordinator(
       ? Math.min(requestedParallelism, ANTHROPIC_PARALLEL_LIMIT)
       : requestedParallelism;
 
+  const estimatedTotalCalls =
+    pattern.length * batchCount +
+    Math.max(0, roundsToRun - 1) * prioritizedPatternCount * batchCount;
   console.error(
-    `[HUNT] ${pattern.length} hunters × ${roundsToRun} rounds × ${batchCount} batch${batchCount > 1 ? 'es' : ''} = ${pattern.length * roundsToRun * batchCount} total calls (${perRoundParallelism} parallel per round)`,
+    `[HUNT] ${pattern.length} hunters × ${roundsToRun} rounds × ${batchCount} batch${batchCount > 1 ? 'es' : ''} = ~${estimatedTotalCalls} pattern calls (${perRoundParallelism} parallel per round)`,
   );
   if (perRoundParallelism < requestedParallelism) {
     console.error(
@@ -204,6 +339,8 @@ export async function runCoordinator(
   // Only skip in round 3+ — each pair gets at least a fresh sweep (round 1)
   // plus one pass with prior context (round 2) before being declared barren.
   const cleanBatches = new Set<string>();
+  const promotedHunters = new Set<string>();
+  let roundOneWasBarren = false;
 
   for (let roundNum = 1; roundNum <= roundsToRun; roundNum++) {
     const roundSpanId = tracer.startSpan('phase', `hunt_round_${roundNum}`, phaseSpanId);
@@ -219,9 +356,11 @@ export async function runCoordinator(
 
     console.error(
       `\n[HUNT] Round ${roundNum}/${roundsToRun}` +
-      (cumulativeFindings.length > 0
-        ? ` (${cumulativeFindings.length} prior findings, ${cumulativeRejections.length} rejections)`
-        : ' (fresh sweep)'),
+      (roundNum === 1
+        ? ' (fresh sweep)'
+        : cumulativeFindings.length > 0 || cumulativeRejections.length > 0
+          ? ` (${cumulativeFindings.length} prior findings, ${cumulativeRejections.length} rejections)`
+          : ' (no prior context)'),
     );
 
     // Fire all hunters × all batches in parallel within this round.
@@ -230,6 +369,16 @@ export async function runCoordinator(
     const promiseBatchKeys: string[] = []; // parallel array — same index as roundPromises
 
     for (const config of pattern) {
+      if (
+        roundNum > 1 &&
+        reconSelectedHunters.size > 0 &&
+        !reconSelectedHunters.has(config.type) &&
+        !promotedHunters.has(config.type)
+      ) {
+        skippedCount += batches.length;
+        continue;
+      }
+
       const roundConfigs = buildRoundConfigs(config);
       const rc = roundConfigs[roundNum - 1];
 
@@ -305,6 +454,15 @@ export async function runCoordinator(
 
         roundFindingsCount += r.findings.length;
         roundRejectionsCount += r.rejections.length;
+
+        if (
+          roundNum === 1 &&
+          reconSelectedHunters.size > 0 &&
+          !reconSelectedHunters.has(r.hunterType) &&
+          (r.findings.length > 0 || r.rejections.length > 0)
+        ) {
+          promotedHunters.add(r.hunterType);
+        }
       } else {
         const err = settled.reason instanceof Error
           ? settled.reason.message
@@ -353,6 +511,15 @@ export async function runCoordinator(
     console.error(
       `[HUNT] Round ${roundNum}: ${roundFindingsCount} findings, ${roundRejectionsCount} rejections`,
     );
+
+    if (roundNum === 1 && roundFindingsCount === 0 && roundRejectionsCount === 0) {
+      roundOneWasBarren = true;
+    }
+
+    if (roundOneWasBarren && roundNum === 1 && roundsToRun > 1) {
+      console.error('[HUNT] Stopping after round 1: no findings and no rejections to build on');
+      break;
+    }
   }
 
   // 4. Run meta-hunters (path-hunter) with cumulative context from all rounds
@@ -444,11 +611,12 @@ export async function runCoordinator(
   };
 }
 
-// ─── Meta-Hunter Call (path-hunter) ─────────────────────────────────────────
+// ─── Meta-Hunter Call ────────────────────────────────────────────────────────
 
 /**
- * Run a meta-hunter (path-hunter) after all pattern rounds complete.
- * Uses buildPathHunterPreamble which takes prior findings + call graph.
+ * Run a meta-hunter after all pattern rounds complete.
+ * Path-hunter receives a call-graph-driven preamble; adversarial gets
+ * profit-first framing grounded in the same prior audit context.
  */
 async function runMetaHunterCall(
   config: HunterConfig,
@@ -470,7 +638,7 @@ async function runMetaHunterCall(
 
   const effort = 'max' as const; // meta-hunters get max effort — they synthesize
 
-  // Path-hunter uses its own preamble builder that includes call graph + prior findings
+  // Path-hunter uses its own preamble builder that includes call graph + prior findings.
   const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
   const priorFindingSummary = priorFindings.map(f => ({
     id: f.id,
@@ -479,7 +647,7 @@ async function runMetaHunterCall(
   }));
 
   let preamble = '';
-  if (context.protocolMatch && callGraph) {
+  if (config.type === 'path-hunter' && context.protocolMatch && callGraph) {
     preamble = buildPathHunterPreamble(
       context.protocolMatch,
       callGraph,
@@ -493,68 +661,34 @@ async function runMetaHunterCall(
     );
   }
 
-  // Also inject the rejection context so path-hunter can try to bypass defenses
   const priorContext = formatPriorRoundContext(priorFindings, priorRejections, completedRounds);
 
   const codeContent = formatBatchCode(batch, context.profile.language);
-
-  const userPrompt = [
-    preamble,
-    '',
+  const userPrompt = buildHunterPayload(
     priorContext,
-    '',
-    '## Context',
-    '',
-    `- Chain: ${context.recon.chain}`,
-    `- Framework: ${context.recon.framework}`,
-    `- Programs: ${context.recon.programs.map(p => p.name).join(', ')}`,
-    '',
-    '## Code to Audit',
-    '',
-    codeContent,
-    '',
-    'You are the path-hunter. Pattern hunters already found the individual vulnerabilities listed above.',
-    'Your job: trace CROSS-FUNCTION and MULTI-STEP attack paths that connect multiple findings or bypass defenses.',
-    'Focus on attack chains that no single-function hunter could find.',
-    'For each confirmed exploit path, call the report_finding tool with the full chain.',
-  ].join('\n');
-
-  const collector = createFindingsCollector();
-  const toolServer = createArgusToolServer(collector);
-  const toolDefinitions = createArgusToolDefinitions(collector);
+    context,
+    [preamble, codeContent].filter(Boolean).join('\n\n'),
+  );
 
   try {
     const result: AgentCallResult = await agentCallAuto(
       {
         prompt: userPrompt,
         model: config.model,
-        systemPrompt,
+        systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
         callName: `hunter_${config.type}_meta_b${batchIdx}`,
-        mcpServers: { argus: toolServer },
-        customTools: toolDefinitions,
-        allowedTools: [
-          'mcp__argus__report_finding',
-          'mcp__argus__reject_hypothesis',
-        ],
-        maxTurns: TOOL_CALL_MAX_TURNS,
+        maxTurns: 1,
         effort,
-        cwd: context.repoPath,
       },
       tracer,
       spanId,
     );
 
-    const rawFindings = collector.getFindings();
+    const rawFindings = parseDirectHunterFindings(result.text);
     const findings = rawFindings.map(raw =>
       rawFindingToV2(raw, context, config.type, 0),
     );
-    const rejections: PriorRejection[] = collector.getRejectedHypotheses().map(h => ({
-      id: h.id,
-      type: h.type,
-      file: h.file,
-      function: h.function,
-      reason: h.reason,
-    }));
+    const rejections: PriorRejection[] = [];
 
     for (const f of findings) {
       const findingSpanId = tracer.startSpan('finding', f.id, spanId);
@@ -616,8 +750,9 @@ interface SingleRunResult {
  * Execute one hunter call: one type, one round, one batch.
  *
  * Prompt assembly:
- *   - System prompt: tuned .md file, byte-for-byte (SAME across rounds)
- *   - User prompt: buildHunterPreamble() + prior-round context XML + source code + round directive
+ *   - System prompt: tuned .md file, byte-for-byte, with a minimal
+ *     transport shim that asks for direct JSON output
+ *   - User prompt: structured context + source code only
  */
 async function runSingleHunterCall(
   config: HunterConfig,
@@ -639,96 +774,28 @@ async function runSingleHunterCall(
     parentSpanId,
   );
 
-  // Build the XML-tagged user preamble (V1's buildHunterPreamble)
-  const preamble = context.protocolMatch
-    ? buildHunterPreamble(
-        config.type,
-        context.protocolMatch,
-        context.hypotheses,
-        context.invariants,
-        context.profile.chain,
-        context.stateDependencies,
-        context.unresolvedDependencies,
-        context.priorFindingsContext,
-      )
-    : '';
-
-  // Format source code for this batch
   const codeContent = formatBatchCode(batch, context.profile.language);
-
-  // Assemble user prompt
-  const userPromptParts: string[] = [preamble];
-
-  // Inject prior-round context (empty string for round 1)
-  if (priorContext) {
-    userPromptParts.push('', priorContext);
-  }
-
-  userPromptParts.push(
-    '',
-    '## Context',
-    '',
-    `- Chain: ${context.recon.chain}`,
-    `- Framework: ${context.recon.framework}`,
-    `- Programs: ${context.recon.programs.map(p => p.name).join(', ')}`,
-    `- Entry points: ${context.recon.programs.flatMap(p => p.entryPoints).join(', ')}`,
-    '',
-    '## Code to Audit',
-    '',
-    codeContent,
-    '',
-    `Analyze this ${context.recon.language}/${context.recon.framework} code following the <mindset> procedure above.`,
-    'For each confirmed exploit, call the report_finding tool with concrete evidence.',
-    'If no exploits are constructible, respond with text explaining why.',
-  );
-
-  // Append round-specific directive (empty for round 1)
-  if (roundConfig.directive) {
-    userPromptParts.push('', roundConfig.directive);
-  }
-
-  const userPrompt = userPromptParts.join('\n');
-
-  // Each call gets its own collector — safe for parallel execution
-  const collector = createFindingsCollector();
-  const toolServer = createArgusToolServer(collector);
-  const toolDefinitions = createArgusToolDefinitions(collector);
+  const userPrompt = buildHunterPayload(priorContext, context, codeContent);
 
   try {
     const result: AgentCallResult = await agentCallAuto(
       {
         prompt: userPrompt,
         model: config.model,
-        systemPrompt,
+        systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
         callName: `hunter_${config.type}_round${round}_b${batchIdx}`,
-        mcpServers: { argus: toolServer },
-        customTools: toolDefinitions,
-        allowedTools: [
-          'mcp__argus__report_finding',
-          'mcp__argus__reject_hypothesis',
-        ],
-        maxTurns: TOOL_CALL_MAX_TURNS,
+        maxTurns: 1,
         effort,
-        cwd: context.repoPath,
       },
       tracer,
       spanId,
     );
 
-    // Convert raw findings to FindingV2
-    const rawFindings = collector.getFindings();
+    const rawFindings = parseDirectHunterFindings(result.text);
     const findings = rawFindings.map(raw =>
       rawFindingToV2(raw, context, config.type, round),
     );
-
-    // Collect rejections for next round
-    const rejections: PriorRejection[] = collector.getRejectedHypotheses().map(h => ({
-      id: h.id,
-      type: h.type,
-      file: h.file,
-      function: h.function,
-      reason: h.reason,
-    }));
+    const rejections: PriorRejection[] = [];
 
     // Log each finding as a span
     for (const f of findings) {

@@ -2,8 +2,8 @@
  * Anthropic Provider
  *
  * Wraps @anthropic-ai/claude-agent-sdk with provider interface.
- * Supports all Claude-specific features: effort levels, built-in tools,
- * MCP servers, session reuse.
+ * Supports Claude Agent SDK features such as effort levels, built-in tools,
+ * MCP servers, and Agent-SDK session reuse.
  */
 
 import { query, type Query } from '@anthropic-ai/claude-agent-sdk';

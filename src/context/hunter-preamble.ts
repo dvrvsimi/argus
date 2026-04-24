@@ -129,6 +129,8 @@ Pre-mainnet audit commissioned by the development team. Adversarial reasoning is
 function buildProtocolContextBlock(match: ProtocolMatch): string {
   const e = match.entry;
   const notABug = [...e.notABug];
+  const runtimeHeuristics = match.runtimeHeuristics ?? [];
+  const runtimeSignals = match.runtimeSignals ?? [];
 
   // Inject overflow-checks fact as a not_a_bug item IF the build flag is set
   if (match.overflowChecksEnabled === true) {
@@ -166,6 +168,24 @@ ${renderItems(notABug, '    ')}
          starting checklist, not as the full scope of analysis. -->
 ${renderItems(e.auditorHeuristics, '    ')}
   </auditor_heuristics>`;
+
+  if (runtimeHeuristics.length > 0) {
+    contextBlock += `
+
+  <runtime_heuristics>
+    <!-- Concrete signals inferred from the currently loaded codebase. Treat
+         these as target-specific audit prompts, not generic protocol lore. -->
+${renderItems(runtimeHeuristics, '    ')}
+  </runtime_heuristics>`;
+  }
+
+  if (runtimeSignals.length > 0) {
+    contextBlock += `
+
+  <runtime_signals>
+${renderItems(runtimeSignals, '    ')}
+  </runtime_signals>`;
+  }
 
   // Render historical exploit classes — tells hunters which vulnerability categories
   // have historically affected this protocol or similar protocols.
@@ -994,6 +1014,8 @@ ${priorFindingsContext}
 export function buildValidatorContextBlock(match: ProtocolMatch): string {
   const e = match.entry;
   const notABug = [...e.notABug];
+  const runtimeSignals = match.runtimeSignals ?? [];
+  const runtimeHeuristics = match.runtimeHeuristics ?? [];
   if (match.overflowChecksEnabled === true) {
     notABug.push(
       'overflow-checks=true set in Cargo.toml; integer arithmetic PANICS instead of wrapping. Silent overflow findings are false positives here.',
@@ -1034,6 +1056,22 @@ ${renderItems(notABug, '    ')}
 ${renderItems(genericNotABug, '    ')}
   </generic_not_a_bug>`;
     }
+  }
+
+  if (runtimeHeuristics.length > 0) {
+    contextBlock += `
+
+  <runtime_heuristics>
+${renderItems(runtimeHeuristics, '    ')}
+  </runtime_heuristics>`;
+  }
+
+  if (runtimeSignals.length > 0) {
+    contextBlock += `
+
+  <runtime_signals>
+${renderItems(runtimeSignals, '    ')}
+  </runtime_signals>`;
   }
 
   contextBlock += `

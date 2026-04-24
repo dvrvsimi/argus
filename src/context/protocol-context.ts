@@ -107,6 +107,10 @@ export interface ProtocolMatch {
   overflowChecksEnabled: boolean | null;
   /** README snippet from the target repo — injected into preamble for architecture context. */
   readmeSnippet: string;
+  /** Runtime protocol signals inferred from loaded code and deployment-facing structure. */
+  runtimeSignals?: string[];
+  /** Runtime heuristics inferred from the currently loaded codebase. */
+  runtimeHeuristics?: string[];
 }
 
 let _protocolCache: ProtocolEntry[] | null = null;

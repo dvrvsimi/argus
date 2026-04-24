@@ -1,17 +1,19 @@
 /**
- * Argus V2 Orchestrator
+ * Argus V2 orchestrator.
  *
  * Pipeline:
- *   Recon (Agent SDK, haiku) → Deterministic Context (no API)
+ *   Recon → Deterministic Context (no API)
  *   → Protocol Match (no API) → Context Expansion (no API)
- *   → Coordinator (V1 hunters × multi-run, Phase 5)
- *   → Falsification (Phase 3)
+ *   → Coordinator (progressive hunter rounds)
+ *   → Falsification
  *   → PoC Generation (existing, kept from v1)
- *   → Report Generation (with reasoning chains, Phase 4)
- *   → Verdict Collection (Phase 2, post-audit CLI)
+ *   → Report Generation
+ *   → Verdict Collection (post-audit CLI)
  *
- * Authentication: OAuth via `claude login` (Max subscription).
- * No ANTHROPIC_API_KEY needed.
+ * Model transport is selected by the provider layer:
+ *   - default Claude Agent SDK / OAuth path, or
+ *   - direct Claude Messages API via `claude-direct`, or
+ *   - another registered provider
  */
 
 import 'dotenv/config';
@@ -592,6 +594,93 @@ export interface AuditOptions {
 
 type AuditEffort = 'fast' | 'balanced' | 'thorough';
 
+function buildEvmRuntimeProtocolSignals(
+  loadedFiles: FileContent[],
+): { runtimeSignals: string[]; runtimeHeuristics: string[] } {
+  const runtimeSignals: string[] = [];
+  const runtimeHeuristics: string[] = [];
+
+  const pushRewardFiles = loadedFiles
+    .filter((file) =>
+      /reward/i.test(file.path) &&
+      /onUpdate\s*\(/.test(file.content) &&
+      /safeTransfer\(/.test(file.content),
+    )
+    .map((file) => file.path);
+
+  if (pushRewardFiles.length > 0) {
+    runtimeSignals.push(`push_reward_distribution_files=${pushRewardFiles.join(', ')}`);
+    runtimeHeuristics.push(
+      `Push-based reward settlement detected in: ${pushRewardFiles.join(', ')}. For every reward update hook that transfers tokens synchronously, trace whether a non-transferable or blacklistable reward token can revert deposit, withdraw, or claim.`,
+    );
+  }
+
+  const amountBasedPoolFiles = loadedFiles
+    .filter((file) =>
+      /pool/i.test(file.path) &&
+      /transferFrom\(/.test(file.content) &&
+      /poolBalanceSD\s*\+=/.test(file.content) &&
+      !/balanceOf\(/.test(file.content),
+    )
+    .map((file) => file.path);
+
+  if (amountBasedPoolFiles.length > 0) {
+    runtimeSignals.push(`amount_based_inflow_files=${amountBasedPoolFiles.join(', ')}`);
+    runtimeHeuristics.push(
+      `Amount-based inflow accounting detected in: ${amountBasedPoolFiles.join(', ')}. For token-behavior findings involving fee-on-transfer or rebasing assets, confirm the live scoped token behavior before treating the issue as a live exploit.`,
+    );
+  }
+
+  return { runtimeSignals, runtimeHeuristics };
+}
+
+function scanSiblingPatternCandidates(
+  findings: FindingV2[],
+  loadedFiles: FileContent[],
+): FindingV2[] {
+  return findings.map((finding) => {
+    let siblingPaths: string[] = [];
+
+    if (/blocklist-token-dos-staking-operations/.test(finding.type)) {
+      siblingPaths = loadedFiles
+        .filter((file) =>
+          /reward/i.test(file.path) &&
+          /onUpdate\s*\(/.test(file.content) &&
+          /safeTransfer\(/.test(file.content),
+        )
+        .map((file) => file.path)
+        .filter((path) => path !== finding.file);
+    } else if (/fee-on-transfer|rebasing|token-fee-on-transfer|token-rebasing/.test(finding.type)) {
+      siblingPaths = loadedFiles
+        .filter((file) =>
+          /pool/i.test(file.path) &&
+          /transferFrom\(/.test(file.content) &&
+          /poolBalanceSD\s*\+=/.test(file.content) &&
+          !/balanceOf\(/.test(file.content),
+        )
+        .map((file) => file.path)
+        .filter((path) => path !== finding.file);
+    }
+
+    if (siblingPaths.length === 0) return finding;
+
+    const siblingRefs = siblingPaths.map((path) => `Sibling pattern candidate: ${path}`);
+    return {
+      ...finding,
+      references: [...new Set([...(finding.references ?? []), ...siblingRefs])],
+      reasoning: finding.reasoning
+        ? {
+            ...finding.reasoning,
+            evidence_for: [
+              ...finding.reasoning.evidence_for,
+              `Sibling pattern candidates in loaded codebase: ${siblingPaths.join(', ')}`,
+            ],
+          }
+        : finding.reasoning,
+    };
+  });
+}
+
 async function resolveGlobs(repoPath: string, patterns: string[]): Promise<string[]> {
   if (patterns.length === 0) return [];
 
@@ -893,10 +982,21 @@ export async function audit(
 
     // ─── Protocol Match (no API call) ────────────────────────────────────
     let protocolMatch = await matchProtocol(deterministicCtx);
+    if (recon.chain === 'evm') {
+      const runtimeProtocolSignals = buildEvmRuntimeProtocolSignals(loadedFiles);
+      protocolMatch = {
+        ...protocolMatch,
+        runtimeSignals: runtimeProtocolSignals.runtimeSignals,
+        runtimeHeuristics: runtimeProtocolSignals.runtimeHeuristics,
+      };
+    }
     log(`[CONTEXT] Protocol match: ${protocolMatch.entry.id} (confidence=${protocolMatch.confidence.toFixed(2)})`);
     log(`[CONTEXT]   reason: ${protocolMatch.matchReason}`);
     log(`[CONTEXT]   not_a_bug rules: ${protocolMatch.entry.notABug.length}`);
     log(`[CONTEXT]   historical exploits loaded: ${protocolMatch.relevantExploits.length}`);
+    if ((protocolMatch.runtimeSignals?.length ?? 0) > 0) {
+      log(`[CONTEXT]   runtime signals: ${protocolMatch.runtimeSignals!.length}`);
+    }
 
     // ─── Protocol Synthesis (low confidence → LLM-generated entry) ───────
     if (protocolMatch.confidence < 0.3) {
@@ -1007,6 +1107,7 @@ export async function audit(
       sourceCode,
       profile,
       protocolMatch: protocolMatch ?? null,
+      protocolRuntimeSignals: protocolMatch?.runtimeSignals,
       hypotheses,
       stateDependencies: expansion.stateDependencies,
       unresolvedDependencies: expansion.unresolvedDependencies,
@@ -1063,6 +1164,7 @@ export async function audit(
       fileContentMap,
       repoPath,
       protocolMatch: protocolMatch ?? undefined,
+      protocolRuntimeSignals: protocolMatch?.runtimeSignals,
       invariants: recon.invariants,
     };
 
@@ -1072,9 +1174,10 @@ export async function audit(
       tracer,
       rootSpanId,
     );
+    const enrichedFindings = scanSiblingPatternCandidates(falsifiedFindings, loadedFiles);
 
-    const survived = falsifiedFindings.filter(f => f.falsification?.survived !== false);
-    const disproved = falsifiedFindings.length - survived.length;
+    const survived = enrichedFindings.filter(f => f.falsification?.survived !== false);
+    const disproved = enrichedFindings.length - survived.length;
     log(`[FALSIFY] ${survived.length} survived, ${disproved} disproved`);
 
     // Mark demoted findings from circuit breaker
@@ -1093,7 +1196,7 @@ export async function audit(
     // ─── Report Generation ───────────────────────────────────────────────
     log(`\n${chalk.bold('[REPORT]')} Generating report...`);
 
-    const markdown = generateMarkdownReport(auditId, repoPath, falsifiedFindings, profile);
+    const markdown = generateMarkdownReport(auditId, repoPath, enrichedFindings, profile);
 
     // Build severity and type breakdowns
     const bySeverity: Record<string, number> = {};
@@ -1145,7 +1248,7 @@ export async function audit(
       audit_id: auditId,
       target: repoPath,
       timestamp: new Date().toISOString(),
-      findings: falsifiedFindings,
+      findings: enrichedFindings,
       hunters: coordResult.hunterResults,
     }, null, 2), 'utf-8');
     await tracer.flush(tracePath);
@@ -1165,7 +1268,7 @@ export async function audit(
     // Return structured result for programmatic use (MCP, etc.)
     return {
       auditId,
-      findings: falsifiedFindings,
+      findings: enrichedFindings,
       confirmedFindings: survived.filter(f => !f.excluded),
       reportPath: outputBase,
       reportMarkdown: markdown,
