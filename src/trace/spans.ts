@@ -55,6 +55,8 @@ export interface AgentCallAttributes {
   token_usage?: {
     input_tokens: number;
     output_tokens: number;
+    cache_creation_input_tokens?: number;
+    cache_read_input_tokens?: number;
   };
   cost_usd?: number;
   num_turns?: number;
@@ -100,6 +102,8 @@ export interface FalsificationAttributes {
   finding_id: string;
   /** Whether the finding survived falsification (finding-level verdict). */
   survived: boolean;
+  /** Richer validation state than survived/disproved. */
+  status?: import('../types/index.js').FalsificationStatus;
   /** Number of falsification methods attempted. */
   attempts_count: number;
   /** Per-attempt details. */

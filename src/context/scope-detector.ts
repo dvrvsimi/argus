@@ -287,6 +287,8 @@ function preferSourcePath(paths: string[]): string {
   // Prefer paths under a src/ directory (canonical source)
   const srcPaths = paths.filter(p => /\bsrc\//.test(p));
   if (srcPaths.length > 0) return srcPaths[0];
+  const abiPaths = paths.filter(p => /\babis?\//i.test(p));
+  if (abiPaths.length > 0) return abiPaths[0];
   // Fallback: shortest path (least nested = more likely canonical)
   return paths.sort((a, b) => a.length - b.length)[0];
 }
@@ -308,6 +310,82 @@ function stripDeploymentSuffix(name: string): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Strip common proxy wrappers from deployed names.
+ * e.g. Proxy__LightBridge -> LightBridge, Proxy_LightBridge -> LightBridge
+ */
+function stripProxyPrefix(name: string): string | null {
+  const stripped = name.replace(/^Proxy_+/, '').replace(/^Proxy/, '');
+  return stripped !== name && stripped.length > 0 ? stripped : null;
+}
+
+function unique<T>(values: T[]): T[] {
+  return [...new Set(values)];
+}
+
+/**
+ * When Immunefi scope resolves to ABI/config/docs rather than Solidity source,
+ * widen to the local artifact neighborhood so the audit still has enough
+ * deployment-facing context to reason about the scoped live surface.
+ */
+async function expandArtifactBackedScope(
+  initialPaths: string[],
+  repoPath: string,
+): Promise<string[]> {
+  const expanded = new Set(initialPaths);
+
+  for (const path of initialPaths) {
+    // ABI-heavy subgraph/package layout:
+    // packages/foo/bar/abis/Contract.json
+    const abiMatch = path.match(/^(.*\/)(abis)\/[^/]+\.json$/);
+    if (abiMatch) {
+      const baseDir = abiMatch[1].replace(/\/$/, '');
+      const siblingPatterns = [
+        `${baseDir}/networks.json`,
+        `${baseDir}/config/*.json`,
+        `${baseDir}/src/**/*.ts`,
+        `${baseDir}/src/**/*.js`,
+        `${baseDir}/schema.graphql`,
+        `${baseDir}/subgraph*.yaml`,
+        `${baseDir}/subgraph*.yml`,
+        `${baseDir}/README.md`,
+        `${baseDir}/readme.md`,
+        `${baseDir}/package.json`,
+      ];
+      for (const pattern of siblingPatterns) {
+        const matches = await glob(pattern, { cwd: repoPath, ignore: SCOPE_IGNORE });
+        for (const m of matches) expanded.add(m);
+      }
+      continue;
+    }
+
+    // Config-first package layout:
+    // packages/foo/bar/config/mainnet.json
+    const configMatch = path.match(/^(.*\/)(config)\/[^/]+\.json$/);
+    if (configMatch) {
+      const baseDir = configMatch[1].replace(/\/$/, '');
+      const siblingPatterns = [
+        `${baseDir}/abis/*.json`,
+        `${baseDir}/networks.json`,
+        `${baseDir}/src/**/*.ts`,
+        `${baseDir}/src/**/*.js`,
+        `${baseDir}/schema.graphql`,
+        `${baseDir}/subgraph*.yaml`,
+        `${baseDir}/subgraph*.yml`,
+        `${baseDir}/README.md`,
+        `${baseDir}/readme.md`,
+        `${baseDir}/package.json`,
+      ];
+      for (const pattern of siblingPatterns) {
+        const matches = await glob(pattern, { cwd: repoPath, ignore: SCOPE_IGNORE });
+        for (const m of matches) expanded.add(m);
+      }
+    }
+  }
+
+  return [...expanded];
 }
 
 /**
@@ -337,6 +415,21 @@ export async function matchContractNamesToFiles(
       continue;
     }
 
+    // Try proxy wrapper prefix stripping (Proxy__LightBridge -> LightBridge)
+    const unproxiedName = stripProxyPrefix(name);
+    if (unproxiedName) {
+      const unproxiedMatches = await glob(`**/${unproxiedName}.sol`, {
+        cwd: repoPath,
+        ignore: SCOPE_IGNORE,
+      });
+      if (unproxiedMatches.length > 0) {
+        const selected = preferSourcePath(unproxiedMatches);
+        console.log(`[SCOPE]   ${name} → ${selected} (unproxied: ${unproxiedName})`);
+        matches.push(selected);
+        continue;
+      }
+    }
+
     // Try stripping deployment suffix (FeeLibV1ETH → FeeLibV1)
     const baseName = stripDeploymentSuffix(name);
     if (baseName) {
@@ -350,6 +443,29 @@ export async function matchContractNamesToFiles(
         matches.push(selected);
         continue;
       }
+    }
+
+    // Try ABI artifacts when source is not shipped in the repo.
+    // This is important for repos that include live scoped contract ABIs/docs
+    // but not the Solidity implementation itself.
+    const abiCandidates = [name, unproxiedName, baseName].filter((v): v is string => Boolean(v));
+    let abiSelected = false;
+    for (const candidateName of abiCandidates) {
+      const abiMatches = [
+        ...await glob(`**/abis/${candidateName}.json`, { cwd: repoPath, ignore: SCOPE_IGNORE }),
+        ...await glob(`**/${candidateName}.abi.json`, { cwd: repoPath, ignore: SCOPE_IGNORE }),
+      ];
+      if (abiMatches.length > 0) {
+        const selected = preferSourcePath(abiMatches);
+        const detail = candidateName === name ? 'abi' : `abi:${candidateName}`;
+        console.log(`[SCOPE]   ${name} → ${selected} (${detail})`);
+        matches.push(selected);
+        abiSelected = true;
+        break;
+      }
+    }
+    if (abiSelected) {
+      continue;
     }
 
     // Try finding contract declaration in source files
@@ -372,7 +488,7 @@ export async function matchContractNamesToFiles(
     }
   }
 
-  return [...new Set(matches)];
+  return unique(matches);
 }
 
 // ─── Glob Expansion ──────────────────────────────────────────────────────────
@@ -459,7 +575,8 @@ export async function createImmunefiScope(
   repoPath: string
 ): Promise<DetectedScope> {
   const contractNames = await fetchImmunefiScope(immunefiUrl);
-  const files = await matchContractNamesToFiles(contractNames, repoPath);
+  const matchedFiles = await matchContractNamesToFiles(contractNames, repoPath);
+  const files = await expandArtifactBackedScope(matchedFiles, repoPath);
 
   return {
     platform: 'immunefi',

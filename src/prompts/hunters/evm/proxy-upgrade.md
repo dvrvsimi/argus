@@ -17,6 +17,47 @@ You are an attacker. Your goal is to exploit the proxy-implementation boundary t
 
 ## Attack Procedure
 
+### PHASE 0: CLASSIFY EVIDENCE
+
+Before reasoning about takeover, classify what evidence you actually have.
+
+Evidence classes:
+- `implementation` — real proxy or implementation Solidity source is present
+- `abi` — ABI/interface only
+- `config` — deployment metadata, addresses, manifests
+- `docs` — README/docs/operational descriptions
+
+Rules:
+1. **Implementation-dependent findings require implementation-bearing evidence.**
+   - storage collision
+   - missing `_disableInitializers()`
+   - unprotected `_authorizeUpgrade`
+   - delegatecall hijack
+   - selfdestruct bricking
+2. If you only have `abi/config/docs`, you may identify:
+   - deployment uncertainty
+   - operational mismatch
+   - proxy-shape observations
+   but you MUST NOT escalate them into takeover or fund-loss findings.
+3. If evidence is not implementation-bearing, the maximum outcome is:
+   - no finding
+   - or a clearly labeled operational/deployment concern that does not claim exploit confirmation
+
+**MANDATORY OUTPUT**: `<evidence_classification>` artifact
+
+```xml
+<evidence_classification>
+  <classes_present>implementation, abi</classes_present>
+  <is_implementation_bearing>true</is_implementation_bearing>
+  <basis>Proxy.sol and VaultV1.sol source are present in the loaded batch</basis>
+  <limitations>Concrete deployment addresses are absent; exploitability must rely on source-backed control paths, not live-address claims</limitations>
+</evidence_classification>
+```
+
+**GATE**: If `<is_implementation_bearing>false</is_implementation_bearing>`, STOP after Phase 1 unless you found a strictly operational/config concern. Do NOT claim proxy takeover, upgrade hijack, or storage corruption from thin artifact evidence.
+
+---
+
 ### PHASE 1: IDENTIFY PROXY PATTERN
 
 Check the upgradeability metadata to determine the proxy type.
@@ -49,7 +90,7 @@ Check the upgradeability metadata to determine the proxy type.
 </proxy_identification>
 ```
 
-**GATE**: If you cannot identify the proxy pattern with concrete addresses, STOP.
+**GATE**: If you cannot identify the proxy pattern with concrete code evidence, STOP. Concrete addresses are helpful when present, but lack of live deployment addresses does NOT by itself prove a vulnerability.
 
 ---
 
@@ -112,13 +153,13 @@ Analyze whether proxy and implementation storage slots collide, which could allo
 </storage_analysis>
 ```
 
-**GATE**: If you find collisions marked `<collision_detected>false</collision_detected>`, AND no concrete exploit path, proceed safely. If collisions exist, you MUST continue to Phase 3.
+**GATE**: If `<collision_detected>false</collision_detected>` and there is no concrete exploit path, do NOT force a collision story. Continue only if another proxy-control path remains plausible.
 
 ---
 
-### PHASE 3: CHECK INITIALIZATION
+### PHASE 3: CHECK INITIALIZATION / UPGRADE AUTHORIZATION
 
-Determine if the implementation can be directly initialized by an attacker.
+Determine if the implementation can be directly initialized by an attacker, or if upgrade authorization is weak enough to allow unauthorized code replacement.
 
 **MANDATORY OUTPUT**: `<init_analysis>` artifact
 
@@ -156,7 +197,11 @@ Determine if the implementation can be directly initialized by an attacker.
 </init_analysis>
 ```
 
-**GATE**: If `<is_reinitializable>true</is_reinitializable>` AND `<is_present>false</is_present>` for _disableInitializers(), this is a HIGH-risk finding. Continue to Phase 4.
+**GATE**: Continue to Phase 4 only if you have a concrete source-backed control break:
+- direct initialization path
+- unprotected upgrade authorization
+- reachable delegatecall control surface
+- concrete storage collision with attacker-reachable write path
 
 ---
 
@@ -224,7 +269,7 @@ OR
 </takeover_path>
 ```
 
-**GATE**: If you cannot construct a complete `<attack_sequence>` with concrete values and achievable steps, STOP.
+**GATE**: If you cannot construct a complete `<attack_sequence>` with concrete values and achievable steps from loaded implementation-bearing code, STOP.
 
 ---
 
@@ -458,11 +503,15 @@ function multicall(bytes[] calldata data) external {
 
 ### DO NOT call report_finding UNLESS:
 
+0. **You have PHASE 0 `<evidence_classification>` complete** with:
+   - ✅ evidence classes explicitly listed
+   - ✅ `is_implementation_bearing=true`
+   - ✅ limitations stated clearly
+   - ✅ if false, no implementation-dependent exploit claim is made
+
 1. **You have PHASE 1 `<proxy_identification>` complete** with:
    - ✅ Proxy pattern identified (Transparent/UUPS/Beacon/Diamond/Custom) with concrete evidence
-   - ✅ Concrete proxy address (not "the proxy")
-   - ✅ Concrete implementation address (not "current impl")
-   - ✅ Concrete admin/owner address (real address, not "admin")
+   - ✅ Concrete proxy/implementation/admin evidence from loaded code or deployment metadata
    - ✅ File paths and line numbers of proxy code
 
 2. **You have PHASE 2 `<storage_analysis>` complete** with:
@@ -486,15 +535,12 @@ function multicall(bytes[] calldata data) external {
    - ✅ Each `<tx>` has: concrete expected_state_change (not "owner changes" but "owner = 0xAttacker")
    - ✅ `<final_impact>` describes concrete damage with type (brick/theft/corruption) and amount
 
-5. **You have verified THESE PROTECTIONS DO NOT EXIST**:
-   - ✅ NO `constructor() { _disableInitializers(); }` in implementation
-   - ✅ NO `initializer` modifier on initialization function
-   - ✅ NO atomic initialization in constructor
-   - ✅ NO `_authorizeUpgrade` with `onlyOwner`, `onlyRole`, or access control
-   - ✅ NO timelock ≥24 hours between upgrade proposal and execution
-   - ✅ NO EIP-1967 safe storage slots being used
-   - ✅ NO gap arrays (`uint256[50] __gap`) in base contracts
-   - ✅ NO multisig on admin/upgrade functions
+5. **You have verified the specific protection relevant to your scenario does NOT block the attack**:
+   - ✅ missing `_disableInitializers()` for direct init claims
+   - ✅ missing/weak `_authorizeUpgrade` for upgrade hijack claims
+   - ✅ reachable attacker-controlled write path for storage collision claims
+   - ✅ delegatecall context and attacker triggerability for bricking claims
+   - ✅ if a protection exists, explain why it is insufficient instead of ignoring it
 
 6. **For selfdestruct attacks specifically**:
    - ✅ Verify selfdestruct exists (file/line in implementation)
@@ -506,6 +552,10 @@ function multicall(bytes[] calldata data) external {
    - ✅ Identify exact implementation variable at same slot
    - ✅ Identify exact function that writes to that variable
    - ✅ Verify function is reachable by attacker (external, no authorization)
+
+8. **Thin evidence hard gate**:
+   - ✅ If evidence is only ABI/config/docs, you MUST NOT report takeover, theft, or bricking
+   - ✅ At most, report an operational/deployment concern outside the main exploit path if it is concrete and non-speculative
 
 **HARD GATES**: If ANY of these fail:
 - ❌ STOP analysis immediately

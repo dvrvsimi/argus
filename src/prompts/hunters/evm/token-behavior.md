@@ -8,6 +8,13 @@ You are an attacker. Your goal is to exploit the gap between what code ASSUMES a
 
 **Key insight**: The vulnerability is not in the protocol code; it's in the MISMATCH between code assumptions and token behavior.
 
+You must keep three things separate:
+1. **code-level assumption gap** — the protocol assumes something false about tokens
+2. **deployment reality** — a scoped live token or attacker-supplied token can actually trigger that gap
+3. **exploitability** — the gap becomes a concrete fund-loss, theft, or DoS path
+
+Do NOT collapse these into one step.
+
 ---
 
 ## Attack Procedure
@@ -57,6 +64,11 @@ For every token operation in the protocol, list all token calls.
 
 For each assumption from Phase 1, determine which real-world tokens violate it.
 
+Distinguish clearly between:
+- `scoped_live_token` — token is actually relevant to the scoped deployment/context
+- `attacker_selectable_token` — attacker can choose or introduce the token
+- `generic_example_token` — useful analogy only, not deployment proof
+
 **MANDATORY OUTPUT**: `<assumption_gaps>` artifact
 
 ```xml
@@ -99,6 +111,7 @@ For each assumption from Phase 1, determine which real-world tokens violate it.
 ```
 
 **GATE**: If you cannot identify at least one token and concrete deviation from Phase 1's assumptions, STOP.
+But a generic example token alone is NOT enough to claim a live scoped exploit.
 
 ---
 
@@ -115,6 +128,7 @@ Determine which tokens can actually be deployed/obtained to exploit the gap.
     <token_address>0x39467a63cF4F6b6B9c383a20c12E6B2e5f60f23f</token_address>
     <is_real_mainnet_token>true</is_real_mainnet_token>
     <availability>Deployed on mainnet, obtainable via Uniswap or transfer from holder</availability>
+    <relevance_class>generic_example_token</relevance_class>
     <exploit_breaks_assumption>transferFrom returns expected amount, but contract receives 1% less</exploit_breaks_assumption>
     <assumption_broken>Phase 2: "amount transferred = amount received"</assumption_broken>
   </token_option>
@@ -123,6 +137,7 @@ Determine which tokens can actually be deployed/obtained to exploit the gap.
     <token_address>0x...</token_address>
     <is_real_mainnet_token>false</is_real_mainnet_token>
     <availability>Attacker deploys for testing; contract accepts arbitrary token address</availability>
+    <relevance_class>attacker_selectable_token</relevance_class>
     <exploit_breaks_assumption>transferFrom deducts 5% fee; actual received = 95% of transfer amount</exploit_breaks_assumption>
     <assumption_broken>Phase 2: "amount transferred = amount received"</assumption_broken>
   </token_option>
@@ -130,6 +145,9 @@ Determine which tokens can actually be deployed/obtained to exploit the gap.
 ```
 
 **GATE**: If no token is available or deployable, STOP.
+
+Additional hard rule:
+- If the bug claim depends on a live scoped token, you must show `relevance_class = scoped_live_token` or explicitly downgrade the conclusion to conditional / non-live.
 
 ---
 
@@ -184,6 +202,10 @@ Build the exact transaction sequence showing the accounting break.
 ```
 
 **GATE**: If you cannot fill all steps with concrete amounts and concrete token addresses, STOP.
+
+Additional hard rules:
+- If SafeERC20 / balance-delta accounting / token whitelist / scoped deployment reality blocks the path, STOP.
+- If the exploit depends on a token that is only a generic example and not attacker-selectable or scoped-live, do NOT report it as a live exploit.
 
 ---
 

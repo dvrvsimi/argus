@@ -67,14 +67,85 @@ async function loadValidatorPrompt(): Promise<string> {
 }
 
 function textForDeploymentChecks(finding: FindingV2): string {
+  const exploitScenario = Array.isArray(finding.exploitScenario)
+    ? finding.exploitScenario.join(' ')
+    : typeof finding.exploitScenario === 'string'
+      ? finding.exploitScenario
+      : '';
+  const prerequisites = Array.isArray(finding.prerequisites)
+    ? finding.prerequisites.join(' ')
+    : typeof finding.prerequisites === 'string'
+      ? finding.prerequisites
+      : '';
   return [
     finding.type,
     finding.description,
     finding.brokenAssumption ?? '',
     finding.codeSnippet ?? '',
-    finding.exploitScenario?.join(' ') ?? '',
-    finding.prerequisites?.join(' ') ?? '',
+    exploitScenario,
+    prerequisites,
   ].join(' ').toLowerCase();
+}
+
+function isImplementationFile(path: string): boolean {
+  return /\.(sol|rs|vy)$/i.test(path);
+}
+
+function isArtifactOrConfigFinding(finding: FindingV2): boolean {
+  return !isImplementationFile(finding.file);
+}
+
+function isImplementationDependentClaim(finding: FindingV2): boolean {
+  const text = textForDeploymentChecks(finding);
+  return [
+    'fee-on-transfer',
+    'rebasing',
+    'deflationary',
+    'taxed token',
+    'burn-on-transfer',
+    'storage collision',
+    'directly initializable',
+    'uninitialized',
+    'missing replay protection',
+    'retry',
+    'guard missing',
+    'missing guard',
+    'unsafe target',
+    'lockbox',
+    'custom gas token',
+    'implementation',
+    'proxy',
+    'teleportasset',
+    'disburseasset',
+  ].some((marker) => text.includes(marker));
+}
+
+function maybeCapArtifactConfirmation(
+  finding: FindingV2,
+  parsed: ValidatorLikeResult,
+): ValidatorLikeResult {
+  if (
+    parsed.status !== 'confirmed' ||
+    !isArtifactOrConfigFinding(finding) ||
+    !isImplementationDependentClaim(finding)
+  ) {
+    return parsed;
+  }
+
+  return {
+    ...parsed,
+    survived: true,
+    status: 'needs-context',
+    attempts: [
+      ...parsed.attempts,
+      {
+        method: 'invariant_check',
+        description: 'Artifact-only confirmation cap',
+        result: 'inconclusive',
+        evidence: 'The scoped repo provides ABI/config/docs evidence but not implementation source for this code-path claim, so confirmation is capped at needs-context.',
+      },
+    ],
+  };
 }
 
 function buildDeploymentContextDisproval(
@@ -111,6 +182,7 @@ function buildDeploymentContextDisproval(
     finding_id: finding.id,
     trace_id: '',
     survived: false,
+    status: 'disproved',
     attempts: [{
       method: 'invariant_check',
       description: 'Deployment-context check',
@@ -134,12 +206,17 @@ function matchesNotABug(
   notABugRules: string[],
 ): string | null {
   if (notABugRules.length === 0) return null;
+  const exploitScenario = Array.isArray(finding.exploitScenario)
+    ? finding.exploitScenario.join(' ')
+    : typeof finding.exploitScenario === 'string'
+      ? finding.exploitScenario
+      : '';
 
   const findingText = [
     finding.type,
     finding.description,
     finding.brokenAssumption ?? '',
-    finding.exploitScenario?.join(' ') ?? '',
+    exploitScenario,
   ].join(' ').toLowerCase();
 
   for (const rule of notABugRules) {
@@ -189,6 +266,7 @@ export async function falsifyFinding(
         finding_id: finding.id,
         trace_id: spanId,
         survived: false,
+        status: 'disproved',
         attempts: [{
           method: 'invariant_check',
           description: `Matches protocol not_a_bug rule: ${matchedRule.slice(0, 300)}`,
@@ -251,13 +329,22 @@ export async function falsifyFinding(
       spanId,
     );
 
-    const parsed = parseValidatorAsFalsification(result.text, finding);
+    const parsed = maybeCapArtifactConfirmation(
+      finding,
+      parseValidatorAsFalsification(result.text, finding),
+    );
     const validatedSeverity = mapValidatedSeverity(parsed.validatedSeverity);
 
     tracer.endSpan(spanId, {
       finding_id: finding.id,
       survived: parsed.survived,
+      status: parsed.status,
       attempts_count: parsed.attempts.length,
+      attempts: parsed.attempts.map((a) => ({
+        method: a.method,
+        result: a.result,
+        evidence_summary: a.evidence.slice(0, 240),
+      })),
       methods_used: parsed.attempts.map((a) => a.method),
       cost_usd: result.costUsd,
     });
@@ -291,19 +378,23 @@ export async function falsifyFinding(
     const errorMsg = err instanceof Error ? err.message : String(err);
     tracer.endSpan(spanId, {
       finding_id: finding.id,
+      survived: false,
+      status: 'failed-validation',
+      attempts_count: 1,
       error: errorMsg,
     });
 
-    // On error, the finding survives (conservative)
+    // On validation/runtime error, do not treat the finding as confirmed.
     return {
       ...finding,
       falsification: {
         finding_id: finding.id,
         trace_id: spanId,
-        survived: true,
+        survived: false,
+        status: 'failed-validation',
         attempts: [{
           method: 'invariant_check',
-          description: 'Falsification failed due to error',
+          description: 'Validation failed due to runtime error',
           result: 'inconclusive',
           evidence: `Error: ${errorMsg}`,
         }],
@@ -315,7 +406,8 @@ export async function falsifyFinding(
 /**
  * Run falsification on all findings — PARALLEL via Promise.allSettled.
  * Returns ALL findings with falsification results attached.
- * Caller filters by f.falsification.survived to get survivors.
+ * Caller should inspect f.falsification.status rather than treating every
+ * non-disproved item as confirmed.
  */
 export async function falsifyAll(
   findings: FindingV2[],
@@ -333,16 +425,17 @@ export async function falsifyAll(
   );
 
   // Collect results — on rejection (shouldn't happen since falsifyFinding
-  // catches internally), the finding survives conservatively.
+  // catches internally), record a failed validation rather than letting it survive.
   const results: FindingV2[] = settled.map((s, i) => {
     if (s.status === 'fulfilled') return s.value;
-    // Defensive: should never reach here, but if it does, finding survives
+    // Defensive: should never reach here, but if it does, finding is not confirmed.
     return {
       ...findings[i],
       falsification: {
         finding_id: findings[i].id,
         trace_id: '',
-        survived: true,
+        survived: false,
+        status: 'failed-validation',
         attempts: [{
           method: 'invariant_check' as const,
           description: 'Falsification promise rejected unexpectedly',
@@ -353,7 +446,10 @@ export async function falsifyAll(
     };
   });
 
-  const survived = results.filter((f) => f.falsification?.survived !== false);
+  const survived = results.filter((f) => {
+    const status = f.falsification?.status;
+    return status === 'confirmed' || status === 'needs-context';
+  });
   const preFiltered = results.filter(
     f => f.falsification?.attempts.some(a => a.description.startsWith('Matches protocol not_a_bug'))
   ).length;
@@ -375,6 +471,8 @@ export async function falsifyAll(
 
 function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext): string {
   const parts: string[] = [];
+  const prerequisites = Array.isArray(finding.prerequisites) ? finding.prerequisites : [];
+  const exploitScenario = Array.isArray(finding.exploitScenario) ? finding.exploitScenario : [];
 
   if (ctx.protocolMatch) {
     parts.push(buildValidatorContextBlock(ctx.protocolMatch));
@@ -396,8 +494,8 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
       description: finding.description,
       codeSnippet: finding.codeSnippet,
       brokenAssumption: finding.brokenAssumption,
-      exploitScenario: finding.exploitScenario,
-      prerequisites: finding.prerequisites,
+      exploitScenario,
+      prerequisites,
       exploitPath: finding.hunterExploitPath,
     },
     recommendation: finding.recommendation,
@@ -419,18 +517,18 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
     parts.push(`**Broken Assumption:** ${finding.brokenAssumption}`);
   }
 
-  if (finding.prerequisites?.length) {
+  if (prerequisites.length) {
     parts.push('\n**Claimed Prerequisites:**');
     parts.push('The hunter claims this exploit requires ALL of the following conditions:');
-    for (const pre of finding.prerequisites) {
+    for (const pre of prerequisites) {
       parts.push(`- ${pre}`);
     }
     parts.push('If ANY prerequisite is impossible or already mitigated, the finding is disproved.');
   }
 
-  if (finding.exploitScenario?.length) {
+  if (exploitScenario.length) {
     parts.push('\n**Claimed Exploit Scenario:**');
-    for (const step of finding.exploitScenario) {
+    for (const step of exploitScenario) {
       parts.push(`- ${step}`);
     }
   }
@@ -608,6 +706,12 @@ function parseValidatorAsFalsification(
       finding_id: finding.id,
       trace_id: '',
       survived,
+      status:
+        parsed.verdict === 'confirmed'
+          ? 'confirmed'
+          : parsed.verdict === 'needs-context'
+            ? 'needs-context'
+            : 'disproved',
       attempts,
       validatedSeverity: parsed.validatedSeverity ?? null,
     };
@@ -615,7 +719,8 @@ function parseValidatorAsFalsification(
     return {
       finding_id: finding.id,
       trace_id: '',
-      survived: true,
+      survived: false,
+      status: 'failed-validation',
       attempts: [{
         method: 'invariant_check',
         description: 'Validator response parse failed',

@@ -273,9 +273,20 @@ export class Tracer {
     const totalTokens = agentCalls.reduce(
       (sum, s) => {
         const usage = s.attributes.token_usage as
-          | { input_tokens: number; output_tokens: number }
+          | {
+              input_tokens: number;
+              output_tokens: number;
+              cache_creation_input_tokens?: number;
+              cache_read_input_tokens?: number;
+            }
           | undefined;
-        return sum + (usage?.input_tokens ?? 0) + (usage?.output_tokens ?? 0);
+        return (
+          sum +
+          (usage?.input_tokens ?? 0) +
+          (usage?.output_tokens ?? 0) +
+          (usage?.cache_creation_input_tokens ?? 0) +
+          (usage?.cache_read_input_tokens ?? 0)
+        );
       },
       0,
     );

@@ -14,7 +14,7 @@
  * value-extraction "find any path to funds" frame, because that filters out
  * bricking/censorship/griefing bugs by construction.
  */
-import type { ProtocolMatch } from './protocol-context.js';
+import type { ProtocolMatch, SpecificCheckEntry } from './protocol-context.js';
 import type { CallGraph } from './deterministic.js';
 import type { VulnerabilityHypothesis } from './semantic-detector.js';
 import type { StateDependency, UnresolvedDependency } from './context-expander.js';
@@ -57,6 +57,10 @@ function esc(s: string): string {
 function renderItems(items: string[], indent = '  '): string {
   if (items.length === 0) return `${indent}<none/>`;
   return items.map((x) => `${indent}<item>${esc(x)}</item>`).join('\n');
+}
+
+function specificCheckText(check: string | SpecificCheckEntry): string {
+  return typeof check === 'string' ? check : check.check;
 }
 
 /**
@@ -277,7 +281,7 @@ ${e.entryPoints.map(ep => `    <function>${esc(ep)}</function>`).join('\n')}
          After processing all checks, if you found zero reportable issues,
          that is acceptable — but you MUST have examined each one.
          ═══════════════════════════════════════════════════════════════════ -->
-${e.specificChecks.map((sc, i) => `    <check id="SC-${i + 1}" status="MUST_EXECUTE">${esc(sc)}</check>`).join('\n')}
+${e.specificChecks.map((sc, i) => `    <check id="SC-${i + 1}" status="MUST_EXECUTE">${esc(specificCheckText(sc))}</check>`).join('\n')}
   </mandatory_checklist>`;
   }
 
@@ -1015,7 +1019,10 @@ export function buildValidatorContextBlock(match: ProtocolMatch): string {
   const e = match.entry;
   const notABug = [...e.notABug];
   const runtimeSignals = match.runtimeSignals ?? [];
-  const runtimeHeuristics = match.runtimeHeuristics ?? [];
+  const runtimeHeuristics = [
+    ...(match.genericEntry?.auditorHeuristics ?? []),
+    ...(match.runtimeHeuristics ?? []),
+  ];
   if (match.overflowChecksEnabled === true) {
     notABug.push(
       'overflow-checks=true set in Cargo.toml; integer arithmetic PANICS instead of wrapping. Silent overflow findings are false positives here.',

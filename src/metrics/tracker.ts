@@ -32,9 +32,12 @@ export interface AuditMetrics {
     total_raw: number;
     total_deduped: number;
     survived_falsification: number;
+    survived_but_excluded: number;
     by_severity: Record<string, number>;
     by_type: Record<string, number>;
     demoted: number; // flagged by circuit breaker
+    demoted_artifact: number;
+    demoted_breaker: number;
   };
 
   /** Cumulative verdict stats (across all audits). */
@@ -57,24 +60,35 @@ export async function buildAuditMetrics(
   findingsBySeverity: Record<string, number>,
   findingsByType: Record<string, number>,
   findingsDemoted: number,
+  findingsSurvivedExcluded: number,
+  findingsDemotedArtifact: number,
+  findingsDemotedBreaker: number,
+  totalCostUsd?: number,
   verdictStore?: VerdictStore,
   breaker?: CircuitBreaker,
 ): Promise<AuditMetrics> {
   const verdicts = verdictStore ? await verdictStore.getStats() : undefined;
+  const traceSummary = tracer.getSummary();
+  if (typeof totalCostUsd === 'number') {
+    traceSummary.total_cost_usd = totalCostUsd;
+  }
 
   return {
     audit_id: auditId,
     timestamp: new Date().toISOString(),
     target,
-    trace: tracer.getSummary(),
+    trace: traceSummary,
     hunterRuns,
     findings: {
       total_raw: findingsRaw,
       total_deduped: findingsDeduped,
       survived_falsification: findingsSurvived,
+      survived_but_excluded: findingsSurvivedExcluded,
       by_severity: findingsBySeverity,
       by_type: findingsByType,
       demoted: findingsDemoted,
+      demoted_artifact: findingsDemotedArtifact,
+      demoted_breaker: findingsDemotedBreaker,
     },
     verdicts,
     breaker_demoted: breaker?.getDemotedTypes() ?? [],

@@ -282,6 +282,8 @@ export class ClaudeDirectProvider implements ModelProvider {
     const maxTurns = options.maxTurns ?? 1;
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
+    let totalCacheCreationInputTokens = 0;
+    let totalCacheReadInputTokens = 0;
     let lastText = '';
     let stopReason: string | null = null;
     let turnCount = 0;
@@ -334,6 +336,14 @@ export class ClaudeDirectProvider implements ModelProvider {
 
       totalInputTokens += totalUsageInputTokens(response.usage);
       totalOutputTokens += response.usage.output_tokens;
+      totalCacheCreationInputTokens +=
+        'cache_creation_input_tokens' in response.usage && typeof response.usage.cache_creation_input_tokens === 'number'
+          ? response.usage.cache_creation_input_tokens
+          : 0;
+      totalCacheReadInputTokens +=
+        'cache_read_input_tokens' in response.usage && typeof response.usage.cache_read_input_tokens === 'number'
+          ? response.usage.cache_read_input_tokens
+          : 0;
       stopReason = response.stop_reason;
 
       const textBlocks = response.content
@@ -407,6 +417,8 @@ export class ClaudeDirectProvider implements ModelProvider {
       usage: {
         input_tokens: totalInputTokens,
         output_tokens: totalOutputTokens,
+        cache_creation_input_tokens: totalCacheCreationInputTokens,
+        cache_read_input_tokens: totalCacheReadInputTokens,
       },
       durationMs: Date.now() - startMs,
       stopReason,

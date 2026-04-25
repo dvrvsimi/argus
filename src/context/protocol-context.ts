@@ -54,6 +54,10 @@ export interface AggressiveSearchArea {
   functions: string[];
   vulnerabilities: string[];
   searchPatterns?: string[];
+  /** Optional subsystem label for surface-conditioned injection/prompting. */
+  surface?: string;
+  /** Optional evidence class of this file/area. */
+  evidenceClass?: 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs';
 }
 
 /** Critical cross-contract flow to trace. */
@@ -61,6 +65,16 @@ export interface CriticalFlow {
   name: string;
   path: string;
   check: string;
+  /** Optional subsystem label for surface-conditioned injection/prompting. */
+  surface?: string;
+}
+
+export interface SpecificCheckEntry {
+  check: string;
+  /** Optional subsystem label for surface-conditioned injection/prompting. */
+  surface?: string;
+  /** Optional evidence class of this check's primary backing material. */
+  evidenceClass?: 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs';
 }
 
 export interface ProtocolEntry {
@@ -79,7 +93,7 @@ export interface ProtocolEntry {
   /** Critical cross-contract flows to trace end-to-end. */
   criticalFlows?: CriticalFlow[];
   /** Specific grep/trace checks for the codebase. */
-  specificChecks?: string[];
+  specificChecks?: Array<string | SpecificCheckEntry>;
 }
 
 export interface ExploitEntry {

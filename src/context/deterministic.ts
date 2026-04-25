@@ -229,6 +229,35 @@ function extractStructs(content: string): string[] {
   return [...names];
 }
 
+function extractAbiStructs(content: string): string[] {
+  const names = new Set<string>();
+  try {
+    const parsed = JSON.parse(content);
+    if (!Array.isArray(parsed)) return [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      if (typeof item.name === 'string' && /^[A-Z][A-Za-z0-9_]*$/.test(item.name)) {
+        names.add(item.name);
+      }
+      const internalType = typeof item.internalType === 'string' ? item.internalType : undefined;
+      if (internalType) {
+        const m = internalType.match(/\b(?:contract|struct|enum)\s+([A-Z][A-Za-z0-9_]*)/);
+        if (m) names.add(m[1]);
+      }
+      if (Array.isArray(item.inputs)) {
+        for (const input of item.inputs) {
+          const t = typeof input?.internalType === 'string' ? input.internalType : undefined;
+          const m = t?.match(/\b(?:struct|contract|enum)\s+([A-Z][A-Za-z0-9_]*)/);
+          if (m) names.add(m[1]);
+        }
+      }
+    }
+  } catch {
+    return [];
+  }
+  return [...names];
+}
+
 /** Extract function names from Rust and Solidity source. */
 function extractFunctions(content: string): string[] {
   const names = new Set<string>();
@@ -239,6 +268,23 @@ function extractFunctions(content: string): string[] {
   // Solidity: function foo(
   for (const m of content.matchAll(/function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g)) {
     names.add(m[1]);
+  }
+  return [...names];
+}
+
+function extractAbiFunctions(content: string): string[] {
+  const names = new Set<string>();
+  try {
+    const parsed = JSON.parse(content);
+    if (!Array.isArray(parsed)) return [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      if ((item.type === 'function' || item.type === 'event' || item.type === 'error') && typeof item.name === 'string') {
+        names.add(item.name);
+      }
+    }
+  } catch {
+    return [];
   }
   return [...names];
 }
@@ -1022,6 +1068,11 @@ export async function extractDeterministic(
   const allStructs = new Set<string>();
   const allFunctions = new Set<string>();
   for (const f of files) {
+    if (/\babis?\//i.test(f.path) && f.path.endsWith('.json')) {
+      for (const s of extractAbiStructs(f.content)) allStructs.add(s);
+      for (const fn of extractAbiFunctions(f.content)) allFunctions.add(fn);
+      continue;
+    }
     if (!/\.(rs|sol|vy|ts|js)$/.test(f.path)) continue;
     for (const s of extractStructs(f.content)) allStructs.add(s);
     for (const fn of extractFunctions(f.content)) allFunctions.add(fn);

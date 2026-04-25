@@ -357,6 +357,7 @@ const VALID_HUNTERS_BY_CHAIN: Record<ChainType, Set<HunterType>> = {
 export function resolveHunters(
   reconHunters: string[],
   chain: ChainType,
+  forceRequested = false,
 ): HunterConfig[] {
   const valid = VALID_HUNTERS_BY_CHAIN[chain];
 
@@ -364,7 +365,7 @@ export function resolveHunters(
   // conditional triggers (swap, oracle, proxy patterns). For security audits,
   // maximum coverage is preferred over false optimization.
   // Solana/Stellar: Use recon selection (can detect deps from Cargo.toml).
-  const requested = chain === 'evm' || reconHunters.length === 0
+  const requested = (chain === 'evm' && !forceRequested) || reconHunters.length === 0
     ? [...valid]
     : reconHunters;
 

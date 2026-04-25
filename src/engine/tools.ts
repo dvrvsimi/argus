@@ -136,7 +136,7 @@ const FindingSchemaShape = {
 } as const;
 
 /** Wrapped schema for type inference. */
-const FindingSchema = z.object(FindingSchemaShape);
+export const FindingSchema = z.object(FindingSchemaShape);
 export type RawFinding = z.infer<typeof FindingSchema>;
 
 // ─── Hypothesis Rejection Schema ────────────────────────────────────────────

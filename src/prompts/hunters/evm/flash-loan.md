@@ -12,6 +12,14 @@ You are an attacker. Your goal is to identify and exploit the broken assumptions
 
 ## Attack Procedure
 
+Precondition:
+- Only continue if the loaded code contains a genuinely manipulable primitive:
+  - spot price / reserve ratio
+  - vault share price / totalAssets / totalShares
+  - balance-based governance or accounting
+  - same-transaction collateral valuation
+- Do NOT narrate generic "large capital could matter" stories without a concrete manipulable variable in the loaded code.
+
 ### PHASE 1: MAP PRICE DEPENDENCIES
 
 Find ALL calculations that depend on:
@@ -44,7 +52,15 @@ Find ALL calculations that depend on:
 </price_dependency_map>
 ```
 
-**GATE**: If you cannot identify at least one capital-dependent function with concrete code, STOP.
+For each dependency, classify it as one of:
+- `spot_price`
+- `share_price`
+- `reserve_ratio`
+- `balance_snapshot`
+- `collateral_valuation`
+- `fee_or_reward_math`
+
+**GATE**: If you cannot identify at least one capital-dependent function with a concrete manipulable primitive, STOP.
 
 ---
 
@@ -77,7 +93,7 @@ For each dependency from Phase 1, ask: **Which prices/balances can a flash loan 
 </manipulable_inputs>
 ```
 
-**GATE**: If no inputs are marked as `<can_be_moved_by_flash_loan>true</can_be_moved_by_flash_loan>`, STOP.
+**GATE**: If no inputs are marked as `<can_be_moved_by_flash_loan>true</can_be_moved_by_flash_loan>`, STOP. "Can be moved" means the loaded code actually reads a manipulable value in the same attack window, not merely that large capital exists.
 
 ---
 
@@ -137,6 +153,9 @@ Build the exact single-transaction sequence that exploits the broken assumption.
 
 **GATE**: If you cannot fill every `<step>` with concrete amounts (not "some amount", "variable", "could be"), STOP.
 
+Additional hard rule:
+- If the attack depends on liquidity, oracle source, or external pool shape that is absent from the loaded code/context, STOP instead of guessing.
+
 ---
 
 ### PHASE 4: ECONOMIC VALIDATION
@@ -182,6 +201,11 @@ Verify the attack is profitable: does profit exceed costs?
 ```
 
 **GATE**: If `<is_profitable>false</is_profitable>` or if you cannot compute exact costs, STOP.
+
+Do NOT report:
+- generic “flash loans amplify this somehow” narratives
+- same-function issues that another hunter would already catch
+- price-manipulation stories where the oracle is not actually same-tx manipulable
 
 ---
 

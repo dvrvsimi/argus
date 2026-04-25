@@ -10,6 +10,13 @@ You receive:
 
 You do NOT receive all source code. You make decisions based on the tree structure and structural files.
 
+Your job is not just to pick "important files." You must classify the **auditable surface**:
+- what subsystem the scoped asset actually belongs to
+- what evidence classes are present
+- whether the repo exposes real implementation logic or mostly ABI/config/docs context
+
+Be conservative. Do NOT pretend an artifact-heavy scoped repo exposes a full implementation-bearing exploit surface when it does not.
+
 ---
 
 ## Step 1: Detect Chain & Framework
@@ -71,6 +78,8 @@ Check if README.md mentions Code4rena, Sherlock, CodeHawks, etc.
 
 If `scope.txt` exists → use those files exclusively (override all other rules).
 
+If the run has an explicit scoped asset set, bias every later decision toward the files closest to that scoped asset. Do NOT widen to the whole protocol family unless the scoped files clearly depend on those other components.
+
 ---
 
 ## Step 2b: Build Deployment Map
@@ -131,9 +140,62 @@ Add a `deploymentMap` field to the output:
 
 ---
 
+## Step 2c: Classify Surface & Evidence
+
+Before selecting files, classify what kind of audit surface this scoped repo actually exposes.
+
+### Surface Families
+
+Infer one or more `surfaceFamilies` from filenames, contract names, docs, ABIs, and deployment/config context. Examples:
+- `pool`
+- `rewarder`
+- `staking`
+- `bridge`
+- `messaging`
+- `proxy`
+- `governance`
+- `oracle`
+- `vault`
+- `subgraph`
+- `deployment`
+- `config`
+
+Use repo-local names when they are clearly better, e.g. `lightbridge`, `bedrock-core`, `cgt-mode`.
+
+### Evidence Classes Present
+
+Classify which evidence classes are actually present in the scoped neighborhood:
+- `implementation` — real auditable contract/program source (`.sol`, `.rs`, `.vy`)
+- `abi` — ABI/interface artifacts
+- `subgraph` — indexer mappings, schemas, manifests
+- `config` — deployment configs, address maps, network manifests
+- `docs` — documentation explaining flows or assumptions
+
+### Scope Sufficiency
+
+You MUST classify whether the scoped set is:
+- `implementation-bearing`
+- `artifact-heavy`
+- `mixed`
+
+If scope is `artifact-heavy`, say so explicitly. That does NOT mean "ignore it"; it means hunters should prefer operational/config/integration reasoning over pretending they have full source-backed exploit proof.
+
+---
+
 ## Step 3: Select Files for Hunters
 
 Based on the directory tree and structural files, categorize files by priority.
+
+Selection priority:
+1. keep the scoped asset neighborhood intact
+2. include directly dependent implementation files only when they are genuinely relevant
+3. avoid widening into unrelated protocol subsystems just because they live in the same monorepo
+
+For explicit scoped assets, prefer the local neighborhood first:
+- same directory
+- adjacent ABI/config/subgraph/docs files
+- deployment files that mention the same asset
+- implementation files only when the scoped surface clearly depends on them
 
 ### Solana File Selection
 
@@ -158,14 +220,17 @@ Find instruction handlers by examining `lib.rs` module declarations. Look for `m
 **Priority 1 (always include):**
 - `src/*.sol`, `contracts/*.sol` — main contracts
 - Anything with value-handling logic
+- ABI-matched scoped asset neighborhood when Solidity source is absent
 
 **Priority 2 (if total < 100k chars):**
 - `libraries/*.sol` — custom math/logic
+- directly adjacent deployment/config/subgraph files for the same scoped asset
 
 **Priority 3 (skip):**
 - `interfaces/*.sol`
 - `mocks/*.sol`
 - `test/`, `script/`, `lib/` directories
+- unrelated protocol subsystems not directly connected to the scoped asset
 
 ### Stellar/Soroban File Selection
 
@@ -278,6 +343,18 @@ Mark `critical: true` for invariants whose violation leads to fund loss. Mark `c
 - Solana hunters for EVM
 - Either for Stellar
 
+Additional routing rules:
+
+1. If `scopeSufficiency = artifact-heavy`, avoid broad exploit-family expansion. Prefer hunters that can reason about:
+- access/control surfaces
+- token/accounting assumptions
+- deployment/config mismatches
+- operational/indexing assumptions
+
+2. If the scoped surface is implementation-bearing, normal broad hunter selection is acceptable.
+
+3. If the scoped surface is narrow and clearly belongs to one subsystem, do NOT select hunters based on unrelated repo-wide signals.
+
 ---
 
 ## Step 6: Extract Protocol Context
@@ -310,6 +387,13 @@ This field is DERIVED from what you can observe in the structural files. It is u
     "trustAssumptions": ["who/what is trusted"] | null,
     "valueLocations": ["where funds sit"] | null,
     "valueMoves": ["how value transfers"] | null
+  },
+
+  "surfaceContext": {
+    "surfaceFamilies": ["lightbridge", "subgraph"],
+    "evidenceClassesPresent": ["abi", "subgraph", "config", "docs"],
+    "scopeSufficiency": "artifact-heavy" | "mixed" | "implementation-bearing",
+    "notes": ["Scoped asset resolves to ABI/subgraph neighborhood; implementation source for the live contract is absent or minimal in this checkout"]
   },
 
   "scope": {
@@ -379,6 +463,7 @@ This field is DERIVED from what you can observe in the structural files. It is u
 - **Security mechanism inventory** — hunters detect this
 
 Keep output minimal. Your job is file selection, not deep analysis.
+But DO output the surface/evidence classification accurately. That classification directly controls downstream hunter quality.
 
 ---
 
@@ -417,6 +502,12 @@ pub mod my_program {
   "chain": "solana",
   "framework": "anchor",
   "language": "rust",
+  "surfaceContext": {
+    "surfaceFamilies": ["staking"],
+    "evidenceClassesPresent": ["implementation"],
+    "scopeSufficiency": "implementation-bearing",
+    "notes": ["Anchor instruction handlers and state are present in the scoped program"]
+  },
   "scope": {
     "inScope": ["programs/my_program/src/"],
     "outOfScope": [],

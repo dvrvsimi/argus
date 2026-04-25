@@ -332,10 +332,17 @@ export interface FalsificationAttempt {
   execution_output?: string;
 }
 
+export type FalsificationStatus =
+  | 'confirmed'
+  | 'disproved'
+  | 'needs-context'
+  | 'failed-validation';
+
 export interface FalsificationResult {
   finding_id: string;
   trace_id: string;
   survived: boolean;
+  status: FalsificationStatus;
   attempts: FalsificationAttempt[];
 }
 
@@ -343,6 +350,8 @@ export interface FalsificationResult {
 // Extends the base Finding with tracing, reasoning, and falsification data.
 
 export interface FindingV2 extends Finding {
+  /** Original hunter-reported ID before canonical uniqueness normalization. */
+  originalFindingId?: string;
   /** Links to the span in the trace file. */
   trace_id: string;
   /** Audit run that produced this finding. */
@@ -357,6 +366,14 @@ export interface FindingV2 extends Finding {
   verdict_status?: import('../feedback/verdicts.js').VerdictStatus;
   /** How many independent hunters/rounds reported this same finding. Set during dedup. */
   corroborationCount?: number;
+  /** Canonical root-cause key used for dedup and provenance tracking. */
+  rootCauseKey?: string;
+  /** Additional finding IDs collapsed into this canonical finding. */
+  mergedFindingIds?: string[];
+  /** Variant vulnerability types collapsed into this canonical finding. */
+  variantTypes?: string[];
+  /** Perspectives that contributed to this merged finding. */
+  sourcePerspectives?: string[];
   /** Structured exploit path from hunter tool output — used by falsifier for path tracing. */
   hunterExploitPath?: {
     entryPoint: string;
@@ -369,6 +386,22 @@ export interface FindingV2 extends Finding {
       netProfit: string;
     };
   };
+}
+
+export type EvidenceClass = 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs';
+
+export interface SurfaceContext {
+  surfaceFamilies: string[];
+  evidenceClassesPresent: EvidenceClass[];
+  scopeSufficiency: 'implementation-bearing' | 'artifact-heavy' | 'mixed';
+  notes: string[];
+}
+
+export interface HunterSurfaceIntent {
+  targetSurfaces: string[];
+  evidenceFocus: EvidenceClass[];
+  scopePolicy: 'implementation-first' | 'artifacts-allowed' | 'broad-operational';
+  rationale: string[];
 }
 
 // ─── Audit Context ───────────────────────────────────────────────────────────
@@ -391,6 +424,10 @@ export interface AuditContext {
   protocolMatch: import('../context/protocol-context.js').ProtocolMatch | null;
   /** Runtime protocol signals inferred from loaded code and deployment-facing structure. */
   protocolRuntimeSignals?: string[];
+  /** Generic surface/evidence classification for the currently loaded scope. */
+  surfaceContext?: SurfaceContext;
+  /** Per-hunter interpretation of the active surface and evidence policy. */
+  hunterSurfaceIntents?: Record<string, HunterSurfaceIntent>;
   /** Vulnerability hypotheses from semantic detector (graph-traversal). */
   hypotheses?: import('../context/semantic-detector.js').VulnerabilityHypothesis[];
   /** State dependency analysis from context expander. */
@@ -413,6 +450,7 @@ export interface AuditContext {
     language: Language;
     programs: Array<{ name: string; entryPoints: string[] }>;
     hunters: string[];
+    hunterSelectionMode?: 'default' | 'strict';
   };
   /** Deterministic context (call graph). */
   deterministic?: {

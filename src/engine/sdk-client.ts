@@ -178,7 +178,12 @@ export interface AgentCallResult {
   /** Cost of this call in USD (from ResultMessage). */
   costUsd: number;
   /** Token usage. */
-  usage: { input_tokens: number; output_tokens: number };
+  usage: {
+    input_tokens: number;
+    output_tokens: number;
+    cache_creation_input_tokens?: number;
+    cache_read_input_tokens?: number;
+  };
   /** Duration in milliseconds. */
   durationMs: number;
   /** Provider-specific session/container identifier, when returned. */
