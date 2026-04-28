@@ -18,7 +18,7 @@
 
 import 'dotenv/config';
 import { readFile, readdir, writeFile, mkdir } from 'fs/promises';
-import { resolve, join, relative, dirname } from 'path';
+import { resolve, join, relative, dirname, basename } from 'path';
 import { existsSync } from 'fs';
 import { randomUUID } from 'crypto';
 import chalk from 'chalk';
@@ -47,18 +47,19 @@ import { CircuitBreaker } from './breaker/rules.js';
 
 // Metrics
 import { buildAuditMetrics } from './metrics/tracker.js';
+import { MemoryStore, formatHuntMemoryContext, formatValidationMemoryContext } from './memory/store.js';
 
 // Kept from v1
 import { extractDeterministic } from './context/deterministic.js';
 import { matchProtocol, type ProtocolEntry, type ProtocolMatch, type SpecificCheckEntry } from './context/protocol-context.js';
 import {
   assessScopeSufficiency,
+  classifyEvidenceClass,
   inferGenericSurfaceContext,
   routeHuntersBySurface,
 } from './context/surface-context.js';
 import { expandContext } from './context/context-expander.js';
 import { detectSemantics, generateHypotheses } from './context/semantic-detector.js';
-import { getPriorFindingsForHunt, formatPriorFindingsContext } from './knowledge/loader.js';
 import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, type DetectedScope } from './context/scope-detector.js';
 import { filterScope } from './scope-filter.js';
 // PoC generator still uses v1 AnthropicLike interface — will be migrated later
@@ -204,6 +205,12 @@ function normalizeRepoPath(path: string): string {
   return path.replace(/\\/g, '/');
 }
 
+function normalizeProtocolIdFromTarget(target: string): string {
+  if (!target) return 'unknown';
+  const leaf = basename(target).toLowerCase();
+  return leaf.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'unknown';
+}
+
 function profilePathMatches(candidate: string, profileFile: string): boolean {
   const normalizedCandidate = normalizeRepoPath(candidate);
   const normalizedProfile = normalizeRepoPath(profileFile);
@@ -224,19 +231,151 @@ function inferActiveProtocolSurfaces(entry: ProtocolEntry, loadedFiles: FileCont
   return [...active];
 }
 
+function normalizeContractStem(path: string): string {
+  let stem = basename(path).replace(/\.[^.]+$/u, '');
+  if (/^I[A-Z]/.test(stem)) stem = stem.slice(1);
+  return stem.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function stripVersionSuffix(stem: string): string {
+  return stem.replace(/v\d+$/i, '');
+}
+
+function stemsRelated(a: string, b: string): boolean {
+  const left = stripVersionSuffix(a);
+  const right = stripVersionSuffix(b);
+  return left === right || left.startsWith(right) || right.startsWith(left);
+}
+
+function isInterfacePath(path: string): boolean {
+  return /(^|\/)interfaces?\//i.test(path);
+}
+
+function collectExplicitScopeAuxiliaryPaths(
+  loadedFiles: FileContent[],
+  allRepoFiles: string[],
+  entry: ProtocolEntry,
+  activeSurfaces: string[],
+  excludedPaths: Set<string>,
+): string[] {
+  const loadedPathSet = new Set(loadedFiles.map((file) => file.path));
+  const activeSurfaceSet = new Set(activeSurfaces);
+  const scopeStems = new Set(
+    loadedFiles
+      .filter((file) => isImplementationFile(file.path))
+      .map((file) => normalizeContractStem(file.path)),
+  );
+  const candidates = new Set<string>();
+
+  for (const area of entry.aggressiveSearchAreas ?? []) {
+    if (loadedPathSet.has(area.file) || excludedPaths.has(area.file)) continue;
+    const auxiliaryTagged =
+      area.evidenceClass === 'tests' ||
+      (area.evidenceClass === 'implementation' && isInterfacePath(area.file));
+    if (!auxiliaryTagged) continue;
+    if (area.surface && activeSurfaceSet.size > 0 && !activeSurfaceSet.has(area.surface)) continue;
+    candidates.add(area.file);
+  }
+
+  for (const repoFile of allRepoFiles) {
+    if (loadedPathSet.has(repoFile) || excludedPaths.has(repoFile)) continue;
+    const auxiliary = classifyEvidenceClass(repoFile) === 'tests' || isInterfacePath(repoFile);
+    if (!auxiliary) continue;
+    const stem = normalizeContractStem(repoFile);
+    if ([...scopeStems].some((scopeStem) => stemsRelated(scopeStem, stem))) {
+      candidates.add(repoFile);
+    }
+  }
+
+  return [...candidates];
+}
+
+function extractTestGapHints(files: FileContent[]): string[] {
+  const testFiles = files.filter((file) => classifyEvidenceClass(file.path) === 'tests');
+  if (testFiles.length === 0) return [];
+
+  const corpus = testFiles.map((file) => `${file.path}\n${file.content.toLowerCase()}`).join('\n\n');
+  const sequences = [
+    {
+      setup: 'cooldown',
+      restriction: '(blacklist|blocklist|restrict|freeze|frozen)',
+      exit: '(unstake|withdraw|redeem|claim)',
+      note: 'Tests mention cooldown and restriction paths, but no explicit cooldown -> later restriction -> exit transition test was detected.',
+    },
+    {
+      setup: '(deposit|stake|mint)',
+      restriction: '(blacklist|blocklist|restrict|freeze|pause|paused)',
+      exit: '(withdraw|redeem|claim|unstake)',
+      note: 'Tests mention entry, restriction, and exit paths, but no explicit entry -> later restriction -> exit transition test was detected.',
+    },
+  ];
+
+  const hints: string[] = [];
+  for (const sequence of sequences) {
+    const setupRe = new RegExp(sequence.setup, 'i');
+    const restrictionRe = new RegExp(sequence.restriction, 'i');
+    const exitRe = new RegExp(sequence.exit, 'i');
+    const transitionRe = new RegExp(
+      `${sequence.setup}[\\s\\S]{0,2000}${sequence.restriction}[\\s\\S]{0,2000}${sequence.exit}`,
+      'i',
+    );
+    const restrictionExitRe = new RegExp(`${sequence.restriction}[\\s\\S]{0,2000}${sequence.exit}`, 'i');
+    if (
+      setupRe.test(corpus) &&
+      restrictionRe.test(corpus) &&
+      exitRe.test(corpus) &&
+      restrictionExitRe.test(corpus) &&
+      !transitionRe.test(corpus)
+    ) {
+      hints.push(sequence.note);
+    }
+  }
+
+  return [...new Set(hints)].slice(0, 4);
+}
+
 function specificCheckSurface(check: string | SpecificCheckEntry): string | undefined {
   return typeof check === 'string' ? undefined : check.surface;
+}
+
+function preferExecutableSurfaceEvidence(entry: ProtocolEntry): ProtocolEntry {
+  const areas = entry.aggressiveSearchAreas ?? [];
+  if (areas.length === 0) return entry;
+
+  const bySurface = new Map<string, typeof areas>();
+  for (const area of areas) {
+    const key = area.surface ?? '__untagged__';
+    const group = bySurface.get(key) ?? [];
+    group.push(area);
+    bySurface.set(key, group);
+  }
+
+  const filteredAreas = areas.filter((area) => {
+    const key = area.surface ?? '__untagged__';
+    const group = bySurface.get(key) ?? [];
+    const hasImplementation = group.some((candidate) => candidate.evidenceClass === 'implementation');
+    const hasTests = group.some((candidate) => candidate.evidenceClass === 'tests');
+    const hasExecutableTruth = hasImplementation && hasTests;
+    if (!hasExecutableTruth) return true;
+
+    return area.evidenceClass !== 'docs' && area.evidenceClass !== 'audit-history';
+  });
+
+  return {
+    ...entry,
+    aggressiveSearchAreas: filteredAreas,
+  };
 }
 
 function filterProtocolEntryBySurfaces(entry: ProtocolEntry, activeSurfaces: Set<string>): ProtocolEntry {
   const matchesSurface = (surface?: string): boolean => !surface || activeSurfaces.has(surface);
 
-  return {
+  return preferExecutableSurfaceEvidence({
     ...entry,
     aggressiveSearchAreas: entry.aggressiveSearchAreas?.filter((area) => matchesSurface(area.surface)),
     criticalFlows: entry.criticalFlows?.filter((flow) => matchesSurface(flow.surface)),
     specificChecks: entry.specificChecks?.filter((check) => matchesSurface(specificCheckSurface(check))),
-  };
+  });
 }
 
 function maybeApplySurfaceConditioning(
@@ -299,10 +438,16 @@ interface FindingPartitions {
   confirmed: FindingV2[];
   needsContext: FindingV2[];
   failedValidation: FindingV2[];
+  validatorError: FindingV2[];
+  validatorParseError: FindingV2[];
+  validatorInconclusive: FindingV2[];
   disproved: FindingV2[];
   excludedConfirmed: FindingV2[];
   excludedNeedsContext: FindingV2[];
   excludedFailedValidation: FindingV2[];
+  excludedValidatorError: FindingV2[];
+  excludedValidatorParseError: FindingV2[];
+  excludedValidatorInconclusive: FindingV2[];
   excludedDisproved: FindingV2[];
   excludedArtifact: FindingV2[];
   excludedBreaker: FindingV2[];
@@ -318,11 +463,17 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const confirmed = findings.filter((f) => f.falsification?.status === 'confirmed' && !f.excluded);
   const needsContext = findings.filter((f) => f.falsification?.status === 'needs-context' && !f.excluded);
   const failedValidation = findings.filter((f) => f.falsification?.status === 'failed-validation' && !f.excluded);
+  const validatorError = findings.filter((f) => f.falsification?.status === 'validator-error' && !f.excluded);
+  const validatorParseError = findings.filter((f) => f.falsification?.status === 'validator-parse-error' && !f.excluded);
+  const validatorInconclusive = findings.filter((f) => f.falsification?.status === 'validator-inconclusive' && !f.excluded);
   const disproved = findings.filter((f) => f.falsification?.status === 'disproved' && !f.excluded);
 
   const excludedConfirmed = findings.filter((f) => f.falsification?.status === 'confirmed' && f.excluded);
   const excludedNeedsContext = findings.filter((f) => f.falsification?.status === 'needs-context' && f.excluded);
   const excludedFailedValidation = findings.filter((f) => f.falsification?.status === 'failed-validation' && f.excluded);
+  const excludedValidatorError = findings.filter((f) => f.falsification?.status === 'validator-error' && f.excluded);
+  const excludedValidatorParseError = findings.filter((f) => f.falsification?.status === 'validator-parse-error' && f.excluded);
+  const excludedValidatorInconclusive = findings.filter((f) => f.falsification?.status === 'validator-inconclusive' && f.excluded);
   const excludedDisproved = findings.filter((f) => f.falsification?.status === 'disproved' && f.excluded);
 
   const excludedAll = findings.filter((f) => f.excluded);
@@ -338,10 +489,16 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
     confirmed,
     needsContext,
     failedValidation,
+    validatorError,
+    validatorParseError,
+    validatorInconclusive,
     disproved,
     excludedConfirmed,
     excludedNeedsContext,
     excludedFailedValidation,
+    excludedValidatorError,
+    excludedValidatorParseError,
+    excludedValidatorInconclusive,
     excludedDisproved,
     excludedArtifact,
     excludedBreaker,
@@ -358,7 +515,7 @@ interface ReconResult {
   language: Language;
   surfaceContext?: {
     surfaceFamilies?: string[];
-    evidenceClassesPresent?: Array<'implementation' | 'abi' | 'subgraph' | 'config' | 'docs'>;
+    evidenceClassesPresent?: Array<'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history'>;
     scopeSufficiency?: 'implementation-bearing' | 'artifact-heavy' | 'mixed';
     notes?: string[];
   };
@@ -689,6 +846,9 @@ function generateMarkdownReport(
     confirmed,
     needsContext,
     failedValidation,
+    validatorError,
+    validatorParseError,
+    validatorInconclusive,
     disproved,
     excludedArtifact,
     excludedBreaker,
@@ -712,7 +872,7 @@ function generateMarkdownReport(
     }
   }
   lines.push('');
-  lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} confirmed, ${needsContext.length} need context), ${failedValidation.length} failed validation, ${disproved.length + partitions.excludedDisproved.length} disproved`);
+  lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} confirmed, ${needsContext.length} need context), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${disproved.length + partitions.excludedDisproved.length} disproved`);
   lines.push(`**Excluded after validation:** ${survivedExcluded.length} surviving findings excluded (${excludedArtifact.length} artifact/context, ${excludedBreaker.length} circuit breaker)`);
   lines.push('');
 
@@ -742,6 +902,36 @@ function generateMarkdownReport(
     lines.push('These findings did not survive confirmation. Validation failed due to parser/runtime issues and they require re-run or manual review before trust.');
     lines.push('');
     for (const f of failedValidation) {
+      renderFinding(f, lines);
+    }
+  }
+
+  if (validatorError.length > 0) {
+    lines.push(`## Validator Errors (${validatorError.length})`);
+    lines.push('');
+    lines.push('These findings were not meaningfully tested because the validator/provider failed at runtime.');
+    lines.push('');
+    for (const f of validatorError) {
+      renderFinding(f, lines);
+    }
+  }
+
+  if (validatorParseError.length > 0) {
+    lines.push(`## Validator Parse Errors (${validatorParseError.length})`);
+    lines.push('');
+    lines.push('These findings reached the validator, but the validator response could not be parsed into a trusted verdict.');
+    lines.push('');
+    for (const f of validatorParseError) {
+      renderFinding(f, lines);
+    }
+  }
+
+  if (validatorInconclusive.length > 0) {
+    lines.push(`## Validator Inconclusive (${validatorInconclusive.length})`);
+    lines.push('');
+    lines.push('These findings received an inconclusive validator response and require rerun or manual review.');
+    lines.push('');
+    for (const f of validatorInconclusive) {
       renderFinding(f, lines);
     }
   }
@@ -1018,10 +1208,16 @@ export interface AuditResult {
     confirmed: FindingV2[];
     needsContext: FindingV2[];
     failedValidation: FindingV2[];
+    validatorError: FindingV2[];
+    validatorParseError: FindingV2[];
+    validatorInconclusive: FindingV2[];
     disproved: FindingV2[];
     excludedConfirmed?: FindingV2[];
     excludedNeedsContext?: FindingV2[];
     excludedFailedValidation?: FindingV2[];
+    excludedValidatorError?: FindingV2[];
+    excludedValidatorParseError?: FindingV2[];
+    excludedValidatorInconclusive?: FindingV2[];
     excludedDisproved?: FindingV2[];
   };
   /** Count summary after falsification and dedup. */
@@ -1031,6 +1227,9 @@ export interface AuditResult {
     confirmed: number;
     needsContext: number;
     failedValidation: number;
+    validatorError: number;
+    validatorParseError: number;
+    validatorInconclusive: number;
     disproved: number;
     survivedTotal?: number;
     survivedExcluded?: number;
@@ -1064,6 +1263,7 @@ export async function audit(
   initRouterFromEnv(); // Load provider config from env once — reused for all calls
   const tracer = new Tracer();
   const verdictStore = new VerdictStore();
+  const memoryStore = new MemoryStore();
   const breaker = new CircuitBreaker();
   const effortProfile = _options?.effortProfile ?? 'balanced';
 
@@ -1079,6 +1279,9 @@ export async function audit(
   // Wrap the entire pipeline in try/catch — if any phase throws, we still
   // end the root span and flush the tracer so partial output is preserved.
   try {
+    const memorySnapshot = await memoryStore.syncFromReports(verdictStore);
+    log(`\n[MEMORY] Synced ${memorySnapshot.findings.length} finding memories, ${memorySnapshot.lessons.length} lessons`);
+
     // Refresh circuit breaker from historical verdicts
     await breaker.refresh(verdictStore);
     const demotedTypes = breaker.getDemotedTypes();
@@ -1339,7 +1542,7 @@ export async function audit(
     if ((protocolMatch.runtimeSignals?.length ?? 0) > 0) {
       log(`[CONTEXT]   runtime signals: ${protocolMatch.runtimeSignals!.length}`);
     }
-    const activeSurfaces = inferActiveProtocolSurfaces(protocolMatch.entry, loadedFiles);
+    let activeSurfaces = inferActiveProtocolSurfaces(protocolMatch.entry, loadedFiles);
     if (activeSurfaces.length > 0) {
       log(`[CONTEXT]   active surfaces: ${activeSurfaces.join(', ')}`);
     }
@@ -1366,6 +1569,7 @@ export async function audit(
           confidence: 0.2,
           matchReason: `${protocolMatch.matchReason}. Augmented with LLM-synthesized protocol context (DRAFT).`,
         };
+        activeSurfaces = inferActiveProtocolSurfaces(protocolMatch.entry, loadedFiles);
       } else {
         log(`[SYNTHESIS] Failed — proceeding with generic/unknown context`);
       }
@@ -1419,6 +1623,40 @@ export async function audit(
       log('[SCOPE] Explicit scope active — skipped protocol profile file injection');
     }
 
+    if (
+      hasExplicitScope &&
+      scopeSufficiency.implementationFiles > 0 &&
+      protocolMatch.entry.aggressiveSearchAreas &&
+      protocolMatch.entry.aggressiveSearchAreas.length > 0
+    ) {
+      const auxiliaryPaths = collectExplicitScopeAuxiliaryPaths(
+        loadedFiles,
+        allRepoFiles,
+        protocolMatch.entry,
+        activeSurfaces,
+        excludedPaths,
+      );
+      let auxiliaryInjected = 0;
+      for (const auxiliaryPath of auxiliaryPaths) {
+        if (loadedPathSet.has(auxiliaryPath) || excludedPaths.has(auxiliaryPath)) continue;
+        try {
+          const content = await readFile(join(repoPath, auxiliaryPath), 'utf-8');
+          loadedFiles.push({ path: auxiliaryPath, content, chars: content.length });
+          loadedPathSet.add(auxiliaryPath);
+          auxiliaryInjected++;
+          log(`  + ${auxiliaryPath} [explicit-scope-aux] — supporting test/interface evidence`);
+        } catch {
+          log(`  Warning: Could not load auxiliary scoped evidence ${auxiliaryPath}`);
+        }
+      }
+      if (auxiliaryInjected > 0) {
+        log(`[SCOPE] Explicit scope auxiliary injection added ${auxiliaryInjected} same-surface test/interface file(s)`);
+        totalChars = loadedFiles.reduce((sum, f) => sum + f.chars, 0);
+        log(`[FILES] Post-auxiliary file set: ${loadedFiles.length} files (${totalChars.toLocaleString()} chars)`);
+        scopeSufficiency = assessScopeSufficiency(loadedFiles);
+      }
+    }
+
     // ─── Context Expansion (no API call) ─────────────────────────────────
     const expansion = await expandContext(
       loadedFiles,
@@ -1441,16 +1679,6 @@ export async function audit(
     const sourceCode = loadedFiles.map(f =>
       `// === ${f.path} ===\n${f.content}`
     ).join('\n\n');
-
-    // ─── Cross-Audit Learning: Load Prior Findings ───────────────────────
-    const priorFindings = await getPriorFindingsForHunt(
-      recon.chain,
-      protocolMatch?.entry.type,
-    );
-    const priorFindingsContext = formatPriorFindingsContext(priorFindings);
-    if (priorFindings.length > 0) {
-      log(`[KNOWLEDGE] Loaded ${priorFindings.length} prior findings from similar audits`);
-    }
 
     const profileSurfaceNames = [...new Set([
       ...(protocolMatch?.entry.aggressiveSearchAreas ?? []).map((area) => area.surface).filter((surface): surface is string => Boolean(surface)),
@@ -1482,17 +1710,50 @@ export async function audit(
     log(`[CONTEXT]   surface families: ${surfaceContext.surfaceFamilies.join(', ') || 'unknown'}`);
     log(`[CONTEXT]   evidence classes: ${surfaceContext.evidenceClassesPresent.join(', ') || 'unknown'}`);
     log(`[CONTEXT]   scope sufficiency: ${surfaceContext.scopeSufficiency}`);
+    const testGapHints = extractTestGapHints(loadedFiles);
+    if (testGapHints.length > 0) {
+      log(`[CONTEXT]   test-gap hints: ${testGapHints.length}`);
+    }
 
     const routedHunters = routeHuntersBySurface(
       recon.hunters ?? [],
       recon.chain,
       surfaceContext,
       hasExplicitScope,
+      loadedFiles,
     );
-    let hunterSelectionMode: 'default' | 'strict' = routedHunters.strict ? 'strict' : 'default';
+    let hunterSelectionMode: 'default' | 'guided' | 'strict' = routedHunters.selectionMode;
     if (recon.chain === 'evm') {
       recon.hunters = routedHunters.hunters;
       log(`[HUNT] Surface-aware routing selected hunters: ${recon.hunters.join(', ')}`);
+    }
+
+    const huntMemory = await memoryStore.retrieveForHunt({
+      chain: recon.chain,
+      protocolId: normalizeProtocolIdFromTarget(repoPath),
+      protocolType: protocolMatch?.entry.type,
+      surfaceFamilies: surfaceContext.surfaceFamilies,
+      evidenceClasses: surfaceContext.evidenceClassesPresent,
+      hunterTypes: recon.hunters ?? [],
+    });
+    const memoryPolicyAdjustment = await memoryStore.derivePolicy({
+      chain: recon.chain,
+      protocolId: normalizeProtocolIdFromTarget(repoPath),
+      protocolType: protocolMatch?.entry.type,
+      surfaceFamilies: surfaceContext.surfaceFamilies,
+      evidenceClasses: surfaceContext.evidenceClassesPresent,
+      hunterTypes: recon.hunters ?? [],
+    });
+    const huntMemoryContext = formatHuntMemoryContext(huntMemory);
+    if (huntMemory.lessons.length > 0 || huntMemory.findings.length > 0 || huntMemory.hunterStats.length > 0) {
+      log(`[MEMORY] Hunt retrieval: ${huntMemory.lessons.length} lessons, ${huntMemory.findings.length} similar findings, ${huntMemory.hunterStats.length} hunter stats`);
+    }
+    if (memoryPolicyAdjustment.reasons.length > 0) {
+      log(`[MEMORY] Policy adjustments: ${memoryPolicyAdjustment.reasons.join(' | ')}`);
+    }
+    if (memoryPolicyAdjustment.policy.suppressedHunters && memoryPolicyAdjustment.policy.suppressedHunters.length > 0) {
+      recon.hunters = (recon.hunters ?? []).filter((hunter) => !memoryPolicyAdjustment.policy.suppressedHunters!.includes(hunter));
+      log(`[MEMORY] Suppressed hunters: ${memoryPolicyAdjustment.policy.suppressedHunters.join(', ')}`);
     }
 
     const context: AuditContext = {
@@ -1505,6 +1766,9 @@ export async function audit(
       protocolMatch: protocolMatch ?? null,
       protocolRuntimeSignals: protocolMatch?.runtimeSignals,
       surfaceContext,
+      testGapHints: testGapHints.length > 0 ? testGapHints : undefined,
+      huntMemoryContext: huntMemoryContext || undefined,
+      memoryPolicy: memoryPolicyAdjustment.policy,
       hypotheses,
       stateDependencies: expansion.stateDependencies,
       unresolvedDependencies: expansion.unresolvedDependencies,
@@ -1521,7 +1785,6 @@ export async function audit(
       deterministic: {
         callGraph: deterministicCtx.callGraph,
       },
-      priorFindingsContext: priorFindingsContext || undefined,
     };
 
     // ─── Phase 5: Coordinator (V1 hunters × multi-run) ──────────────────
@@ -1565,6 +1828,45 @@ export async function audit(
       protocolRuntimeSignals: protocolMatch?.runtimeSignals,
       invariants: recon.invariants,
     };
+    const genericValidationMemory = await memoryStore.retrieveForFalsification({
+      chain: recon.chain,
+      protocolId: normalizeProtocolIdFromTarget(repoPath),
+      protocolType: protocolMatch?.entry.type,
+      surfaceFamilies: surfaceContext.surfaceFamilies,
+      evidenceClasses: surfaceContext.evidenceClassesPresent,
+    });
+    const memoryContextByFindingId = new Map<string, string>();
+    for (const finding of coordResult.findings) {
+      const findingFiles = loadedFiles.filter((file) => file.path === finding.file);
+      const findingSurfaceFamilies =
+        findingFiles.length > 0
+          ? inferGenericSurfaceContext(findingFiles, assessScopeSufficiency(findingFiles)).surfaceFamilies
+          : surfaceContext.surfaceFamilies;
+      const perFindingMemory = await memoryStore.retrieveForFalsification({
+        chain: recon.chain,
+        protocolId: normalizeProtocolIdFromTarget(repoPath),
+        protocolType: protocolMatch?.entry.type,
+        surfaceFamilies: findingSurfaceFamilies,
+        evidenceClasses: [classifyEvidenceClass(finding.file)],
+        findingType: finding.type,
+        rootCauseKey: finding.rootCauseKey,
+        filePath: finding.file,
+        functionName: finding.function,
+      });
+      const specificContext = formatValidationMemoryContext(perFindingMemory);
+      if (specificContext) {
+        memoryContextByFindingId.set(finding.id, specificContext);
+      }
+    }
+    falsificationCtx.memoryContext = formatValidationMemoryContext(genericValidationMemory) || undefined;
+    falsificationCtx.memoryContextByFindingId = memoryContextByFindingId;
+    if (
+      genericValidationMemory.lessons.length > 0 ||
+      genericValidationMemory.findings.length > 0 ||
+      memoryContextByFindingId.size > 0
+    ) {
+      log(`[MEMORY] Falsify retrieval: ${genericValidationMemory.lessons.length} lessons, ${genericValidationMemory.findings.length} similar findings, ${memoryContextByFindingId.size} per-finding contexts`);
+    }
 
     const falsifiedFindings = await falsifyAll(
       coordResult.findings,
@@ -1597,7 +1899,7 @@ export async function audit(
       }
     }
     const partitions = partitionFindings(enrichedFindings);
-    log(`[FALSIFY] ${partitions.confirmed.length} confirmed, ${partitions.needsContext.length} need context, ${partitions.failedValidation.length} failed validation, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
+    log(`[FALSIFY] ${partitions.confirmed.length} confirmed, ${partitions.needsContext.length} need context, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
     if (artifactExcludedIds.size > 0) {
       log(`[EXCLUDE] ${artifactExcludedIds.size} artifact/context finding(s) excluded after validation`);
     }
@@ -1638,6 +1940,9 @@ export async function audit(
       findings_survived_excluded: partitions.survivedExcluded.length,
       findings_needs_context: partitions.needsContext.length,
       findings_failed_validation: partitions.failedValidation.length,
+      findings_validator_error: partitions.validatorError.length,
+      findings_validator_parse_error: partitions.validatorParseError.length,
+      findings_validator_inconclusive: partitions.validatorInconclusive.length,
       findings_disproved: partitions.disproved.length + partitions.excludedDisproved.length,
       excluded_artifact_findings: partitions.excludedArtifact.length,
       excluded_breaker_findings: partitions.excludedBreaker.length,
@@ -1689,6 +1994,9 @@ export async function audit(
         confirmed: activeConfirmed.length,
         needs_context: partitions.needsContext.length,
         failed_validation: partitions.failedValidation.length,
+        validator_error: partitions.validatorError.length,
+        validator_parse_error: partitions.validatorParseError.length,
+        validator_inconclusive: partitions.validatorInconclusive.length,
         disproved: partitions.disproved.length + partitions.excludedDisproved.length,
         survived_total: partitions.survivedTotal.length,
         survived_excluded: partitions.survivedExcluded.length,
@@ -1700,10 +2008,16 @@ export async function audit(
         confirmed: activeConfirmed.map(f => f.id),
         needs_context: partitions.needsContext.map(f => f.id),
         failed_validation: partitions.failedValidation.map(f => f.id),
+        validator_error: partitions.validatorError.map(f => f.id),
+        validator_parse_error: partitions.validatorParseError.map(f => f.id),
+        validator_inconclusive: partitions.validatorInconclusive.map(f => f.id),
         disproved: [...partitions.disproved, ...partitions.excludedDisproved].map(f => f.id),
         excluded_needs_context: partitions.excludedNeedsContext.map(f => f.id),
         excluded_confirmed: partitions.excludedConfirmed.map(f => f.id),
         excluded_failed_validation: partitions.excludedFailedValidation.map(f => f.id),
+        excluded_validator_error: partitions.excludedValidatorError.map(f => f.id),
+        excluded_validator_parse_error: partitions.excludedValidatorParseError.map(f => f.id),
+        excluded_validator_inconclusive: partitions.excludedValidatorInconclusive.map(f => f.id),
         excluded_artifact: partitions.excludedArtifact.map(f => f.id),
         excluded_breaker: partitions.excludedBreaker.map(f => f.id),
       },
@@ -1713,10 +2027,11 @@ export async function audit(
     }, null, 2), 'utf-8');
     await tracer.flush(tracePath);
     await writeFile(metricsPath, JSON.stringify(metrics, null, 2), 'utf-8');
+    await memoryStore.syncFromReports(verdictStore);
 
     log(`\n${chalk.bold('═'.repeat(60))}`);
     log(chalk.bold(`AUDIT COMPLETE`));
-    log(`Findings: ${activeConfirmed.length} confirmed (${partitions.needsContext.length} need context, ${partitions.failedValidation.length} failed validation, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
+    log(`Findings: ${activeConfirmed.length} confirmed (${partitions.needsContext.length} need context, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
     log(`Cost: $${coordResult.totalCostUsd.toFixed(4)}`);
     log(`Duration: ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
     log(`\nReport: ${outputBase}`);
@@ -1734,6 +2049,9 @@ export async function audit(
         confirmed: activeConfirmed,
         needsContext: partitions.needsContext,
         failedValidation: partitions.failedValidation,
+        validatorError: partitions.validatorError,
+        validatorParseError: partitions.validatorParseError,
+        validatorInconclusive: partitions.validatorInconclusive,
         disproved: [...partitions.disproved, ...partitions.excludedDisproved],
       },
       statusSummary: {
@@ -1742,6 +2060,9 @@ export async function audit(
         confirmed: activeConfirmed.length,
         needsContext: partitions.needsContext.length,
         failedValidation: partitions.failedValidation.length,
+        validatorError: partitions.validatorError.length,
+        validatorParseError: partitions.validatorParseError.length,
+        validatorInconclusive: partitions.validatorInconclusive.length,
         disproved: partitions.disproved.length + partitions.excludedDisproved.length,
         survivedTotal: partitions.survivedTotal.length,
         survivedExcluded: partitions.survivedExcluded.length,

@@ -45,6 +45,7 @@ import { FindingSchema, type RawFinding } from '../engine/tools.js';
 import type { Tracer } from '../trace/tracer.js';
 import type { AuditContext, FindingV2 } from '../types/index.js';
 import { inferReasoningFromRawFinding } from '../reasoning/chains.js';
+import { capSeverity } from '../memory/store.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -78,7 +79,7 @@ export interface HunterRunResult {
   error?: string;
 }
 
-type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed';
+type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated';
 
 export interface HunterOutputIssue {
   hunter: string;
@@ -291,14 +292,23 @@ function normalizeRawFindingCandidate(
   return parsed.data;
 }
 
-function parseDirectHunterFindings(text: string, hunterType: string): ParsedHunterOutput {
+function parseDirectHunterFindings(
+  text: string,
+  hunterType: string,
+  meta?: { stopReason?: string | null; outputTokens?: number },
+): ParsedHunterOutput {
   const stripped = stripMarkdownFences(text);
   if (!stripped) {
+    const likelyTruncated =
+      meta?.stopReason === 'max_tokens' ||
+      (meta?.outputTokens ?? 0) >= 4000;
     return {
       findings: [],
       invalidCandidates: 0,
-      normalizationWarnings: [],
-      outputStatus: 'ok',
+      normalizationWarnings: likelyTruncated
+        ? ['output: model exhausted output budget before emitting parseable JSON']
+        : [],
+      outputStatus: likelyTruncated ? 'truncated' : 'ok',
     };
   }
 
@@ -338,11 +348,18 @@ function parseDirectHunterFindings(text: string, hunterType: string): ParsedHunt
       outputStatus: invalidCandidates > 0 ? 'partial-invalid' : 'ok',
     };
   } catch {
+    const likelyTruncated =
+      meta?.stopReason === 'max_tokens' ||
+      (meta?.outputTokens ?? 0) >= 4000;
     return {
       findings: [],
       invalidCandidates: 0,
-      normalizationWarnings: ['output: failed to parse direct hunter JSON'],
-      outputStatus: 'parse-failed',
+      normalizationWarnings: [
+        likelyTruncated
+          ? 'output: model likely exhausted output budget before finishing direct JSON'
+          : 'output: failed to parse direct hunter JSON',
+      ],
+      outputStatus: likelyTruncated ? 'truncated' : 'parse-failed',
     };
   }
 }
@@ -364,6 +381,12 @@ function buildHunterPayload(
 
   if (priorContext) {
     parts.push(priorContext);
+  }
+
+  if (context.huntMemoryContext) {
+    parts.push(`<argus_memory>
+${context.huntMemoryContext}
+</argus_memory>`);
   }
 
   const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
@@ -392,6 +415,11 @@ function buildHunterPayload(
   <scope_policy>${hunterIntent.scopePolicy}</scope_policy>
   <rationale>${hunterIntent.rationale.join(' | ')}</rationale>
 </hunter_surface_intent>`
+      : '',
+    context.testGapHints && context.testGapHints.length > 0
+      ? `<test_gap_hints>
+  ${context.testGapHints.join('\n  ')}
+</test_gap_hints>`
       : '',
     context.protocolMatch
       ? `<protocol_context>
@@ -663,14 +691,29 @@ export async function runCoordinator(
   const effortProfile = options.effortProfile ?? 'balanced';
   const roundsToRun = effortProfile === 'fast' ? 2 : HUNTER_ROUNDS;
   const runMetaHunters = effortProfile !== 'fast';
+  const suppressedHunters = new Set(context.memoryPolicy?.suppressedHunters ?? []);
+  const boostedHunters = new Set(context.memoryPolicy?.boostedHunters ?? []);
+  const cappedHunters = new Set(context.memoryPolicy?.cappedHunters ?? []);
+  const disabledMetaHunters = new Set(context.memoryPolicy?.disabledMetaHunters ?? []);
 
   // 1. Resolve hunters from recon
   const allConfigs = resolveHunters(
     context.recon.hunters,
     context.profile.chain,
-    context.recon.hunterSelectionMode === 'strict',
-  );
+    context.recon.hunterSelectionMode ?? 'default',
+  )
+    .filter((config) => !suppressedHunters.has(config.type))
+    .map((config) => ({
+      ...config,
+      effort:
+        boostedHunters.has(config.type)
+          ? 'xhigh'
+          : cappedHunters.has(config.type)
+            ? 'medium'
+            : config.effort,
+    }));
   const { pattern, meta: _meta } = partitionHunters(allConfigs);
+  const metaConfigs = _meta.filter((config) => !disabledMetaHunters.has(config.type));
   const reconSelectedHunters = new Set(context.recon.hunters);
 
   // 2. Batch source files per hunter using surface-aware narrowing
@@ -685,7 +728,7 @@ export async function runCoordinator(
       callGraph,
       context.stateDependencies,
     );
-    hunterBatches.set(config.type, batchFiles(selectedFiles));
+    hunterBatches.set(config.type, selectedFiles.length > 0 ? batchFiles(selectedFiles) : []);
     hunterSurfaceIntents.set(
       config.type,
       buildHunterSurfaceIntent(config.type as HunterType, selectedFiles, context.surfaceContext),
@@ -723,7 +766,7 @@ export async function runCoordinator(
   // Includes both pattern AND meta hunters so meta calls don't block on loadPrompt().
   const systemPrompts = new Map<string, string>();
   await Promise.all(
-    [...pattern, ..._meta].map(async (config) => {
+    [...pattern, ...metaConfigs].map(async (config) => {
       if (!systemPrompts.has(config.type)) {
         systemPrompts.set(config.type, await loadPrompt(config.promptPath));
       }
@@ -747,6 +790,7 @@ export async function runCoordinator(
   const cleanBatches = new Set<string>();
   const promotedHunters = new Set<string>();
   let roundOneWasBarren = false;
+  let endedEarlyAfterBarrenRoundOne = false;
 
   for (let roundNum = 1; roundNum <= roundsToRun; roundNum++) {
     const roundSpanId = tracer.startSpan('phase', `hunt_round_${roundNum}`, phaseSpanId);
@@ -786,6 +830,14 @@ export async function runCoordinator(
       }
 
       const roundConfigs = buildRoundConfigs(config);
+      if (boostedHunters.has(config.type)) {
+        roundConfigs[0].effortOverride = 'medium';
+        roundConfigs[1].effortOverride = 'high';
+      }
+      if (cappedHunters.has(config.type)) {
+        roundConfigs[1].effortOverride = 'medium';
+        roundConfigs[2].effortOverride = 'high';
+      }
       const rc = roundConfigs[roundNum - 1];
       const batches = hunterBatches.get(config.type) ?? [];
 
@@ -956,19 +1008,33 @@ export async function runCoordinator(
     }
 
     if (roundOneWasBarren && roundNum === 1 && roundsToRun > 1) {
-      console.error('[HUNT] Stopping after round 1: no findings and no rejections to build on');
+      const implementationBearing = context.surfaceContext?.scopeSufficiency === 'implementation-bearing';
+      const selectionMode = context.recon.hunterSelectionMode ?? 'default';
+      const hasPathHunter = metaConfigs.some((config) => config.type === 'path-hunter');
+      const canFallbackToFreshPathHunter =
+        runMetaHunters &&
+        hasPathHunter &&
+        implementationBearing &&
+        selectionMode === 'guided';
+
+      if (canFallbackToFreshPathHunter) {
+        console.error('[HUNT] Round 1 was barren; skipping follow-on pattern rounds and falling back to a fresh path-hunter pass');
+      } else {
+        console.error('[HUNT] Stopping after round 1: no findings and no rejections to build on');
+      }
+      endedEarlyAfterBarrenRoundOne = true;
       break;
     }
   }
 
   // 4. Run meta-hunters (path-hunter) with cumulative context from all rounds
-  if (runMetaHunters && _meta.length > 0 && cumulativeFindings.length > 0) {
+  if (runMetaHunters && metaConfigs.length > 0 && cumulativeFindings.length > 0) {
     const metaSpanId = tracer.startSpan('phase', 'hunt_meta', phaseSpanId);
-    console.error(`\n[HUNT] Running ${_meta.length} meta-hunter(s) with ${cumulativeFindings.length} prior findings...`);
+    console.error(`\n[HUNT] Running ${metaConfigs.length} meta-hunter(s) with ${cumulativeFindings.length} prior findings...`);
 
     const metaPromises: Array<Promise<SingleRunResult>> = [];
 
-    for (const metaConfig of _meta) {
+    for (const metaConfig of metaConfigs) {
       const batches = hunterBatches.get(metaConfig.type) ?? [];
       for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
         metaPromises.push(
@@ -1044,8 +1110,98 @@ export async function runCoordinator(
 
     tracer.endSpan(metaSpanId, { meta_findings: metaFindingsCount });
     console.error(`[HUNT] Meta-hunters: ${metaFindingsCount} findings`);
+  } else if (
+    runMetaHunters &&
+    endedEarlyAfterBarrenRoundOne &&
+    metaConfigs.some((config) => config.type === 'path-hunter') &&
+    context.surfaceContext?.scopeSufficiency === 'implementation-bearing' &&
+    (context.recon.hunterSelectionMode ?? 'default') === 'guided'
+  ) {
+    const metaSpanId = tracer.startSpan('phase', 'hunt_meta_fallback', phaseSpanId);
+    const fallbackConfigs = metaConfigs.filter((config) => config.type === 'path-hunter');
+    console.error('\n[HUNT] Running fallback path-hunter pass after barren round 1...');
+
+    const metaPromises: Array<Promise<SingleRunResult>> = [];
+    for (const metaConfig of fallbackConfigs) {
+      const batches = hunterBatches.get(metaConfig.type) ?? [];
+      for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+        metaPromises.push(
+          runMetaHunterCall(
+            metaConfig,
+            batchIdx,
+            batches[batchIdx],
+            systemPrompts.get(metaConfig.type)!,
+            [],
+            [],
+            context,
+            tracer,
+            metaSpanId,
+          ),
+        );
+      }
+    }
+
+    const metaResults = await Promise.allSettled(metaPromises);
+    let metaFindingsCount = 0;
+
+    for (const settled of metaResults) {
+      if (settled.status === 'fulfilled') {
+        const r = settled.value;
+        allHunterResults.push({
+          hunter: r.hunterType,
+          round: 0,
+          batch: r.batch,
+          model: r.model,
+          findingsCount: r.findings.length,
+          rejectionsCount: r.rejections.length,
+          costUsd: r.costUsd,
+          durationMs: r.durationMs,
+          effort: r.effort,
+          outputStatus: r.outputStatus,
+          invalidCandidates: r.invalidCandidates,
+          normalizationWarnings: r.normalizationWarnings,
+          rawOutputChars: r.rawOutputChars,
+        });
+        if (r.outputStatus !== 'ok') {
+          hunterOutputIssues.push({
+            hunter: r.hunterType,
+            round: 0,
+            batch: r.batch,
+            model: r.model,
+            outputStatus: r.outputStatus,
+            invalidCandidates: r.invalidCandidates,
+            normalizationWarnings: r.normalizationWarnings,
+            rawOutputChars: r.rawOutputChars,
+          });
+        }
+        totalCost += r.costUsd;
+        allFindings.push(...r.findings);
+        metaFindingsCount += r.findings.length;
+      } else {
+        const err = settled.reason instanceof Error
+          ? settled.reason.message
+          : String(settled.reason);
+        allHunterResults.push({
+          hunter: 'path-hunter',
+          round: 0,
+          batch: 0,
+          model: 'unknown',
+          findingsCount: 0,
+          rejectionsCount: 0,
+          costUsd: 0,
+          durationMs: 0,
+          effort: 'unknown',
+          error: err,
+        });
+      }
+    }
+
+    tracer.endSpan(metaSpanId, { meta_findings: metaFindingsCount });
+    console.error(`[HUNT] Fallback path-hunter: ${metaFindingsCount} findings`);
   } else if (runMetaHunters && _meta.length > 0) {
-    console.error('\n[HUNT] Skipping meta-hunters: no prior findings to synthesize');
+    console.error(metaConfigs.length === 0
+      ? '\n[HUNT] Skipping meta-hunters: disabled by memory policy'
+      : '\n[HUNT] Skipping meta-hunters: no prior findings to synthesize');
   }
 
   // 5. Deduplicate all findings across all rounds + meta
@@ -1054,7 +1210,7 @@ export async function runCoordinator(
   tracer.endSpan(phaseSpanId, {
     total_findings_raw: allFindings.length,
     total_findings_deduped: deduped.length,
-    hunters_used: [...pattern, ..._meta].map(c => c.type),
+    hunters_used: [...pattern, ...metaConfigs].map(c => c.type),
     rounds: roundsToRun,
     batches: batchCount,
     total_cost_usd: totalCost,
@@ -1151,7 +1307,10 @@ async function runMetaHunterCall(
       spanId,
     );
 
-    const parsedOutput = parseDirectHunterFindings(result.text, config.type);
+    const parsedOutput = parseDirectHunterFindings(result.text, config.type, {
+      stopReason: result.stopReason,
+      outputTokens: result.usage.output_tokens,
+    });
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, 0),
     );
@@ -1254,7 +1413,27 @@ async function runSingleHunterCall(
   );
 
   const codeContent = formatBatchCode(batch, context.profile.language);
-  const userPrompt = buildHunterPayload(priorContext, context, config.type as HunterType, codeContent);
+  const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
+  const preamble =
+    config.type === 'path-hunter' && context.protocolMatch && callGraph
+      ? buildPathHunterPreamble(
+          context.protocolMatch,
+          callGraph,
+          context.valueLocations ?? [],
+          [],
+          context.hypotheses,
+          context.invariants,
+          context.profile.chain,
+          context.stateDependencies,
+          context.unresolvedDependencies,
+        )
+      : '';
+  const userPrompt = buildHunterPayload(
+    priorContext,
+    context,
+    config.type as HunterType,
+    [preamble, codeContent].filter(Boolean).join('\n\n'),
+  );
 
   try {
     const result: AgentCallResult = await agentCallAuto(
@@ -1270,7 +1449,10 @@ async function runSingleHunterCall(
       spanId,
     );
 
-    const parsedOutput = parseDirectHunterFindings(result.text, config.type);
+    const parsedOutput = parseDirectHunterFindings(result.text, config.type, {
+      stopReason: result.stopReason,
+      outputTokens: result.usage.output_tokens,
+    });
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, round),
     );
@@ -1349,7 +1531,10 @@ function rawFindingToV2(
     // Base Finding fields
     id: raw.id,
     type: raw.type as FindingV2['type'],
-    severity: raw.severity as FindingV2['severity'],
+    severity: capSeverity(
+      raw.severity as FindingV2['severity'],
+      context.memoryPolicy?.hunterSeverityCaps?.[hunterType],
+    ) as FindingV2['severity'],
     confidence: 0, // deprecated in v2 — use reasoning chain instead
     chain: context.profile.chain,
     file: raw.location.file,

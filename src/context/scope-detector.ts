@@ -12,7 +12,7 @@
  */
 
 import { readFile } from 'fs/promises';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import { glob } from 'glob';
 
@@ -26,6 +26,15 @@ export interface DetectedScope {
   inScope: string[];        // file paths (relative to repo root)
   outOfScope: string[];     // explicitly excluded paths
   explicit: boolean;        // true if from scope file, false if guessed
+}
+
+function normalizeScopePath(rawPath: string): string {
+  return rawPath
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+/g, '/');
 }
 
 // ─── Main Entry Point ────────────────────────────────────────────────────────
@@ -109,9 +118,9 @@ export function parseScopeTxt(content: string): { inScope: string[]; outOfScope:
     if (!trimmed || trimmed.startsWith('#')) continue;
 
     if (trimmed.startsWith('!')) {
-      outOfScope.push(trimmed.slice(1).trim());
+      outOfScope.push(normalizeScopePath(trimmed.slice(1).trim()));
     } else {
-      inScope.push(trimmed);
+      inScope.push(normalizeScopePath(trimmed));
     }
   }
 
@@ -251,18 +260,61 @@ export async function fetchImmunefiScope(immunefiUrl: string): Promise<string[]>
     }>;
   };
 
-  // Extract contract names from smart_contract assets
-  // The contract name/filename is stored in the `description` field
-  const contractNames = data.assets
-    .filter(a => a.type === 'smart_contract' && !a.isPrimacyOfImpact)
-    .map(a => a.description)
-    .filter((desc): desc is string => Boolean(desc))
-    // Clean up: remove .sol extension for matching, handle parenthetical suffixes like "(EVM)", "(Aptos)"
-    .map(desc => desc.replace(/\.sol$/, '').replace(/\s*\([^)]+\)$/, '').trim());
+  // Extract contract names from smart_contract assets.
+  // Immunefi descriptions are not consistently filename-shaped:
+  // examples include "Foo.sol V2", "Bar V2", or "Baz.sol (EVM)".
+  const contractNames = unique(
+    data.assets
+      .filter(a => a.type === 'smart_contract' && !a.isPrimacyOfImpact)
+      .map(a => a.description)
+      .filter((desc): desc is string => Boolean(desc))
+      .flatMap(normalizeImmunefiContractDescription),
+  );
 
   console.log(`[SCOPE] Found ${contractNames.length} contracts in Immunefi scope for '${data.project}'`);
 
   return contractNames;
+}
+
+function normalizeImmunefiContractDescription(description: string): string[] {
+  const cleaned = description
+    .trim()
+    .replace(/[`'"]/g, '')
+    .replace(/\s*\([^)]+\)\s*$/g, '')
+    .replace(/\s+/g, ' ');
+
+  const candidates = new Set<string>();
+
+  const addCandidate = (value: string) => {
+    const normalized = value.trim().replace(/\s+/g, '');
+    if (!normalized) return;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(normalized)) return;
+    candidates.add(normalized);
+  };
+
+  addCandidate(cleaned);
+
+  // If a Solidity filename appears anywhere in the description, prefer the
+  // exact basename before ".sol" and ignore trailing version/prose.
+  const solMatch = cleaned.match(/([A-Za-z_][A-Za-z0-9_]*)\.sol\b/i);
+  if (solMatch) {
+    addCandidate(solMatch[1]);
+  }
+
+  // Handle separated version labels like "StakedUSDe V2" -> "StakedUSDeV2".
+  const spacedVersionMatch = cleaned.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+(V\d+)$/i);
+  if (spacedVersionMatch) {
+    addCandidate(`${spacedVersionMatch[1]}${spacedVersionMatch[2]}`);
+    addCandidate(spacedVersionMatch[1]);
+  }
+
+  // Strip trailing separators and prose after a likely identifier.
+  const leadingIdentifierMatch = cleaned.match(/^([A-Za-z_][A-Za-z0-9_]*)(?:\s*[:\-–—].*)?$/);
+  if (leadingIdentifierMatch) {
+    addCandidate(leadingIdentifierMatch[1]);
+  }
+
+  return [...candidates];
 }
 
 
@@ -323,6 +375,48 @@ function stripProxyPrefix(name: string): string | null {
 
 function unique<T>(values: T[]): T[] {
   return [...new Set(values)];
+}
+
+function normalizeContractIdentifier(value: string): string {
+  return value
+    .trim()
+    .replace(/[`'"]/g, '')
+    .replace(/\.sol\b/gi, '')
+    .replace(/\s*\([^)]+\)\s*$/g, '')
+    .replace(/[\s\-_]+/g, '')
+    .toLowerCase();
+}
+
+function splitContractTokens(value: string): string[] {
+  return value
+    .replace(/\.sol\b/gi, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .map(token => token.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function relatedByFamily(candidateName: string, unmatchedName: string): boolean {
+  const candidateNorm = normalizeContractIdentifier(candidateName);
+  const unmatchedNorm = normalizeContractIdentifier(unmatchedName);
+
+  if (!candidateNorm || !unmatchedNorm) return false;
+  if (candidateNorm === unmatchedNorm) return true;
+
+  const shorter = Math.min(candidateNorm.length, unmatchedNorm.length);
+  if (shorter >= 6 && (candidateNorm.startsWith(unmatchedNorm) || unmatchedNorm.startsWith(candidateNorm))) {
+    return true;
+  }
+
+  const candidateTokens = new Set(splitContractTokens(candidateName));
+  const unmatchedTokens = new Set(splitContractTokens(unmatchedName));
+  let overlap = 0;
+  for (const token of candidateTokens) {
+    if (unmatchedTokens.has(token)) overlap += 1;
+  }
+
+  return overlap >= 2;
 }
 
 /**
@@ -491,6 +585,54 @@ export async function matchContractNamesToFiles(
   return unique(matches);
 }
 
+async function completeScopedContractFamilies(
+  contractNames: string[],
+  matchedFiles: string[],
+  repoPath: string,
+): Promise<string[]> {
+  const matched = new Set(matchedFiles);
+  const matchedStems = new Set(
+    matchedFiles
+      .filter(file => file.endsWith('.sol'))
+      .map(file => file.replace(/^.*\//, '').replace(/\.sol$/, '')),
+  );
+  const unmatchedNames = unique(
+    contractNames.filter(name => !matchedStems.has(name)),
+  );
+
+  if (matchedFiles.length === 0 || unmatchedNames.length === 0) {
+    return matchedFiles;
+  }
+
+  const directories = unique(
+    matchedFiles
+      .filter(file => file.endsWith('.sol'))
+      .map(file => dirname(file)),
+  );
+
+  for (const directory of directories) {
+    const siblingCandidates = await glob(`${directory}/*.sol`, {
+      cwd: repoPath,
+      ignore: SCOPE_IGNORE,
+    });
+
+    for (const file of siblingCandidates) {
+      if (matched.has(file)) continue;
+
+      const stem = file.replace(/^.*\//, '').replace(/\.sol$/, '');
+      if (/^(Test|Mock)/.test(stem) || /^WETH\d*$/.test(stem)) continue;
+
+      const isFamilyMatch = unmatchedNames.some(name => relatedByFamily(stem, name));
+      if (!isFamilyMatch) continue;
+
+      matched.add(file);
+      console.log(`[SCOPE]   ${stem} → ${file} (family-complete)`);
+    }
+  }
+
+  return [...matched];
+}
+
 // ─── Glob Expansion ──────────────────────────────────────────────────────────
 
 /**
@@ -500,30 +642,31 @@ async function expandScopeGlobs(patterns: string[], repoPath: string): Promise<s
   const expanded: string[] = [];
 
   for (const pattern of patterns) {
+    const normalizedPattern = normalizeScopePath(pattern);
     // Check if it's a glob pattern
-    if (pattern.includes('*') || pattern.includes('?')) {
-      const matches = await glob(pattern, {
+    if (normalizedPattern.includes('*') || normalizedPattern.includes('?')) {
+      const matches = await glob(normalizedPattern, {
         cwd: repoPath,
         ignore: ['node_modules/**', 'lib/**', 'forge-std/**'],
       });
-      expanded.push(...matches);
+      expanded.push(...matches.map(normalizeScopePath));
     } else {
       // Direct file path — verify it exists
-      const fullPath = join(repoPath, pattern);
+      const fullPath = join(repoPath, normalizedPattern);
       if (existsSync(fullPath)) {
-        expanded.push(pattern);
+        expanded.push(normalizedPattern);
       } else {
         // Maybe it's relative from a subdir, try to find it
-        const found = await glob(`**/${pattern}`, {
+        const found = await glob(`**/${normalizedPattern}`, {
           cwd: repoPath,
           ignore: ['node_modules/**', 'lib/**', 'forge-std/**'],
         });
         if (found.length > 0) {
-          expanded.push(...found);
+          expanded.push(...found.map(normalizeScopePath));
         } else {
           // Keep it anyway — might be created later or typo in scope file
-          console.warn(`[SCOPE] File not found: ${pattern}`);
-          expanded.push(pattern);
+          console.warn(`[SCOPE] File not found: ${normalizedPattern}`);
+          expanded.push(normalizedPattern);
         }
       }
     }
@@ -576,7 +719,8 @@ export async function createImmunefiScope(
 ): Promise<DetectedScope> {
   const contractNames = await fetchImmunefiScope(immunefiUrl);
   const matchedFiles = await matchContractNamesToFiles(contractNames, repoPath);
-  const files = await expandArtifactBackedScope(matchedFiles, repoPath);
+  const completedFiles = await completeScopedContractFamilies(contractNames, matchedFiles, repoPath);
+  const files = await expandArtifactBackedScope(completedFiles, repoPath);
 
   return {
     platform: 'immunefi',

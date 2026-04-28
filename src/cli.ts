@@ -109,6 +109,7 @@ program
   .description('Manage audit verdicts')
   .option('-f, --finding <id>', 'Finding ID (e.g., REENT-001)')
   .option('-s, --status <status>', 'Verdict status (true_positive, false_positive, needs_investigation)')
+  .option('-r, --reason <text>', 'Free-text reason for the verdict')
   .option('--stats', 'Show verdict statistics')
   .action(async (report: string | undefined, options) => {
     // Re-use existing verdict logic from orchestrator
@@ -119,6 +120,7 @@ program
       if (report) args.push(report);
       if (options.finding) args.push('--finding', options.finding);
       if (options.status) args.push('--status', options.status);
+      if (options.reason) args.push('--reason', options.reason);
     }
 
     // Dynamic import

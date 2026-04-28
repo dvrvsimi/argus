@@ -79,10 +79,17 @@ function roundEffort(baseEffort: EffortLevel, round: number): EffortLevel {
  * Effort escalates per round. Directives are scoped per round.
  */
 export function buildRoundConfigs(config: HunterConfig): RoundConfig[] {
+  const roundOneEffort: EffortLevel =
+    config.type === 'adversarial'
+      ? 'xhigh'
+      : config.type === 'path-hunter' || config.type === 'accounting-invariants' || config.type === 'precision-boundaries'
+        ? 'medium'
+        : 'low';
+
   return [
     {
       round: 1,
-      effortOverride: 'low', // cheap first sweep; deeper reasoning starts in later rounds
+      effortOverride: roundOneEffort,
       directive: '', // fresh sweep — no bias
     },
     {
@@ -251,6 +258,8 @@ export type HunterType =
   | 'flash-loan'
   | 'proxy-upgrade'
   | 'token-behavior'
+  | 'accounting-invariants'
+  | 'precision-boundaries'
   // Stellar/Soroban
   | 'stellar-auth'
   | 'stellar-storage'
@@ -325,6 +334,7 @@ function buildConfig(hunterType: HunterType, chain: ChainType): HunterConfig {
 const VALID_HUNTERS_BY_CHAIN: Record<ChainType, Set<HunterType>> = {
   evm: new Set([
     'reentrancy', 'flash-loan', 'access-control', 'proxy-upgrade', 'token-behavior',
+    'accounting-invariants', 'precision-boundaries',
     'adversarial', 'path-hunter',
   ]),
   solana: new Set([
@@ -357,16 +367,19 @@ const VALID_HUNTERS_BY_CHAIN: Record<ChainType, Set<HunterType>> = {
 export function resolveHunters(
   reconHunters: string[],
   chain: ChainType,
-  forceRequested = false,
+  selectionMode: 'default' | 'guided' | 'strict' = 'default',
 ): HunterConfig[] {
   const valid = VALID_HUNTERS_BY_CHAIN[chain];
+  const defaultRequested = chain === 'evm'
+    ? [...valid].filter((hunter) => hunter !== 'accounting-invariants' && hunter !== 'precision-boundaries')
+    : [...valid];
 
-  // EVM: Always run all hunters — recon can't see .sol source code to detect
-  // conditional triggers (swap, oracle, proxy patterns). For security audits,
-  // maximum coverage is preferred over false optimization.
-  // Solana/Stellar: Use recon selection (can detect deps from Cargo.toml).
-  const requested = (chain === 'evm' && !forceRequested) || reconHunters.length === 0
-    ? [...valid]
+  // EVM default mode still prefers maximum coverage because recon alone cannot
+  // see deep in-source triggers. Guided/strict modes are used once scope,
+  // surface context, and protocol-specific evidence have already narrowed the
+  // hunt to a better-fitting subset.
+  const requested = (chain === 'evm' && selectionMode === 'default') || reconHunters.length === 0
+    ? defaultRequested
     : reconHunters;
 
   const configs: HunterConfig[] = [];
@@ -383,8 +396,9 @@ export function resolveHunters(
     configs.push(buildConfig(h as HunterType, chain));
   }
 
-  // Always ensure adversarial is included — it's the opus-tier creative hunter
-  if (!seen.has('adversarial') && valid.has('adversarial')) {
+  // In default mode, always ensure adversarial is included as the creative
+  // backstop. In guided/strict modes we respect the routed subset.
+  if (selectionMode === 'default' && !seen.has('adversarial') && valid.has('adversarial')) {
     configs.push(buildConfig('adversarial', chain));
   }
 

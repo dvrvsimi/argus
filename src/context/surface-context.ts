@@ -35,6 +35,7 @@ export function assessScopeSufficiency(files: FileContent[]): ScopeSufficiencyMe
 }
 
 export function classifyEvidenceClass(path: string): EvidenceClass {
+  if (/(^|\/)(test|tests|__tests__|spec|specs)(\/|$)/i.test(path)) return 'tests';
   if (/\.(sol|rs|vy)$/i.test(path)) return 'implementation';
   if (/\babis?\//i.test(path) && path.endsWith('.json')) return 'abi';
   if (/\bsubgraph\b/i.test(path) || path.endsWith('.graphql') || path.endsWith('.yaml') || path.endsWith('.yml')) return 'subgraph';
@@ -51,9 +52,18 @@ export function inferFileSurfaceFamilies(path: string): string[] {
   if (/(light-bridge|lightbridge)/.test(normalized)) push('lightbridge');
   if (/(portal|messenger|standardbridge|messagepasser|bedrock)/.test(normalized)) push('bedrock-core');
   if (/(cgt|gaspayingtoken|l1blockcgt)/.test(normalized)) push('cgt-mode');
-  if (/(proxy|upgrade|initializ)/.test(normalized)) push('proxy');
+  if (/(proxy|uups|erc1967|proxyadmin|beacon)/.test(normalized)) push('proxy');
   if (/(govern|timelock|quorum|vote)/.test(normalized)) push('governance');
   if (/(oracle|price|twap|pyth|chainlink)/.test(normalized)) push('oracle');
+  if (/(accountant|settl(e|ement)|surplus|backing|shortfall|pnl)/.test(normalized)) { push('accountant'); push('settlement'); }
+  if (/(precompile|hypercore|oraclepx|tokeninfo|perpassetinfo|accountmarginsummary|suppliedbalance|spotbalance|vaultequity)/.test(normalized)) { push('precompile-reader'); push('external-reader'); }
+  if (/(actionencoder)/.test(normalized)) { push('action-encoding'); push('encoding'); }
+  if (/(escrow|redeem|redemption)/.test(normalized)) { push('redemption'); push('escrow'); }
+  if (/(redeemescrow|redeem-escrow|redemptionescrow)/.test(normalized)) { push('redeem-escrow'); push('liability-escrow'); }
+  if (/(yieldescrow|insurancefund|foundation|distribut(e|ion)|yield)/.test(normalized)) { push('yield-distribution'); push('distribution'); }
+  if (/(bridge|bridg(e|ing))/.test(normalized)) push('bridge');
+  if (/(cooldown|unstake)/.test(normalized)) push('staking');
+  if (/(decimal|precision|scale|scal(e|ing)|cast|safecast|math|wei|bps)/.test(normalized)) push('precision');
   if (/(rewarder|rewardlib|reward)/.test(normalized)) push('rewarder');
   if (/(staking)/.test(normalized)) push('staking');
   if (/(feelib|fee)/.test(normalized)) push('feelib');
@@ -62,11 +72,135 @@ export function inferFileSurfaceFamilies(path: string): string[] {
   if (/(pathlib|credit)/.test(normalized)) push('path-credit');
   if (/(poolnative)/.test(normalized)) push('native-pool');
   if (/(pool|vault|erc4626|reserve)/.test(normalized)) push('pool');
+  if (/(vault)/.test(normalized)) push('vault');
+  if (/(stablecoin|usdc|usdt|dai|frax|usde|usdm|susdm)/.test(normalized)) push('stablecoin');
   if (/(token|erc20|erc721|erc1155|weth)/.test(normalized)) push('token');
   if (/(docs?|readme)/.test(normalized)) push('docs');
   if (/\.(json|toml|yaml|yml)$/i.test(normalized) || /(config|networks?)/.test(normalized)) push('config');
 
   return [...surfaces];
+}
+
+function surfaceSet(surfaceContext: SurfaceContext | undefined): Set<string> {
+  return new Set(surfaceContext?.surfaceFamilies ?? []);
+}
+
+export function isAccountingHeavySurfaceContext(surfaceContext: SurfaceContext | undefined): boolean {
+  const surfaces = surfaceSet(surfaceContext);
+  return [
+    'accountant',
+    'settlement',
+    'vault',
+    'redemption',
+    'escrow',
+    'redeem-escrow',
+    'yield-distribution',
+    'distribution',
+    'bridge',
+    'stablecoin',
+  ].some((surface) => surfaces.has(surface));
+}
+
+export function isPrecisionHeavySurfaceContext(surfaceContext: SurfaceContext | undefined): boolean {
+  const surfaces = surfaceSet(surfaceContext);
+  return [
+    'precompile-reader',
+    'external-reader',
+    'action-encoding',
+    'encoding',
+    'precision',
+    'accountant',
+    'settlement',
+    'bridge',
+    'oracle',
+  ].some((surface) => surfaces.has(surface));
+}
+
+function hasPrecisionBoundarySignals(files: FileContent[]): boolean {
+  return files.some((file) =>
+    isImplementationFile(file.path) &&
+    /(?:SafeCast|toUint64|toUint128|int256|uint256|bytes32|abi\.encode|abi\.decode|oraclePx|tokenInfo|perpAssetInfo|spotBalance|suppliedBalance|vaultEquity|convertToAssets|convertToShares|preview(?:Deposit|Mint|Redeem|Withdraw)|decimals\s*\()/i.test(file.content),
+  );
+}
+
+export function shouldOpenMetaHunters(surfaceContext: SurfaceContext | undefined): boolean {
+  const surfaces = surfaceSet(surfaceContext);
+  return [
+    'accountant',
+    'settlement',
+    'precompile-reader',
+    'external-reader',
+    'action-encoding',
+    'encoding',
+    'redeem-escrow',
+    'escrow',
+    'redemption',
+    'yield-distribution',
+    'distribution',
+    'bridge',
+    'vault',
+  ].some((surface) => surfaces.has(surface));
+}
+
+function hasAccountingStateSignals(files: FileContent[]): boolean {
+  return files.some((file) =>
+    isImplementationFile(file.path) &&
+    (
+      /(?:totalBackingSigned|distributableSurplus|surplus\s*\(|shortfall\s*\(|totalOwed|pendingClaims|pendingClaim|claimUnstake|fundRedemptions|redeemEscrow|yieldEscrow|injectYield|reclaimFromRedeemEscrow)/i.test(file.content) ||
+      (
+        /totalAssets\s*\(/i.test(file.content) &&
+        /totalSupply\s*\(/i.test(file.content) &&
+        /(?:claim|cooldown|share|asset|escrow|yield)/i.test(file.content)
+      )
+    ),
+  );
+}
+
+function hasCrossStateDependencySignals(files: FileContent[]): boolean {
+  return files.some((file) =>
+    isImplementationFile(file.path) &&
+    (
+      /(?:settleDailyPnL|notifyVaultSupply|claimRedeem|requestRedeem|keeperBridge|reclaimFromRedeemEscrow|cooldownAssets|cooldownShares|claimUnstake)/i.test(file.content) ||
+      (
+        /(?:escrow|bridge)/i.test(file.content) &&
+        /(?:claim|redeem|yield|surplus|pending|obligation|reserve|settle)/i.test(file.content)
+      )
+    ),
+  );
+}
+
+export function hasConcreteUpgradeSurface(files: FileContent[]): boolean {
+  return files.some((file) =>
+    isImplementationFile(file.path) &&
+    (
+      /(proxy|uups|erc1967|proxyadmin|beacon)/i.test(file.path) ||
+      /(TransparentUpgradeableProxy|ERC1967|UUPS|ProxyAdmin|upgradeTo(?:AndCall)?\s*\(|_authorizeUpgrade\s*\(|proxiableUUID\s*\(|implementation\s*\(|delegatecall\s*\()/i.test(file.content)
+    ),
+  );
+}
+
+function hasReentrancyRelevantPrimitive(files: FileContent[]): boolean {
+  return files.some((file) =>
+    isImplementationFile(file.path) &&
+    /(?:\.call\{value:|\.call\(|\.delegatecall\(|\.transfer\(|\.send\(|safeTransferFrom\s*\(|safeTransfer\s*\(|transferFrom\s*\(|transfer\s*\(|onERC721Received|onERC1155Received|tokensReceived)/i.test(file.content) &&
+    /(?:withdraw|redeem|claim|deposit|mint|burn|settle|balance|shares|debt|owed|pending|escrow)/i.test(file.content),
+  );
+}
+
+function hasFlashLoanRelevantPrimitive(files: FileContent[]): boolean {
+  return files.some((file) =>
+    isImplementationFile(file.path) &&
+    (
+      (
+        /(?:getReserves|slot0|observe\s*\(|consult\s*\(|reserve0|reserve1|sqrtPriceX96|uniswap|curve|balancer|velodrome)/i.test(file.content) &&
+        /(?:borrow|liquidat|swap|redeem|withdraw|mint|collateral)/i.test(file.content)
+      ) ||
+      (
+        /(?:getVotes\s*\(|votingPower|balanceOf\s*\(\s*msg\.sender\s*\))/i.test(file.content) &&
+        /(?:castVote|vote\s*\(|propose\s*\(|proposalThreshold|quorum\s*\()/i.test(file.content)
+      )
+    )
+  );
 }
 
 export function inferGenericSurfaceContext(
@@ -132,13 +266,15 @@ function findFileForFunction(funcName: string, callGraph: CallGraph): string | n
 }
 
 const PREFERRED_SURFACES_BY_HUNTER: Partial<Record<HunterType, string[]>> = {
-  'reentrancy': ['pool', 'native-pool', 'staking', 'rewarder', 'messaging', 'bridge', 'lightbridge', 'vault'],
-  'flash-loan': ['pool', 'vault', 'oracle', 'governance', 'feelib', 'rewarder', 'staking', 'lightbridge', 'bedrock-core'],
+  'reentrancy': ['pool', 'native-pool', 'rewarder', 'messaging', 'bridge', 'lightbridge'],
+  'flash-loan': ['pool', 'oracle', 'governance', 'feelib', 'rewarder', 'lightbridge', 'bedrock-core'],
   'access-control': ['proxy', 'governance', 'lightbridge', 'bedrock-core', 'cgt-mode', 'messaging', 'rewarder', 'staking', 'treasurer', 'config', 'docs', 'subgraph'],
   'proxy-upgrade': ['proxy', 'bedrock-core', 'cgt-mode', 'governance', 'config'],
   'token-behavior': ['token', 'pool', 'native-pool', 'rewarder', 'staking', 'lightbridge', 'messaging', 'subgraph', 'config'],
-  'path-hunter': ['pool', 'native-pool', 'staking', 'rewarder', 'messaging', 'lightbridge', 'bedrock-core', 'treasurer', 'feelib', 'path-credit'],
-  'adversarial': ['pool', 'native-pool', 'staking', 'rewarder', 'messaging', 'lightbridge', 'bedrock-core', 'treasurer', 'feelib', 'oracle', 'governance'],
+  'accounting-invariants': ['accountant', 'settlement', 'vault', 'stablecoin', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'staking', 'bridge'],
+  'precision-boundaries': ['precompile-reader', 'external-reader', 'action-encoding', 'encoding', 'precision', 'bridge', 'accountant', 'settlement', 'oracle', 'vault'],
+  'path-hunter': ['pool', 'native-pool', 'staking', 'rewarder', 'messaging', 'lightbridge', 'bedrock-core', 'treasurer', 'feelib', 'path-credit', 'accountant', 'settlement', 'precompile-reader', 'external-reader', 'action-encoding', 'encoding', 'vault', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'bridge'],
+  'adversarial': ['pool', 'native-pool', 'staking', 'rewarder', 'messaging', 'lightbridge', 'bedrock-core', 'treasurer', 'feelib', 'oracle', 'governance', 'accountant', 'settlement', 'precompile-reader', 'external-reader', 'action-encoding', 'encoding', 'vault', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'bridge', 'stablecoin'],
 };
 
 export function routeHuntersBySurface(
@@ -146,26 +282,46 @@ export function routeHuntersBySurface(
   chain: ChainType,
   surfaceContext: SurfaceContext,
   hasExplicitScope: boolean,
-): { hunters: string[]; strict: boolean } {
+  files: FileContent[] = [],
+): { hunters: string[]; selectionMode: 'default' | 'guided' | 'strict' } {
   if (chain !== 'evm') {
-    return { hunters: requestedHunters, strict: false };
+    return { hunters: requestedHunters, selectionMode: 'default' };
   }
 
   const evidence = new Set(surfaceContext.evidenceClassesPresent);
   const surfaces = new Set(surfaceContext.surfaceFamilies);
   const implementationBearing = evidence.has('implementation');
+  const concreteUpgradeSurface = hasConcreteUpgradeSurface(files);
+  const reentrancyRelevantPrimitive = hasReentrancyRelevantPrimitive(files);
+  const flashLoanRelevantPrimitive = hasFlashLoanRelevantPrimitive(files);
+  const accountingHeavy =
+    isAccountingHeavySurfaceContext(surfaceContext) ||
+    hasAccountingStateSignals(files);
+  const precisionHeavy =
+    isPrecisionHeavySurfaceContext(surfaceContext) ||
+    hasPrecisionBoundarySignals(files);
+  const crossStateHeavy =
+    shouldOpenMetaHunters(surfaceContext) ||
+    hasCrossStateDependencySignals(files);
   const routed = new Set<string>();
 
   routed.add('access-control');
 
-  if (implementationBearing) {
+  if (
+    implementationBearing &&
+    reentrancyRelevantPrimitive &&
+    [...surfaces].some((surface) =>
+      ['pool', 'native-pool', 'rewarder', 'messaging', 'bridge', 'lightbridge'].includes(surface),
+    )
+  ) {
     routed.add('reentrancy');
   }
 
   if (
     implementationBearing &&
+    flashLoanRelevantPrimitive &&
     [...surfaces].some((surface) =>
-      ['pool', 'vault', 'oracle', 'governance', 'lightbridge', 'bedrock-core', 'feelib', 'rewarder', 'staking'].includes(surface),
+      ['pool', 'oracle', 'governance', 'lightbridge', 'bedrock-core', 'feelib', 'rewarder'].includes(surface),
     )
   ) {
     routed.add('flash-loan');
@@ -173,6 +329,7 @@ export function routeHuntersBySurface(
 
   if (
     implementationBearing &&
+    concreteUpgradeSurface &&
     [...surfaces].some((surface) =>
       ['proxy', 'governance', 'bedrock-core', 'cgt-mode'].includes(surface),
     )
@@ -189,10 +346,27 @@ export function routeHuntersBySurface(
     routed.add('token-behavior');
   }
 
-  const strict =
+  if (implementationBearing && accountingHeavy) {
+    routed.add('accounting-invariants');
+  }
+
+  if (implementationBearing && precisionHeavy) {
+    routed.add('precision-boundaries');
+  }
+
+  if (implementationBearing && crossStateHeavy) {
+    routed.add('path-hunter');
+    routed.add('adversarial');
+  }
+
+  const selectionMode =
     surfaceContext.scopeSufficiency === 'artifact-heavy' ||
-    (hasExplicitScope && surfaceContext.scopeSufficiency !== 'implementation-bearing');
-  return { hunters: [...routed], strict };
+    (hasExplicitScope && surfaceContext.scopeSufficiency !== 'implementation-bearing')
+      ? 'strict'
+      : (hasExplicitScope || accountingHeavy || precisionHeavy || crossStateHeavy)
+        ? 'guided'
+        : 'default';
+  return { hunters: [...routed], selectionMode };
 }
 
 export function selectFilesForHunter(
@@ -206,24 +380,45 @@ export function selectFilesForHunter(
   const artifactHeavy = scopeSufficiency === 'artifact-heavy';
   const preferred = new Set(PREFERRED_SURFACES_BY_HUNTER[hunterType] ?? []);
 
+  if (hunterType === 'proxy-upgrade' && !hasConcreteUpgradeSurface(files)) {
+    return [];
+  }
+
   const candidates = files.filter((file) => {
     const isImpl = isImplementationFile(file.path);
     const fileSurfaces = inferFileSurfaceFamilies(file.path);
 
     if (hunterType === 'proxy-upgrade') {
-      return isImpl && (fileSurfaces.some((surface) => preferred.has(surface)) || /proxy|upgrade|initializ/i.test(file.path));
+      return isImpl && (
+        fileSurfaces.some((surface) => preferred.has(surface)) ||
+        /(proxy|uups|erc1967|proxyadmin|beacon)/i.test(file.path) ||
+        /(TransparentUpgradeableProxy|ERC1967|UUPS|ProxyAdmin|upgradeTo(?:AndCall)?\s*\(|_authorizeUpgrade\s*\(|proxiableUUID\s*\(|implementation\s*\()/i.test(file.content)
+      );
     }
-    if (hunterType === 'reentrancy' || hunterType === 'flash-loan') {
+    if (
+      hunterType === 'reentrancy' ||
+      hunterType === 'flash-loan' ||
+      hunterType === 'accounting-invariants' ||
+      hunterType === 'precision-boundaries'
+    ) {
       return isImpl && fileSurfaces.some((surface) => preferred.has(surface));
     }
     if (hunterType === 'token-behavior') {
       return (isImpl || artifactHeavy) && fileSurfaces.some((surface) => preferred.has(surface));
     }
     if (hunterType === 'access-control') {
+      if (isAccountingHeavySurfaceContext(surfaceContext)) {
+        return fileSurfaces.some((surface) => preferred.has(surface)) || (
+          isImpl &&
+          fileSurfaces.some((surface) =>
+            ['vault', 'accountant', 'settlement', 'token', 'stablecoin', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'bridge'].includes(surface),
+          )
+        );
+      }
       return fileSurfaces.some((surface) => preferred.has(surface)) || isImpl;
     }
     if (hunterType === 'path-hunter' || hunterType === 'adversarial') {
-      return fileSurfaces.some((surface) => preferred.has(surface)) || isImpl;
+      return fileSurfaces.some((surface) => preferred.has(surface)) || (isImpl && fileSurfaces.length === 0);
     }
     return true;
   });
@@ -288,16 +483,22 @@ function preferredEvidenceByHunter(
 ): EvidenceClass[] {
   const implementationBearing = surfaceContext?.evidenceClassesPresent.includes('implementation') ?? true;
 
-  if (hunterType === 'proxy-upgrade' || hunterType === 'reentrancy' || hunterType === 'flash-loan') {
-    return implementationBearing ? ['implementation'] : ['abi', 'config', 'docs'];
+  if (
+    hunterType === 'proxy-upgrade' ||
+    hunterType === 'reentrancy' ||
+    hunterType === 'flash-loan' ||
+    hunterType === 'accounting-invariants' ||
+    hunterType === 'precision-boundaries'
+  ) {
+    return implementationBearing ? ['implementation', 'tests'] : ['abi', 'config', 'docs', 'audit-history'];
   }
   if (hunterType === 'token-behavior') {
-    return implementationBearing ? ['implementation', 'abi', 'config'] : ['abi', 'subgraph', 'config', 'docs'];
+    return implementationBearing ? ['implementation', 'tests', 'abi', 'config'] : ['abi', 'subgraph', 'config', 'docs', 'audit-history'];
   }
   if (hunterType === 'access-control') {
-    return implementationBearing ? ['implementation', 'config'] : ['abi', 'config', 'docs', 'subgraph'];
+    return implementationBearing ? ['implementation', 'tests', 'config'] : ['abi', 'config', 'docs', 'subgraph', 'audit-history'];
   }
-  return implementationBearing ? ['implementation', 'abi', 'config'] : ['abi', 'subgraph', 'config', 'docs'];
+  return implementationBearing ? ['implementation', 'tests', 'abi', 'config'] : ['abi', 'subgraph', 'config', 'docs', 'audit-history'];
 }
 
 export function buildHunterSurfaceIntent(

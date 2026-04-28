@@ -48,6 +48,10 @@ export interface FalsificationContext {
   }>;
   /** Runtime EVM protocol signals derived from the loaded code/config. */
   protocolRuntimeSignals?: string[];
+  /** Retrieved memory hints relevant to validation of this audit or finding class. */
+  memoryContext?: string;
+  /** Per-finding memory context keyed by finding id for sharper retrieval. */
+  memoryContextByFindingId?: Map<string, string>;
 }
 
 let validatorPromptPromise: Promise<string> | null = null;
@@ -188,6 +192,27 @@ function buildDeploymentContextDisproval(
       description: 'Deployment-context check',
       result: 'disproved',
       evidence: 'The claimed exploit depends on an unconfirmed token behavior or alternate deployment configuration rather than the scoped live asset path.',
+    }],
+  };
+}
+
+function buildValidationIssueResult(
+  finding: FindingV2,
+  traceId: string,
+  status: 'validator-error' | 'validator-parse-error' | 'validator-inconclusive' | 'failed-validation',
+  description: string,
+  evidence: string,
+): FalsificationResult {
+  return {
+    finding_id: finding.id,
+    trace_id: traceId,
+    survived: false,
+    status,
+    attempts: [{
+      method: 'invariant_check',
+      description,
+      result: 'inconclusive',
+      evidence,
     }],
   };
 }
@@ -379,26 +404,20 @@ export async function falsifyFinding(
     tracer.endSpan(spanId, {
       finding_id: finding.id,
       survived: false,
-      status: 'failed-validation',
+      status: 'validator-error',
       attempts_count: 1,
       error: errorMsg,
     });
 
-    // On validation/runtime error, do not treat the finding as confirmed.
     return {
       ...finding,
-      falsification: {
-        finding_id: finding.id,
-        trace_id: spanId,
-        survived: false,
-        status: 'failed-validation',
-        attempts: [{
-          method: 'invariant_check',
-          description: 'Validation failed due to runtime error',
-          result: 'inconclusive',
-          evidence: `Error: ${errorMsg}`,
-        }],
-      },
+      falsification: buildValidationIssueResult(
+        finding,
+        spanId,
+        'validator-error',
+        'Validator execution failed due to provider/runtime error',
+        `Error: ${errorMsg}`,
+      ),
     };
   }
 }
@@ -431,18 +450,13 @@ export async function falsifyAll(
     // Defensive: should never reach here, but if it does, finding is not confirmed.
     return {
       ...findings[i],
-      falsification: {
-        finding_id: findings[i].id,
-        trace_id: '',
-        survived: false,
-        status: 'failed-validation',
-        attempts: [{
-          method: 'invariant_check' as const,
-          description: 'Falsification promise rejected unexpectedly',
-          result: 'inconclusive' as const,
-          evidence: s.reason instanceof Error ? s.reason.message : String(s.reason),
-        }],
-      },
+      falsification: buildValidationIssueResult(
+        findings[i],
+        '',
+        'validator-error',
+        'Falsification promise rejected unexpectedly',
+        s.reason instanceof Error ? s.reason.message : String(s.reason),
+      ),
     };
   });
 
@@ -476,6 +490,12 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
 
   if (ctx.protocolMatch) {
     parts.push(buildValidatorContextBlock(ctx.protocolMatch));
+  }
+
+  const findingMemoryContext = ctx.memoryContextByFindingId?.get(finding.id) ?? ctx.memoryContext;
+  if (findingMemoryContext) {
+    parts.push('# Argus Memory\n');
+    parts.push(findingMemoryContext);
   }
 
   parts.push('# Finding to Validate\n');
@@ -671,7 +691,16 @@ function parseValidatorAsFalsification(
       checklistResults?: Record<string, string>;
     };
 
-    const survived = parsed.verdict === 'confirmed' || parsed.verdict === 'needs-context';
+    const verdict = parsed.verdict;
+    const survived = verdict === 'confirmed' || verdict === 'needs-context';
+    const status =
+      verdict === 'confirmed'
+        ? 'confirmed'
+        : verdict === 'needs-context'
+          ? 'needs-context'
+          : verdict === 'false-positive' || verdict === 'design-decision'
+            ? 'disproved'
+            : 'validator-inconclusive';
     const attempts: FalsificationAttempt[] = [];
 
     for (const mitigation of parsed.mitigationsChecked ?? []) {
@@ -679,11 +708,13 @@ function parseValidatorAsFalsification(
         method: 'invariant_check',
         description: mitigation.check ?? 'validator mitigation check',
         result:
-          parsed.verdict === 'confirmed'
+          verdict === 'confirmed'
             ? 'confirmed'
-            : parsed.verdict === 'needs-context'
+            : verdict === 'needs-context'
               ? 'inconclusive'
-              : 'disproved',
+              : verdict === 'false-positive' || verdict === 'design-decision'
+                ? 'disproved'
+                : 'inconclusive',
         evidence: [mitigation.result, mitigation.location].filter(Boolean).join(' @ '),
       });
     }
@@ -691,13 +722,15 @@ function parseValidatorAsFalsification(
     if (attempts.length === 0) {
       attempts.push({
         method: 'invariant_check',
-        description: parsed.verdict ?? 'validator verdict',
+        description: verdict ?? 'validator verdict',
         result:
-          parsed.verdict === 'confirmed'
+          verdict === 'confirmed'
             ? 'confirmed'
-            : parsed.verdict === 'needs-context'
+            : verdict === 'needs-context'
               ? 'inconclusive'
-              : 'disproved',
+              : verdict === 'false-positive' || verdict === 'design-decision'
+                ? 'disproved'
+                : 'inconclusive',
         evidence: parsed.notes ?? parsed.impactAssessment ?? JSON.stringify(parsed.checklistResults ?? {}).slice(0, 2000),
       });
     }
@@ -706,27 +739,19 @@ function parseValidatorAsFalsification(
       finding_id: finding.id,
       trace_id: '',
       survived,
-      status:
-        parsed.verdict === 'confirmed'
-          ? 'confirmed'
-          : parsed.verdict === 'needs-context'
-            ? 'needs-context'
-            : 'disproved',
+      status,
       attempts,
       validatedSeverity: parsed.validatedSeverity ?? null,
     };
   } catch {
     return {
-      finding_id: finding.id,
-      trace_id: '',
-      survived: false,
-      status: 'failed-validation',
-      attempts: [{
-        method: 'invariant_check',
-        description: 'Validator response parse failed',
-        result: 'inconclusive',
-        evidence: text.slice(0, 2000),
-      }],
+      ...buildValidationIssueResult(
+        finding,
+        '',
+        'validator-parse-error',
+        'Validator response parse failed',
+        text.slice(0, 2000),
+      ),
       validatedSeverity: null,
     };
   }

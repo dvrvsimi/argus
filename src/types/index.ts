@@ -336,6 +336,9 @@ export type FalsificationStatus =
   | 'confirmed'
   | 'disproved'
   | 'needs-context'
+  | 'validator-error'
+  | 'validator-parse-error'
+  | 'validator-inconclusive'
   | 'failed-validation';
 
 export interface FalsificationResult {
@@ -388,7 +391,7 @@ export interface FindingV2 extends Finding {
   };
 }
 
-export type EvidenceClass = 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs';
+export type EvidenceClass = 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';
 
 export interface SurfaceContext {
   surfaceFamilies: string[];
@@ -402,6 +405,14 @@ export interface HunterSurfaceIntent {
   evidenceFocus: EvidenceClass[];
   scopePolicy: 'implementation-first' | 'artifacts-allowed' | 'broad-operational';
   rationale: string[];
+}
+
+export interface MemoryPolicy {
+  suppressedHunters?: string[];
+  boostedHunters?: string[];
+  cappedHunters?: string[];
+  disabledMetaHunters?: string[];
+  hunterSeverityCaps?: Record<string, Severity>;
 }
 
 // ─── Audit Context ───────────────────────────────────────────────────────────
@@ -428,6 +439,12 @@ export interface AuditContext {
   surfaceContext?: SurfaceContext;
   /** Per-hunter interpretation of the active surface and evidence policy. */
   hunterSurfaceIntents?: Record<string, HunterSurfaceIntent>;
+  /** Lightweight notes about asymmetric or missing regression coverage in loaded tests. */
+  testGapHints?: string[];
+  /** Retrieved structured memory context for hunters. */
+  huntMemoryContext?: string;
+  /** Memory-derived runtime policy adjustments. */
+  memoryPolicy?: MemoryPolicy;
   /** Vulnerability hypotheses from semantic detector (graph-traversal). */
   hypotheses?: import('../context/semantic-detector.js').VulnerabilityHypothesis[];
   /** State dependency analysis from context expander. */
@@ -450,7 +467,7 @@ export interface AuditContext {
     language: Language;
     programs: Array<{ name: string; entryPoints: string[] }>;
     hunters: string[];
-    hunterSelectionMode?: 'default' | 'strict';
+    hunterSelectionMode?: 'default' | 'guided' | 'strict';
   };
   /** Deterministic context (call graph). */
   deterministic?: {

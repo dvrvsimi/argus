@@ -31,6 +31,7 @@ src/v1
 
 # Generated reports
 reports/
+data/
 
 # Personal notes and planning docs
 *.txt

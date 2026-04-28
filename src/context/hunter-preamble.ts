@@ -38,6 +38,8 @@ export const HUNTER_CLASS_MAP: Record<string, HunterClass> = {
   'flash-loan': 'value',
   'proxy-upgrade': 'cross',
   'token-behavior': 'value',
+  'accounting-invariants': 'cross',
+  'precision-boundaries': 'cross',
   // Stellar/Soroban
   'stellar-auth': 'auth',
   'stellar-storage': 'dos',

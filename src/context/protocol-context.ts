@@ -57,7 +57,7 @@ export interface AggressiveSearchArea {
   /** Optional subsystem label for surface-conditioned injection/prompting. */
   surface?: string;
   /** Optional evidence class of this file/area. */
-  evidenceClass?: 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs';
+  evidenceClass?: 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';
 }
 
 /** Critical cross-contract flow to trace. */
@@ -74,7 +74,7 @@ export interface SpecificCheckEntry {
   /** Optional subsystem label for surface-conditioned injection/prompting. */
   surface?: string;
   /** Optional evidence class of this check's primary backing material. */
-  evidenceClass?: 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs';
+  evidenceClass?: 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';
 }
 
 export interface ProtocolEntry {
