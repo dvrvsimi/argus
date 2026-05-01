@@ -156,6 +156,74 @@ Keep every string concise. Do not repeat code already present in codeSnippet.
 </direct_output_mode>`;
 }
 
+const DIRECT_HUNTER_OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['findings'],
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'type', 'severity', 'location', 'evidence', 'recommendation'],
+        properties: {
+          id: { type: 'string' },
+          type: { type: 'string' },
+          severity: {
+            type: 'string',
+            enum: ['critical', 'high', 'medium', 'low', 'info'],
+          },
+          location: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['file'],
+            properties: {
+              file: { type: 'string' },
+              function: { type: ['string', 'null'] },
+              line: { type: 'number' },
+              endLine: { type: 'number' },
+            },
+          },
+          evidence: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['description', 'codeSnippet'],
+            properties: {
+              description: { type: 'string' },
+              codeSnippet: { type: 'string' },
+              brokenAssumption: { type: ['string', 'null'] },
+              exploitScenario: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+              prerequisites: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+            },
+          },
+          exploitPath: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              entryPoint: { type: 'string' },
+              sinkOperation: { type: 'string' },
+              attackerControlAtSink: { type: 'string' },
+              economicModel: { type: 'string' },
+            },
+          },
+          recommendation: { type: 'string' },
+          references: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+      },
+    },
+  },
+};
+
 function stripMarkdownFences(text: string): string {
   const trimmed = text.trim();
   if (!trimmed.startsWith('```')) return trimmed;
@@ -389,6 +457,11 @@ ${context.huntMemoryContext}
 </argus_memory>`);
   }
 
+  const postMortemAttackMemory = formatPostMortemAttackMemory(context, hunterType);
+  if (postMortemAttackMemory) {
+    parts.push(postMortemAttackMemory);
+  }
+
   const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
 
   parts.push(
@@ -437,6 +510,90 @@ ${codeContent}
   );
 
   return parts.join('\n\n');
+}
+
+function formatPostMortemAttackMemory(context: AuditContext, hunterType: HunterType): string {
+  const entry = context.protocolMatch?.entry;
+  if (!entry) return '';
+
+  const playbook = entry.postMortemAttackPlaybook ?? [];
+  const assignments = entry.hunterAssignments ?? [];
+  const hints = entry.memoryInjectionHints ?? [];
+
+  if (playbook.length === 0 && assignments.length === 0 && hints.length === 0) {
+    return '';
+  }
+
+  const normalizedHunter = hunterType.toLowerCase();
+  const matchingAssignments = assignments.filter(assignment => {
+    const hunter = assignment.hunter.toLowerCase();
+    return hunter === normalizedHunter || hunter.includes(normalizedHunter);
+  });
+  const renderedAssignments = (matchingAssignments.length > 0 ? matchingAssignments : assignments)
+    .map(assignment => {
+      const lines = [
+        `    <assignment hunter="${escapeXml(assignment.hunter)}">`,
+        `      <goal>${escapeXml(assignment.goal)}</goal>`,
+      ];
+      if (assignment.playbookInputs && assignment.playbookInputs.length > 0) {
+        lines.push(`      <inputs>${assignment.playbookInputs.map(escapeXml).join(' | ')}</inputs>`);
+      }
+      if (assignment.passes && assignment.passes.length > 0) {
+        lines.push(`      <passes>${assignment.passes.map(escapeXml).join(' | ')}</passes>`);
+      }
+      lines.push('    </assignment>');
+      return lines.join('\n');
+    })
+    .join('\n');
+
+  const renderedPlaybook = playbook
+    .map(item => {
+      const waysToBreak = [...(item.waysToBreak ?? []), ...(item.waysToBreakSSV ?? [])];
+      const entryPoints = [...(item.entryPoints ?? []), ...(item.ssvEntryPoints ?? [])];
+      const lines = [
+        `    <incident name="${escapeXml(item.incident)}">`,
+        item.source ? `      <source>${escapeXml(item.source)}</source>` : '',
+        `      <attack_lesson>${escapeXml(item.attackLesson)}</attack_lesson>`,
+      ].filter(Boolean);
+      if (waysToBreak.length > 0) {
+        lines.push(`      <ways_to_break>${waysToBreak.map(escapeXml).join(' | ')}</ways_to_break>`);
+      }
+      if (entryPoints.length > 0) {
+        lines.push(`      <entry_points>${entryPoints.map(escapeXml).join(' | ')}</entry_points>`);
+      }
+      if (item.validImpactShape) {
+        lines.push(`      <valid_impact_shape>${escapeXml(item.validImpactShape)}</valid_impact_shape>`);
+      }
+      lines.push('    </incident>');
+      return lines.join('\n');
+    })
+    .join('\n');
+
+  return `<post_mortem_attack_memory priority="critical">
+  <instruction>Use these post-mortem-derived lessons as attack-generation memory for this hunter pass. They are higher priority than generic audit heuristics and must not be treated as background audit history or false-positive filters unless current-code evidence falsifies the path.</instruction>
+  <hunter>${escapeXml(hunterType)}</hunter>
+  ${
+    renderedAssignments
+      ? `<hunter_assignments>
+${renderedAssignments}
+  </hunter_assignments>`
+      : ''
+  }
+  ${
+    renderedPlaybook
+      ? `<attack_playbook>
+${renderedPlaybook}
+  </attack_playbook>`
+      : ''
+  }
+  ${
+    hints.length > 0
+      ? `<memory_injection_hints>
+    ${hints.map(escapeXml).join('\n    ')}
+  </memory_injection_hints>`
+      : ''
+  }
+</post_mortem_attack_memory>`;
 }
 
 function escapeXml(text: string): string {
@@ -1250,6 +1407,17 @@ async function runMetaHunterCall(
   );
 
   const effort = 'max' as const; // meta-hunters get max effort — they synthesize
+  let lastProgressLine = '';
+  const onProgress = (phase: string, progress: number, message?: string) => {
+    const normalized = Number.isFinite(progress) && progress > 0
+      ? ` ${Math.round(progress * 100)}%`
+      : '';
+    const detail = message ? ` ${message}` : '';
+    const line = `[HUNTER ${config.type} meta b${batchIdx}][codex] ${phase}${normalized}${detail}`.trim();
+    if (line === lastProgressLine) return;
+    lastProgressLine = line;
+    console.log(line);
+  };
 
   // Path-hunter uses its own preamble builder that includes call graph + prior findings.
   const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
@@ -1302,6 +1470,9 @@ async function runMetaHunterCall(
         callName: `hunter_${config.type}_meta_b${batchIdx}`,
         maxTurns: 1,
         effort,
+        cwd: context.repoPath,
+        outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
+        onProgress,
       },
       tracer,
       spanId,
@@ -1405,6 +1576,17 @@ async function runSingleHunterCall(
 ): Promise<SingleRunResult> {
   const { round } = roundConfig;
   const effort = roundConfig.effortOverride ?? config.effort;
+  let lastProgressLine = '';
+  const onProgress = (phase: string, progress: number, message?: string) => {
+    const normalized = Number.isFinite(progress) && progress > 0
+      ? ` ${Math.round(progress * 100)}%`
+      : '';
+    const detail = message ? ` ${message}` : '';
+    const line = `[HUNTER ${config.type} r${round} b${batchIdx}][codex] ${phase}${normalized}${detail}`.trim();
+    if (line === lastProgressLine) return;
+    lastProgressLine = line;
+    console.log(line);
+  };
 
   const spanId = tracer.startSpan(
     'phase',
@@ -1444,6 +1626,9 @@ async function runSingleHunterCall(
         callName: `hunter_${config.type}_round${round}_b${batchIdx}`,
         maxTurns: 1,
         effort,
+        cwd: context.repoPath,
+        outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
+        onProgress,
       },
       tracer,
       spanId,

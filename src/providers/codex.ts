@@ -6,13 +6,11 @@
  * when Argus is launched inside a Codex environment.
  */
 
-import { execFile, execFileSync } from 'child_process';
-import { existsSync } from 'fs';
-import { mkdtemp, readFile, rm } from 'fs/promises';
-import { homedir } from 'os';
+import { execFileSync, spawn } from 'child_process';
+import { existsSync, readFileSync } from 'fs';
+import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
-import { tmpdir } from 'os';
-import { promisify } from 'util';
 import { jsonrepair } from 'jsonrepair';
 import type {
   ModelProvider,
@@ -21,9 +19,6 @@ import type {
   ToolCallRecord,
 } from './types.js';
 import type { Tracer } from '../trace/tracer.js';
-
-const execFileAsync = promisify(execFile);
-const CODEX_AUTH_PATH = join(homedir(), '.codex', 'auth.json');
 
 interface WrappedToolCall {
   name: string;
@@ -35,27 +30,144 @@ interface WrappedToolResponse {
   tool_calls: WrappedToolCall[];
 }
 
+type CodexFailureKind =
+  | 'timeout'
+  | 'transport_failure'
+  | 'nonzero_exit'
+  | 'no_final_output'
+  | 'output_parse_failure';
+
+interface CodexInvocationErrorOptions {
+  kind: CodexFailureKind;
+  attempt: number;
+  retryable: boolean;
+  exitCode?: number | null;
+  signal?: NodeJS.Signals | null;
+  stderr?: string;
+  diagnostics?: Record<string, unknown>;
+  cause?: unknown;
+}
+
+class CodexInvocationError extends Error {
+  readonly kind: CodexFailureKind;
+  readonly attempt: number;
+  readonly retryable: boolean;
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stderr: string;
+  readonly diagnostics: Record<string, unknown>;
+
+  constructor(message: string, options: CodexInvocationErrorOptions) {
+    super(message, options.cause ? { cause: options.cause } : undefined);
+    this.name = 'CodexInvocationError';
+    this.kind = options.kind;
+    this.attempt = options.attempt;
+    this.retryable = options.retryable;
+    this.exitCode = options.exitCode ?? null;
+    this.signal = options.signal ?? null;
+    this.stderr = options.stderr ?? '';
+    this.diagnostics = options.diagnostics ?? {};
+  }
+}
+
+interface CodexExecutionMetadata {
+  stopReason: string | null;
+  numTurns: number;
+  providerStatus: string | null;
+  progressEvents: number;
+  stdoutBytes: number;
+  stderrBytes: number;
+  nativeRepoInspection: boolean;
+  schemaMode: boolean;
+  retries: number;
+  attempts: number;
+  timeoutOccurred: boolean;
+  retriedKinds: CodexFailureKind[];
+}
+
+interface CodexAttemptResult {
+  rawText: string;
+  parsedJson: unknown | null;
+  metadata: Omit<CodexExecutionMetadata, 'retries' | 'attempts' | 'timeoutOccurred' | 'retriedKinds'>;
+}
+
+interface CodexProgressState {
+  stopReason: string | null;
+  numTurns: number;
+  providerStatus: string | null;
+  progressEvents: number;
+  completedItems: number;
+  startedItems: number;
+  lastHeartbeatMs: number;
+  lastProgressKey: string;
+  lastActivityMs: number;
+}
+
 /** Cache the binary check — only run once per process. */
 let codexBinaryAvailable: boolean | null = null;
+
+interface CodexAuthPayload {
+  OPENAI_API_KEY?: string | null;
+  tokens?: {
+    access_token?: string | null;
+    id_token?: string | null;
+    refresh_token?: string | null;
+  } | null;
+}
+
+function getCodexAuthPath(): string {
+  return join(homedir(), '.codex', 'auth.json');
+}
+
+async function readCodexAuthPayload(): Promise<CodexAuthPayload | null> {
+  try {
+    const raw = await readFile(getCodexAuthPath(), 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as CodexAuthPayload;
+  } catch {
+    return null;
+  }
+}
+
+function readCodexAuthPayloadSync(): CodexAuthPayload | null {
+  try {
+    const raw = readFileSync(getCodexAuthPath(), 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as CodexAuthPayload;
+  } catch {
+    return null;
+  }
+}
+
+function hasUsableCodexAuthPayload(payload: CodexAuthPayload | null): boolean {
+  if (!payload) return false;
+  if (typeof payload.OPENAI_API_KEY === 'string' && payload.OPENAI_API_KEY.trim().length > 0) {
+    return true;
+  }
+  if (!payload.tokens || typeof payload.tokens !== 'object') return false;
+  return (
+    typeof payload.tokens.access_token === 'string' && payload.tokens.access_token.trim().length > 0
+  );
+}
 
 function isCodexBinaryOnPath(): boolean {
   if (codexBinaryAvailable !== null) return codexBinaryAvailable;
   try {
     execFileSync('codex', ['--version'], {
       timeout: 3000,
-      stdio: 'pipe', // suppress output
+      stdio: 'pipe',
     });
     codexBinaryAvailable = true;
   } catch {
     codexBinaryAvailable = false;
   }
   return codexBinaryAvailable;
-}
-
-function supportsCodexCli(): boolean {
-  const hasCredentials = existsSync(CODEX_AUTH_PATH) || !!process.env.CODEX_THREAD_ID;
-  if (!hasCredentials) return false;
-  return isCodexBinaryOnPath();
 }
 
 function shouldWrapWithToolProtocol(options: ModelCallOptions): boolean {
@@ -115,30 +227,258 @@ function buildPlainPrompt(options: ModelCallOptions): string {
   ].join('\n');
 }
 
-/**
- * Extract → repair → parse JSON from LLM text output.
- *
- * Pipeline:
- * 1. Strip markdown fences if present
- * 2. Extract the outermost JSON object via brace-counting (handles prose around it)
- * 3. Run jsonrepair to fix trailing commas, unquoted keys, etc.
- * 4. JSON.parse the repaired string
- *
- * Returns null on unrecoverable failure instead of throwing.
- */
+function buildToolProtocolSchema(options: ModelCallOptions): Record<string, unknown> {
+  const toolNames = Array.from(new Set((options.tools ?? []).map((tool) => tool.name))).sort();
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['text', 'tool_calls'],
+    properties: {
+      text: { type: 'string' },
+      tool_calls: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['name', 'arguments'],
+          properties: {
+            name: toolNames.length > 0 ? { type: 'string', enum: toolNames } : { type: 'string' },
+            arguments: { type: 'object' },
+          },
+        },
+      },
+    },
+  };
+}
+
+function normalizeSchemaForCodex(schema: Record<string, unknown>): Record<string, unknown> {
+  const normalized: Record<string, unknown> = { ...schema };
+  const schemaType = normalized.type;
+
+  if (normalized.properties && typeof normalized.properties === 'object' && !Array.isArray(normalized.properties)) {
+    const properties = normalized.properties as Record<string, unknown>;
+    const normalizedProperties = Object.fromEntries(
+      Object.entries(properties).map(([key, value]) => {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          return [key, normalizeSchemaForCodex(value as Record<string, unknown>)];
+        }
+        return [key, value];
+      }),
+    );
+    normalized.properties = normalizedProperties;
+    normalized.additionalProperties = false;
+    normalized.required = Object.keys(normalizedProperties);
+  }
+
+  if (normalized.items && typeof normalized.items === 'object' && !Array.isArray(normalized.items)) {
+    normalized.items = normalizeSchemaForCodex(normalized.items as Record<string, unknown>);
+  }
+
+  if (normalized.additionalProperties && typeof normalized.additionalProperties === 'object' && !Array.isArray(normalized.additionalProperties)) {
+    normalized.additionalProperties = normalizeSchemaForCodex(normalized.additionalProperties as Record<string, unknown>);
+  }
+
+  if (Array.isArray(schemaType)) {
+    normalized.type = schemaType;
+  }
+
+  return normalized;
+}
+
+function getTimeoutMs(callName: string): number {
+  const envOverride = Number(process.env.ARGUS_CODEX_TIMEOUT_MS);
+  if (Number.isFinite(envOverride) && envOverride > 0) return envOverride;
+
+  const lower = callName.toLowerCase();
+  if (lower === 'recon' || lower.includes('protocol-synthesis')) return 600_000;
+  if (lower.includes('meta') || lower.includes('hunter')) return 480_000;
+  if (lower.includes('falsif') || lower.includes('valid')) return 360_000;
+  return 300_000;
+}
+
+function getIdleTimeoutMs(callName: string): number {
+  const envOverride = Number(process.env.ARGUS_CODEX_IDLE_TIMEOUT_MS);
+  if (Number.isFinite(envOverride) && envOverride > 0) return envOverride;
+
+  const lower = callName.toLowerCase();
+  if (lower === 'recon' || lower.includes('protocol-synthesis')) return 90_000;
+  if (lower.includes('meta') || lower.includes('hunter')) return 75_000;
+  if (lower.includes('falsif') || lower.includes('valid')) return 60_000;
+  return 60_000;
+}
+
+function getRetryLimit(): number {
+  const envOverride = Number(process.env.ARGUS_CODEX_RETRY_LIMIT);
+  if (Number.isFinite(envOverride) && envOverride >= 0) return Math.floor(envOverride);
+  return 2;
+}
+
+function shouldUseNativeRepoInspection(options: ModelCallOptions, prompt: string): boolean {
+  if (!options.cwd) return false;
+  if (process.env.ARGUS_CODEX_NATIVE_MODE === 'false') return false;
+  if (shouldWrapWithToolProtocol(options)) return false;
+
+  const lower = options.callName.toLowerCase();
+  const eligible =
+    lower === 'recon' ||
+    lower.includes('hunter') ||
+    lower.includes('falsif') ||
+    lower.includes('valid');
+  if (!eligible) return false;
+
+  if (lower === 'recon') return true;
+  if (prompt.length >= 6_000) return true;
+  if (lower.includes('meta') || lower.includes('round')) return true;
+  return false;
+}
+
+function extractTargetFilesFromPrompt(prompt: string): string[] {
+  return Array.from(
+    new Set(
+      Array.from(prompt.matchAll(/^###\s+([^\n`]+)$/gm))
+        .map((match) => match[1].trim())
+        .filter((value) => value && !value.startsWith('Configuration & Source Files')),
+    ),
+  );
+}
+
+function compactPromptForNativeMode(options: ModelCallOptions): string {
+  const targetFiles = extractTargetFilesFromPrompt(options.prompt);
+  const compactUserRequest = options.prompt
+    .replace(/```[\s\S]*?```/g, '[inline code omitted; inspect the repository directly]')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const targetSection = targetFiles.length > 0
+    ? `Target file hints:\n${targetFiles.slice(0, 80).map((file) => `- ${file}`).join('\n')}`
+    : 'Target file hints:\n- Inspect the repository to discover the relevant files.';
+
+  return [
+    '<codex_repo_inspection_mode>',
+    `Call: ${options.callName}`,
+    'You are running inside the target repository. Inspect files directly instead of relying on omitted inline snippets.',
+    'Honor the exact output contract from the prompt and any attached JSON schema. Return only the final structured output.',
+    '</codex_repo_inspection_mode>',
+    '',
+    '<system_instructions>',
+    options.systemPrompt,
+    '</system_instructions>',
+    '',
+    targetSection,
+    '',
+    '<user_request>',
+    compactUserRequest,
+    '</user_request>',
+  ].join('\n');
+}
+
+function extractStructuredJson(raw: string): unknown {
+  const trimmed = raw.trim();
+  const candidate = trimmed.startsWith('```')
+    ? trimmed
+        .split('\n')
+        .slice(1, trimmed.endsWith('```') ? -1 : undefined)
+        .join('\n')
+        .trim()
+    : trimmed;
+
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    return JSON.parse(jsonrepair(candidate));
+  }
+}
+
+function matchesBasicJsonSchema(value: unknown, schema: Record<string, unknown>): boolean {
+  const schemaType = schema.type;
+  if (typeof schemaType === 'string') {
+    if (schemaType === 'null' && value !== null) {
+      return false;
+    }
+    if (schemaType === 'object' && (typeof value !== 'object' || value === null || Array.isArray(value))) {
+      return false;
+    }
+    if (schemaType === 'array' && !Array.isArray(value)) {
+      return false;
+    }
+    if (schemaType === 'string' && typeof value !== 'string') {
+      return false;
+    }
+    if (schemaType === 'number' && typeof value !== 'number') {
+      return false;
+    }
+    if (schemaType === 'boolean' && typeof value !== 'boolean') {
+      return false;
+    }
+  } else if (Array.isArray(schemaType)) {
+    const valid = schemaType.some((candidate) => matchesBasicJsonSchema(value, { ...schema, type: candidate }));
+    if (!valid) return false;
+  }
+
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    return false;
+  }
+
+  if (Array.isArray(value)) {
+    const itemSchema =
+      schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)
+        ? schema.items as Record<string, unknown>
+        : null;
+    if (itemSchema) {
+      return value.every((item) => matchesBasicJsonSchema(item, itemSchema));
+    }
+    return true;
+  }
+
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>;
+    const required = Array.isArray(schema.required)
+      ? schema.required.filter((item): item is string => typeof item === 'string')
+      : [];
+    for (const key of required) {
+      if (!(key in record)) return false;
+    }
+
+    const properties =
+      schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
+        ? schema.properties as Record<string, unknown>
+        : {};
+
+    for (const [key, propertySchema] of Object.entries(properties)) {
+      if (!(key in record) || propertySchema == null || typeof propertySchema !== 'object' || Array.isArray(propertySchema)) {
+        continue;
+      }
+      if (!matchesBasicJsonSchema(record[key], propertySchema as Record<string, unknown>)) {
+        return false;
+      }
+    }
+
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(record)) {
+        if (!(key in properties)) return false;
+      }
+    } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object' && !Array.isArray(schema.additionalProperties)) {
+      for (const [key, entryValue] of Object.entries(record)) {
+        if (key in properties) continue;
+        if (!matchesBasicJsonSchema(entryValue, schema.additionalProperties as Record<string, unknown>)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
 function extractAndParseJson(raw: string): WrappedToolResponse | null {
   let text = raw.trim();
 
-  // Strip markdown fences
   if (text.startsWith('```')) {
     const lines = text.split('\n');
-    lines.shift(); // remove opening fence
+    lines.shift();
     if (lines[lines.length - 1]?.trim() === '```') lines.pop();
     text = lines.join('\n').trim();
   }
 
-  // Extract outermost {...} by brace-counting — more reliable than regex
-  // for nested structures.
   const start = text.indexOf('{');
   if (start === -1) return null;
   let depth = 0;
@@ -146,22 +486,23 @@ function extractAndParseJson(raw: string): WrappedToolResponse | null {
   for (let i = start; i < text.length; i++) {
     if (text[i] === '{') depth++;
     else if (text[i] === '}') depth--;
-    if (depth === 0) { end = i; break; }
+    if (depth === 0) {
+      end = i;
+      break;
+    }
   }
   if (end === -1) return null;
   const jsonCandidate = text.slice(start, end + 1);
 
-  // Repair common LLM JSON mistakes (trailing commas, single quotes, etc.)
   let repaired: string;
   try {
     repaired = jsonrepair(jsonCandidate);
   } catch {
-    repaired = jsonCandidate; // repair failed — try raw parse anyway
+    repaired = jsonCandidate;
   }
 
   try {
     const parsed = JSON.parse(repaired);
-    // Minimal shape validation: must have 'text' string
     if (typeof parsed === 'object' && parsed !== null && typeof parsed.text === 'string') {
       return {
         text: parsed.text,
@@ -194,8 +535,402 @@ async function invokeLocalTools(
   return records;
 }
 
+function maybeParseProgressLine(
+  line: string,
+  options: ModelCallOptions,
+  state: CodexProgressState,
+): void {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return;
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return;
+  }
+
+  state.progressEvents += 1;
+
+  const type = typeof parsed.type === 'string' ? parsed.type : 'event';
+  const rawMessage =
+    typeof parsed.message === 'string'
+      ? parsed.message
+      : typeof parsed.summary === 'string'
+        ? parsed.summary
+        : typeof parsed.status === 'string'
+          ? parsed.status
+          : undefined;
+  const phase =
+    typeof parsed.phase === 'string'
+      ? parsed.phase
+      : typeof parsed.step === 'string'
+        ? parsed.step
+        : type;
+  const progress =
+    typeof parsed.progress === 'number'
+      ? parsed.progress
+      : typeof parsed.percent === 'number'
+        ? parsed.percent / 100
+        : 0;
+  const now = Date.now();
+
+  let emitPhase: string | null = null;
+  let emitMessage: string | undefined;
+  let emitProgress = Math.max(0, Math.min(progress, 1));
+
+  if (type === 'thread.started') {
+    emitPhase = 'starting';
+    emitMessage = 'thread created';
+  } else if (type === 'turn.started') {
+    emitPhase = 'reasoning';
+    emitMessage = `turn ${state.numTurns + 1} started`;
+  } else if (type === 'item.started') {
+    state.startedItems += 1;
+    if (state.startedItems === 1 || now - state.lastHeartbeatMs >= 15_000) {
+      emitPhase = 'reasoning';
+      emitMessage = state.completedItems > 0
+        ? `${state.completedItems} analysis steps completed`
+        : 'analyzing repository';
+    }
+  } else if (type === 'item.completed') {
+    state.completedItems += 1;
+    if (
+      state.completedItems <= 3 ||
+      state.completedItems % 5 === 0 ||
+      now - state.lastHeartbeatMs >= 10_000
+    ) {
+      emitPhase = 'reasoning';
+      emitMessage = `${state.completedItems} analysis steps completed`;
+    }
+  } else if (type === 'turn.failed') {
+    emitPhase = 'failed';
+    emitMessage = rawMessage ?? 'turn failed';
+  } else if (type === 'turn.completed') {
+    emitPhase = 'finalizing';
+    emitMessage = rawMessage ?? 'turn completed';
+    emitProgress = emitProgress || 1;
+  } else if (type === 'error') {
+    emitPhase = 'error';
+    if (rawMessage && rawMessage.startsWith('Reconnecting...')) {
+      emitMessage = rawMessage;
+    } else if (parsed.error && typeof parsed.error === 'object' && !Array.isArray(parsed.error)) {
+      const errorRecord = parsed.error as Record<string, unknown>;
+      emitMessage = typeof errorRecord.message === 'string'
+        ? errorRecord.message
+        : JSON.stringify(parsed, null, 2);
+    } else {
+      emitMessage = rawMessage ?? JSON.stringify(parsed, null, 2);
+    }
+  } else if (rawMessage || type === 'status') {
+    emitPhase = phase;
+    emitMessage = rawMessage;
+  }
+
+  if (options.onProgress && emitPhase) {
+    const progressKey = `${emitPhase}|${emitMessage ?? ''}`;
+    if (progressKey !== state.lastProgressKey) {
+      options.onProgress(emitPhase, emitProgress, emitMessage);
+      state.lastProgressKey = progressKey;
+      state.lastHeartbeatMs = now;
+    }
+  }
+  state.lastActivityMs = now;
+
+  const turnCandidate = parsed.turn ?? parsed.turn_index ?? parsed.num_turns;
+  if (typeof turnCandidate === 'number' && Number.isFinite(turnCandidate)) {
+    state.numTurns = Math.max(state.numTurns, Math.trunc(turnCandidate));
+  }
+
+  const stopReason =
+    typeof parsed.stop_reason === 'string'
+      ? parsed.stop_reason
+      : typeof parsed.reason === 'string' && /stop|complete|max_tokens/i.test(parsed.reason)
+        ? parsed.reason
+        : null;
+  if (stopReason) state.stopReason = stopReason;
+
+  const status =
+    typeof parsed.status === 'string'
+      ? parsed.status
+      : typeof parsed.state === 'string'
+        ? parsed.state
+        : typeof parsed.event === 'string'
+          ? parsed.event
+          : null;
+  if (status) state.providerStatus = status;
+}
+
+async function invokeCodexAttempt(
+  options: ModelCallOptions,
+  prompt: string,
+  schema: Record<string, unknown> | undefined,
+  nativeRepoInspection: boolean,
+  attempt: number,
+): Promise<CodexAttemptResult> {
+  const tempDir = await mkdtemp(join(tmpdir(), 'argus-codex-'));
+  const outputPath = join(tempDir, 'last-message.txt');
+  const schemaPath = schema ? join(tempDir, 'output-schema.json') : null;
+
+  try {
+    if (schema && schemaPath) {
+      await writeFile(schemaPath, JSON.stringify(normalizeSchemaForCodex(schema), null, 2), 'utf-8');
+    }
+
+    const args = [
+      'exec',
+      '--skip-git-repo-check',
+      '--sandbox',
+      'read-only',
+      '--json',
+      '--output-last-message',
+      outputPath,
+    ];
+
+    if (options.cwd) {
+      args.push('-C', options.cwd);
+    }
+    if (options.model) {
+      args.push('--model', options.model);
+    }
+    if (schemaPath) {
+      args.push('--output-schema', schemaPath);
+    }
+    args.push('-');
+
+    const child = spawn('codex', args, {
+      cwd: options.cwd,
+      env: process.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let stdoutRemainder = '';
+    let timedOut = false;
+    let timedOutForIdle = false;
+    const progressState = {
+      stopReason: null as string | null,
+      numTurns: 0,
+      providerStatus: null as string | null,
+      progressEvents: 0,
+      completedItems: 0,
+      startedItems: 0,
+      lastHeartbeatMs: 0,
+      lastProgressKey: '',
+      lastActivityMs: Date.now(),
+    };
+
+    const timeoutMs = getTimeoutMs(options.callName);
+    const idleTimeoutMs = getIdleTimeoutMs(options.callName);
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 1_500).unref();
+    }, timeoutMs);
+    const idleTimeoutHandle = setInterval(() => {
+      if (Date.now() - progressState.lastActivityMs < idleTimeoutMs) return;
+      timedOut = true;
+      timedOutForIdle = true;
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 1_500).unref();
+    }, Math.min(5_000, Math.max(1_000, Math.floor(idleTimeoutMs / 6))));
+    idleTimeoutHandle.unref();
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+      progressState.lastActivityMs = Date.now();
+      stdoutRemainder += chunk;
+      const lines = stdoutRemainder.split('\n');
+      stdoutRemainder = lines.pop() ?? '';
+      for (const line of lines) {
+        maybeParseProgressLine(line, options, progressState);
+      }
+    });
+
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+      progressState.lastActivityMs = Date.now();
+    });
+
+    child.stdin.on('error', (error) => {
+      stderr += `\nstdin error: ${error.message}`;
+      progressState.lastActivityMs = Date.now();
+    });
+
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      child.once('error', (error) => {
+        clearTimeout(timeoutHandle);
+        clearInterval(idleTimeoutHandle);
+        reject(new CodexInvocationError(
+          `[Codex] Transport failure during ${options.callName}: ${error.message}`,
+          {
+            kind: 'transport_failure',
+            attempt,
+            retryable: true,
+            stderr,
+            diagnostics: { args, nativeRepoInspection, schemaMode: Boolean(schema) },
+            cause: error,
+          },
+        ));
+      });
+
+      child.once('close', (code, signal) => {
+        clearTimeout(timeoutHandle);
+        clearInterval(idleTimeoutHandle);
+        resolve({ code, signal });
+      });
+
+      child.stdin.end(prompt);
+    });
+
+    if (stdoutRemainder.trim()) {
+      maybeParseProgressLine(stdoutRemainder, options, progressState);
+    }
+
+    if (timedOut) {
+      throw new CodexInvocationError(
+        timedOutForIdle
+          ? `[Codex] ${options.callName} timed out after ${idleTimeoutMs}ms of inactivity`
+          : `[Codex] ${options.callName} timed out after ${timeoutMs}ms`,
+        {
+          kind: 'timeout',
+          attempt,
+          retryable: !timedOutForIdle && progressState.progressEvents === 0,
+          exitCode: exit.code,
+          signal: exit.signal,
+          stderr,
+          diagnostics: {
+            timeoutMs,
+            idleTimeoutMs,
+            timedOutForIdle,
+            progressEvents: progressState.progressEvents,
+            completedItems: progressState.completedItems,
+            nativeRepoInspection,
+            schemaMode: Boolean(schema),
+          },
+        },
+      );
+    }
+
+    if (exit.code !== 0) {
+      throw new CodexInvocationError(
+        `[Codex] ${options.callName} exited with code ${exit.code ?? 'null'}${exit.signal ? ` signal ${exit.signal}` : ''}`,
+        {
+          kind: 'nonzero_exit',
+          attempt,
+          retryable: false,
+          exitCode: exit.code,
+          signal: exit.signal,
+          stderr,
+          diagnostics: { nativeRepoInspection, schemaMode: Boolean(schema) },
+        },
+      );
+    }
+
+    let rawText = '';
+    try {
+      rawText = (await readFile(outputPath, 'utf-8')).trim();
+    } catch (error) {
+      throw new CodexInvocationError(
+        `[Codex] ${options.callName} completed without a final output file`,
+        {
+          kind: 'no_final_output',
+          attempt,
+          retryable: true,
+          stderr,
+          diagnostics: { nativeRepoInspection, schemaMode: Boolean(schema) },
+          cause: error,
+        },
+      );
+    }
+
+    if (!rawText) {
+      throw new CodexInvocationError(
+        `[Codex] ${options.callName} completed without a final output message`,
+        {
+          kind: 'no_final_output',
+          attempt,
+          retryable: true,
+          stderr,
+          diagnostics: { nativeRepoInspection, schemaMode: Boolean(schema) },
+        },
+      );
+    }
+
+    let parsedJson: unknown | null = null;
+    if (schema) {
+      try {
+        parsedJson = extractStructuredJson(rawText);
+        if (!matchesBasicJsonSchema(parsedJson, schema)) {
+          throw new Error('JSON output did not satisfy the requested schema');
+        }
+        rawText = JSON.stringify(parsedJson);
+      } catch (error) {
+        throw new CodexInvocationError(
+          `[Codex] ${options.callName} returned output that did not parse as structured JSON`,
+          {
+            kind: 'output_parse_failure',
+            attempt,
+            retryable: false,
+            stderr,
+            diagnostics: {
+              nativeRepoInspection,
+              schemaMode: true,
+              rawPreview: rawText.slice(0, 500),
+            },
+            cause: error,
+          },
+        );
+      }
+    }
+
+    return {
+      rawText,
+      parsedJson,
+      metadata: {
+        stopReason: progressState.stopReason,
+        numTurns: progressState.numTurns,
+        providerStatus: progressState.providerStatus,
+        progressEvents: progressState.progressEvents,
+        stdoutBytes: Buffer.byteLength(stdout),
+        stderrBytes: Buffer.byteLength(stderr),
+        nativeRepoInspection,
+        schemaMode: Boolean(schema),
+      },
+    };
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export class CodexProvider implements ModelProvider {
   readonly name = 'codex';
+
+  static resetAvailabilityCache(): void {
+    codexBinaryAvailable = null;
+  }
+
+  static hasCredentials(): boolean {
+    return CodexProvider.hasCredentialSignal();
+  }
+
+  static hasCredentialSignal(): boolean {
+    return !!process.env.CODEX_THREAD_ID || CodexProvider.hasValidAuthFileSync();
+  }
+
+  static hasValidAuthFileSync(): boolean {
+    if (!existsSync(getCodexAuthPath())) return false;
+    return hasUsableCodexAuthPayload(readCodexAuthPayloadSync());
+  }
+
+  static async hasValidAuthFile(): Promise<boolean> {
+    if (!existsSync(getCodexAuthPath())) return false;
+    return hasUsableCodexAuthPayload(await readCodexAuthPayload());
+  }
 
   supportsModel(model: string): boolean {
     return (
@@ -212,14 +947,12 @@ export class CodexProvider implements ModelProvider {
   }
 
   supportsBuiltInTools(): boolean {
-    // Codex uses a prompt-wrapped JSON protocol for tool calls, not native
-    // built-in tools. Returning false lets the router log its warning and
-    // callers know they're on the fragile path.
     return false;
   }
 
   static isAvailable(): boolean {
-    return supportsCodexCli();
+    if (!CodexProvider.hasCredentials()) return false;
+    return isCodexBinaryOnPath();
   }
 
   async call(
@@ -234,59 +967,84 @@ export class CodexProvider implements ModelProvider {
       spanId = tracer.startSpan('agent_call', options.callName, parentSpanId);
     }
 
-    const tempDir = await mkdtemp(join(tmpdir(), 'argus-codex-'));
-    const outputPath = join(tempDir, 'last-message.txt');
-
     try {
-      const prompt = shouldWrapWithToolProtocol(options)
+      const basePrompt = shouldWrapWithToolProtocol(options)
         ? buildToolProtocolPrompt(options)
         : buildPlainPrompt(options);
+      const nativeRepoInspection = shouldUseNativeRepoInspection(options, basePrompt);
+      const prompt = nativeRepoInspection
+        ? compactPromptForNativeMode(options)
+        : basePrompt;
+      const schema = options.outputSchema ??
+        (shouldWrapWithToolProtocol(options) ? buildToolProtocolSchema(options) : undefined);
 
-      const args = [
-        'exec',
-        '--skip-git-repo-check',
-        '--sandbox',
-        'read-only',
-        '--output-last-message',
-        outputPath,
-      ];
+      const retryableKinds: CodexFailureKind[] = [];
+      let timeoutOccurred = false;
+      let lastError: unknown;
+      let attemptResult: CodexAttemptResult | null = null;
+      const maxAttempts = 1 + getRetryLimit();
 
-      if (options.cwd) {
-        args.push('-C', options.cwd);
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          attemptResult = await invokeCodexAttempt(
+            options,
+            prompt,
+            schema,
+            nativeRepoInspection,
+            attempt,
+          );
+          break;
+        } catch (error) {
+          lastError = error;
+          if (!(error instanceof CodexInvocationError) || !error.retryable || attempt >= maxAttempts) {
+            throw error;
+          }
+          retryableKinds.push(error.kind);
+          timeoutOccurred ||= error.kind === 'timeout';
+        }
       }
-      if (options.model) {
-        args.push('--model', options.model);
+
+      if (!attemptResult) {
+        throw lastError instanceof Error ? lastError : new Error(String(lastError));
       }
 
-      args.push(prompt);
-
-      await execFileAsync('codex', args, {
-        cwd: options.cwd,
-        maxBuffer: 10 * 1024 * 1024,
-        env: process.env,
-      });
-
-      const rawText = await readFile(outputPath, 'utf-8');
-      let text = rawText.trim();
+      let text = attemptResult.rawText.trim();
       let toolCalls: ToolCallRecord[] = [];
 
       if (shouldWrapWithToolProtocol(options)) {
-        const parsed = extractAndParseJson(text);
+        const parsed =
+          attemptResult.parsedJson && typeof attemptResult.parsedJson === 'object'
+            ? extractAndParseJson(JSON.stringify(attemptResult.parsedJson))
+            : extractAndParseJson(text);
         if (parsed) {
           toolCalls = await invokeLocalTools(options, parsed.tool_calls);
           text = parsed.text;
         } else {
-          // Graceful degradation: return raw output as text, zero tool calls.
-          // The audit continues with this phase producing no findings rather
-          // than crashing the entire pipeline.
-          console.warn(
-            `[Codex] Failed to parse tool-call JSON from model output. ` +
-            `Returning raw text. First 200 chars: ${text.slice(0, 200)}`,
+          throw new CodexInvocationError(
+            `[Codex] ${options.callName} returned tool output that failed JSON parsing`,
+            {
+              kind: 'output_parse_failure',
+              attempt: 1 + retryableKinds.length,
+              retryable: false,
+              diagnostics: {
+                rawPreview: text.slice(0, 500),
+                nativeRepoInspection,
+                schemaMode: Boolean(schema),
+              },
+            },
           );
         }
       }
 
       const durationMs = Date.now() - startMs;
+      const metadata: CodexExecutionMetadata = {
+        ...attemptResult.metadata,
+        retries: retryableKinds.length,
+        attempts: 1 + retryableKinds.length,
+        timeoutOccurred,
+        retriedKinds: retryableKinds,
+      };
+
       const result: ModelCallResult = {
         text,
         toolCalls,
@@ -296,9 +1054,11 @@ export class CodexProvider implements ModelProvider {
           output_tokens: 0,
         },
         durationMs,
-        stopReason: null,
+        stopReason: metadata.stopReason,
         sessionId: null,
-        numTurns: 0,
+        numTurns: metadata.numTurns,
+        providerStatus: metadata.providerStatus,
+        diagnostics: metadata as unknown as Record<string, unknown>,
       };
 
       if (spanId && tracer) {
@@ -308,6 +1068,12 @@ export class CodexProvider implements ModelProvider {
           effort: options.effort,
           findings_count: toolCalls.filter((t) => t.toolName === 'report_finding').length,
           cost_usd: 0,
+          stop_reason: metadata.stopReason,
+          provider_status: metadata.providerStatus,
+          native_repo_inspection: metadata.nativeRepoInspection,
+          schema_mode: metadata.schemaMode,
+          retries: metadata.retries,
+          timeout_occurred: metadata.timeoutOccurred,
         });
       }
 
@@ -318,8 +1084,6 @@ export class CodexProvider implements ModelProvider {
         tracer.endSpan(spanId, { error: errorMsg });
       }
       throw err;
-    } finally {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 }

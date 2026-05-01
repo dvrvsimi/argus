@@ -1,0 +1,92 @@
+{
+  "version": "2.0",
+  "trace_id": "60b36a5e-6b4d-4f20-821e-816ca10e6e21",
+  "generated_at": "2026-04-29T12:19:35.162Z",
+  "spans_flat": [
+    {
+      "id": "78f60053-baf2-4126-a30a-51140cbc03a9",
+      "trace_id": "60b36a5e-6b4d-4f20-821e-816ca10e6e21",
+      "parent_id": null,
+      "type": "audit",
+      "name": "audit_ef6550cc",
+      "start_ms": 1777465014993,
+      "end_ms": 1777465175161,
+      "duration_ms": 160168,
+      "attributes": {
+        "target": "/Users/mac/projects/argus/test/vulnerable-repos/aera-contracts-public/v3",
+        "error": "[Codex] recon timed out after 90000ms of inactivity",
+        "duration_ms": 160168
+      },
+      "children": [
+        "ad01d839-713e-464a-a2d6-6dbc7b0bc703"
+      ]
+    },
+    {
+      "id": "ad01d839-713e-464a-a2d6-6dbc7b0bc703",
+      "trace_id": "60b36a5e-6b4d-4f20-821e-816ca10e6e21",
+      "parent_id": "78f60053-baf2-4126-a30a-51140cbc03a9",
+      "type": "phase",
+      "name": "recon",
+      "start_ms": 1777465015083,
+      "end_ms": null,
+      "duration_ms": null,
+      "attributes": {},
+      "children": [
+        "539ac3de-4cd8-4397-850d-98eb0274c3ae"
+      ]
+    },
+    {
+      "id": "539ac3de-4cd8-4397-850d-98eb0274c3ae",
+      "trace_id": "60b36a5e-6b4d-4f20-821e-816ca10e6e21",
+      "parent_id": "ad01d839-713e-464a-a2d6-6dbc7b0bc703",
+      "type": "agent_call",
+      "name": "recon",
+      "start_ms": 1777465015088,
+      "end_ms": 1777465175161,
+      "duration_ms": 160073,
+      "attributes": {
+        "error": "[Codex] recon timed out after 90000ms of inactivity"
+      },
+      "children": []
+    }
+  ],
+  "tree": {
+    "id": "78f60053-baf2-4126-a30a-51140cbc03a9",
+    "trace_id": "60b36a5e-6b4d-4f20-821e-816ca10e6e21",
+    "type": "audit",
+    "name": "audit_ef6550cc",
+    "start_ms": 1777465014993,
+    "end_ms": 1777465175161,
+    "duration_ms": 160168,
+    "attributes": {
+      "target": "/Users/mac/projects/argus/test/vulnerable-repos/aera-contracts-public/v3",
+      "error": "[Codex] recon timed out after 90000ms of inactivity",
+      "duration_ms": 160168
+    },
+    "children": [
+      {
+        "id": "ad01d839-713e-464a-a2d6-6dbc7b0bc703",
+        "trace_id": "60b36a5e-6b4d-4f20-821e-816ca10e6e21",
+        "type": "phase",
+        "name": "recon",
+        "start_ms": 1777465015083,
+        "end_ms": null,
+        "duration_ms": null,
+        "children": [
+          {
+            "id": "539ac3de-4cd8-4397-850d-98eb0274c3ae",
+            "trace_id": "60b36a5e-6b4d-4f20-821e-816ca10e6e21",
+            "type": "agent_call",
+            "name": "recon",
+            "start_ms": 1777465015088,
+            "end_ms": 1777465175161,
+            "duration_ms": 160073,
+            "attributes": {
+              "error": "[Codex] recon timed out after 90000ms of inactivity"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -104,7 +104,7 @@ export class ModelRouter {
     // Validate provider supports requested features
     if (options.effort && !provider.supportsEffort()) {
       const key = `${provider.name}:effort`;
-      if (!warnedCapabilities.has(key)) {
+      if (!warnedCapabilities.has(key) && provider.name !== 'codex') {
         warnedCapabilities.add(key);
         console.warn(
           `[Router] Provider '${provider.name}' doesn't support effort levels, ignoring`,
@@ -178,10 +178,10 @@ export class ModelRouter {
    * Auto-select provider by sniffing the runtime environment.
    *
    * Detection order (most-specific signal first):
-   * 1. CODEX_THREAD_ID → running inside Codex CLI → use codex provider
-   * 2. CLAUDECODE=1    → running inside Claude Code → use anthropic provider
-   * 3. OPENAI_API_KEY  → explicit OpenAI credentials → use openai provider
-   * 4. Fallback        → anthropic (always available via `claude login`)
+   * 1. CODEX_THREAD_ID / ~/.codex/auth.json → Codex session/login → use codex provider
+   * 2. CLAUDECODE=1                         → running inside Claude Code → use anthropic provider
+   * 3. OPENAI_API_KEY                       → explicit OpenAI credentials → use openai provider
+   * 4. Fallback                             → anthropic (always available via `claude login`)
    *
    * This means `argus audit ./repo` with --provider auto (the default)
    * picks the right backend without the user specifying anything.
@@ -189,13 +189,12 @@ export class ModelRouter {
   private selectBestProvider(): ModelProvider {
     // ── Environment sniffing (detect which terminal we're inside) ──
 
-    // Codex sets CODEX_THREAD_ID in subprocesses it spawns.
-    if (process.env.CODEX_THREAD_ID) {
+    if (CodexProvider.hasCredentials()) {
       const codex = this.providers.get('codex');
       if (codex && CodexProvider.isAvailable()) {
         return codex;
       }
-      // CODEX_THREAD_ID present but binary missing — fall through, don't crash.
+      // Codex credentials present but binary missing — fall through, don't crash.
     }
 
     if (process.env.ARGUS_USE_DIRECT_CLAUDE === 'true' && process.env.ANTHROPIC_API_KEY) {

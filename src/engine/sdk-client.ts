@@ -17,6 +17,9 @@
 
 import type { Tracer } from '../trace/tracer.js';
 import type { McpSdkServerConfig } from './tools.js';
+import { existsSync, readFileSync } from 'fs';
+import { homedir } from 'os';
+import { join } from 'path';
 import {
   getRouter,
   initRouterFromEnv,
@@ -63,11 +66,11 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
     falsifier: 'gpt-5',
   },
   codex: {
-    recon: 'gpt-5-mini',
-    hunter: 'gpt-5',
-    hunter_adversarial: 'gpt-5',
-    validator: 'gpt-5',
-    falsifier: 'gpt-5',
+    recon: 'gpt-5.4-mini',
+    hunter: 'gpt-5.4',
+    hunter_adversarial: 'gpt-5.4',
+    validator: 'gpt-5.4',
+    falsifier: 'gpt-5.4',
   },
   'claude-direct': {
     recon: 'claude-haiku-4-5-20251001',
@@ -91,6 +94,55 @@ export const DEFAULT_EFFORT: Record<ModelRole, EffortLevel> = {
   validator: 'high',       // SDK default
   falsifier: 'max',        // thoroughness is critical — must exhaust all checks
 } as const;
+
+const CODEX_MODELS_CACHE_PATH = join(homedir(), '.codex', 'models_cache.json');
+
+interface CodexModelsCache {
+  models?: Array<{
+    slug?: string;
+  }>;
+}
+
+let cachedCodexAvailableModels: Set<string> | null = null;
+
+function getAvailableCodexModels(): Set<string> {
+  if (cachedCodexAvailableModels) return cachedCodexAvailableModels;
+
+  const models = new Set<string>();
+  try {
+    if (existsSync(CODEX_MODELS_CACHE_PATH)) {
+      const raw = readFileSync(CODEX_MODELS_CACHE_PATH, 'utf-8');
+      const parsed = JSON.parse(raw) as CodexModelsCache;
+      for (const model of parsed.models ?? []) {
+        if (typeof model.slug === 'string' && model.slug.length > 0) {
+          models.add(model.slug);
+        }
+      }
+    }
+  } catch {
+    // Fall back to static defaults below.
+  }
+
+  cachedCodexAvailableModels = models;
+  return models;
+}
+
+function pickSupportedCodexModel(role: ModelRole): string {
+  const available = getAvailableCodexModels();
+  const preferredByRole: Record<ModelRole, string[]> = {
+    recon: ['gpt-5.4-mini', 'gpt-5.4', 'gpt-5.3-codex-spark', 'gpt-5.3-codex', 'gpt-5.2'],
+    hunter: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.3-codex-spark', 'gpt-5.4-mini'],
+    hunter_adversarial: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.3-codex-spark', 'gpt-5.4-mini'],
+    validator: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.3-codex-spark', 'gpt-5.4-mini'],
+    falsifier: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.3-codex-spark', 'gpt-5.4-mini'],
+  };
+
+  for (const candidate of preferredByRole[role]) {
+    if (available.has(candidate)) return candidate;
+  }
+
+  return PROVIDER_DEFAULT_MODELS.codex[role];
+}
 
 function modelRoleToProviderRole(role: ModelRole): ProviderRole {
   switch (role) {
@@ -130,7 +182,10 @@ export function resolveModelForRole(role: ModelRole): string {
 
   const router = getRouter();
   const provider = router.getProviderForRole(modelRoleToProviderRole(role)).name;
-  if (provider === 'openai' || provider === 'codex' || provider === 'claude-direct') {
+  if (provider === 'codex') {
+    return pickSupportedCodexModel(role);
+  }
+  if (provider === 'openai' || provider === 'claude-direct') {
     return PROVIDER_DEFAULT_MODELS[provider][role];
   }
 
@@ -166,6 +221,10 @@ export interface AgentCallOptions {
   resume?: string;
   /** Per-call spend cap in USD. */
   maxBudgetUsd?: number;
+  /** Strict structured output contract for providers that support JSON schemas. */
+  outputSchema?: Record<string, unknown>;
+  /** Progress callback for long-running provider calls. */
+  onProgress?: (phase: string, progress: number, message?: string) => void;
 }
 
 // ─── Response ────────────────────────────────────────────────────────────────
@@ -192,6 +251,10 @@ export interface AgentCallResult {
   stopReason: string | null;
   /** Number of turns used. */
   numTurns: number;
+  /** Provider diagnostic status when available. */
+  providerStatus?: string | null;
+  /** Provider-specific execution diagnostics. */
+  diagnostics?: Record<string, unknown> | null;
 }
 
 // ─── Singleton Provider Instance ─────────────────────────────────────────────
@@ -253,6 +316,8 @@ export async function agentCall(
       resume: options.resume,
       maxBudgetUsd: options.maxBudgetUsd,
       mcpServers: options.mcpServers,
+      outputSchema: options.outputSchema,
+      onProgress: options.onProgress,
     },
     tracer,
     parentSpanId,
@@ -267,6 +332,8 @@ export async function agentCall(
     sessionId: result.sessionId,
     stopReason: result.stopReason,
     numTurns: result.numTurns,
+    providerStatus: result.providerStatus,
+    diagnostics: result.diagnostics,
   };
 }
 
@@ -344,6 +411,8 @@ export async function agentCallRouted(
       resume: options.resume,
       maxBudgetUsd: options.maxBudgetUsd,
       mcpServers: options.mcpServers,
+      outputSchema: options.outputSchema,
+      onProgress: options.onProgress,
     },
     tracer,
     parentSpanId,
@@ -358,6 +427,8 @@ export async function agentCallRouted(
     sessionId: result.sessionId,
     stopReason: result.stopReason,
     numTurns: result.numTurns,
+    providerStatus: result.providerStatus,
+    diagnostics: result.diagnostics,
   };
 }
 

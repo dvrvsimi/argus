@@ -774,12 +774,21 @@ export function formatHuntMemoryContext(bundle: MemoryRetrieval): string {
   const parts: string[] = [];
 
   if (bundle.auditBankCases.exploitPatterns.length > 0) {
-    parts.push('<public_casebook>');
+    parts.push('<attack_memory priority="high" source="public_casebook">');
     for (const entry of bundle.auditBankCases.exploitPatterns.slice(0, 4)) {
       parts.push(`- [${entry.hunters[0]}] ${entry.title}: ${entry.summary}`);
       parts.push(`  checks: ${entry.skeptical_checks.join(' | ')}`);
     }
-    parts.push('</public_casebook>');
+    parts.push('</attack_memory>');
+  }
+
+  const attackLessons = bundle.lessons.filter(lesson => lesson.kind === 'real_bug_pattern');
+  if (attackLessons.length > 0) {
+    parts.push('<attack_memory priority="high" source="learned_real_bug_patterns">');
+    for (const lesson of attackLessons.slice(0, 5)) {
+      parts.push(`- ${lesson.rule_text}`);
+    }
+    parts.push('</attack_memory>');
   }
 
   if (bundle.auditBankCases.falsePositiveFilters.length > 0) {
@@ -791,9 +800,10 @@ export function formatHuntMemoryContext(bundle: MemoryRetrieval): string {
     parts.push('</public_noise_filters>');
   }
 
-  if (bundle.lessons.length > 0) {
+  const otherLessons = bundle.lessons.filter(lesson => lesson.kind !== 'real_bug_pattern');
+  if (otherLessons.length > 0) {
     parts.push('<lessons>');
-    for (const lesson of bundle.lessons.slice(0, 5)) {
+    for (const lesson of otherLessons.slice(0, 5)) {
       parts.push(`- [${lesson.kind}] ${lesson.rule_text}`);
     }
     parts.push('</lessons>');

@@ -48,6 +48,8 @@ export interface ModelCallOptions {
   effort?: EffortLevel;
   /** Progress callback for long-running operations. */
   onProgress?: (phase: string, progress: number, message?: string) => void;
+  /** Strict structured output contract for providers that support JSON schemas. */
+  outputSchema?: Record<string, unknown>;
 
   // ─── Provider-Specific Options (passed through, ignored if unsupported) ────
 
@@ -88,6 +90,10 @@ export interface ModelCallResult {
   sessionId: string | null;
   /** Number of turns used. */
   numTurns: number;
+  /** Provider diagnostic status when available. */
+  providerStatus?: string | null;
+  /** Provider-specific execution diagnostics. */
+  diagnostics?: Record<string, unknown> | null;
 }
 
 // ─── Provider Interface ─────────────────────────────────────────────────────

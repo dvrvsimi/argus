@@ -546,6 +546,147 @@ interface ReconResult {
   hunters: string[];
 }
 
+const RECON_OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['chain', 'framework', 'language', 'scope', 'fileSelection', 'programs', 'hunters'],
+  properties: {
+    chain: { type: 'string' },
+    framework: { type: 'string' },
+    language: { type: 'string' },
+    surfaceContext: {
+      type: ['object', 'null'],
+      additionalProperties: false,
+      properties: {
+        surfaceFamilies: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        evidenceClassesPresent: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        scopeSufficiency: {
+          type: ['string', 'null'],
+        },
+        notes: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+      },
+    },
+    protocolContext: {
+      type: ['object', 'null'],
+      additionalProperties: false,
+      properties: {
+        type: { type: ['string', 'null'] },
+        architecture: { type: ['string', 'null'] },
+        trustAssumptions: {
+          type: ['array', 'null'],
+          items: { type: 'string' },
+        },
+        valueLocations: {
+          type: ['array', 'null'],
+          items: { type: 'string' },
+        },
+        valueMoves: {
+          type: ['array', 'null'],
+          items: { type: 'string' },
+        },
+      },
+    },
+    scope: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['inScope', 'outOfScope', 'scopeFile'],
+      properties: {
+        inScope: { type: 'array', items: { type: 'string' } },
+        outOfScope: { type: 'array', items: { type: 'string' } },
+        scopeFile: { type: ['string', 'null'] },
+      },
+    },
+    invariants: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['property', 'type', 'components', 'critical'],
+        properties: {
+          property: { type: 'string' },
+          type: { type: 'string' },
+          components: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+          critical: { type: 'boolean' },
+        },
+      },
+    },
+    fileSelection: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['priority1', 'priority2', 'skip'],
+      properties: {
+        priority1: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['path', 'reason'],
+            properties: {
+              path: { type: 'string' },
+              reason: { type: 'string' },
+            },
+          },
+        },
+        priority2: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['path', 'reason'],
+            properties: {
+              path: { type: 'string' },
+              reason: { type: 'string' },
+            },
+          },
+        },
+        skip: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['path', 'reason'],
+            properties: {
+              path: { type: 'string' },
+              reason: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
+    programs: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['name', 'entryPoints'],
+        properties: {
+          name: { type: 'string' },
+          entryPoints: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+      },
+    },
+    hunters: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+  },
+};
+
 async function runRecon(
   repoPath: string,
   tracer: Tracer,
@@ -555,6 +696,18 @@ async function runRecon(
   effortProfile: AuditEffort = 'balanced',
 ): Promise<ReconResult> {
   log('\n[RECON] Scanning repository...');
+
+  let lastReconProgressLine = '';
+  const onReconProgress = (phase: string, progress: number, message?: string) => {
+    const normalized = Number.isFinite(progress) && progress > 0
+      ? ` ${Math.round(progress * 100)}%`
+      : '';
+    const detail = message ? ` ${message}` : '';
+    const line = `[RECON][codex] ${phase}${normalized}${detail}`.trim();
+    if (line === lastReconProgressLine) return;
+    lastReconProgressLine = line;
+    log(line);
+  };
 
   const spanId = tracer.startSpan('phase', 'recon', parentSpanId);
   const reconPrompt = await loadPrompt('recon');
@@ -616,6 +769,9 @@ async function runRecon(
       callName: 'recon',
       maxTurns: 1,
       effort: reconEffort,
+      cwd: repoPath,
+      outputSchema: RECON_OUTPUT_SCHEMA,
+      onProgress: onReconProgress,
     },
     tracer,
     spanId,

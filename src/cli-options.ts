@@ -35,8 +35,7 @@ export function normalizeCommandOptions(
 }
 
 export function buildAuditOptions(options: unknown): AuditOptions {
-  // options is already normalized by the CLI before calling this
-  const opts = options as Record<string, unknown>;
+  const opts = normalizeCommandOptions(options);
   const auditOptions: AuditOptions = {};
 
   if (typeof opts.scope === 'string' && opts.scope.length > 0) {

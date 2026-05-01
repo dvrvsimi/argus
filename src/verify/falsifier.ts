@@ -339,6 +339,17 @@ export async function falsifyFinding(
 
   const prompt = buildFalsificationPrompt(finding, ctx);
   const validatorPrompt = await loadValidatorPrompt();
+  let lastProgressLine = '';
+  const onProgress = (phase: string, progress: number, message?: string) => {
+    const normalized = Number.isFinite(progress) && progress > 0
+      ? ` ${Math.round(progress * 100)}%`
+      : '';
+    const detail = message ? ` ${message}` : '';
+    const line = `[FALSIFIER ${finding.id}][codex] ${phase}${normalized}${detail}`.trim();
+    if (line === lastProgressLine) return;
+    lastProgressLine = line;
+    console.log(line);
+  };
 
   try {
     const result = await agentCallAuto(
@@ -349,6 +360,9 @@ export async function falsifyFinding(
         callName: `falsify_${finding.id}`,
         maxTurns: 1,
         effort: DEFAULT_EFFORT.validator,
+        cwd: ctx.repoPath,
+        outputSchema: VALIDATOR_OUTPUT_SCHEMA,
+        onProgress,
       },
       tracer,
       spanId,
@@ -663,6 +677,50 @@ function extractReferencedFiles(
 
 type ValidatorLikeResult = FalsificationResult & {
   validatedSeverity?: string | null;
+};
+
+const VALIDATOR_OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verdict'],
+  properties: {
+    verdict: {
+      type: 'string',
+      enum: ['confirmed', 'false-positive', 'design-decision', 'needs-context'],
+    },
+    validatedSeverity: {
+      type: ['string', 'null'],
+    },
+    mitigationsChecked: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          check: {
+            type: ['string', 'null'],
+          },
+          result: {
+            type: ['string', 'null'],
+          },
+          location: {
+            type: ['string', 'null'],
+          },
+        },
+      },
+    },
+    notes: {
+      type: ['string', 'null'],
+    },
+    impactAssessment: {
+      type: ['string', 'null'],
+    },
+    checklistResults: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+  },
 };
 
 function mapValidatedSeverity(

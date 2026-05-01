@@ -77,6 +77,26 @@ export interface SpecificCheckEntry {
   evidenceClass?: 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';
 }
 
+export interface PostMortemAttackPlaybookEntry {
+  incident: string;
+  source?: string;
+  attackLesson: string;
+  waysToBreak?: string[];
+  /** Protocol-specific alias used by curated profiles, e.g. waysToBreakSSV. */
+  waysToBreakSSV?: string[];
+  entryPoints?: string[];
+  /** Protocol-specific alias used by curated profiles, e.g. ssvEntryPoints. */
+  ssvEntryPoints?: string[];
+  validImpactShape?: string;
+}
+
+export interface HunterAssignmentEntry {
+  hunter: string;
+  goal: string;
+  playbookInputs?: string[];
+  passes?: string[];
+}
+
 export interface ProtocolEntry {
   id: string;
   displayName: string;
@@ -94,6 +114,12 @@ export interface ProtocolEntry {
   criticalFlows?: CriticalFlow[];
   /** Specific grep/trace checks for the codebase. */
   specificChecks?: Array<string | SpecificCheckEntry>;
+  /** Post-mortem-derived attack priors rendered as high-priority hunter memory. */
+  postMortemAttackPlaybook?: PostMortemAttackPlaybookEntry[];
+  /** Hunter-specific passes derived from post-mortem lessons. */
+  hunterAssignments?: HunterAssignmentEntry[];
+  /** Guidance for how protocol memory should be prioritized and merged. */
+  memoryInjectionHints?: string[];
 }
 
 export interface ExploitEntry {
