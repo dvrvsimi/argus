@@ -12,7 +12,7 @@
  *
  * Progressive Rounds (replaces V1 brute-force repetition):
  *   Round 1: Fresh sweep at base effort — catches the obvious.
- *   Round 2: Receives Round 1 findings+rejections, higher effort — digs into gaps.
+ *   Round 2: Receives Round 1 findings+candidates+rejections, higher effort — digs into gaps.
  *   Round 3: Receives all prior context, max effort — creative multi-step chains.
  *   Runs are sequential BY ROUND, parallel WITHIN a round.
  */
@@ -40,7 +40,7 @@ export const MAX_CHARS_PER_BATCH = MAX_TOKENS_PER_BATCH * CHARS_PER_TOKEN;
  * Progressive round strategy. Each round has:
  *   - effort escalation (increasing compute budget)
  *   - a user-prompt directive scoping what this round should focus on
- *   - the previous rounds' findings + rejections injected as XML context
+ *   - the previous rounds' findings + candidates + rejections injected as XML context
  *
  * The system prompt (tuned .md file) is IDENTICAL across rounds — the diversity
  * comes from the user-prompt directive and the prior-round context, not from
@@ -54,7 +54,7 @@ export interface RoundConfig {
   /**
    * Directive appended to the user prompt AFTER the code block.
    * Round 1 has no directive (fresh, unbiased sweep).
-   * Rounds 2-3 reference prior findings injected via <prior_findings> XML.
+   * Rounds 2-3 reference prior findings and candidates injected via <prior_audit_context> XML.
    */
   directive: string;
 }
@@ -100,10 +100,10 @@ export function buildRoundConfigs(config: HunterConfig): RoundConfig[] {
         '**ROUND 2 — DEEPER ANALYSIS**',
         '(This directive supplements your system prompt — your system prompt\'s attack methodology and procedures remain your primary framework. This directive narrows your search scope for this round.)',
         '',
-        'A prior auditor already scanned this code. Their findings and rejected hypotheses are shown in the <prior_audit_context> block above.',
+        'A prior auditor already scanned this code. Their findings, candidate ledger, and rejected hypotheses are shown in the <prior_audit_context> block above.',
         'DO NOT re-report anything already found.',
         'Every new finding in this round must explicitly build on at least ONE prior item from <prior_audit_context>.',
-        'For each candidate, first choose a prior finding or rejection as your pivot, then explain which assumption you are extending, bypassing, or breaking.',
+        'For each candidate, first choose a prior finding, candidate, or rejection as your pivot, then explain which assumption you are extending, bypassing, or breaking.',
         'If your candidate does not depend on a new state interaction, new call path, or a concrete bypass of prior reasoning, drop it.',
         'Focus on:',
         '- Cross-function and cross-contract interactions the first pass likely treated in isolation',
@@ -121,10 +121,10 @@ export function buildRoundConfigs(config: HunterConfig): RoundConfig[] {
         '**ROUND 3 — EXHAUSTIVE CREATIVE SEARCH**',
         '(This directive supplements your system prompt — your system prompt\'s attack methodology and procedures remain your primary framework. This directive narrows your search scope for this round.)',
         '',
-        'Two prior audit passes completed. Their cumulative findings and rejected hypotheses are in <prior_audit_context>.',
+        'Two prior audit passes completed. Their cumulative findings, candidate ledger, and rejected hypotheses are in <prior_audit_context>.',
         'DO NOT re-report anything already found.',
         'This is the final pass: only report attacks that combine multiple state transitions, contradict a prior safety assumption, or require stitching together earlier-round context.',
-        'Every new finding must explicitly cite the prior finding or rejection it extends, composes with, or bypasses.',
+        'Every new finding must explicitly cite the prior finding, candidate, or rejection it extends, composes with, or bypasses.',
         'Prefer exploit chains with setup -> trigger -> extract structure. If the chain is not meaningfully multi-step, it probably belongs to an earlier round and should be dropped.',
         'Go where others wouldn\'t:',
         '- Multi-step attack chains requiring 3+ transactions (setup -> trigger -> extract)',
@@ -163,6 +163,29 @@ export interface PriorRejection {
   reason: string;
 }
 
+export interface PriorCandidate {
+  id: string;
+  type: string;
+  status: string;
+  severityGuess?: string;
+  file: string;
+  function?: string;
+  hypothesis: string;
+  evidence: string;
+  nextProbe: string;
+  blocker?: string;
+  rootCause?: string;
+  invariant?: string;
+  actor?: string;
+  controlledVariables?: string[];
+  impactAsset?: string;
+  falsificationCondition?: string;
+  probeType?: string;
+  runtimeDependency?: string;
+  severityRationale?: string;
+  duplicateRisk?: string;
+}
+
 /**
  * Format prior findings and rejections as XML context for injection into
  * subsequent round prompts. Uses XML to match the hunter preamble convention.
@@ -173,9 +196,10 @@ export interface PriorRejection {
 export function formatPriorRoundContext(
   findings: PriorFinding[],
   rejections: PriorRejection[],
+  candidates: PriorCandidate[],
   completedRounds: number,
 ): string {
-  if (findings.length === 0 && rejections.length === 0) {
+  if (findings.length === 0 && rejections.length === 0 && candidates.length === 0) {
     return '';
   }
 
@@ -225,6 +249,36 @@ export function formatPriorRoundContext(
       );
     }
     lines.push(`  </rejected_hypotheses>`);
+  }
+
+  if (candidates.length > 0) {
+    lines.push(`  <candidate_ledger count="${candidates.length}">`,
+      `    <!-- Concrete smells and near-misses. Deepen, mutate, or falsify them; do not silently discard them. -->`);
+    for (const c of candidates) {
+      const attrs = [
+        `id="${esc(c.id)}"`,
+        `type="${esc(c.type)}"`,
+        `status="${esc(c.status)}"`,
+        c.severityGuess ? `severity_guess="${esc(c.severityGuess)}"` : '',
+        `file="${esc(c.file)}"`,
+        c.function ? `function="${esc(c.function)}"` : '',
+      ].filter(Boolean).join(' ');
+      lines.push(
+        `    <candidate ${attrs}>`,
+        `      <hypothesis>${esc(truncate(c.hypothesis, 500))}</hypothesis>`,
+        c.rootCause ? `      <root_cause>${esc(truncate(c.rootCause, 300))}</root_cause>` : '',
+        c.invariant ? `      <invariant>${esc(truncate(c.invariant, 300))}</invariant>` : '',
+        `      <evidence>${esc(truncate(c.evidence, 500))}</evidence>`,
+        `      <next_probe>${esc(truncate(c.nextProbe, 400))}</next_probe>`,
+        c.falsificationCondition ? `      <falsification_condition>${esc(truncate(c.falsificationCondition, 300))}</falsification_condition>` : '',
+        c.runtimeDependency ? `      <runtime_dependency>${esc(truncate(c.runtimeDependency, 300))}</runtime_dependency>` : '',
+        c.severityRationale ? `      <severity_rationale>${esc(truncate(c.severityRationale, 300))}</severity_rationale>` : '',
+        c.duplicateRisk ? `      <duplicate_risk>${esc(truncate(c.duplicateRisk, 300))}</duplicate_risk>` : '',
+        c.blocker ? `      <blocker>${esc(truncate(c.blocker, 300))}</blocker>` : '',
+        `    </candidate>`,
+      );
+    }
+    lines.push(`  </candidate_ledger>`);
   }
 
   lines.push(`</prior_audit_context>`);

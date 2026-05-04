@@ -443,6 +443,8 @@ export interface AuditContext {
   testGapHints?: string[];
   /** Retrieved structured memory context for hunters. */
   huntMemoryContext?: string;
+  /** Retrieved attack-memory context with probe recipes, still-smells, and runtime blockers. */
+  attackMemoryContext?: string;
   /** Memory-derived runtime policy adjustments. */
   memoryPolicy?: MemoryPolicy;
   /** Vulnerability hypotheses from semantic detector (graph-traversal). */

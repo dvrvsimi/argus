@@ -30,6 +30,8 @@ export type McpSdkServerConfig = ReturnType<typeof createSdkMcpServer>;
 export interface FindingsCollector {
   push(finding: RawFinding): void;
   getFindings(): RawFinding[];
+  pushCandidate(candidate: RawCandidate): void;
+  getCandidates(): RawCandidate[];
   getRejectedHypotheses(): RejectedHypothesis[];
   rejectHypothesis(hypothesis: RejectedHypothesis): void;
 }
@@ -51,10 +53,13 @@ export interface RejectedHypothesis {
 
 export function createFindingsCollector(): FindingsCollector {
   const findings: RawFinding[] = [];
+  const candidates: RawCandidate[] = [];
   const rejectedHypotheses: RejectedHypothesis[] = [];
   return {
     push: (f: RawFinding) => findings.push(f),
     getFindings: () => [...findings],
+    pushCandidate: (c: RawCandidate) => candidates.push(c),
+    getCandidates: () => [...candidates],
     rejectHypothesis: (h: RejectedHypothesis) => rejectedHypotheses.push(h),
     getRejectedHypotheses: () => [...rejectedHypotheses],
   };
@@ -139,6 +144,86 @@ const FindingSchemaShape = {
 export const FindingSchema = z.object(FindingSchemaShape);
 export type RawFinding = z.infer<typeof FindingSchema>;
 
+// ─── Candidate Ledger Schema ────────────────────────────────────────────────
+
+const CandidateSchemaShape = {
+  id: z
+    .string()
+    .describe('Unique candidate ID (e.g., CAND-001, ORACLE-DRIFT-001)'),
+  type: z
+    .string()
+    .describe('Candidate vulnerability type or attack family'),
+  status: z
+    .enum(['unproven', 'needs-poc', 'needs-context', 'likely-low', 'likely-qa', 'scope-risk', 'falsified'])
+    .describe('Why this is not yet a confirmed reportable finding'),
+  severityGuess: z
+    .enum(['critical', 'high', 'medium', 'low', 'info'])
+    .optional()
+    .describe('Current severity guess before validation'),
+  location: z.object({
+    file: z.string().describe('File path containing the suspicious code path'),
+    function: z.string().optional().describe('Function name or signature. Omit for contract-level issues.'),
+    line: z.number().optional().describe('Line number of the suspicious entry point'),
+    endLine: z.number().optional().describe('End line of the suspicious region'),
+  }),
+  hypothesis: z
+    .string()
+    .describe('Concrete attack hypothesis, including the broken invariant or trust assumption'),
+  evidence: z
+    .string()
+    .describe('Specific code/state evidence observed so far'),
+  nextProbe: z
+    .string()
+    .describe('The next concrete test, fuzz target, fork simulation, or manual check needed'),
+  blocker: z
+    .string()
+    .optional()
+    .describe('What currently prevents this from being a confirmed finding'),
+  rootCause: z
+    .string()
+    .optional()
+    .describe('Concise root-cause shape, separate from the exploit hypothesis'),
+  invariant: z
+    .string()
+    .optional()
+    .describe('The protocol/security invariant this candidate may violate'),
+  actor: z
+    .string()
+    .optional()
+    .describe('Actor that can trigger or benefit from the candidate path'),
+  controlledVariables: z
+    .array(z.string())
+    .optional()
+    .describe('Inputs, state, timing, balances, or external values the actor controls'),
+  impactAsset: z
+    .string()
+    .optional()
+    .describe('Asset or obligation affected if the candidate is exploitable'),
+  falsificationCondition: z
+    .string()
+    .optional()
+    .describe('Concrete observation or test result that would disprove this candidate'),
+  probeType: z
+    .enum(['unit', 'fuzz', 'invariant', 'fork', 'live-runtime', 'manual', 'static'])
+    .optional()
+    .describe('Kind of next probe needed'),
+  runtimeDependency: z
+    .string()
+    .optional()
+    .describe('External runtime, bridge, oracle, keeper, precompile, or chain behavior needed to validate'),
+  severityRationale: z
+    .string()
+    .optional()
+    .describe('Why the severity guess is plausible or why it may be downgraded'),
+  duplicateRisk: z
+    .string()
+    .optional()
+    .describe('Known-report, prior-audit, or scope-overlap risk that must be distinguished'),
+} as const;
+
+export const CandidateSchema = z.object(CandidateSchemaShape);
+export type RawCandidate = z.infer<typeof CandidateSchema>;
+
 // ─── Hypothesis Rejection Schema ────────────────────────────────────────────
 
 /**
@@ -184,6 +269,28 @@ async function reportFindingHandler(
   }
 }
 
+async function reportCandidateHandler(
+  collector: FindingsCollector,
+  args: Record<string, unknown>,
+): Promise<ToolResult> {
+  try {
+    collector.pushCandidate(args as RawCandidate);
+    const loc = args.location as { file: string; function?: string };
+    return {
+      content: [{
+        type: 'text' as const,
+        text: `Candidate ${String(args.id)} (${String(args.status)} ${String(args.type)}) recorded at ${loc.file}${loc.function ? ':' + loc.function : ''}`,
+      }],
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      content: [{ type: 'text' as const, text: `Error recording candidate: ${msg}` }],
+      isError: true,
+    };
+  }
+}
+
 async function rejectHypothesisHandler(
   collector: FindingsCollector,
   args: Record<string, unknown>,
@@ -223,6 +330,15 @@ export function createArgusToolDefinitions(collector: FindingsCollector): ToolDe
         'an exploit — use reject_hypothesis instead to record what you investigated.',
       inputSchema: z.toJSONSchema(FindingSchema),
       handler: async (args) => reportFindingHandler(collector, args),
+    },
+    {
+      name: 'report_candidate',
+      description:
+        'Record a concrete suspicious attack path that is not yet a confirmed vulnerability. ' +
+        'Use this for near-misses, smells, scope-risk issues, low/QA candidates, and hypotheses that need a PoC/fork check. ' +
+        'Candidates are preserved for later rounds; do not discard a concrete path just because it is not reportable yet.',
+      inputSchema: z.toJSONSchema(CandidateSchema),
+      handler: async (args) => reportCandidateHandler(collector, args),
     },
     {
       name: 'reject_hypothesis',
@@ -286,9 +402,27 @@ export function createArgusToolServer(collector: FindingsCollector): McpSdkServe
     )) as any,
   };
 
+  const reportCandidateTool: SdkMcpToolDefinition<typeof CandidateSchemaShape> = {
+    name: 'report_candidate',
+    description:
+      'Record a concrete suspicious attack path that is not yet a confirmed vulnerability. ' +
+      'Use this for near-misses, smells, scope-risk issues, low/QA candidates, and hypotheses that need a PoC/fork check. ' +
+      'Candidates are preserved for later rounds; do not discard a concrete path just because it is not reportable yet.',
+    inputSchema: CandidateSchemaShape,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+    handler: async (args) => (await reportCandidateHandler(
+      collector,
+      args as Record<string, unknown>,
+    )) as any,
+  };
+
   return createSdkMcpServer({
     name: 'argus',
     version: '2.0.0',
-    tools: [reportFindingTool, rejectHypothesisTool],
+    tools: [reportFindingTool, reportCandidateTool, rejectHypothesisTool],
   });
 }

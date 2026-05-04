@@ -50,3 +50,5 @@ addresses/
 scripts/
 docs/
 claude-code/
+manual-run/
+*.tar.gz

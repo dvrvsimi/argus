@@ -10,6 +10,7 @@ import { classifyEvidenceClass, inferFileSurfaceFamilies } from '../context/surf
 import type { MemoryPolicy, Severity } from '../types/index.js';
 import type { AuditBankCase } from '../knowledge/audit-bank.js';
 import { retrieveAuditBankCases } from '../knowledge/audit-bank.js';
+import { AttackMemoryStore } from './attack-memory.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -920,6 +921,7 @@ export class MemoryStore {
     await writeFile(this.lessonsPath(), toNdjson(lessons), 'utf-8');
     await writeFile(this.hunterStatsPath(), JSON.stringify(hunterStats, null, 2), 'utf-8');
     await writeFile(this.contextStatsPath(), JSON.stringify(contextStats, null, 2), 'utf-8');
+    await new AttackMemoryStore().sync();
 
     return {
       findings: normalizedFindings,

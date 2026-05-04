@@ -40,7 +40,7 @@ import type { Verdict, VerdictStatus } from './feedback/verdicts.js';
 import { falsifyAll, type FalsificationContext } from './verify/falsifier.js';
 
 // Coordinator (Phase 5)
-import { runCoordinator, type HunterOutputIssue } from './agents/coordinator.js';
+import { runCoordinator, type CandidateV2, type HunterOutputIssue } from './agents/coordinator.js';
 
 // Circuit Breaker (Phase 6)
 import { CircuitBreaker } from './breaker/rules.js';
@@ -48,6 +48,7 @@ import { CircuitBreaker } from './breaker/rules.js';
 // Metrics
 import { buildAuditMetrics } from './metrics/tracker.js';
 import { MemoryStore, formatHuntMemoryContext, formatValidationMemoryContext } from './memory/store.js';
+import { AttackMemoryStore, formatAttackMemoryContext } from './memory/attack-memory.js';
 
 // Kept from v1
 import { extractDeterministic } from './context/deterministic.js';
@@ -986,6 +987,7 @@ function generateMarkdownReport(
   findings: FindingV2[],
   profile: CodebaseProfile,
   rawFindingCount: number,
+  candidates: CandidateV2[] = [],
 ): string {
   const lines: string[] = [];
 
@@ -1029,8 +1031,64 @@ function generateMarkdownReport(
   }
   lines.push('');
   lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} confirmed, ${needsContext.length} need context), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${disproved.length + partitions.excludedDisproved.length} disproved`);
+  lines.push(`**Candidate ledger:** ${candidates.length} unconfirmed attack path${candidates.length === 1 ? '' : 's'} preserved for follow-up`);
   lines.push(`**Excluded after validation:** ${survivedExcluded.length} surviving findings excluded (${excludedArtifact.length} artifact/context, ${excludedBreaker.length} circuit breaker)`);
   lines.push('');
+
+  if (candidates.length > 0) {
+    lines.push(`## Candidate Ledger (${candidates.length})`);
+    lines.push('');
+    lines.push('These are concrete attack paths or near-misses that hunters could not yet promote to confirmed findings. They are preserved so later rounds and manual review can deepen, mutate, or falsify them instead of losing the trail.');
+    lines.push('');
+    for (const c of candidates) {
+      const sev = c.severityGuess ? ` | severity guess: ${c.severityGuess}` : '';
+      lines.push(`### ${c.id}: ${c.type} (${c.status}${sev})`);
+      lines.push('');
+      lines.push(`**File:** ${c.file}${c.function ? ` | **Function:** ${c.function}` : ''}`);
+      lines.push(`**Hunter:** ${c.hunter}_r${c.round} | **Batch:** ${c.batch}`);
+      lines.push('');
+      lines.push(`**Hypothesis:** ${c.hypothesis}`);
+      lines.push('');
+      lines.push(`**Evidence:** ${c.evidence}`);
+      lines.push('');
+      lines.push(`**Next Probe:** ${c.nextProbe}`);
+      if (c.rootCause) {
+        lines.push('');
+        lines.push(`**Root Cause Shape:** ${c.rootCause}`);
+      }
+      if (c.invariant) {
+        lines.push('');
+        lines.push(`**Invariant:** ${c.invariant}`);
+      }
+      if (c.actor || c.impactAsset) {
+        lines.push('');
+        lines.push(`**Actor/Impact:** ${[c.actor ? `actor: ${c.actor}` : '', c.impactAsset ? `asset: ${c.impactAsset}` : ''].filter(Boolean).join(' | ')}`);
+      }
+      if (c.falsificationCondition) {
+        lines.push('');
+        lines.push(`**Falsification Condition:** ${c.falsificationCondition}`);
+      }
+      if (c.runtimeDependency) {
+        lines.push('');
+        lines.push(`**Runtime Dependency:** ${c.runtimeDependency}`);
+      }
+      if (c.severityRationale) {
+        lines.push('');
+        lines.push(`**Severity Rationale:** ${c.severityRationale}`);
+      }
+      if (c.duplicateRisk) {
+        lines.push('');
+        lines.push(`**Duplicate/Scope Risk:** ${c.duplicateRisk}`);
+      }
+      if (c.blocker) {
+        lines.push('');
+        lines.push(`**Current Blocker:** ${c.blocker}`);
+      }
+      lines.push('');
+      lines.push('---');
+      lines.push('');
+    }
+  }
 
   // Main findings
   if (confirmed.length > 0) {
@@ -1357,6 +1415,8 @@ export interface AuditResult {
   auditId: string;
   /** All findings after falsification (includes survived, demoted, disproved). */
   findings: FindingV2[];
+  /** Concrete unconfirmed attack paths preserved from hunter rounds. */
+  candidates: CandidateV2[];
   /** Findings that survived falsification and aren't demoted. */
   confirmedFindings: FindingV2[];
   /** Findings grouped by falsification status for machine consumers. */
@@ -1390,6 +1450,7 @@ export interface AuditResult {
     survivedTotal?: number;
     survivedExcluded?: number;
     demoted: number;
+    candidates: number;
   };
   /** Hunter output issues that require review even if the run completed. */
   hunterOutputIssues: HunterOutputIssue[];
@@ -1420,6 +1481,7 @@ export async function audit(
   const tracer = new Tracer();
   const verdictStore = new VerdictStore();
   const memoryStore = new MemoryStore();
+  const attackMemoryStore = new AttackMemoryStore();
   const breaker = new CircuitBreaker();
   const effortProfile = _options?.effortProfile ?? 'balanced';
 
@@ -1437,6 +1499,8 @@ export async function audit(
   try {
     const memorySnapshot = await memoryStore.syncFromReports(verdictStore);
     log(`\n[MEMORY] Synced ${memorySnapshot.findings.length} finding memories, ${memorySnapshot.lessons.length} lessons`);
+    const attackMemorySnapshot = await attackMemoryStore.loadSnapshot();
+    log(`[MEMORY] Synced attack memory: ${attackMemorySnapshot.attackPatterns.length} patterns, ${attackMemorySnapshot.probeRecipes.length} recipes, ${attackMemorySnapshot.candidateLedger.length} candidates, ${attackMemorySnapshot.stillSmells.length} smells`);
 
     // Refresh circuit breaker from historical verdicts
     await breaker.refresh(verdictStore);
@@ -1892,6 +1956,21 @@ export async function audit(
       evidenceClasses: surfaceContext.evidenceClassesPresent,
       hunterTypes: recon.hunters ?? [],
     });
+    const attackMemory = await attackMemoryStore.retrieve({
+      chain: recon.chain,
+      target: repoPath,
+      protocolId: normalizeProtocolIdFromTarget(repoPath),
+      protocolType: protocolMatch?.entry.type,
+      surfaceFamilies: surfaceContext.surfaceFamilies,
+      evidenceClasses: surfaceContext.evidenceClassesPresent,
+      hunterTypes: recon.hunters ?? [],
+      text: [
+        protocolMatch?.entry.type,
+        ...(surfaceContext.surfaceFamilies ?? []),
+        ...(recon.invariants ?? []).map((invariant) => invariant.property),
+        ...(recon.protocolContext?.valueLocations ?? []),
+      ].filter(Boolean).join(' '),
+    });
     const memoryPolicyAdjustment = await memoryStore.derivePolicy({
       chain: recon.chain,
       protocolId: normalizeProtocolIdFromTarget(repoPath),
@@ -1901,8 +1980,17 @@ export async function audit(
       hunterTypes: recon.hunters ?? [],
     });
     const huntMemoryContext = formatHuntMemoryContext(huntMemory);
+    const attackMemoryContext = formatAttackMemoryContext(attackMemory);
     if (huntMemory.lessons.length > 0 || huntMemory.findings.length > 0 || huntMemory.hunterStats.length > 0) {
       log(`[MEMORY] Hunt retrieval: ${huntMemory.lessons.length} lessons, ${huntMemory.findings.length} similar findings, ${huntMemory.hunterStats.length} hunter stats`);
+    }
+    if (
+      attackMemory.attackPatterns.length > 0 ||
+      attackMemory.probeRecipes.length > 0 ||
+      attackMemory.stillSmells.length > 0 ||
+      attackMemory.runtimeAssumptions.length > 0
+    ) {
+      log(`[MEMORY] Attack retrieval: ${attackMemory.attackPatterns.length} patterns, ${attackMemory.probeRecipes.length} recipes, ${attackMemory.stillSmells.length} smells, ${attackMemory.runtimeAssumptions.length} runtime blockers`);
     }
     if (memoryPolicyAdjustment.reasons.length > 0) {
       log(`[MEMORY] Policy adjustments: ${memoryPolicyAdjustment.reasons.join(' | ')}`);
@@ -1924,6 +2012,7 @@ export async function audit(
       surfaceContext,
       testGapHints: testGapHints.length > 0 ? testGapHints : undefined,
       huntMemoryContext: huntMemoryContext || undefined,
+      attackMemoryContext: attackMemoryContext || undefined,
       memoryPolicy: memoryPolicyAdjustment.policy,
       hypotheses,
       stateDependencies: expansion.stateDependencies,
@@ -1950,23 +2039,24 @@ export async function audit(
     });
 
     // Aggregate per-hunter stats for logging
-    const hunterStats = new Map<string, { count: number; cost: number; errors: number }>();
+    const hunterStats = new Map<string, { count: number; candidates: number; cost: number; errors: number }>();
     for (const hr of coordResult.hunterResults) {
       const key = hr.hunter;
-      const s = hunterStats.get(key) ?? { count: 0, cost: 0, errors: 0 };
+      const s = hunterStats.get(key) ?? { count: 0, candidates: 0, cost: 0, errors: 0 };
       s.count += hr.findingsCount;
+      s.candidates += hr.candidatesCount;
       s.cost += hr.costUsd;
       if (hr.error) s.errors++;
       hunterStats.set(key, s);
     }
     for (const [hunter, s] of hunterStats) {
       const status = s.errors > 0
-        ? chalk.red(`${s.count} findings, ${s.errors} errors`)
-        : chalk.green(`${s.count} findings`);
+        ? chalk.red(`${s.count} findings, ${s.candidates} candidates, ${s.errors} errors`)
+        : chalk.green(`${s.count} findings, ${s.candidates} candidates`);
       log(`  [${hunter}] ${status} ($${s.cost.toFixed(4)})`);
     }
 
-    log(`\n[HUNT] Total: ${coordResult.findings.length} unique findings (${coordResult.totalFindingsRaw} raw) from ${hunterStats.size} hunters`);
+    log(`\n[HUNT] Total: ${coordResult.findings.length} unique findings (${coordResult.totalFindingsRaw} raw), ${coordResult.candidates.length} candidates from ${hunterStats.size} hunters`);
 
     // ─── Phase 3: Falsification ──────────────────────────────────────────
     log(`\n${chalk.bold('[FALSIFY]')} Attempting to disprove ${coordResult.findings.length} findings...`);
@@ -2075,6 +2165,7 @@ export async function audit(
       enrichedFindings,
       profile,
       coordResult.totalFindingsRaw,
+      coordResult.candidates,
     );
 
     // Build severity and type breakdowns
@@ -2090,6 +2181,7 @@ export async function audit(
       target: repoPath,
       chain: profile.chain,
       raw_findings: coordResult.totalFindingsRaw,
+      candidates: coordResult.candidates.length,
       deduped_findings: enrichedFindings.length,
       total_findings: activeConfirmed.length,
       findings_survived_total: partitions.survivedTotal.length,
@@ -2159,6 +2251,7 @@ export async function audit(
         demoted: demotedCount,
         demoted_artifact: partitions.excludedArtifact.length,
         demoted_breaker: partitions.excludedBreaker.length,
+        candidates: coordResult.candidates.length,
       },
       findings_by_status: {
         confirmed: activeConfirmed.map(f => f.id),
@@ -2178,16 +2271,25 @@ export async function audit(
         excluded_breaker: partitions.excludedBreaker.map(f => f.id),
       },
       findings: enrichedFindings,
+      candidates: coordResult.candidates,
       hunters: coordResult.hunterResults,
       hunter_output_issues: coordResult.hunterOutputIssues,
     }, null, 2), 'utf-8');
     await tracer.flush(tracePath);
     await writeFile(metricsPath, JSON.stringify(metrics, null, 2), 'utf-8');
+    const blackboard = await attackMemoryStore.updateBlackboardFromAudit({
+      auditId,
+      target: repoPath,
+      candidates: coordResult.candidates,
+      findings: enrichedFindings,
+    });
+    log(`[MEMORY] Blackboard updated: ${blackboard.still_smells.length} smells, ${blackboard.runtime_dependencies.length} runtime dependencies`);
     await memoryStore.syncFromReports(verdictStore);
 
     log(`\n${chalk.bold('═'.repeat(60))}`);
     log(chalk.bold(`AUDIT COMPLETE`));
     log(`Findings: ${activeConfirmed.length} confirmed (${partitions.needsContext.length} need context, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
+    log(`Candidates: ${coordResult.candidates.length}`);
     log(`Cost: $${coordResult.totalCostUsd.toFixed(4)}`);
     log(`Duration: ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
     log(`\nReport: ${outputBase}`);
@@ -2200,6 +2302,7 @@ export async function audit(
     return {
       auditId,
       findings: enrichedFindings,
+      candidates: coordResult.candidates,
       confirmedFindings: activeConfirmed,
       findingsByStatus: {
         confirmed: activeConfirmed,
@@ -2223,6 +2326,7 @@ export async function audit(
         survivedTotal: partitions.survivedTotal.length,
         survivedExcluded: partitions.survivedExcluded.length,
         demoted: demotedCount,
+        candidates: coordResult.candidates.length,
       },
       hunterOutputIssues: coordResult.hunterOutputIssues,
       reportPath: outputBase,

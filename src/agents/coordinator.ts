@@ -31,6 +31,7 @@ import {
   type RoundConfig,
   type PriorFinding,
   type PriorRejection,
+  type PriorCandidate,
 } from './hunters.js';
 import { buildPathHunterPreamble } from '../context/hunter-preamble.js';
 import { type HunterType } from './hunters.js';
@@ -41,7 +42,7 @@ import {
 } from '../context/surface-context.js';
 import { agentCallAuto, type AgentCallResult } from '../engine/sdk-client.js';
 import { getRouter } from '../providers/index.js';
-import { FindingSchema, type RawFinding } from '../engine/tools.js';
+import { CandidateSchema, FindingSchema, type RawCandidate, type RawFinding } from '../engine/tools.js';
 import type { Tracer } from '../trace/tracer.js';
 import type { AuditContext, FindingV2 } from '../types/index.js';
 import { inferReasoningFromRawFinding } from '../reasoning/chains.js';
@@ -51,6 +52,7 @@ import { capSeverity } from '../memory/store.js';
 
 export interface CoordinatorResult {
   findings: FindingV2[];
+  candidates: CandidateV2[];
   /** Pre-dedup count (sum across all rounds). */
   totalFindingsRaw: number;
   hunterResults: HunterRunResult[];
@@ -68,6 +70,7 @@ export interface HunterRunResult {
   batch: number;
   model: string;
   findingsCount: number;
+  candidatesCount: number;
   rejectionsCount: number;
   costUsd: number;
   durationMs: number;
@@ -80,6 +83,33 @@ export interface HunterRunResult {
 }
 
 type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated';
+
+export interface CandidateV2 {
+  id: string;
+  type: string;
+  status: RawCandidate['status'];
+  severityGuess?: RawCandidate['severityGuess'];
+  file: string;
+  function?: string;
+  lines?: [number, number];
+  hypothesis: string;
+  evidence: string;
+  nextProbe: string;
+  blocker?: string;
+  rootCause?: string;
+  invariant?: string;
+  actor?: string;
+  controlledVariables?: string[];
+  impactAsset?: string;
+  falsificationCondition?: string;
+  probeType?: RawCandidate['probeType'];
+  runtimeDependency?: string;
+  severityRationale?: string;
+  duplicateRisk?: string;
+  hunter: string;
+  round: number;
+  batch: number;
+}
 
 export interface HunterOutputIssue {
   hunter: string;
@@ -140,6 +170,34 @@ Required output shape:
       "recommendation": "string",
       "references": ["optional reference"]
     }
+  ],
+  "candidates": [
+    {
+      "id": "string",
+      "type": "string",
+      "status": "unproven | needs-poc | needs-context | likely-low | likely-qa | scope-risk | falsified",
+      "severityGuess": "critical | high | medium | low | info",
+      "location": {
+        "file": "string",
+        "function": "string or omitted",
+        "line": 123,
+        "endLine": 130
+      },
+      "hypothesis": "concrete attack hypothesis",
+      "evidence": "specific code/state evidence seen so far",
+      "nextProbe": "next concrete PoC, fuzz, fork, or manual verification step",
+      "blocker": "why this is not a confirmed finding yet",
+      "rootCause": "optional concise root-cause shape",
+      "invariant": "optional invariant that may be broken",
+      "actor": "optional actor who can trigger or benefit",
+      "controlledVariables": ["optional attacker-controlled inputs/state/timing"],
+      "impactAsset": "optional affected asset or obligation",
+      "falsificationCondition": "optional concrete observation that would disprove it",
+      "probeType": "optional unit | fuzz | invariant | fork | live-runtime | manual | static",
+      "runtimeDependency": "optional external runtime needed for validation",
+      "severityRationale": "optional severity and downgrade reasoning",
+      "duplicateRisk": "optional known-report/scope-overlap risk"
+    }
   ]
 }
 
@@ -148,9 +206,12 @@ Optional fields only when they materially improve exploitability:
 - evidence.exploitScenario
 - evidence.prerequisites
 - exploitPath
+- candidate.rootCause / invariant / actor / controlledVariables / impactAsset
+- candidate.falsificationCondition / probeType / runtimeDependency / severityRationale / duplicateRisk
 
-If there are no valid findings, return exactly:
-{"findings":[]}
+If there are no valid findings, still preserve concrete near-misses in candidates.
+If there are no findings and no candidates, return exactly:
+{"findings":[],"candidates":[]}
 
 Keep every string concise. Do not repeat code already present in codeSnippet.
 </direct_output_mode>`;
@@ -221,6 +282,57 @@ const DIRECT_HUNTER_OUTPUT_SCHEMA: Record<string, unknown> = {
         },
       },
     },
+    candidates: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'type', 'status', 'location', 'hypothesis', 'evidence', 'nextProbe'],
+        properties: {
+          id: { type: 'string' },
+          type: { type: 'string' },
+          status: {
+            type: 'string',
+            enum: ['unproven', 'needs-poc', 'needs-context', 'likely-low', 'likely-qa', 'scope-risk', 'falsified'],
+          },
+          severityGuess: {
+            type: 'string',
+            enum: ['critical', 'high', 'medium', 'low', 'info'],
+          },
+          location: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['file'],
+            properties: {
+              file: { type: 'string' },
+              function: { type: ['string', 'null'] },
+              line: { type: 'number' },
+              endLine: { type: 'number' },
+            },
+          },
+          hypothesis: { type: 'string' },
+          evidence: { type: 'string' },
+          nextProbe: { type: 'string' },
+          blocker: { type: ['string', 'null'] },
+          rootCause: { type: ['string', 'null'] },
+          invariant: { type: ['string', 'null'] },
+          actor: { type: ['string', 'null'] },
+          controlledVariables: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+          impactAsset: { type: ['string', 'null'] },
+          falsificationCondition: { type: ['string', 'null'] },
+          probeType: {
+            type: ['string', 'null'],
+            enum: ['unit', 'fuzz', 'invariant', 'fork', 'live-runtime', 'manual', 'static', null],
+          },
+          runtimeDependency: { type: ['string', 'null'] },
+          severityRationale: { type: ['string', 'null'] },
+          duplicateRisk: { type: ['string', 'null'] },
+        },
+      },
+    },
   },
 };
 
@@ -238,6 +350,7 @@ function stripMarkdownFences(text: string): string {
 
 interface ParsedHunterOutput {
   findings: RawFinding[];
+  candidates: RawCandidate[];
   invalidCandidates: number;
   normalizationWarnings: string[];
   outputStatus: HunterOutputStatus;
@@ -328,7 +441,7 @@ function normalizeRawFindingCandidate(
     severity: candidate.severity,
     location: {
       file: location.file,
-      function: location.function,
+      function: typeof location.function === 'string' ? location.function : undefined,
       line: typeof location.line === 'number' ? location.line : undefined,
       endLine: typeof location.endLine === 'number' ? location.endLine : undefined,
     },
@@ -360,6 +473,76 @@ function normalizeRawFindingCandidate(
   return parsed.data;
 }
 
+function normalizeRawAttackCandidate(
+  item: unknown,
+  warnings: string[],
+): RawCandidate | null {
+  if (!item || typeof item !== 'object') return null;
+
+  const candidate = item as Record<string, unknown>;
+  const location = candidate.location && typeof candidate.location === 'object'
+    ? candidate.location as Record<string, unknown>
+    : {};
+
+  const normalized = {
+    id: candidate.id,
+    type: candidate.type,
+    status: candidate.status,
+    severityGuess: typeof candidate.severityGuess === 'string' ? candidate.severityGuess : undefined,
+    location: {
+      file: location.file,
+      function: typeof location.function === 'string' ? location.function : undefined,
+      line: typeof location.line === 'number' ? location.line : undefined,
+      endLine: typeof location.endLine === 'number' ? location.endLine : undefined,
+    },
+    hypothesis: candidate.hypothesis,
+    evidence: candidate.evidence,
+    nextProbe: candidate.nextProbe,
+    blocker: typeof candidate.blocker === 'string' ? candidate.blocker : undefined,
+    rootCause: typeof candidate.rootCause === 'string' ? candidate.rootCause : undefined,
+    invariant: typeof candidate.invariant === 'string' ? candidate.invariant : undefined,
+    actor: typeof candidate.actor === 'string' ? candidate.actor : undefined,
+    controlledVariables: normalizeStringArray(candidate.controlledVariables, 'candidate.controlledVariables', warnings),
+    impactAsset: typeof candidate.impactAsset === 'string' ? candidate.impactAsset : undefined,
+    falsificationCondition: typeof candidate.falsificationCondition === 'string' ? candidate.falsificationCondition : undefined,
+    probeType: typeof candidate.probeType === 'string' ? candidate.probeType : undefined,
+    runtimeDependency: typeof candidate.runtimeDependency === 'string' ? candidate.runtimeDependency : undefined,
+    severityRationale: typeof candidate.severityRationale === 'string' ? candidate.severityRationale : undefined,
+    duplicateRisk: typeof candidate.duplicateRisk === 'string' ? candidate.duplicateRisk : undefined,
+  };
+
+  const parsed = CandidateSchema.safeParse(normalized);
+  if (!parsed.success) {
+    warnings.push('candidate: dropped invalid candidate ledger entry');
+    return null;
+  }
+  validateCandidateQuality(parsed.data, warnings);
+  return parsed.data;
+}
+
+function validateCandidateQuality(candidate: RawCandidate, warnings: string[]): void {
+  const id = candidate.id || 'unknown';
+  if (candidate.nextProbe.trim().length < 20 || !/(test|poc|fuzz|invariant|fork|live|call|simulate|assert|prove|verify|check)/i.test(candidate.nextProbe)) {
+    warnings.push(`candidate:${id}: nextProbe is not concrete enough for durable memory`);
+  }
+  if (candidate.status === 'needs-poc' && !candidate.falsificationCondition) {
+    warnings.push(`candidate:${id}: needs-poc candidate missing falsificationCondition`);
+  }
+  if (
+    candidate.status === 'needs-context' &&
+    /(runtime|live|testnet|mainnet|bridge|oracle|precompile|keeper|external)/i.test([candidate.hypothesis, candidate.evidence, candidate.nextProbe, candidate.blocker].join(' ')) &&
+    !candidate.runtimeDependency
+  ) {
+    warnings.push(`candidate:${id}: external-context candidate missing runtimeDependency`);
+  }
+  if (
+    (candidate.severityGuess === 'high' || candidate.severityGuess === 'medium') &&
+    (!candidate.impactAsset || !candidate.severityRationale)
+  ) {
+    warnings.push(`candidate:${id}: ${candidate.severityGuess} severity guess missing impactAsset or severityRationale`);
+  }
+}
+
 function parseDirectHunterFindings(
   text: string,
   hunterType: string,
@@ -372,6 +555,7 @@ function parseDirectHunterFindings(
       (meta?.outputTokens ?? 0) >= 4000;
     return {
       findings: [],
+      candidates: [],
       invalidCandidates: 0,
       normalizationWarnings: likelyTruncated
         ? ['output: model exhausted output budget before emitting parseable JSON']
@@ -392,15 +576,20 @@ function parseDirectHunterFindings(
   try {
     const repaired = jsonrepair(candidate);
     const parsed = JSON.parse(repaired) as unknown;
-    const arr = Array.isArray(parsed)
+    const findingsArr = Array.isArray(parsed)
       ? parsed
       : parsed && typeof parsed === 'object' && Array.isArray((parsed as { findings?: unknown[] }).findings)
         ? (parsed as { findings: unknown[] }).findings
         : [];
+    const candidatesArr =
+      parsed && typeof parsed === 'object' && Array.isArray((parsed as { candidates?: unknown[] }).candidates)
+        ? (parsed as { candidates: unknown[] }).candidates
+        : [];
 
     const findings: RawFinding[] = [];
+    const candidates: RawCandidate[] = [];
     let invalidCandidates = 0;
-    for (const item of arr) {
+    for (const item of findingsArr) {
       const normalized = normalizeRawFindingCandidate(item, hunterType, normalizationWarnings);
       if (normalized) {
         findings.push(normalized);
@@ -408,9 +597,18 @@ function parseDirectHunterFindings(
         invalidCandidates++;
       }
     }
+    for (const item of candidatesArr) {
+      const normalized = normalizeRawAttackCandidate(item, normalizationWarnings);
+      if (normalized) {
+        candidates.push(normalized);
+      } else {
+        invalidCandidates++;
+      }
+    }
 
     return {
       findings,
+      candidates,
       invalidCandidates,
       normalizationWarnings,
       outputStatus: invalidCandidates > 0 ? 'partial-invalid' : 'ok',
@@ -421,6 +619,7 @@ function parseDirectHunterFindings(
       (meta?.outputTokens ?? 0) >= 4000;
     return {
       findings: [],
+      candidates: [],
       invalidCandidates: 0,
       normalizationWarnings: [
         likelyTruncated
@@ -455,6 +654,10 @@ function buildHunterPayload(
     parts.push(`<argus_memory>
 ${context.huntMemoryContext}
 </argus_memory>`);
+  }
+
+  if (context.attackMemoryContext) {
+    parts.push(context.attackMemoryContext);
   }
 
   const postMortemAttackMemory = formatPostMortemAttackMemory(context, hunterType);
@@ -932,6 +1135,7 @@ export async function runCoordinator(
 
   // 3. Progressive rounds
   const allFindings: FindingV2[] = [];
+  const allCandidates: CandidateV2[] = [];
   const allHunterResults: HunterRunResult[] = [];
   const hunterOutputIssues: HunterOutputIssue[] = [];
   let totalCost = 0;
@@ -939,9 +1143,10 @@ export async function runCoordinator(
   // Cumulative context passed between rounds
   let cumulativeFindings: PriorFinding[] = [];
   let cumulativeRejections: PriorRejection[] = [];
+  let cumulativeCandidates: PriorCandidate[] = [];
 
   // Track which (hunter, batch) pairs were clean across rounds.
-  // "Clean" = zero findings AND zero rejections (hunter had nothing to say).
+  // "Clean" = zero findings, candidates, and rejections (hunter had nothing to say).
   // Only skip in round 3+ — each pair gets at least a fresh sweep (round 1)
   // plus one pass with prior context (round 2) before being declared barren.
   const cleanBatches = new Set<string>();
@@ -956,6 +1161,7 @@ export async function runCoordinator(
     const priorContext = formatPriorRoundContext(
       cumulativeFindings,
       cumulativeRejections,
+      cumulativeCandidates,
       roundNum - 1,
     );
 
@@ -965,8 +1171,8 @@ export async function runCoordinator(
       `\n[HUNT] Round ${roundNum}/${roundsToRun}` +
       (roundNum === 1
         ? ' (fresh sweep)'
-        : cumulativeFindings.length > 0 || cumulativeRejections.length > 0
-          ? ` (${cumulativeFindings.length} prior findings, ${cumulativeRejections.length} rejections)`
+        : cumulativeFindings.length > 0 || cumulativeCandidates.length > 0 || cumulativeRejections.length > 0
+          ? ` (${cumulativeFindings.length} prior findings, ${cumulativeCandidates.length} candidates, ${cumulativeRejections.length} rejections)`
           : ' (no prior context)'),
     );
 
@@ -1000,7 +1206,7 @@ export async function runCoordinator(
 
       for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
         // Skip batches that were clean in prior rounds for this hunter.
-        // "Clean" = hunter had nothing to say (0 findings, 0 rejections).
+        // "Clean" = hunter had nothing to say (0 findings, candidates, or rejections).
         // Only kicks in for round 3+ — round 2 always runs because the prior
         // context from other hunters/batches might reveal new angles.
         const batchKey = `${config.type}::${batchIdx}`;
@@ -1040,6 +1246,7 @@ export async function runCoordinator(
 
     // Collect this round's results
     let roundFindingsCount = 0;
+    let roundCandidatesCount = 0;
     let roundRejectionsCount = 0;
 
     for (const settled of roundResults) {
@@ -1051,6 +1258,7 @@ export async function runCoordinator(
           batch: r.batch,
           model: r.model,
           findingsCount: r.findings.length,
+          candidatesCount: r.candidates.length,
           rejectionsCount: r.rejections.length,
           costUsd: r.costUsd,
           durationMs: r.durationMs,
@@ -1074,6 +1282,7 @@ export async function runCoordinator(
         }
         totalCost += r.costUsd;
         allFindings.push(...r.findings);
+        allCandidates.push(...r.candidates);
 
         // Accumulate for next round's context
         for (const f of r.findings) {
@@ -1089,8 +1298,12 @@ export async function runCoordinator(
         for (const rej of r.rejections) {
           cumulativeRejections.push(rej);
         }
+        for (const candidate of r.candidates) {
+          cumulativeCandidates.push(candidateToPriorCandidate(candidate));
+        }
 
         roundFindingsCount += r.findings.length;
+        roundCandidatesCount += r.candidates.length;
         roundRejectionsCount += r.rejections.length;
 
         if (
@@ -1100,8 +1313,8 @@ export async function runCoordinator(
           (
             (
               context.hunterSurfaceIntents?.[r.hunterType]?.scopePolicy === 'implementation-first'
-                ? r.findings.length > 0
-                : (r.findings.length > 0 || r.rejections.length > 0)
+                ? (r.findings.length > 0 || r.candidates.length > 0)
+                : (r.findings.length > 0 || r.candidates.length > 0 || r.rejections.length > 0)
             )
           )
         ) {
@@ -1117,6 +1330,7 @@ export async function runCoordinator(
           batch: 0,
           model: 'unknown',
           findingsCount: 0,
+          candidatesCount: 0,
           rejectionsCount: 0,
           costUsd: 0,
           durationMs: 0,
@@ -1127,12 +1341,12 @@ export async function runCoordinator(
     }
 
     // Populate cleanBatches: if a (hunter, batch) pair produced nothing
-    // (0 findings AND 0 rejections), mark it clean so subsequent rounds skip it.
+    // (0 findings, candidates, or rejections), mark it clean so subsequent rounds skip it.
     for (let i = 0; i < roundResults.length; i++) {
       const settled = roundResults[i];
       if (settled.status === 'fulfilled') {
         const r = settled.value;
-        if (r.outputStatus === 'ok' && r.findings.length === 0 && r.rejections.length === 0) {
+        if (r.outputStatus === 'ok' && r.findings.length === 0 && r.candidates.length === 0 && r.rejections.length === 0) {
           cleanBatches.add(promiseBatchKeys[i]);
         }
       }
@@ -1143,24 +1357,27 @@ export async function runCoordinator(
     // don't get bloated context with duplicates
     cumulativeFindings = deduplicatePriorFindings(cumulativeFindings);
     cumulativeRejections = deduplicatePriorRejections(cumulativeRejections);
+    cumulativeCandidates = deduplicatePriorCandidates(cumulativeCandidates);
 
     tracer.endSpan(roundSpanId, {
       round: roundNum,
       findings_this_round: roundFindingsCount,
+      candidates_this_round: roundCandidatesCount,
       rejections_this_round: roundRejectionsCount,
       cumulative_findings: cumulativeFindings.length,
+      cumulative_candidates: cumulativeCandidates.length,
       cumulative_rejections: cumulativeRejections.length,
     });
 
     console.error(
-      `[HUNT] Round ${roundNum}: ${roundFindingsCount} findings, ${roundRejectionsCount} rejections`,
+      `[HUNT] Round ${roundNum}: ${roundFindingsCount} findings, ${roundCandidatesCount} candidates, ${roundRejectionsCount} rejections`,
     );
 
     const roundHadOutputIssues = roundResults.some(
       (settled) => settled.status === 'fulfilled' && settled.value.outputStatus !== 'ok',
     );
 
-    if (roundNum === 1 && roundFindingsCount === 0 && roundRejectionsCount === 0 && !roundHadOutputIssues) {
+    if (roundNum === 1 && roundFindingsCount === 0 && roundCandidatesCount === 0 && roundRejectionsCount === 0 && !roundHadOutputIssues) {
       roundOneWasBarren = true;
     }
 
@@ -1185,9 +1402,9 @@ export async function runCoordinator(
   }
 
   // 4. Run meta-hunters (path-hunter) with cumulative context from all rounds
-  if (runMetaHunters && metaConfigs.length > 0 && cumulativeFindings.length > 0) {
+  if (runMetaHunters && metaConfigs.length > 0 && (cumulativeFindings.length > 0 || cumulativeCandidates.length > 0)) {
     const metaSpanId = tracer.startSpan('phase', 'hunt_meta', phaseSpanId);
-    console.error(`\n[HUNT] Running ${metaConfigs.length} meta-hunter(s) with ${cumulativeFindings.length} prior findings...`);
+    console.error(`\n[HUNT] Running ${metaConfigs.length} meta-hunter(s) with ${cumulativeFindings.length} prior findings and ${cumulativeCandidates.length} candidates...`);
 
     const metaPromises: Array<Promise<SingleRunResult>> = [];
 
@@ -1202,6 +1419,7 @@ export async function runCoordinator(
             systemPrompts.get(metaConfig.type)!,
             cumulativeFindings,
             cumulativeRejections,
+            cumulativeCandidates,
             context,
             tracer,
             metaSpanId,
@@ -1222,6 +1440,7 @@ export async function runCoordinator(
           batch: r.batch,
           model: r.model,
           findingsCount: r.findings.length,
+          candidatesCount: r.candidates.length,
           rejectionsCount: r.rejections.length,
           costUsd: r.costUsd,
           durationMs: r.durationMs,
@@ -1245,6 +1464,7 @@ export async function runCoordinator(
         }
         totalCost += r.costUsd;
         allFindings.push(...r.findings);
+        allCandidates.push(...r.candidates);
         metaFindingsCount += r.findings.length;
       } else {
         const err = settled.reason instanceof Error
@@ -1256,6 +1476,7 @@ export async function runCoordinator(
           batch: 0,
           model: 'unknown',
           findingsCount: 0,
+          candidatesCount: 0,
           rejectionsCount: 0,
           costUsd: 0,
           durationMs: 0,
@@ -1290,6 +1511,7 @@ export async function runCoordinator(
             systemPrompts.get(metaConfig.type)!,
             [],
             [],
+            [],
             context,
             tracer,
             metaSpanId,
@@ -1310,6 +1532,7 @@ export async function runCoordinator(
           batch: r.batch,
           model: r.model,
           findingsCount: r.findings.length,
+          candidatesCount: r.candidates.length,
           rejectionsCount: r.rejections.length,
           costUsd: r.costUsd,
           durationMs: r.durationMs,
@@ -1333,6 +1556,7 @@ export async function runCoordinator(
         }
         totalCost += r.costUsd;
         allFindings.push(...r.findings);
+        allCandidates.push(...r.candidates);
         metaFindingsCount += r.findings.length;
       } else {
         const err = settled.reason instanceof Error
@@ -1344,6 +1568,7 @@ export async function runCoordinator(
           batch: 0,
           model: 'unknown',
           findingsCount: 0,
+          candidatesCount: 0,
           rejectionsCount: 0,
           costUsd: 0,
           durationMs: 0,
@@ -1358,7 +1583,7 @@ export async function runCoordinator(
   } else if (runMetaHunters && _meta.length > 0) {
     console.error(metaConfigs.length === 0
       ? '\n[HUNT] Skipping meta-hunters: disabled by memory policy'
-      : '\n[HUNT] Skipping meta-hunters: no prior findings to synthesize');
+      : '\n[HUNT] Skipping meta-hunters: no prior findings or candidates to synthesize');
   }
 
   // 5. Deduplicate all findings across all rounds + meta
@@ -1367,6 +1592,7 @@ export async function runCoordinator(
   tracer.endSpan(phaseSpanId, {
     total_findings_raw: allFindings.length,
     total_findings_deduped: deduped.length,
+    total_candidates: allCandidates.length,
     hunters_used: [...pattern, ...metaConfigs].map(c => c.type),
     rounds: roundsToRun,
     batches: batchCount,
@@ -1375,6 +1601,7 @@ export async function runCoordinator(
 
   return {
     findings: deduped,
+    candidates: deduplicateCandidates(allCandidates),
     totalFindingsRaw: allFindings.length,
     hunterResults: allHunterResults,
     hunterOutputIssues,
@@ -1396,6 +1623,7 @@ async function runMetaHunterCall(
   systemPrompt: string,
   priorFindings: PriorFinding[],
   priorRejections: PriorRejection[],
+  priorCandidates: PriorCandidate[],
   context: AuditContext,
   tracer: Tracer,
   parentSpanId: string,
@@ -1442,7 +1670,10 @@ async function runMetaHunterCall(
     );
   }
 
-  const priorContext = buildRootCauseContext(priorFindings, priorRejections);
+  const priorContext = [
+    buildRootCauseContext(priorFindings, priorRejections),
+    formatPriorRoundContext(priorFindings, priorRejections, priorCandidates, HUNTER_ROUNDS),
+  ].filter(Boolean).join('\n\n');
 
   const codeContent = formatBatchCode(batch, context.profile.language);
   const synthesisDirective = [
@@ -1451,7 +1682,7 @@ async function runMetaHunterCall(
     'Only emit a finding if you either:',
     '1. compose multiple prior root causes into a new exploit chain, or',
     '2. discover a materially broader root cause that collapses weaker variants into one stronger attack-centric report.',
-    'If you cannot produce a stronger synthesized attack than the prior root causes already imply, return {"findings":[]}.',
+    'If you cannot produce a stronger synthesized attack than the prior root causes/candidates already imply, return {"findings":[],"candidates":[]}.',
     '</meta_hunter_task>',
   ].join('\n');
   const userPrompt = buildHunterPayload(
@@ -1485,6 +1716,9 @@ async function runMetaHunterCall(
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, 0),
     );
+    const candidates = parsedOutput.candidates.map(raw =>
+      rawCandidateToV2(raw, config.type, 0, batchIdx),
+    );
     const rejections: PriorRejection[] = [];
 
     for (const f of findings) {
@@ -1508,6 +1742,7 @@ async function runMetaHunterCall(
       batch: batchIdx,
       effort,
       findings_count: findings.length,
+      candidates_count: candidates.length,
       invalid_candidates: parsedOutput.invalidCandidates,
       normalization_warnings: parsedOutput.normalizationWarnings,
       output_status: parsedOutput.outputStatus,
@@ -1522,6 +1757,7 @@ async function runMetaHunterCall(
       model: config.model,
       effort,
       findings,
+      candidates,
       rejections,
       costUsd: result.costUsd,
       durationMs: result.durationMs,
@@ -1546,6 +1782,7 @@ interface SingleRunResult {
   model: string;
   effort: string;
   findings: FindingV2[];
+  candidates: CandidateV2[];
   rejections: PriorRejection[];
   costUsd: number;
   durationMs: number;
@@ -1641,6 +1878,9 @@ async function runSingleHunterCall(
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, round),
     );
+    const candidates = parsedOutput.candidates.map(raw =>
+      rawCandidateToV2(raw, config.type, round, batchIdx),
+    );
     const rejections: PriorRejection[] = [];
 
     // Log each finding as a span
@@ -1666,6 +1906,7 @@ async function runSingleHunterCall(
       batch: batchIdx,
       effort,
       findings_count: findings.length,
+      candidates_count: candidates.length,
       rejections_count: rejections.length,
       invalid_candidates: parsedOutput.invalidCandidates,
       normalization_warnings: parsedOutput.normalizationWarnings,
@@ -1682,6 +1923,7 @@ async function runSingleHunterCall(
       model: config.model,
       effort,
       findings,
+      candidates,
       rejections,
       costUsd: result.costUsd,
       durationMs: result.durationMs,
@@ -1762,6 +2004,67 @@ function rawFindingToV2(
   return finding;
 }
 
+function rawCandidateToV2(
+  raw: RawCandidate,
+  hunterType: string,
+  round: number,
+  batch: number,
+): CandidateV2 {
+  return {
+    id: raw.id,
+    type: raw.type,
+    status: raw.status,
+    severityGuess: raw.severityGuess,
+    file: raw.location.file,
+    function: raw.location.function,
+    lines: raw.location.line
+      ? [raw.location.line, raw.location.endLine ?? raw.location.line]
+      : undefined,
+    hypothesis: raw.hypothesis,
+    evidence: raw.evidence,
+    nextProbe: raw.nextProbe,
+    blocker: raw.blocker,
+    rootCause: raw.rootCause,
+    invariant: raw.invariant,
+    actor: raw.actor,
+    controlledVariables: raw.controlledVariables,
+    impactAsset: raw.impactAsset,
+    falsificationCondition: raw.falsificationCondition,
+    probeType: raw.probeType,
+    runtimeDependency: raw.runtimeDependency,
+    severityRationale: raw.severityRationale,
+    duplicateRisk: raw.duplicateRisk,
+    hunter: hunterType,
+    round,
+    batch,
+  };
+}
+
+function candidateToPriorCandidate(candidate: CandidateV2): PriorCandidate {
+  return {
+    id: candidate.id,
+    type: candidate.type,
+    status: candidate.status,
+    severityGuess: candidate.severityGuess,
+    file: candidate.file,
+    function: candidate.function,
+    hypothesis: candidate.hypothesis,
+    evidence: candidate.evidence,
+    nextProbe: candidate.nextProbe,
+    blocker: candidate.blocker,
+    rootCause: candidate.rootCause,
+    invariant: candidate.invariant,
+    actor: candidate.actor,
+    controlledVariables: candidate.controlledVariables,
+    impactAsset: candidate.impactAsset,
+    falsificationCondition: candidate.falsificationCondition,
+    probeType: candidate.probeType,
+    runtimeDependency: candidate.runtimeDependency,
+    severityRationale: candidate.severityRationale,
+    duplicateRisk: candidate.duplicateRisk,
+  };
+}
+
 function ensureUniqueFindingIds(findings: FindingV2[]): FindingV2[] {
   const seen = new Map<string, number>();
   return findings.map((finding) => {
@@ -1812,6 +2115,43 @@ function deduplicatePriorRejections(rejections: PriorRejection[]): PriorRejectio
     }
   }
   return Array.from(seen.values());
+}
+
+function deduplicatePriorCandidates(candidates: PriorCandidate[]): PriorCandidate[] {
+  const seen = new Map<string, PriorCandidate>();
+  for (const c of candidates) {
+    const key = `${c.type.toLowerCase()}::${c.file}::${c.function ?? ''}::${normalizeIdentifier(c.hypothesis).slice(0, 80)}`;
+    const existing = seen.get(key);
+    if (!existing || c.evidence.length + c.nextProbe.length > existing.evidence.length + existing.nextProbe.length) {
+      seen.set(key, c);
+    }
+  }
+  return Array.from(seen.values());
+}
+
+function deduplicateCandidates(candidates: CandidateV2[]): CandidateV2[] {
+  const seen = new Map<string, CandidateV2>();
+  for (const c of candidates) {
+    const key = `${c.type.toLowerCase()}::${c.file}::${c.function ?? ''}::${normalizeIdentifier(c.hypothesis).slice(0, 80)}`;
+    const existing = seen.get(key);
+    if (!existing || c.evidence.length + c.nextProbe.length > existing.evidence.length + existing.nextProbe.length) {
+      seen.set(key, c);
+    }
+  }
+  return ensureUniqueCandidateIds(Array.from(seen.values()));
+}
+
+function ensureUniqueCandidateIds(candidates: CandidateV2[]): CandidateV2[] {
+  const seen = new Map<string, number>();
+  return candidates.map((candidate) => {
+    const count = seen.get(candidate.id) ?? 0;
+    seen.set(candidate.id, count + 1);
+    if (count === 0) return candidate;
+    return {
+      ...candidate,
+      id: `${candidate.id}-${count + 1}`,
+    };
+  });
 }
 
 // ─── Final Deduplication ────────────────────────────────────────────────────
