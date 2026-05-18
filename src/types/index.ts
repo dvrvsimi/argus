@@ -335,6 +335,7 @@ export interface FalsificationAttempt {
 export type FalsificationStatus =
   | 'confirmed'
   | 'disproved'
+  | 'needs-poc'
   | 'needs-context'
   | 'validator-error'
   | 'validator-parse-error'
@@ -347,6 +348,10 @@ export interface FalsificationResult {
   survived: boolean;
   status: FalsificationStatus;
   attempts: FalsificationAttempt[];
+  /** Concrete proof work still required before reportability can be claimed. */
+  proofObligations?: string[];
+  /** Relevant probes that were planned but not executed or not bound to this finding. */
+  coverageWarnings?: string[];
 }
 
 // ─── V2 Finding Extension ────────────────────────────────────────────────────
@@ -389,6 +394,15 @@ export interface FindingV2 extends Finding {
       netProfit: string;
     };
   };
+  /** Normalized invariant target this finding claims to break. */
+  invariantTargetId?: string;
+  invariantTarget?: string;
+  /** Falsification lifecycle state independent from bounty/reportability policy. */
+  proofStatus?: FalsificationStatus;
+  /** Human-readable proof obligations attached by the falsifier. */
+  proofObligations?: string[];
+  /** Coverage gaps relevant to this finding's proof state. */
+  coverageWarnings?: string[];
 }
 
 export type EvidenceClass = 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';
@@ -460,6 +474,8 @@ export interface AuditContext {
     components: string[];
     critical: boolean;
   }>;
+  /** Normalized invariant targets used as bug-search work items. */
+  invariantTargets?: import('../invariants/targets.js').InvariantTarget[];
   /** Where funds/value accumulate — extracted from recon protocolContext. Fed to path-hunter. */
   valueLocations?: string[];
   /** Recon result (raw) — chain, framework, hunters selected, programs, etc. */

@@ -1,5 +1,5 @@
-import { readFile, stat } from 'fs/promises';
-import { isAbsolute, relative, resolve } from 'path';
+import { readFile, realpath, stat } from 'fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'path';
 import type { ToolDefinition, ToolResult } from '../providers/types.js';
 import { glob } from './glob.js';
 import { ripGrep } from './ripgrep.js';
@@ -34,6 +34,41 @@ function resolveToolPath(cwd: string, inputPath: string | undefined): string {
   return isAbsolute(target) ? target : resolve(cwd, target);
 }
 
+async function realpathIfExists(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+function isWithinDirectory(child: string, parent: string): boolean {
+  const normalizedChild = resolve(child);
+  const normalizedParent = resolve(parent);
+  return normalizedChild === normalizedParent || normalizedChild.startsWith(normalizedParent + sep);
+}
+
+async function resolveRepoBoundedPath(
+  cwd: string,
+  inputPath: string | undefined,
+): Promise<{ ok: true; fullPath: string; repoRoot: string } | { ok: false; error: ToolResult }> {
+  const repoRoot = await realpathIfExists(cwd);
+  const requestedPath = resolveToolPath(repoRoot, inputPath);
+  const fullPath = await realpathIfExists(requestedPath);
+
+  if (!isWithinDirectory(fullPath, repoRoot)) {
+    const displayPath = inputPath && inputPath.trim().length > 0 ? inputPath : cwd;
+    return {
+      ok: false,
+      error: errorResult(
+        `Path escapes audited repository: ${displayPath}. File tools are restricted to ${repoRoot}`,
+      ),
+    };
+  }
+
+  return { ok: true, fullPath, repoRoot };
+}
+
 function parseNumberArg(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
@@ -60,7 +95,9 @@ async function readHandler(
   args: Record<string, unknown>,
 ): Promise<ToolResult> {
   const filePath = String(args.file_path ?? '');
-  const fullPath = resolveToolPath(cwd, filePath);
+  const bounded = await resolveRepoBoundedPath(cwd, filePath);
+  if (!bounded.ok) return bounded.error;
+  const { fullPath, repoRoot } = bounded;
   const startLine = Math.max(parseNumberArg(args.offset) ?? 1, 1);
   const requestedLimit = parseNumberArg(args.limit);
   const lineLimit = requestedLimit ? Math.min(requestedLimit, MAX_READ_LINES) : MAX_READ_LINES;
@@ -81,7 +118,7 @@ async function readHandler(
       .join('\n');
 
     if (rendered.length === 0) {
-      return textResult(`File is empty or range is beyond EOF: ${relative(cwd, fullPath)}`);
+      return textResult(`File is empty or range is beyond EOF: ${relative(repoRoot, fullPath)}`);
     }
 
     return textResult(rendered);
@@ -95,7 +132,9 @@ async function grepHandler(
   args: Record<string, unknown>,
 ): Promise<ToolResult> {
   const pattern = String(args.pattern ?? '');
-  const searchPath = resolveToolPath(cwd, typeof args.path === 'string' ? args.path : undefined);
+  const bounded = await resolveRepoBoundedPath(cwd, typeof args.path === 'string' ? args.path : undefined);
+  if (!bounded.ok) return bounded.error;
+  const { fullPath: searchPath, repoRoot } = bounded;
   const globPattern = typeof args.glob === 'string' ? args.glob : undefined;
   const type = typeof args.type === 'string' ? args.type : undefined;
   const outputMode =
@@ -159,7 +198,7 @@ async function grepHandler(
     const paginated = limit === undefined
       ? results.slice(offset)
       : results.slice(offset, offset + limit);
-    const relativized = paginated.map((line) => relativizeLinePaths(line, cwd));
+    const relativized = paginated.map((line) => relativizeLinePaths(line, repoRoot));
     const limitInfo = formatLimitInfo(
       limit !== undefined && results.length - offset > limit ? limit : undefined,
       offset,
@@ -207,7 +246,15 @@ async function globHandler(
   args: Record<string, unknown>,
 ): Promise<ToolResult> {
   const pattern = String(args.pattern ?? '');
-  const searchPath = resolveToolPath(cwd, typeof args.path === 'string' ? args.path : undefined);
+  const bounded = await resolveRepoBoundedPath(cwd, typeof args.path === 'string' ? args.path : undefined);
+  if (!bounded.ok) return bounded.error;
+  const { fullPath: searchPath, repoRoot } = bounded;
+
+  if (isAbsolute(pattern) && !isWithinDirectory(resolve(pattern), repoRoot)) {
+    return errorResult(
+      `Glob pattern escapes audited repository: ${pattern}. File tools are restricted to ${repoRoot}`,
+    );
+  }
 
   try {
     const result = await glob(
@@ -216,7 +263,7 @@ async function globHandler(
       DEFAULT_GLOB_LIMIT,
       AbortSignal.timeout(30_000),
     );
-    const filenames = result.files.map((file) => relative(cwd, file));
+    const filenames = result.files.map((file) => relative(repoRoot, file));
 
     if (filenames.length === 0) {
       return textResult('No files found');

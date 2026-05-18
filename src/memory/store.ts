@@ -1,7 +1,6 @@
 import { mkdir, readdir, readFile, writeFile } from 'fs/promises';
 import { existsSync } from 'fs';
-import { join, dirname, basename } from 'path';
-import { fileURLToPath } from 'url';
+import { basename, join } from 'path';
 
 import type { VerdictStore } from '../feedback/store.js';
 import type { Verdict, VerdictStatus } from '../feedback/verdicts.js';
@@ -11,26 +10,7 @@ import type { MemoryPolicy, Severity } from '../types/index.js';
 import type { AuditBankCase } from '../knowledge/audit-bank.js';
 import { retrieveAuditBankCases } from '../knowledge/audit-bank.js';
 import { AttackMemoryStore } from './attack-memory.js';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-function repoRoot(): string {
-  let base = __dirname;
-  if (base.includes('/dist/')) {
-    base = base.replace(/\/dist\/src\/memory\b/, '');
-  } else {
-    base = base.replace(/\/src\/memory\b/, '');
-  }
-  return base;
-}
-
-function memoryDir(): string {
-  return join(repoRoot(), 'data', 'memory');
-}
-
-function reportsDir(): string {
-  return join(repoRoot(), 'reports');
-}
+import { memoryDir, repoRoot, reportsDir } from '../runtime/paths.js';
 
 export interface MemoryFindingRecord {
   record_id: string;

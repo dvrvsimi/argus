@@ -1,0 +1,860 @@
+{
+  "id": "ssv-network",
+  "displayName": "SSV Network",
+  "type": "staking",
+  "fingerprint": {
+    "deps": [
+      "ssv-network",
+      "hardhat",
+      "foundry",
+      "@openzeppelin/contracts"
+    ],
+    "dirs": [
+      "contracts",
+      "deployments",
+      "abis",
+      "test"
+    ],
+    "symbols": [
+      "SSVNetwork",
+      "SSVProxy",
+      "SSVClusters",
+      "SSVOperators",
+      "SSVValidators",
+      "SSVDAO",
+      "SSVStaking",
+      "CSSVToken",
+      "ClusterLib",
+      "OperatorLib",
+      "ProtocolLib",
+      "SSVStorageEB",
+      "commitRoot",
+      "updateClusterBalance",
+      "migrateClusterToETH",
+      "operatorEthVUnits",
+      "daoTotalEthVUnits",
+      "ethClusters"
+    ],
+    "testKeywords": [
+      "cluster",
+      "effective-balance",
+      "oracle-commits",
+      "migration",
+      "staking-rewards",
+      "removed-operator",
+      "liquidation",
+      "vunits"
+    ]
+  },
+  "trustModel": "SSV Network is a UUPS proxy that routes user, operator, DAO, staking, validator, and view calls through delegatecall-based modules sharing deterministic storage slots. Cluster owners, operator owners, liquidators, stakers, ETH receivers, whitelisting contracts, ERC20 token contracts, and oracle addresses are separate trust domains. Owner-only governance is enforced on the proxy before delegatecall; module contracts are implementation units and direct calls to them should not be treated as affecting the live proxy state. High-value findings must violate live proxy storage/accounting, not an isolated module instance.",
+  "invariants": [
+    "ETH conservation: proxy ETH balance must cover current ETH cluster balances plus current operator ETH earnings plus ProtocolLib.networkTotalEarnings(), after applying pending fee indexes.",
+    "SSV conservation: proxy SSV balance must cover legacy SSV cluster balances plus SSV operator earnings plus networkTotalEarningsSSV plus SSV held for staking withdrawals.",
+    "Cluster hash integrity: every cluster-mutating call must reject caller-supplied Cluster structs that do not hash to the stored state for keccak256(owner, operatorIds).",
+    "Dual cluster exclusivity: a cluster ID must not be live in both s.clusters and s.ethClusters; migration from legacy SSV to ETH must be one-way.",
+    "Effective-balance accounting: daoTotalEthVUnits must equal ethDaoValidatorCount * BPS_DENOMINATOR plus the sum of explicit cluster EB deviations.",
+    "Operator vUnit accounting: operatorEthVUnits stores only deviation vUnits, while effective operator vUnits equal ethValidatorCount baseline plus stored deviation.",
+    "Removed-operator frozen-index accounting: removed operators have ethSnapshot.block reset to zero but their ethSnapshot.index must remain part of cluster cumulativeIndex so pre-removal debt is charged exactly once and no new debt accrues.",
+    "Explicit EB deviation cleanup: clusterEB.vUnits, daoTotalEthVUnits, operatorEthVUnits, ethDaoValidatorCount, and operator ethValidatorCount must move together across register, remove, migrate, liquidate, reactivate, and updateClusterBalance, including zero-validator clusters.",
+    "Solvency-bounded fee settlement: operator and DAO earnings credited during cluster settlement must not exceed the ETH/SSV value actually collectible from the settled cluster unless the remaining deficit is explicitly treated as an accepted liquidation-liveness risk.",
+    "Liquidation accounting: liquidation must settle owed operator/network fees, clear cluster active state, update DAO/operator counts and deviations exactly once, and transfer only the remaining cluster balance as bounty.",
+    "Staking rewards: accEthPerShare must be monotonic; reward settlement across stake, requestUnstake, claimEthRewards, and CSSV transfer hooks must not let a user claim rewards for cSSV they no longer hold.",
+    "Oracle root safety: commitRoot quorum must be based on frozen cSSV supply for the commitment round, must prevent duplicate oracle ID votes for the same root/block pair, and updateClusterBalance must only consume the latest committed root.",
+    "Proxy authority boundary: owner-only DAO, rescue, upgrade, and module-update operations must only be reachable through SSVNetwork's proxy-level onlyOwner checks."
+  ],
+  "historicalExploitClasses": [
+    "Cross-module accounting drift after delegatecall routing through shared storage.",
+    "Stale oracle or Merkle-root state causing liquidation, reward, or balance mis-accounting.",
+    "Migration bugs between legacy SSV-paid clusters and new ETH-paid clusters.",
+    "Deviation-based effective-balance accounting bugs during validator add/remove, EB update, liquidation, and reactivation cycles.",
+    "Removed-operator snapshot and frozen-index bugs that double-charge, undercharge, or strand earnings.",
+    "Global-vs-local deviation bugs where daoTotalEthVUnits toggles settlement logic for an operator or cluster whose own operatorEthVUnits state is zero or stale.",
+    "Pre-seeded EB snapshots on legacy SSV clusters that later migrate into ETH accounting with stale validator counts, removed operators, or deviation-only operator state.",
+    "Last-validator removal bugs where explicit EB deviation remains orphaned in clusterEB, operatorEthVUnits, or daoTotalEthVUnits after the cluster reaches validatorCount zero.",
+    "Oracle-round identity bugs around replaceOracle, quorum changes, frozen cSSV supply, and partial root commitments that persist across multiple commitRoot calls.",
+    "Insolvent-cluster over-credit where delayed settlement credits operator or DAO balances above the cluster's funded balance and those claims are later paid from commingled protocol funds.",
+    "Stale caller-supplied cluster snapshot replay or front-run griefing around cluster hash validation.",
+    "Reward accumulator bugs around burn, transfer hook settlement, zero-supply periods, and dust rounding.",
+    "Proxy/module authorization confusion where direct module calls are mistaken for live proxy impact."
+  ],
+  "notABug": [
+    "Permissionless 1 wei deposits can make a caller's supplied Cluster struct stale and revert their transaction; Immunefi lists this as an accepted retriable griefing tradeoff, not a rewardable bug by itself.",
+    "EB roots are periodic snapshots and may drift between oracle rounds; liquidation between root commitments is a documented known issue unless the report shows a different impact or bypass beyond the accepted stale-root model.",
+    "Removed operators intentionally preserve frozen snapshot indexes so clusters still settle fees earned before removal; reports must prove double-settlement, lost funds, or undercollection beyond that documented design.",
+    "uint64 operator and cluster accounting headroom is a documented residual theoretical risk under current parameter bounds; overflow claims need a concrete parameter-valid path or governance-independent trigger.",
+    "Cluster insolvency depends on liquidator/updater liveness; lack of autonomous liquidation is documented and not a standalone bug without a protocol-accounting violation.",
+    "Direct calls to module contracts do not exercise the deployed proxy storage/owner boundary and are not live impact unless the same path works through SSVNetwork.",
+    "Legacy SSV clusters are intentionally restricted after v2: registration, deposit, withdraw, and reactivate are blocked while remove, exit, liquidateSSV, migrateClusterToETH, and updateClusterBalance remain allowed.",
+    "Duplicate validator public keys across different cluster owners are contract-accepted because validatorPKs are keyed by publicKey plus owner; reportability requires proving an executable node/consensus or share-control impact, not only contract acceptance.",
+    "syncFees while total cSSV supply is zero updates DAO accounting without increasing accEthPerShare; this is documented as fees lost to stakers during zero-supply periods.",
+    "Sub-ETH_DEDUCTED_DIGITS staking reward dust may be rounded or cleared for zero-cSSV users; report only if the dust can be extracted, duplicated, or used to create a protocol-level deficit.",
+    "Replacing an oracle address for the same oracleId is not itself duplicate voting because hasVoted is keyed by oracleId for each root/block commitment; reportability requires a working ID reuse, quorum, or round-freeze bypass."
+  ],
+  "auditorHeuristics": [
+    "For every cluster flow, trace the supplied Cluster struct from calldata through validateHashedCluster or validateClusterOnRegistration before accepting stale-state or replay claims.",
+    "For every ETH flow touching validatorCount or EB, compute baseline vUnits, explicit cluster deviation, operatorEthVUnits deltas, and daoTotalEthVUnits before and after the call.",
+    "For every transfer of ETH or SSV, prove whether all relevant balances, indexes, active flags, and reward accumulators were finalized before the external call.",
+    "For every owner-only or governance operation, verify whether access control is enforced on SSVNetwork before delegatecall and whether a direct module call has any live deployment impact.",
+    "For every oracle-root hypothesis, model commitRoot quorum, frozen supply, oracle ID reuse, latestCommittedBlock, Merkle leaf encoding, minBlocksBetweenUpdates, and updateClusterBalance proof validation together.",
+    "For every reward or cSSV transfer hypothesis, trace _syncFees, _settle, accrued, userIndex, cSSV mint/burn, and CSSVToken._beforeTokenTransfer ordering.",
+    "For every removed-operator hypothesis, include both snapshot.block and ethSnapshot.block states and account for preserved frozen indexes.",
+    "For every liquidation or forced settlement hypothesis, compare settled operator plus DAO earnings against the cluster's pre-settlement balance; if earnings exceed funded value, prove whether withdrawals can consume unrelated cluster or staking funds.",
+    "When a cluster includes removed operators, compare SSVClusters.withdraw manual index calculation against OperatorLib.updateClusterOperators and SSVViews cluster index logic; all three must preserve frozen ethSnapshot.index and skip only future accrual.",
+    "For explicit EB clusters, build a before/after table for cluster.validatorCount, clusterEB.vUnits, baseline vUnits, cluster deviation, daoTotalEthVUnits, and every live operatorEthVUnits entry.",
+    "When reviewing updateClusterOperatorsOnReactivation, test both local and unrelated global deviation states because hasDeviation is derived from daoTotalEthVUnits rather than the current cluster alone.",
+    "For oracle hypotheses, interleave commitRoot with replaceOracle, updateQuorumBps, cSSV supply changes, and alternate roots for the same block; reject claims that do not survive frozen-supply and oracleId-based vote accounting."
+  ],
+  "entryPoints": [
+    "registerOperator",
+    "removeOperator",
+    "declareOperatorFee",
+    "executeOperatorFee",
+    "reduceOperatorFee",
+    "withdrawOperatorEarnings",
+    "registerValidator",
+    "bulkRegisterValidator",
+    "removeValidator",
+    "bulkRemoveValidator",
+    "exitValidator",
+    "bulkExitValidator",
+    "deposit",
+    "withdraw",
+    "liquidate",
+    "liquidateSSV",
+    "reactivate",
+    "migrateClusterToETH",
+    "updateClusterBalance",
+    "commitRoot",
+    "stake",
+    "requestUnstake",
+    "withdrawUnlocked",
+    "claimEthRewards",
+    "onCSSVTransfer",
+    "syncFees",
+    "updateNetworkFee",
+    "replaceOracle",
+    "updateModule",
+    "rescueERC20"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "contracts/SSVNetwork.sol",
+      "functions": [
+        "_authorizeUpgrade",
+        "updateModule",
+        "fallback",
+        "rescueERC20",
+        "commitRoot",
+        "onCSSVTransfer"
+      ],
+      "vulnerabilities": [
+        "proxy authorization bypass",
+        "module routing confusion",
+        "delegatecall storage boundary error"
+      ],
+      "searchPatterns": [
+        "_delegate",
+        "onlyOwner",
+        "SSVStorage.load().ssvContracts",
+        "fallback"
+      ],
+      "surface": "proxy-routing",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/modules/SSVClusters.sol",
+      "functions": [
+        "liquidate",
+        "liquidateSSV",
+        "reactivate",
+        "deposit",
+        "withdraw",
+        "migrateClusterToETH",
+        "updateClusterBalance"
+      ],
+      "vulnerabilities": [
+        "ETH/SSV accounting drift",
+        "stale EB liquidation",
+        "migration undercollateralization",
+        "external transfer after inconsistent state",
+        "manual withdraw index diverges from OperatorLib frozen-index semantics",
+        "auto-liquidation leaves EB deviation state inconsistent"
+      ],
+      "searchPatterns": [
+        "validateHashedCluster",
+        "updateClusterData",
+        "updateBalanceWithEB",
+        "isLiquidatableWithEB",
+        "_executeLiquidation",
+        "_liquidateAfterEBUpdateIfNeeded",
+        "CoreLib.transferBalance",
+        "CoreLib.transferTokenBalance"
+      ],
+      "surface": "cluster-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/modules/SSVValidators.sol",
+      "functions": [
+        "registerValidator",
+        "bulkRegisterValidator",
+        "removeValidator",
+        "bulkRemoveValidator",
+        "exitValidator",
+        "bulkExitValidator"
+      ],
+      "vulnerabilities": [
+        "validator uniqueness mismatch",
+        "validator count drift",
+        "EB deviation double subtract",
+        "liquidated cluster mutation",
+        "explicit EB snapshot drift after registering or removing validators",
+        "last-validator deviation cleanup under removed operators"
+      ],
+      "searchPatterns": [
+        "validatorPKs",
+        "cluster.validatorCount",
+        "ebSnapshot.vUnits",
+        "remainingVUnits",
+        "operatorEthVUnits",
+        "daoTotalEthVUnits",
+        "cluster.active"
+      ],
+      "surface": "validator-lifecycle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/modules/SSVOperators.sol",
+      "functions": [
+        "registerOperator",
+        "removeOperator",
+        "declareOperatorFee",
+        "executeOperatorFee",
+        "reduceOperatorFee",
+        "withdrawOperatorEarnings",
+        "withdrawOperatorEarningsSSV"
+      ],
+      "vulnerabilities": [
+        "fee snapshot mis-settlement",
+        "removed operator frozen index error",
+        "operator fee governance window bypass",
+        "withdrawal reentrancy"
+      ],
+      "searchPatterns": [
+        "updateSnapshotSt",
+        "updateSnapshotStSSV",
+        "_resetOperatorState",
+        "operatorFeeChangeRequests",
+        "CoreLib.transferBalance"
+      ],
+      "surface": "operator-lifecycle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/modules/SSVDAO.sol",
+      "functions": [
+        "commitRoot",
+        "replaceOracle",
+        "updateQuorumBps",
+        "updateNetworkFee",
+        "updateNetworkFeeSSV",
+        "withdrawNetworkSSVEarnings"
+      ],
+      "vulnerabilities": [
+        "oracle quorum bypass",
+        "duplicate vote accounting",
+        "fee index discontinuity",
+        "DAO earnings withdrawal drift",
+        "partial root commitment survives governance changes",
+        "oracle identity replacement during active round"
+      ],
+      "searchPatterns": [
+        "oracleIdOf",
+        "roundFrozenSupply",
+        "rootCommitments",
+        "hasVoted",
+        "latestCommittedBlock",
+        "updateNetworkFee"
+      ],
+      "surface": "oracle-dao",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/modules/SSVStaking.sol",
+      "functions": [
+        "syncFees",
+        "stake",
+        "requestUnstake",
+        "withdrawUnlocked",
+        "claimEthRewards",
+        "onCSSVTransfer",
+        "rescueERC20"
+      ],
+      "vulnerabilities": [
+        "reward accumulator theft",
+        "cSSV transfer hook settlement bug",
+        "withdrawal request accounting drift",
+        "dust rounding extraction"
+      ],
+      "searchPatterns": [
+        "accEthPerShare",
+        "userIndex",
+        "accrued",
+        "withdrawalRequests",
+        "stakingEthPoolBalance",
+        "CSSV_ADDRESS"
+      ],
+      "surface": "staking-rewards",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/libraries/ClusterLib.sol",
+      "functions": [
+        "validateHashedCluster",
+        "updateBalanceWithEB",
+        "updateBalanceSSV",
+        "isLiquidatableWithEB",
+        "getClusterData",
+        "ebToVUnits"
+      ],
+      "vulnerabilities": [
+        "cluster snapshot bypass",
+        "precision and rounding boundary",
+        "dual cluster state conflict",
+        "liquidation threshold miscalculation"
+      ],
+      "searchPatterns": [
+        "hashClusterData",
+        "keccak256(abi.encodePacked(owner, operatorIds))",
+        "ETH_DEDUCTED_DIGITS",
+        "BPS_DENOMINATOR",
+        "VERSION_ETH",
+        "VERSION_SSV"
+      ],
+      "surface": "math-core",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/libraries/OperatorLib.sol",
+      "functions": [
+        "updateSnapshotSt",
+        "updateClusterOperators",
+        "updateClusterOperatorsOnReactivation",
+        "updateClusterOperatorsMigration",
+        "updateMultipleWhitelists",
+        "isWhitelistingContract"
+      ],
+      "vulnerabilities": [
+        "operator vUnit deviation drift",
+        "removed operator skip inconsistency",
+        "global hasDeviation settlement mismatch",
+        "legacy SSV operator ETH default initialization drift",
+        "whitelist contract trust boundary",
+        "operator count overflow or underflow"
+      ],
+      "searchPatterns": [
+        "operatorEthVUnits",
+        "ethValidatorCount",
+        "snapshot.index",
+        "ethSnapshot.index",
+        "supportsInterface",
+        "isWhitelisted"
+      ],
+      "surface": "operator-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/libraries/storage/SSVStorageEB.sol",
+      "functions": [
+        "clusterEB",
+        "operatorEthVUnits",
+        "ebRoots",
+        "rootCommitments",
+        "roundFrozenSupply",
+        "hasVoted"
+      ],
+      "vulnerabilities": [
+        "orphaned EB deviation",
+        "stale root reuse",
+        "partial commitment accounting drift",
+        "oracle vote persistence mismatch"
+      ],
+      "searchPatterns": [
+        "ClusterEBSnapshot",
+        "mapping(bytes32 => ClusterEBSnapshot)",
+        "mapping(uint64 => uint256) operatorEthVUnits",
+        "roundFrozenSupply",
+        "hasVoted"
+      ],
+      "surface": "eb-storage",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/libraries/storage/SSVStorageStaking.sol",
+      "functions": [
+        "accEthPerShare",
+        "userIndex",
+        "accrued",
+        "withdrawalRequests",
+        "stakingEthPoolBalance"
+      ],
+      "vulnerabilities": [
+        "reward debt desynchronization",
+        "unstake request accounting drift",
+        "zero-supply reward sink",
+        "dust payout clearing"
+      ],
+      "searchPatterns": [
+        "ACC_SCALE",
+        "withdrawalRequests",
+        "stakingEthPoolBalance",
+        "userIndex",
+        "accrued"
+      ],
+      "surface": "staking-storage",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "docs/SPEC.md",
+      "functions": [
+        "Global Invariants",
+        "Commit Flow",
+        "Update Flow",
+        "Stale EB Risk on Reactivation"
+      ],
+      "vulnerabilities": [
+        "spec/code mismatch",
+        "documented known issue boundary"
+      ],
+      "searchPatterns": [
+        "Global Invariants",
+        "BUG-",
+        "Stale EB",
+        "accepted"
+      ],
+      "surface": "spec-boundaries",
+      "evidenceClass": "docs"
+    },
+    {
+      "file": "deployments/mainnet/config.json",
+      "functions": [
+        "protocolParams",
+        "oracles",
+        "ssvNetworkProxy"
+      ],
+      "vulnerabilities": [
+        "deployment parameter exploitability",
+        "governance/oracle assumption mismatch"
+      ],
+      "searchPatterns": [
+        "networkFeeEth",
+        "minimumLiquidationCollateralEth",
+        "liquidationThresholdPeriod",
+        "quorumBps",
+        "oracles"
+      ],
+      "surface": "deployment-realism",
+      "evidenceClass": "config"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "ETH validator registration with explicit EB",
+      "path": "SSVNetwork.registerValidator/bulkRegisterValidator -> SSVValidators._bulkRegisterValidator -> ValidatorLib.registerPublicKey -> ClusterLib.validateClusterOnRegistration -> OperatorLib.updateClusterOperatorsOnRegistration -> ClusterLib.updateClusterOnRegistration -> SSVStorage.ethClusters",
+      "check": "Prove validatorCount, ethValidatorCount, ethDaoValidatorCount, cluster balance, projected vUnits, and liquidation threshold all update consistently when EB is implicit and when clusterEB.vUnits is already explicit.",
+      "surface": "validator-lifecycle"
+    },
+    {
+      "name": "ETH cluster withdrawal",
+      "path": "SSVNetwork.withdraw -> SSVClusters.withdraw -> validateHashedCluster -> operator index calculation -> updateBalanceWithEB -> balance deduction -> liquidatability check -> ETH transfer",
+      "check": "Trace whether pending operator/network fees are fully charged before the user withdraws, whether removed operators contribute frozen ethSnapshot.index exactly once, and whether a stale Cluster struct can bypass solvency checks.",
+      "surface": "cluster-accounting"
+    },
+    {
+      "name": "Explicit EB validator add/remove edge",
+      "path": "updateClusterBalance creates clusterEB.vUnits -> bulkRegisterValidator or bulkRemoveValidator -> SSVValidators explicit EB branch -> OperatorLib/ProtocolLib accounting -> later withdraw/liquidate/reactivate",
+      "check": "Prove registering after explicit EB intentionally changes clusterEB.vUnits without operator deviation changes, and prove last-validator removal clears all deviation from live operators and daoTotalEthVUnits exactly once.",
+      "surface": "validator-lifecycle"
+    },
+    {
+      "name": "EB root commit and cluster balance update",
+      "path": "SSVDAO.commitRoot -> ebRoots/latestCommittedBlock -> SSVClusters.updateClusterBalance -> Merkle proof verification -> EB vUnits update -> operator/DAO deviation update -> optional auto-liquidation",
+      "check": "Model oracle voting weights, latest-root enforcement, Merkle leaf encoding, old-vUnits fee settlement, new-vUnits liquidation threshold, and deviation deltas in one trace.",
+      "surface": "oracle-dao"
+    },
+    {
+      "name": "Legacy SSV cluster migration to ETH",
+      "path": "SSVClusters.migrateClusterToETH -> validate SSV cluster -> settle SSV operator/network debt -> initialize/update ETH operator snapshots -> set ethClusters -> delete clusters -> transfer remaining SSV balance",
+      "check": "Prove no double-payment, no skipped operator debt, no dual cluster state, and sufficient ETH collateral after migration under removed-operator and explicit-EB cases.",
+      "surface": "cluster-accounting"
+    },
+    {
+      "name": "Liquidation, reactivation, and later EB update",
+      "path": "liquidate/liquidateSSV/updateClusterBalance auto-liquidation -> cluster.active=false -> reactivate or migrate liquidated cluster -> later updateClusterBalance with fresh root",
+      "check": "Trace deviation cleanup, baseline restoration, stale EB snapshot risk, operator skip behavior, and whether either liquidation settlement or the first post-reactivation EB update can extract value beyond documented known issues.",
+      "surface": "cluster-accounting"
+    },
+    {
+      "name": "Operator removal with live clusters",
+      "path": "SSVOperators.removeOperator -> settle ETH/SSV snapshots -> _resetOperatorState -> later cluster update/withdraw/migration using same operatorIds",
+      "check": "Prove preserved frozen indexes are charged exactly once and removed operators do not keep accruing or cause undercollection.",
+      "surface": "operator-lifecycle"
+    },
+    {
+      "name": "Oracle partial commitment under governance changes",
+      "path": "SSVDAO.commitRoot partial vote -> replaceOracle/updateQuorumBps/cSSV supply change -> commitRoot same or alternate root/block -> updateClusterBalance",
+      "check": "Prove frozen supply, oracleId vote keys, current quorumBps, and rootCommitments cannot be combined to finalize a root with less than intended authority or duplicate logical votes.",
+      "surface": "oracle-dao"
+    },
+    {
+      "name": "Staking reward lifecycle",
+      "path": "syncFees -> stake/requestUnstake/claimEthRewards -> CSSVToken transfer hook -> onCSSVTransfer -> _settle for sender and receiver",
+      "check": "Prove reward entitlements cannot be duplicated across stake, burn, transfer, cooldown, zero-balance users, and ETH dust rounding.",
+      "surface": "staking-rewards"
+    },
+    {
+      "name": "Proxy governance and module upgrade",
+      "path": "SSVNetwork onlyOwner function -> delegatecall to SSVDAO/SSVStaking or CoreLib.setModuleContract -> shared storage mutation",
+      "check": "Verify no untrusted caller can reach governance state changes through fallback, direct module calls, selector collisions, uninitialized proxy/module state, or malformed module addresses.",
+      "surface": "proxy-routing"
+    }
+  ],
+  "specificChecks": [
+    {
+      "check": "Build a table of every external SSVNetwork function and mark whether access control is proxy-owner, operator-owner, cluster-owner, oracle-only, CSSV-only, or permissionless; any mismatch with SPEC.md roles is high priority.",
+      "surface": "proxy-routing",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For each CoreLib.transferBalance or transferTokenBalance call, verify state was already committed and the reentrancy guard prevents reentry into every stateful path sharing the same storage slot.",
+      "surface": "cluster-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For updateClusterBalance, test EB increases and decreases around validator removals, especially last-validator removal, liquidated clusters, and repeated updates at minBlocksBetweenUpdates boundaries.",
+      "surface": "oracle-dao",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For migration, compare SSV operator earnings, DAO earnings, cluster residual SSV transfer, ETH operator earnings, and ETH DAO vUnits before and after migration with removed operators included.",
+      "surface": "cluster-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For explicit EB validator add/remove, create a delta ledger for clusterEB.vUnits, daoTotalEthVUnits, every operatorEthVUnits entry, ethDaoValidatorCount, and operator ethValidatorCount; include the last-validator-removal branch and clusters with one removed operator.",
+      "surface": "validator-lifecycle",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For SSV clusters, call updateClusterBalance before migrateClusterToETH, then migrate with live and removed operators; prove the pre-seeded EB snapshot cannot overcredit ETH operator deviations, underfund liquidation, or leave SSV residual debt.",
+      "surface": "cluster-accounting",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For reactivate, make daoTotalEthVUnits deviate because of an unrelated cluster, then reactivate a cluster with zero local deviation; prove updateClusterOperatorsOnReactivation does not use global hasDeviation to mis-settle the local operator balances.",
+      "surface": "operator-accounting",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For removed operators, compare SSVClusters.withdraw, OperatorLib.updateClusterOperators, OperatorLib.updateClusterOperatorsMigration, and SSVViews.getCluster calls after removeOperator; any path that drops frozen ethSnapshot.index while another preserves it is high signal.",
+      "surface": "operator-lifecycle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For self-liquidation and third-party liquidation, let fees exceed cluster.balance, settle the cluster, then attempt operator and DAO withdrawals while unrelated clusters or staking funds are present; report only if the impact is not excluded as liquidation-liveness risk.",
+      "surface": "cluster-accounting",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For commitRoot, fuzz partial commitments across replaceOracle, updateQuorumBps, cSSV stake/unstake, and alternate roots for the same block; require a final updateClusterBalance proof path before assigning impact.",
+      "surface": "oracle-dao",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For staking, simulate reward accrual when total cSSV supply changes between syncFees calls and when users transfer cSSV before and after requestUnstake.",
+      "surface": "staking-rewards",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "Compare docs/FLOWS.md discrepancy annotations against implementation; treat new mismatches as candidates only if they create a live asset or authority impact not already listed in Immunefi known issues.",
+      "surface": "spec-boundaries",
+      "evidenceClass": "docs"
+    },
+    {
+      "check": "Use deployments/mainnet/config.json to bound overflow, liquidation, fee-window, and quorum hypotheses with real mainnet parameters before assigning severity.",
+      "surface": "deployment-realism",
+      "evidenceClass": "config"
+    },
+    {
+      "check": "Before reporting an SSV candidate, search manual-run/ssv-*.md and Immunefi known issues for the same behavior and explicitly prove why the candidate is not a duplicate or accepted tradeoff.",
+      "surface": "spec-boundaries",
+      "evidenceClass": "audit-history"
+    }
+  ],
+  "postMortemAttackPlaybook": [
+    {
+      "incident": "Multi-layer invariant break in audited protocol",
+      "attackLesson": "Critical findings in mature staking/accounting systems usually require composing several individually-benign transitions until a global conservation or authority invariant fails.",
+      "waysToBreakSSV": [
+        "Compose operator fee changes, EB updates, validator removals, and cluster withdrawals across different blocks to search for an ETH conservation deficit.",
+        "Compose liquidation, reactivation, and post-reactivation EB updates to search for vUnit or fee-index state that is applied twice or skipped.",
+        "Compose cSSV transfers, requestUnstake, syncFees, and claimEthRewards to search for duplicated rewards or stranded pool balances."
+      ],
+      "ssvEntryPoints": [
+        "updateClusterBalance",
+        "migrateClusterToETH",
+        "reactivate",
+        "removeOperator",
+        "claimEthRewards",
+        "onCSSVTransfer"
+      ],
+      "validImpactShape": "A reproducible local-fork or Hardhat/Foundry PoC showing unauthorized ETH/SSV extraction, protocol insolvency, governance/oracle bypass, or persistent accounting deficit on the proxy."
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Prove or disprove ETH/SSV conservation across cluster, operator, DAO, and staking balances using pending-fee view computations.",
+      "playbookInputs": [
+        "ETH conservation",
+        "SSV conservation",
+        "operator removed frozen indexes",
+        "EB deviations"
+      ],
+      "passes": [
+        "single-flow conservation",
+        "multi-flow lifecycle conservation",
+        "removed-operator and migration conservation"
+      ]
+    },
+    {
+      "hunter": "proxy-upgrade",
+      "goal": "Validate proxy/module routing, owner-only enforcement, selector/fallback behavior, module-address checks, and direct-module non-impact.",
+      "playbookInputs": [
+        "SSVNetwork onlyOwner boundary",
+        "SSVProxy delegatecall",
+        "CoreLib.setModuleContract"
+      ],
+      "passes": [
+        "selector map",
+        "direct module call triage",
+        "module upgrade storage collision"
+      ]
+    },
+    {
+      "hunter": "precision-boundaries",
+      "goal": "Stress packed ETH/SSV precision, uint64 indexes, vUnit rounding, EB conversion, dust payouts, and liquidation thresholds under mainnet parameters.",
+      "playbookInputs": [
+        "PackedETH",
+        "PackedSSV",
+        "ETH_DEDUCTED_DIGITS",
+        "BPS_DENOMINATOR",
+        "mainnet config"
+      ],
+      "passes": [
+        "rounding amplification",
+        "overflow headroom",
+        "dust extraction"
+      ]
+    },
+    {
+      "hunter": "oracle-staleness",
+      "goal": "Trace oracle quorum, frozen voting supply, root freshness, Merkle proof encoding, and EB update scheduling for exploitable stale state beyond known issues.",
+      "playbookInputs": [
+        "commitRoot",
+        "updateClusterBalance",
+        "roundFrozenSupply",
+        "latestCommittedBlock"
+      ],
+      "passes": [
+        "quorum bypass",
+        "root replay",
+        "stale EB monetization"
+      ]
+    }
+  ],
+  "executableProbes": [
+    {
+      "name": "ssv e2e smoke lifecycle",
+      "command": [
+        "npx",
+        "hardhat",
+        "test",
+        "test/e2e/smoke.test.ts"
+      ],
+      "reason": "Exercises deployment, operator registration, validator registration, block mining, and fee computation as a bounded live harness sanity check.",
+      "surfaces": [
+        "cluster-accounting",
+        "operator-lifecycle",
+        "validator-lifecycle"
+      ],
+      "invariantKeywords": [
+        "ETH conservation",
+        "operator earnings",
+        "validator count",
+        "fee accounting"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "ssv cluster conservation e2e",
+      "command": [
+        "npx",
+        "hardhat",
+        "test",
+        "test/e2e/clusters-eth/cluster-conservation.test.ts"
+      ],
+      "reason": "Runs the protocol's ETH cluster conservation check, the closest existing executable oracle for Argus' core accounting invariant.",
+      "surfaces": [
+        "cluster-accounting",
+        "math-core"
+      ],
+      "invariantKeywords": [
+        "ETH conservation",
+        "cluster balance",
+        "operator earnings",
+        "networkTotalEarnings"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "ssv staking rewards e2e",
+      "command": [
+        "npx",
+        "hardhat",
+        "test",
+        "test/e2e/staking/staking-rewards.test.ts"
+      ],
+      "reason": "Exercises cSSV reward accumulator behavior across sync, stake, claim, and reward accounting paths.",
+      "surfaces": [
+        "staking-rewards",
+        "oracle-dao"
+      ],
+      "invariantKeywords": [
+        "accEthPerShare",
+        "staking rewards",
+        "reward conservation",
+        "cSSV"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "ssv removed operator explicit EB integration",
+      "command": [
+        "npx",
+        "hardhat",
+        "test",
+        "test/integration/SSVNetwork/removedOperatorExplicitEB.test.ts"
+      ],
+      "reason": "Targets the highest-risk intersection found in the manual sweep: removed operators, frozen indexes, explicit EB deviations, and cluster accounting.",
+      "surfaces": [
+        "operator-lifecycle",
+        "cluster-accounting",
+        "validator-lifecycle"
+      ],
+      "invariantKeywords": [
+        "removed operator",
+        "explicit EB",
+        "operatorEthVUnits",
+        "frozen index"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "ssv migration double payment e2e",
+      "command": [
+        "npx",
+        "hardhat",
+        "test",
+        "test/e2e/migration/migration-double-payment.test.ts"
+      ],
+      "reason": "Exercises SSV-to-ETH migration settlement where residual SSV, ETH snapshots, default ETH fees, and operator indexes can drift.",
+      "surfaces": [
+        "cluster-accounting",
+        "operator-accounting"
+      ],
+      "invariantKeywords": [
+        "migration",
+        "double payment",
+        "SSV residual",
+        "ETH operator earnings"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "ssv oracle frozen supply sanity",
+      "command": [
+        "npx",
+        "hardhat",
+        "test",
+        "test/sanity/ssv2-frozen-supply-quorum.test.ts",
+        "test/sanity/replace-oracle-invalid-id.test.ts"
+      ],
+      "reason": "Checks the oracle-round identity and frozen cSSV supply boundary that gates updateClusterBalance inputs.",
+      "surfaces": [
+        "oracle-dao",
+        "staking-rewards"
+      ],
+      "invariantKeywords": [
+        "roundFrozenSupply",
+        "oracleIdOf",
+        "quorum",
+        "commitRoot"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "ssv removed operator and stale vUnits sanity",
+      "command": [
+        "npx",
+        "hardhat",
+        "test",
+        "test/sanity/migration-removed-operator-eth-index.test.ts",
+        "test/sanity/removed-operator-with-deviated-cluster.test.ts",
+        "test/sanity/ssv3-stale-vunits-liquidation.test.ts"
+      ],
+      "reason": "Focuses on the exact multi-step accounting smells from the sweep: removed operator ETH indexes, unrelated/local deviation, and stale vUnits liquidation.",
+      "surfaces": [
+        "operator-lifecycle",
+        "cluster-accounting",
+        "oracle-dao"
+      ],
+      "invariantKeywords": [
+        "ethSnapshot.index",
+        "daoTotalEthVUnits",
+        "stale vUnits",
+        "liquidation"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "ssv delayed liquidation over-credit probe",
+      "command": [
+        "npx",
+        "hardhat",
+        "test",
+        "test/sanity/argus-overcredit-probe.test.ts"
+      ],
+      "reason": "Manual Argus probe for a liquidation-liveness dependent insolvency shape: delayed settlement can credit attacker-controlled operator earnings above the attacker cluster's funded ETH and withdraw from commingled contract balance.",
+      "surfaces": [
+        "cluster-accounting",
+        "operator-lifecycle",
+        "deployment-realism"
+      ],
+      "invariantKeywords": [
+        "solvency-bounded fee settlement",
+        "self-liquidation",
+        "operator earnings",
+        "commingled funds"
+      ],
+      "timeoutMs": 120000
+    }
+  ],
+  "memoryInjectionHints": [
+    "Prioritize deep invariant traces over isolated pattern matches; SSV's high-value bugs are likely cross-module and multi-step.",
+    "Treat Immunefi known issues and manual-run SSV notes as duplicate filters before spending hunter budget.",
+    "Require findings to execute through SSVNetwork proxy and to show live storage/accounting impact.",
+    "Use mainnet deployment parameters for feasibility and severity; theoretical parameter choices are low value unless governance-independent.",
+    "Prefer PoC-ready hypotheses that can be expressed as Hardhat tests in the cloned ssv-network repo."
+  ]
+}

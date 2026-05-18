@@ -1,0 +1,95 @@
+{
+  "id": "vault-generic",
+  "displayName": "Generic Vault",
+  "type": "vault",
+  "fingerprint": {
+    "symbols": [
+      "deposit",
+      "withdraw",
+      "redeem",
+      "balance",
+      "shares",
+      "assets",
+      "vault"
+    ],
+    "dirs": [
+      "contracts",
+      "src"
+    ]
+  },
+  "trustModel": "Vault users, receivers, hooks, token contracts, and native-value recipients are untrusted unless the implementation proves otherwise.",
+  "invariants": [
+    "User withdrawals must decrease recorded user entitlement before or atomically with any externally observable asset transfer.",
+    "Total recorded liabilities must not exceed assets available to satisfy withdrawals.",
+    "Deposit, withdraw, redeem, fee, and donation paths must preserve share/asset accounting across rounding boundaries.",
+    "Privileged rescue, pause, and configuration paths must not let a trusted role bypass user accounting invariants.",
+    "Failed external transfers must not leave user balances, total supply, or assets in a partially updated state."
+  ],
+  "historicalExploitClasses": [
+    "Reentrancy through native-value or token callbacks",
+    "Donation or direct-transfer accounting drift",
+    "Rounding and precision loss around shares/assets conversion",
+    "Incorrect fee or reward accrual during withdrawal",
+    "Authority bypass on rescue, migration, or emergency withdrawal"
+  ],
+  "notABug": [
+    "A privileged-only action is not independently exploitable unless the threat model says that role is untrusted or the path is reachable by an untrusted caller.",
+    "A theoretical rounding difference is not material unless the path can be repeated, amplified, or used to cross an economically meaningful threshold."
+  ],
+  "auditorHeuristics": [
+    "Start at every withdraw/redeem/claim path and trace whether accounting changes happen before external calls.",
+    "Compare recorded balances, total shares, and actual token/native balances after each successful and failing path.",
+    "Check whether receiver-controlled callbacks can re-enter any path that reads stale entitlement.",
+    "Treat direct asset transfers into the vault as hostile and verify they cannot inflate another user's entitlement.",
+    "Verify fee and reward accounting uses consistent rounding direction for both minting and burning shares."
+  ],
+  "entryPoints": [
+    "deposit",
+    "withdraw",
+    "redeem",
+    "claim",
+    "mint",
+    "burn"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "**/*.sol",
+      "functions": [
+        "withdraw",
+        "redeem",
+        "claim"
+      ],
+      "vulnerabilities": [
+        "external call before effects",
+        "stale user balance",
+        "share/accounting drift"
+      ],
+      "searchPatterns": [
+        ".call{value:",
+        ".transfer(",
+        "safeTransfer",
+        "balances["
+      ],
+      "surface": "vault",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "withdraw accounting before transfer",
+      "path": "withdraw/redeem entrypoint -> balance/share decrement -> external asset transfer",
+      "check": "The user's entitlement must be reduced before any attacker-controlled receiver can execute."
+    }
+  ],
+  "specificChecks": [
+    {
+      "check": "Search for external calls in withdraw/redeem paths and prove whether all balance/share mutations happen first.",
+      "surface": "vault",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "memoryInjectionHints": [
+    "Prioritize implementation-backed vault accounting and reentrancy evidence.",
+    "Downgrade naming-only vault findings unless the exploit path reaches a concrete state mutation or asset transfer."
+  ]
+}

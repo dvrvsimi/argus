@@ -187,6 +187,10 @@ const CandidateSchemaShape = {
     .string()
     .optional()
     .describe('The protocol/security invariant this candidate may violate'),
+  invariantTargetId: z
+    .string()
+    .optional()
+    .describe('Optional Argus invariant target id if the candidate maps to one from the prompt'),
   actor: z
     .string()
     .optional()

@@ -1,33 +1,9 @@
 import { mkdir, readdir, readFile, writeFile } from 'fs/promises';
 import { existsSync } from 'fs';
-import { basename, dirname, join } from 'path';
-import { fileURLToPath } from 'url';
+import { basename, join } from 'path';
 
 import type { ChainType } from '../types/index.js';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-function repoRoot(): string {
-  let base = __dirname;
-  if (base.includes('/dist/')) {
-    base = base.replace(/\/dist\/src\/memory\b/, '');
-  } else {
-    base = base.replace(/\/src\/memory\b/, '');
-  }
-  return base;
-}
-
-function memoryDir(): string {
-  return join(repoRoot(), 'data', 'memory');
-}
-
-function reportsDir(): string {
-  return join(repoRoot(), 'reports');
-}
-
-function manualRunDir(): string {
-  return join(repoRoot(), 'manual-run');
-}
+import { manualRunDir, memoryDir, reportsDir } from '../runtime/paths.js';
 
 function normalizeIdentifier(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'unknown';

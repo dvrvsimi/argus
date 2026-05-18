@@ -1,0 +1,314 @@
+import type { CandidateV2 } from '../agents/coordinator.js';
+import type { ProtocolMatch } from '../context/protocol-context.js';
+import type { CodebaseProfile } from '../types/index.js';
+import type { VulnerabilityHypothesis } from '../context/semantic-detector.js';
+
+export type InvariantSource = 'protocol' | 'generic-protocol' | 'recon' | 'semantic';
+export type InvariantProbeType = 'static' | 'unit' | 'fuzz' | 'invariant' | 'fork' | 'manual';
+
+export interface InvariantTarget {
+  id: string;
+  source: InvariantSource;
+  property: string;
+  type: string;
+  critical: boolean;
+  components: string[];
+  assets: string[];
+  accountingVariables: string[];
+  entrypoints: string[];
+  expectedProbeType: InvariantProbeType;
+  breakSignals: string[];
+}
+
+export type CandidateLifecycleStage =
+  | 'candidate'
+  | 'needs-context'
+  | 'needs-harness'
+  | 'harness-ready'
+  | 'reproduced'
+  | 'minimized'
+  | 'confirmed'
+  | 'reportable'
+  | 'falsified';
+
+export interface CandidateInvariantLink {
+  target: InvariantTarget | null;
+  score: number;
+  lifecycleStage: CandidateLifecycleStage;
+  nextAction: string;
+}
+
+interface ReconInvariant {
+  property: string;
+  type: string;
+  components: string[];
+  critical: boolean;
+}
+
+export interface BuildInvariantTargetsInput {
+  protocolMatch?: ProtocolMatch | null;
+  reconInvariants?: ReconInvariant[];
+  hypotheses?: VulnerabilityHypothesis[];
+  profile: CodebaseProfile;
+  valueLocations?: string[];
+}
+
+function slugify(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'invariant';
+}
+
+function tokenize(value: string): Set<string> {
+  const stop = new Set([
+    'the', 'and', 'for', 'with', 'that', 'this', 'must', 'should', 'never', 'cannot',
+    'can', 'any', 'all', 'from', 'into', 'then', 'than', 'when', 'where', 'which',
+  ]);
+  return new Set(value
+    .toLowerCase()
+    .split(/[^a-z0-9_.$]+/)
+    .filter((token) => token.length > 2 && !stop.has(token)));
+}
+
+function inferAssets(text: string, valueLocations: string[] = []): string[] {
+  const assets = new Set<string>();
+  const lower = text.toLowerCase();
+  const markers: Array<[RegExp, string]> = [
+    [/\beth\b|native value|\bmsg\.value\b/, 'native-asset'],
+    [/\berc-?20\b|\btoken\b|safeTransfer|transferFrom/i, 'token'],
+    [/\bshare\b|\bshares\b/, 'shares'],
+    [/\bcollateral\b/, 'collateral'],
+    [/\bdebt\b|\bborrow\b|\bliability\b/, 'debt'],
+    [/\breward\b|\bemission\b|\byield\b/, 'rewards'],
+    [/\bmessage\b|\bpayload\b|\bnonce\b/, 'message'],
+    [/\boracle\b|\bprice\b|\brate\b/, 'oracle-value'],
+  ];
+  for (const [pattern, asset] of markers) {
+    if (pattern.test(lower)) assets.add(asset);
+  }
+  for (const location of valueLocations) {
+    assets.add(location);
+    if (/\beth\b|native/i.test(location)) assets.add('native-asset');
+    if (/token|erc-?20/i.test(location)) assets.add('token');
+  }
+  return [...assets].slice(0, 12);
+}
+
+function inferAccountingVariables(text: string): string[] {
+  const variables = new Set<string>();
+  const patterns = [
+    /\bbalances?\b/g,
+    /\btotal(?:Supply|Assets|Debt|Shares)?\b/g,
+    /\bshares?\b/g,
+    /\breserves?\b/g,
+    /\bliabilit(?:y|ies)\b/g,
+    /\bcollateral\b/g,
+    /\bdebt\b/g,
+    /\bnonce\b/g,
+    /\bclaim(?:ed|able)?\b/g,
+  ];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      variables.add(match[0]);
+    }
+  }
+  return [...variables].slice(0, 16);
+}
+
+function inferEntryPoints(text: string, profile: CodebaseProfile): string[] {
+  const tokens = tokenize(text);
+  const entries = profile.entryPoints
+    .filter((entry) => tokens.has(entry.name.toLowerCase()) || /withdraw|redeem|deposit|claim|execute|liquidate|swap|bridge|mint|burn/.test(entry.name.toLowerCase()))
+    .map((entry) => `${entry.file}:${entry.name}`);
+  return [...new Set(entries)].slice(0, 16);
+}
+
+function inferProbeType(text: string, critical: boolean): InvariantProbeType {
+  const lower = text.toLowerCase();
+  if (/oracle|price|liquidat|collateral|debt|share|balance|asset|reserve|liabilit|withdraw|redeem/.test(lower)) return 'invariant';
+  if (/cross-chain|bridge|message|nonce|replay|payload/.test(lower)) return 'fork';
+  if (/rounding|precision|decimal/.test(lower)) return 'fuzz';
+  return critical ? 'invariant' : 'static';
+}
+
+function inferBreakSignals(text: string): string[] {
+  const lower = text.toLowerCase();
+  const signals = new Set<string>();
+  const add = (pattern: RegExp, value: string): void => {
+    if (pattern.test(lower)) signals.add(value);
+  };
+  add(/external call|reentr|callback|before.*balance|before.*effect/, 'external-control-before-effects');
+  add(/balance|liabilit|asset|share|reserve/, 'accounting-drift');
+  add(/oracle|price|rate|stale|twap/, 'oracle-boundary');
+  add(/nonce|replay|message|payload|execute.*once/, 'replay-or-duplicate-execution');
+  add(/owner|role|admin|authority|signer|permission/, 'authority-boundary');
+  add(/rounding|precision|decimal|truncat/, 'precision-boundary');
+  add(/debt|collateral|liquidat|solvency/, 'solvency-boundary');
+  return [...signals].slice(0, 10);
+}
+
+function makeTarget(
+  source: InvariantSource,
+  property: string,
+  type: string,
+  critical: boolean,
+  components: string[],
+  index: number,
+  profile: CodebaseProfile,
+  valueLocations: string[],
+): InvariantTarget {
+  const text = [property, type, components.join(' ')].join(' ');
+  return {
+    id: `${source}-${slugify(type || property).slice(0, 28)}-${index + 1}`,
+    source,
+    property,
+    type: type || 'unknown',
+    critical,
+    components: [...new Set(components.filter(Boolean))].slice(0, 12),
+    assets: inferAssets(text, valueLocations),
+    accountingVariables: inferAccountingVariables(text),
+    entrypoints: inferEntryPoints(text, profile),
+    expectedProbeType: inferProbeType(text, critical),
+    breakSignals: inferBreakSignals(text),
+  };
+}
+
+export function buildInvariantTargets(input: BuildInvariantTargetsInput): InvariantTarget[] {
+  const targets: InvariantTarget[] = [];
+  const seen = new Set<string>();
+  const valueLocations = input.valueLocations ?? [];
+
+  const push = (
+    source: InvariantSource,
+    property: string,
+    type: string,
+    critical: boolean,
+    components: string[] = [],
+  ): void => {
+    const normalized = slugify(property).slice(0, 120);
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    targets.push(makeTarget(source, property, type, critical, components, targets.length, input.profile, valueLocations));
+  };
+
+  for (const property of input.protocolMatch?.entry.invariants ?? []) {
+    push('protocol', property, input.protocolMatch?.entry.type ?? 'unknown', true);
+  }
+  for (const property of input.protocolMatch?.genericEntry?.invariants ?? []) {
+    push('generic-protocol', property, input.protocolMatch?.genericEntry?.type ?? input.protocolMatch?.entry.type ?? 'unknown', true);
+  }
+  for (const invariant of input.reconInvariants ?? []) {
+    push('recon', invariant.property, invariant.type, invariant.critical, invariant.components);
+  }
+  for (const hypothesis of input.hypotheses ?? []) {
+    const invariant = hypothesis.pattern.brokenInvariant;
+    if (invariant) {
+      push('semantic', invariant, hypothesis.pattern.id, hypothesis.confidence >= 0.45, [hypothesis.semanticName, hypothesis.mechanism]);
+    }
+  }
+
+  return targets
+    .sort((a, b) => Number(b.critical) - Number(a.critical) || b.breakSignals.length - a.breakSignals.length)
+    .slice(0, 32);
+}
+
+function overlapScore(left: string, right: string): number {
+  const leftTokens = tokenize(left);
+  const rightTokens = tokenize(right);
+  if (leftTokens.size === 0 || rightTokens.size === 0) return 0;
+  let hits = 0;
+  for (const token of leftTokens) {
+    if (rightTokens.has(token)) hits++;
+  }
+  return hits / Math.min(leftTokens.size, rightTokens.size);
+}
+
+export function linkCandidateToInvariant(
+  candidate: CandidateV2,
+  targets: InvariantTarget[],
+): CandidateInvariantLink {
+  const candidateText = [
+    candidate.type,
+    candidate.hypothesis,
+    candidate.evidence,
+    candidate.rootCause,
+    candidate.invariant,
+    candidate.impactAsset,
+    candidate.nextProbe,
+  ].filter(Boolean).join(' ');
+
+  let best: InvariantTarget | null = null;
+  let bestScore = 0;
+  for (const target of targets) {
+    const targetText = [
+      target.id,
+      target.type,
+      target.property,
+      target.components.join(' '),
+      target.assets.join(' '),
+      target.accountingVariables.join(' '),
+      target.breakSignals.join(' '),
+    ].join(' ');
+    let score = overlapScore(candidateText, targetText);
+    if (candidate.invariantTargetId && candidate.invariantTargetId === target.id) score += 0.5;
+    if (candidate.invariant && overlapScore(candidate.invariant, target.property) > 0.35) score += 0.25;
+    if (score > bestScore) {
+      best = target;
+      bestScore = score;
+    }
+  }
+
+  const hasHarnessProbe = /(poc|foundry|forge|test|fuzz|invariant|harness|simulate|fork)/i.test(candidate.nextProbe);
+  const highSeverity = candidate.severityGuess === 'critical' || candidate.severityGuess === 'high';
+  const lifecycleStage: CandidateLifecycleStage =
+    candidate.status === 'falsified'
+      ? 'falsified'
+      : candidate.status === 'needs-context'
+        ? 'needs-context'
+        : hasHarnessProbe && bestScore >= 0.2
+          ? 'harness-ready'
+          : highSeverity && bestScore >= 0.2
+            ? 'needs-harness'
+            : 'candidate';
+
+  const nextAction =
+    lifecycleStage === 'harness-ready'
+      ? `Generate or run a ${best?.expectedProbeType ?? candidate.probeType ?? 'unit'} harness that asserts invariant ${best?.id ?? 'n/a'} breaks.`
+      : lifecycleStage === 'needs-harness'
+        ? `Write a concrete ${best?.expectedProbeType ?? candidate.probeType ?? 'unit'} probe for invariant ${best?.id ?? 'n/a'}.`
+        : lifecycleStage === 'needs-context'
+          ? 'Load the missing deployment/runtime context before promotion.'
+          : lifecycleStage === 'falsified'
+            ? 'Do not promote unless new evidence invalidates the falsification.'
+            : 'Deepen the trace until it maps to an invariant and executable probe.';
+
+  return {
+    target: bestScore >= 0.12 ? best : null,
+    score: Number(bestScore.toFixed(3)),
+    lifecycleStage,
+    nextAction,
+  };
+}
+
+export function enrichCandidatesWithInvariantLinks(
+  candidates: CandidateV2[],
+  targets: InvariantTarget[],
+): CandidateV2[] {
+  return candidates.map((candidate) => {
+    const link = linkCandidateToInvariant(candidate, targets);
+    if (!link.target) {
+      return {
+        ...candidate,
+        invariantScore: link.score,
+        lifecycleStage: link.lifecycleStage,
+        nextAction: link.nextAction,
+      };
+    }
+    return {
+      ...candidate,
+      invariantTargetId: candidate.invariantTargetId ?? link.target.id,
+      invariantTarget: link.target.property,
+      invariantScore: link.score,
+      lifecycleStage: link.lifecycleStage,
+      nextAction: link.nextAction,
+    };
+  });
+}

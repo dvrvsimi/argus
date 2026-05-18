@@ -19,8 +19,20 @@ dist/
 
 # Test artifacts
 coverage/
-test/
+test/*
+!test/vulnerable-repos/
+!test/vulnerable-repos/evm/
+!test/vulnerable-repos/evm/simple-vault/
+!test/vulnerable-repos/evm/simple-vault/**
+test/vulnerable-repos/ssv-network/
 src/knowledge
+!src/knowledge/
+!src/knowledge/semantic-graph.ts
+!src/knowledge/audit-bank.ts
+!src/knowledge/loader.ts
+!src/knowledge/exploits-by-type.json
+!src/knowledge/protocols/
+!src/knowledge/protocols/**
 src/v1
 
 
@@ -30,8 +42,17 @@ src/v1
 **/artifacts/
 
 # Generated reports
-reports/
-data/
+.argus-runtime/
+reports/*
+!reports/.gitkeep
+data/*
+!data/.gitkeep
+!data/memory/
+data/memory/*
+!data/memory/.gitkeep
+!data/memory/blackboards/
+data/memory/blackboards/*
+!data/memory/blackboards/.gitkeep
 
 # Personal notes and planning docs
 *.txt
@@ -50,5 +71,6 @@ addresses/
 scripts/
 docs/
 claude-code/
-manual-run/
+manual-run/*
+!manual-run/.gitkeep
 *.tar.gz

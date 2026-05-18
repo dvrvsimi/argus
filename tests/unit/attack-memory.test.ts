@@ -1,5 +1,7 @@
-import { rm } from 'fs/promises';
-import { describe, expect, it } from 'vitest';
+import { mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   AttackMemoryStore,
@@ -8,6 +10,14 @@ import {
 } from '../../src/memory/attack-memory.js';
 
 describe('attack memory', () => {
+  let testRuntimeRoot: string | undefined;
+
+  afterEach(async () => {
+    delete process.env.ARGUS_RUNTIME_ROOT;
+    if (testRuntimeRoot) await rm(testRuntimeRoot, { recursive: true, force: true });
+    testRuntimeRoot = undefined;
+  });
+
   it('formats actionable attack memory sections for hunter injection', () => {
     const context = formatAttackMemoryContext({
       blackboard: {
@@ -117,9 +127,10 @@ describe('attack memory', () => {
   });
 
   it('persists per-target blackboard state and removes resolved smells', async () => {
+    testRuntimeRoot = await mkdtemp(join(tmpdir(), 'argus-attack-memory-'));
+    process.env.ARGUS_RUNTIME_ROOT = testRuntimeRoot;
     const store = new AttackMemoryStore();
     const target = '/tmp/argus-attack-memory-unit-target';
-    await rm('data/memory/blackboards/argus-attack-memory-unit-target.json', { force: true });
 
     await store.updateBlackboardFromAudit({
       auditId: 'unit-audit-1',
@@ -159,7 +170,5 @@ describe('attack memory', () => {
 
     const loaded = await store.loadBlackboard(target);
     expect(loaded?.last_audit_ids[0]).toBe('unit-audit-2');
-
-    await rm('data/memory/blackboards/argus-attack-memory-unit-target.json', { force: true });
   });
 });

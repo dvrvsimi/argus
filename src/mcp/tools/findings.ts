@@ -4,7 +4,7 @@
  * Retrieves full details for a specific finding from a completed audit.
  */
 
-import { auditCache } from './audit.js';
+import { getAuditFromCacheOrDisk } from './audit.js';
 
 // ─── Schema ─────────────────────────────────────────────────────────────────
 
@@ -49,7 +49,7 @@ Use after audit_codebase to drill into specific findings.`,
     const { audit_id, finding_id } = args;
 
     // Look up audit in cache
-    const cachedAudit = auditCache.get(audit_id);
+    const cachedAudit = await getAuditFromCacheOrDisk(audit_id);
 
     if (!cachedAudit) {
       return {

@@ -19,6 +19,23 @@ function stripCommanderArtifacts(value: Record<string, unknown>): Record<string,
   return rest;
 }
 
+function stringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const normalized = value
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function parseRequiredNumber(value: unknown, name: string): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`${name} must be a finite number`);
+  }
+  return parsed;
+}
+
 export function normalizeCommandOptions(
   options: unknown,
   command?: unknown,
@@ -50,6 +67,26 @@ export function buildAuditOptions(options: unknown): AuditOptions {
     opts.effort === 'thorough'
   ) {
     auditOptions.effortProfile = opts.effort;
+  }
+  const include = stringArray(opts.include);
+  if (include) auditOptions.scope = include;
+
+  const exclude = stringArray(opts.exclude);
+  if (exclude) auditOptions.exclude = exclude;
+
+  if (opts.rpcUrl || opts.forkBlock || opts.chainId || opts.pocWorkDir) {
+    if (!opts.rpcUrl || !opts.forkBlock || !opts.chainId) {
+      throw new Error('--rpc-url, --fork-block, and --chain-id are required together for PoC generation');
+    }
+    auditOptions.poc = {
+      rpcUrl: String(opts.rpcUrl),
+      blockNumber: parseRequiredNumber(opts.forkBlock, '--fork-block'),
+      chainId: parseRequiredNumber(opts.chainId, '--chain-id'),
+      addresses: {},
+      ...(typeof opts.pocWorkDir === 'string' && opts.pocWorkDir.length > 0
+        ? { workDir: resolve(opts.pocWorkDir) }
+        : {}),
+    };
   }
 
   return auditOptions;

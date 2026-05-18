@@ -301,10 +301,10 @@ function getIdleTimeoutMs(callName: string): number {
   if (Number.isFinite(envOverride) && envOverride > 0) return envOverride;
 
   const lower = callName.toLowerCase();
-  if (lower === 'recon' || lower.includes('protocol-synthesis')) return 90_000;
-  if (lower.includes('meta') || lower.includes('hunter')) return 75_000;
-  if (lower.includes('falsif') || lower.includes('valid')) return 60_000;
-  return 60_000;
+  if (lower === 'recon' || lower.includes('protocol-synthesis')) return 240_000;
+  if (lower.includes('meta') || lower.includes('hunter')) return 180_000;
+  if (lower.includes('falsif') || lower.includes('valid')) return 120_000;
+  return 120_000;
 }
 
 function getRetryLimit(): number {

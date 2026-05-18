@@ -45,13 +45,11 @@ const searchVulnerabilityPatternsSchema = {
 export const searchVulnerabilityPatternsTool = {
   name: 'search_vulnerability_patterns',
 
-  description: `Search Argus knowledge base for vulnerability patterns and real-world exploits.
+  description: `Search Argus knowledge sources for vulnerability patterns and exploit-class heuristics.
 
-The knowledge base contains:
-- 688+ real-world DeFi exploit incidents with loss amounts
-- Detailed attack flow analysis for major exploits
-- Detection patterns and heuristics
-- Vulnerability type statistics
+The checked-in source currently contains a compact built-in casebook plus any
+local/generated knowledge modules available in this installation. Treat results
+as retrieval hints, not as authoritative exploit proof.
 
 Use this to:
 - Understand common attack patterns before auditing
@@ -106,6 +104,7 @@ Use this to:
           query: string;
           chain_filter?: string;
           results_count: number;
+          data_source: string;
         };
       } = {
         vulnerability_types: [],
@@ -113,6 +112,7 @@ Use this to:
           query,
           chain_filter: chain,
           results_count: 0,
+          data_source: 'built-in compatibility casebook',
         },
       };
 

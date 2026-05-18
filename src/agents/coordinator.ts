@@ -21,7 +21,7 @@ import { jsonrepair } from 'jsonrepair';
 import {
   resolveHunters,
   partitionHunters,
-  batchFiles,
+  batchFilesSemantically,
   formatBatchCode,
   buildRoundConfigs,
   formatPriorRoundContext,
@@ -98,6 +98,12 @@ export interface CandidateV2 {
   blocker?: string;
   rootCause?: string;
   invariant?: string;
+  invariantTargetId?: string;
+  invariantTarget?: string;
+  invariantScore?: number;
+  lifecycleStage?: string;
+  nextAction?: string;
+  promotionReason?: string;
   actor?: string;
   controlledVariables?: string[];
   impactAsset?: string;
@@ -144,11 +150,11 @@ function buildDirectOutputSystemPrompt(prompt: string): string {
   return `${prompt}
 
 <direct_output_mode>
-The runtime does NOT provide any tools in this mode.
+When repository inspection tools are available, use them to verify exact code paths before your final answer. Keep tool use targeted: search for guards, callers, inherited modifiers, state writes, and tests/config that can confirm or falsify the candidate path.
 
 If the prompt text tells you to call report_finding or any other tool, do NOT call a tool. Emit findings directly as compact JSON instead.
 
-Return ONLY valid JSON. No markdown, no prose, no explanation, no XML.
+Your final response must be ONLY valid JSON. No markdown, no prose, no explanation, no XML.
 
 Required output shape:
 {
@@ -189,6 +195,7 @@ Required output shape:
       "blocker": "why this is not a confirmed finding yet",
       "rootCause": "optional concise root-cause shape",
       "invariant": "optional invariant that may be broken",
+      "invariantTargetId": "optional invariant target id from <invariant_targets>",
       "actor": "optional actor who can trigger or benefit",
       "controlledVariables": ["optional attacker-controlled inputs/state/timing"],
       "impactAsset": "optional affected asset or obligation",
@@ -215,6 +222,14 @@ If there are no findings and no candidates, return exactly:
 
 Keep every string concise. Do not repeat code already present in codeSnippet.
 </direct_output_mode>`;
+}
+
+function hunterMaxTurns(): number {
+  const configured = Number(process.env.ARGUS_HUNTER_MAX_TURNS);
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.max(1, Math.floor(configured));
+  }
+  return 3;
 }
 
 const DIRECT_HUNTER_OUTPUT_SCHEMA: Record<string, unknown> = {
@@ -387,6 +402,53 @@ function isOperationalArtifactFinding(raw: RawFinding, hunterType: string): bool
   return hunterType === 'proxy-upgrade' && operationalMarkers.some((marker) => text.includes(marker));
 }
 
+const PRECISION_BOUNDARY_EVIDENCE =
+  /\b(decimals?|scale|rescale|round(?:ing)?|truncate|precision|basis points?|bps|vunits?|packed|uint(?:8|16|32|64|96|128|160|192|224)|int(?:8|16|32|64|96|128|160|192|224)|safecast|touint|toint|abi\.encode|abi\.decode|encodepacked|bytes\d*|division|divide|muldiv|ceil|floor|fixed[- ]?point|accumulator|index)\b/i;
+
+const TOKEN_BEHAVIOR_ONLY =
+  /\b(fee[- ]?on[- ]?transfer|rebasing|no[- ]?return|non[- ]?standard erc20|usdt[- ]?style|return[- ]?value|transferfrom|safeerc20|erc20 return)\b/i;
+
+function precisionBoundaryTextFromFinding(raw: RawFinding): string {
+  return [
+    raw.type,
+    raw.location.file,
+    raw.location.function ?? '',
+    raw.evidence.description,
+    raw.evidence.brokenAssumption ?? '',
+    raw.evidence.codeSnippet,
+    ...(raw.evidence.exploitScenario ?? []),
+    ...(raw.evidence.prerequisites ?? []),
+  ].join(' ');
+}
+
+function precisionBoundaryTextFromCandidate(candidate: RawCandidate): string {
+  return [
+    candidate.type,
+    candidate.location.file,
+    candidate.location.function ?? '',
+    candidate.hypothesis,
+    candidate.evidence,
+    candidate.rootCause ?? '',
+    candidate.invariant ?? '',
+    candidate.nextProbe,
+    candidate.blocker ?? '',
+  ].join(' ');
+}
+
+export function isPrecisionBoundaryMisfit(text: string): boolean {
+  const hasBoundaryEvidence = PRECISION_BOUNDARY_EVIDENCE.test(text);
+  if (!hasBoundaryEvidence) return true;
+
+  // ERC20 behavioral compatibility is a token-behavior/integration class, not
+  // a precision-boundary class unless it is tied to a concrete amount/scale/cast
+  // boundary. This prevents precision rounds from re-labeling token assumptions.
+  if (TOKEN_BEHAVIOR_ONLY.test(text) && !/\b(decimals?|scale|rescale|uint\d+|int\d+|round|truncate|packed|vunits?|bps|basis points?)\b/i.test(text)) {
+    return true;
+  }
+
+  return false;
+}
+
 function normalizeStringArray(
   value: unknown,
   fieldName: string,
@@ -466,6 +528,10 @@ function normalizeRawFindingCandidate(
 
   const parsed = FindingSchema.safeParse(normalized);
   if (!parsed.success) return null;
+  if (hunterType === 'precision-boundaries' && isPrecisionBoundaryMisfit(precisionBoundaryTextFromFinding(parsed.data))) {
+    warnings.push(`finding:${parsed.data.id}: dropped precision-boundary misfit without concrete cast/scale/rounding/encoding boundary`);
+    return null;
+  }
   if (isOperationalArtifactFinding(parsed.data, hunterType)) {
     warnings.push(`finding:${parsed.data.id}: dropped operational artifact/config issue from ${hunterType}`);
     return null;
@@ -475,6 +541,7 @@ function normalizeRawFindingCandidate(
 
 function normalizeRawAttackCandidate(
   item: unknown,
+  hunterType: string,
   warnings: string[],
 ): RawCandidate | null {
   if (!item || typeof item !== 'object') return null;
@@ -501,6 +568,7 @@ function normalizeRawAttackCandidate(
     blocker: typeof candidate.blocker === 'string' ? candidate.blocker : undefined,
     rootCause: typeof candidate.rootCause === 'string' ? candidate.rootCause : undefined,
     invariant: typeof candidate.invariant === 'string' ? candidate.invariant : undefined,
+    invariantTargetId: typeof candidate.invariantTargetId === 'string' ? candidate.invariantTargetId : undefined,
     actor: typeof candidate.actor === 'string' ? candidate.actor : undefined,
     controlledVariables: normalizeStringArray(candidate.controlledVariables, 'candidate.controlledVariables', warnings),
     impactAsset: typeof candidate.impactAsset === 'string' ? candidate.impactAsset : undefined,
@@ -515,6 +583,22 @@ function normalizeRawAttackCandidate(
   if (!parsed.success) {
     warnings.push('candidate: dropped invalid candidate ledger entry');
     return null;
+  }
+  if (hunterType === 'precision-boundaries' && isPrecisionBoundaryMisfit(precisionBoundaryTextFromCandidate(parsed.data))) {
+    warnings.push(`candidate:${parsed.data.id}: downgraded precision-boundary misfit without concrete cast/scale/rounding/encoding boundary`);
+    return {
+      ...parsed.data,
+      status: 'falsified',
+      severityGuess: 'low',
+      blocker: [
+        parsed.data.blocker,
+        'Precision-boundaries gate failed: no concrete cast, scale, rounding, width, encoding, or accumulator boundary supports this candidate.',
+      ].filter(Boolean).join(' '),
+      duplicateRisk: [
+        parsed.data.duplicateRisk,
+        'Likely belongs to token-behavior/integration compatibility rather than precision-boundaries.',
+      ].filter(Boolean).join(' '),
+    };
   }
   validateCandidateQuality(parsed.data, warnings);
   return parsed.data;
@@ -598,7 +682,7 @@ function parseDirectHunterFindings(
       }
     }
     for (const item of candidatesArr) {
-      const normalized = normalizeRawAttackCandidate(item, normalizationWarnings);
+      const normalized = normalizeRawAttackCandidate(item, hunterType, normalizationWarnings);
       if (normalized) {
         candidates.push(normalized);
       } else {
@@ -660,6 +744,11 @@ ${context.huntMemoryContext}
     parts.push(context.attackMemoryContext);
   }
 
+  const invariantTargets = formatInvariantTargets(context);
+  if (invariantTargets) {
+    parts.push(invariantTargets);
+  }
+
   const postMortemAttackMemory = formatPostMortemAttackMemory(context, hunterType);
   if (postMortemAttackMemory) {
     parts.push(postMortemAttackMemory);
@@ -713,6 +802,31 @@ ${codeContent}
   );
 
   return parts.join('\n\n');
+}
+
+function formatInvariantTargets(context: AuditContext): string {
+  const targets = context.invariantTargets ?? [];
+  if (targets.length === 0) return '';
+
+  const lines = [
+    `<invariant_targets count="${targets.length}">`,
+    '  <!-- Treat these as work items. Strong findings and candidates should break one target or explain why no target applies. -->',
+  ];
+  for (const target of targets.slice(0, 16)) {
+    lines.push(
+      `  <target id="${escapeXml(target.id)}" type="${escapeXml(target.type)}" critical="${target.critical ? 'true' : 'false'}" source="${escapeXml(target.source)}">`,
+      `    <property>${escapeXml(truncateText(target.property, 420))}</property>`,
+      target.components.length > 0 ? `    <components>${escapeXml(target.components.join(' | '))}</components>` : '',
+      target.assets.length > 0 ? `    <assets>${escapeXml(target.assets.join(' | '))}</assets>` : '',
+      target.accountingVariables.length > 0 ? `    <accounting_variables>${escapeXml(target.accountingVariables.join(' | '))}</accounting_variables>` : '',
+      target.entrypoints.length > 0 ? `    <entrypoints>${escapeXml(target.entrypoints.join(' | '))}</entrypoints>` : '',
+      `    <probe>${escapeXml(target.expectedProbeType)}</probe>`,
+      target.breakSignals.length > 0 ? `    <break_signals>${escapeXml(target.breakSignals.join(' | '))}</break_signals>` : '',
+      `  </target>`,
+    );
+  }
+  lines.push(`</invariant_targets>`);
+  return lines.filter(Boolean).join('\n');
 }
 
 function formatPostMortemAttackMemory(context: AuditContext, hunterType: HunterType): string {
@@ -1088,7 +1202,10 @@ export async function runCoordinator(
       callGraph,
       context.stateDependencies,
     );
-    hunterBatches.set(config.type, selectedFiles.length > 0 ? batchFiles(selectedFiles) : []);
+    hunterBatches.set(
+      config.type,
+      selectedFiles.length > 0 ? batchFilesSemantically(selectedFiles, callGraph) : [],
+    );
     hunterSurfaceIntents.set(
       config.type,
       buildHunterSurfaceIntent(config.type as HunterType, selectedFiles, context.surfaceContext),
@@ -1699,7 +1816,7 @@ async function runMetaHunterCall(
         model: config.model,
         systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
         callName: `hunter_${config.type}_meta_b${batchIdx}`,
-        maxTurns: 1,
+        maxTurns: hunterMaxTurns(),
         effort,
         cwd: context.repoPath,
         outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
@@ -1861,7 +1978,7 @@ async function runSingleHunterCall(
         model: config.model,
         systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
         callName: `hunter_${config.type}_round${round}_b${batchIdx}`,
-        maxTurns: 1,
+        maxTurns: hunterMaxTurns(),
         effort,
         cwd: context.repoPath,
         outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
@@ -2026,6 +2143,7 @@ function rawCandidateToV2(
     blocker: raw.blocker,
     rootCause: raw.rootCause,
     invariant: raw.invariant,
+    invariantTargetId: raw.invariantTargetId,
     actor: raw.actor,
     controlledVariables: raw.controlledVariables,
     impactAsset: raw.impactAsset,
@@ -2054,6 +2172,7 @@ function candidateToPriorCandidate(candidate: CandidateV2): PriorCandidate {
     blocker: candidate.blocker,
     rootCause: candidate.rootCause,
     invariant: candidate.invariant,
+    invariantTargetId: candidate.invariantTargetId,
     actor: candidate.actor,
     controlledVariables: candidate.controlledVariables,
     impactAsset: candidate.impactAsset,

@@ -1,0 +1,14 @@
+{
+  "id": "unknown",
+  "displayName": "Unknown Protocol",
+  "type": "unknown",
+  "fingerprint": {},
+  "trustModel": "No curated protocol profile matched. Treat all authority, asset, oracle, and cross-contract assumptions as untrusted until proven otherwise.",
+  "invariants": [],
+  "historicalExploitClasses": [],
+  "notABug": [],
+  "auditorHeuristics": [
+    "Do not accept a finding unless the exploit path identifies an attacker-controlled entrypoint, the state or asset affected, and the invariant that fails.",
+    "Prefer implementation-backed evidence over ABI, config, docs, tests, or naming-only evidence."
+  ]
+}

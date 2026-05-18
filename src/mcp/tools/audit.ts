@@ -6,6 +6,10 @@
 
 import type { FindingV2 } from '../../types/index.js';
 import type { AuditOptions } from '../../orchestrator-v2.js';
+import { readdir, readFile } from 'fs/promises';
+import { existsSync } from 'fs';
+import { join } from 'path';
+import { reportsDir } from '../../runtime/paths.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -29,6 +33,80 @@ export interface AuditCacheEntry {
  * Keyed by audit ID for retrieval by get_finding_details tool.
  */
 export const auditCache = new Map<string, AuditCacheEntry>();
+
+function isReportJson(name: string): boolean {
+  return name.endsWith('.json') && !name.endsWith('.trace.json') && !name.endsWith('.metrics.json');
+}
+
+interface PersistedAuditReport {
+  audit_id?: string;
+  target?: string;
+  findings?: FindingV2[];
+  findings_by_status?: {
+    confirmed?: string[];
+  };
+}
+
+export async function listPersistedAuditIds(): Promise<string[]> {
+  const dir = reportsDir();
+  if (!existsSync(dir)) return [];
+
+  const ids: string[] = [];
+  for (const name of await readdir(dir)) {
+    if (!isReportJson(name)) continue;
+    try {
+      const parsed = JSON.parse(await readFile(join(dir, name), 'utf-8')) as PersistedAuditReport;
+      if (typeof parsed.audit_id === 'string') ids.push(parsed.audit_id);
+    } catch {
+      // Ignore malformed historical reports.
+    }
+  }
+  return [...new Set(ids)].sort();
+}
+
+export async function getAuditFromCacheOrDisk(auditId: string): Promise<AuditCacheEntry | null> {
+  const cached = auditCache.get(auditId);
+  if (cached) return cached;
+
+  const dir = reportsDir();
+  if (!existsSync(dir)) return null;
+
+  for (const name of await readdir(dir)) {
+    if (!isReportJson(name)) continue;
+    const jsonPath = join(dir, name);
+    try {
+      const parsed = JSON.parse(await readFile(jsonPath, 'utf-8')) as PersistedAuditReport;
+      if (parsed.audit_id !== auditId || !Array.isArray(parsed.findings)) continue;
+
+      const confirmedIds = new Set(parsed.findings_by_status?.confirmed ?? []);
+      const confirmedFindings = parsed.findings.filter((finding) =>
+        confirmedIds.size > 0
+          ? confirmedIds.has(finding.id)
+          : finding.falsification?.status === 'confirmed' && !finding.excluded,
+      );
+      const mdPath = jsonPath.replace(/\.json$/i, '.md');
+      const reportMarkdown = existsSync(mdPath) ? await readFile(mdPath, 'utf-8') : undefined;
+
+      const entry: AuditCacheEntry = {
+        auditId,
+        startTime: 0,
+        endTime: 0,
+        status: 'completed',
+        repoPath: parsed.target ?? '',
+        findings: parsed.findings,
+        confirmedFindings,
+        reportPath: mdPath,
+        reportMarkdown,
+      };
+      auditCache.set(auditId, entry);
+      return entry;
+    } catch {
+      // Ignore malformed historical reports and keep scanning.
+    }
+  }
+
+  return null;
+}
 
 export function mapMcpAuditArgsToOptions(args: {
   chain?: 'evm' | 'solana' | 'stellar';

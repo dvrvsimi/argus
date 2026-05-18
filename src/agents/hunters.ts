@@ -176,6 +176,11 @@ export interface PriorCandidate {
   blocker?: string;
   rootCause?: string;
   invariant?: string;
+  invariantTargetId?: string;
+  invariantTarget?: string;
+  invariantScore?: number;
+  lifecycleStage?: string;
+  nextAction?: string;
   actor?: string;
   controlledVariables?: string[];
   impactAsset?: string;
@@ -509,6 +514,112 @@ export function batchFiles(files: FileContent[]): FileContent[][] {
   }
 
   return batches;
+}
+
+interface SemanticBatchCallGraph {
+  edges?: Array<{
+    caller?: { file?: string; function?: string };
+    callee?: string;
+  }>;
+  stateAccesses?: Array<{
+    file?: string;
+    state?: string;
+  }>;
+  functions?: Array<{
+    file?: string;
+    name?: string;
+  }>;
+}
+
+function connectedComponents(files: FileContent[], callGraph: SemanticBatchCallGraph): FileContent[][] {
+  const byPath = new Map(files.map((file) => [file.path, file]));
+  const adjacency = new Map(files.map((file) => [file.path, new Set<string>()]));
+  const functionToFiles = new Map<string, Set<string>>();
+  const stateToFiles = new Map<string, Set<string>>();
+
+  for (const fn of callGraph.functions ?? []) {
+    if (!fn.file || !fn.name || !byPath.has(fn.file)) continue;
+    const key = fn.name.toLowerCase();
+    const set = functionToFiles.get(key) ?? new Set<string>();
+    set.add(fn.file);
+    functionToFiles.set(key, set);
+  }
+
+  for (const access of callGraph.stateAccesses ?? []) {
+    if (!access.file || !access.state || !byPath.has(access.file)) continue;
+    const key = access.state.toLowerCase();
+    const set = stateToFiles.get(key) ?? new Set<string>();
+    set.add(access.file);
+    stateToFiles.set(key, set);
+  }
+
+  const connect = (left?: string, right?: string): void => {
+    if (!left || !right || left === right || !adjacency.has(left) || !adjacency.has(right)) return;
+    adjacency.get(left)!.add(right);
+    adjacency.get(right)!.add(left);
+  };
+
+  for (const edge of callGraph.edges ?? []) {
+    const callerFile = edge.caller?.file;
+    if (!callerFile || !byPath.has(callerFile)) continue;
+    const calleeFiles = functionToFiles.get(String(edge.callee ?? '').toLowerCase());
+    for (const calleeFile of calleeFiles ?? []) {
+      connect(callerFile, calleeFile);
+    }
+  }
+
+  for (const filesForState of stateToFiles.values()) {
+    const paths = [...filesForState];
+    for (let i = 0; i < paths.length; i++) {
+      for (let j = i + 1; j < paths.length; j++) {
+        connect(paths[i], paths[j]);
+      }
+    }
+  }
+
+  const seen = new Set<string>();
+  const components: FileContent[][] = [];
+  for (const file of files) {
+    if (seen.has(file.path)) continue;
+    const queue = [file.path];
+    const component: FileContent[] = [];
+    seen.add(file.path);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const currentFile = byPath.get(current);
+      if (currentFile) component.push(currentFile);
+      for (const next of adjacency.get(current) ?? []) {
+        if (seen.has(next)) continue;
+        seen.add(next);
+        queue.push(next);
+      }
+    }
+    components.push(component);
+  }
+
+  return components.sort((a, b) => {
+    const aChars = a.reduce((sum, file) => sum + file.chars, 0);
+    const bChars = b.reduce((sum, file) => sum + file.chars, 0);
+    return bChars - aChars;
+  });
+}
+
+/**
+ * Batch files after clustering them by deterministic call/state-access evidence.
+ * This is intentionally conservative: if graph extraction is sparse, it falls
+ * back to the existing greedy batching behavior.
+ */
+export function batchFilesSemantically(
+  files: FileContent[],
+  callGraph?: SemanticBatchCallGraph,
+): FileContent[][] {
+  if (!callGraph || files.length <= 1) return batchFiles(files);
+
+  const components = connectedComponents(files, callGraph);
+  if (components.length === files.length) return batchFiles(files);
+
+  const ordered = components.flat();
+  return batchFiles(ordered);
 }
 
 /**

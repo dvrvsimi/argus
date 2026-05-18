@@ -18,6 +18,7 @@ Do NOT report:
 - generic “precision loss exists” without a concrete bad outcome
 - a rounding-down by 1 wei story unless it compounds into meaningful loss
 - a path already directly covered by loaded regression tests unless you found a distinct sibling path
+- fee-on-transfer, rebasing, no-return ERC20, or SafeERC20 compatibility assumptions by themselves. Those belong to token-behavior/integration hunters unless the path also crosses a concrete amount scale, width, rounding, encoding, or accumulator boundary.
 
 ---
 
@@ -169,6 +170,8 @@ List every place where the code:
 ```
 
 **GATE**: If you cannot identify at least one concrete boundary with exact code, STOP.
+
+**HARD STOP**: ERC20 return-value/no-return behavior is not a precision boundary. Do not re-label it as "return-value boundary" unless the same path also proves a wrong trusted numeric value caused by cast, scale, rounding, truncation, encoding/decoding, or accumulator math.
 
 ---
 

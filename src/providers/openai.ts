@@ -1,14 +1,15 @@
 /**
  * OpenAI Provider
  *
- * Raw openai package — no agent framework. Argus's coordinator IS the agent
- * loop; this provider is a thin transport layer that sends messages with
- * tool definitions and returns responses.
+ * Raw openai package with a Responses-first transport. Argus's coordinator is
+ * still the cross-role audit loop, but each provider call uses the newer
+ * Responses API shape when available so structured outputs, reasoning, tool
+ * loops, and tracing metadata map cleanly to OpenAI's current agent platform.
  *
  * Architecture:
- *   - Single-turn calls (hunters): send prompt → get tool_calls → done.
- *   - Multi-turn calls (falsifier with Read/Grep/Glob): loop until the
- *     model stops calling tools or maxTurns is reached.
+ *   - Responses API by default for model + tools + structured output.
+ *   - Chat Completions fallback only when ARGUS_OPENAI_API_MODE=chat or an
+ *     older SDK/runtime lacks `client.responses.create`.
  *   - Tool schemas are JSON Schema (from ToolDefinition.inputSchema).
  *     No Zod at the provider boundary — eliminates the v3/v4 conflict.
  *
@@ -110,6 +111,46 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+interface ResponsesUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+}
+
+interface ResponsesFunctionCall {
+  type: 'function_call';
+  call_id: string;
+  name: string;
+  arguments: string;
+}
+
+interface ResponsesMessageContent {
+  type?: string;
+  text?: string;
+}
+
+interface ResponsesOutputMessage {
+  type: 'message';
+  content?: ResponsesMessageContent[];
+}
+
+interface ResponsesCreateResponse {
+  id: string;
+  output?: Array<ResponsesFunctionCall | ResponsesOutputMessage | Record<string, unknown>>;
+  output_text?: string;
+  usage?: ResponsesUsage;
+  status?: string;
+  incomplete_details?: { reason?: string };
+}
+
+interface OpenAIResponsesToolDef {
+  type: 'function';
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  strict?: boolean;
+}
+
 // ─── OpenAI Provider ───────────────────────────────────────────────────────
 
 export class OpenAIProvider implements ModelProvider {
@@ -179,15 +220,205 @@ export class OpenAIProvider implements ModelProvider {
   // ─── Core API Call ─────────────────────────────────────────────────────────
 
   private async callWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {
-    const startMs = Date.now();
+    if (process.env.ARGUS_OPENAI_API_MODE === 'chat') {
+      return this.callChatCompletionsWithRetry(options);
+    }
 
-    // Collect all available tools: user-provided + file tools if cwd is set
+    try {
+      return await this.callResponsesWithRetry(options);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const canFallback =
+        message.includes('client.responses.create is unavailable') ||
+        message.includes('Unknown parameter') ||
+        message.includes('unsupported_parameter') ||
+        message.includes('invalid_request_error');
+      if (!canFallback || process.env.ARGUS_OPENAI_DISABLE_CHAT_FALLBACK === 'true') {
+        throw err;
+      }
+      if (options.outputSchema && process.env.ARGUS_OPENAI_DISABLE_SCHEMA_RETRY !== 'true') {
+        try {
+          console.error(`[OpenAI] Responses structured-output call failed for ${options.callName}; retrying Responses without strict schema: ${message}`);
+          return await this.callResponsesWithRetry({ ...options, outputSchema: undefined });
+        } catch (retryErr) {
+          console.error(`[OpenAI] Responses schema retry failed for ${options.callName}: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`);
+        }
+      }
+      console.error(`[OpenAI] Responses API failed for ${options.callName}; falling back to Chat Completions: ${message}`);
+      return this.callChatCompletionsWithRetry(options);
+    }
+  }
+
+  private buildTools(options: ModelCallOptions): ToolDefinition[] {
     const allTools: ToolDefinition[] = [...(options.tools ?? [])];
     if (options.cwd) {
       allTools.push(
         ...createFileTools(options.cwd),
       );
     }
+    return allTools;
+  }
+
+  private async callResponsesWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {
+    const startMs = Date.now();
+    const allTools = this.buildTools(options);
+    const toolHandlers = new Map<string, ToolDefinition['handler']>();
+    for (const t of allTools) {
+      toolHandlers.set(t.name, t.handler);
+    }
+
+    const responseTools: OpenAIResponsesToolDef[] = allTools.map((t) => ({
+      type: 'function',
+      name: t.name,
+      description: t.description,
+      parameters: t.inputSchema,
+      strict: false,
+    }));
+
+    const mappedEffort = options.effort ? mapEffort(options.effort) : null;
+    const textFormat = options.outputSchema
+      ? {
+          format: {
+            type: 'json_schema',
+            name: 'argus_output',
+            schema: normalizeJsonSchemaForOpenAI(options.outputSchema),
+            strict: true,
+          },
+        }
+      : undefined;
+
+    const maxTurns = options.maxTurns ?? 1;
+    const allToolCalls: ToolCallRecord[] = [];
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let lastText = '';
+    let stopReason: string | null = null;
+    let turnCount = 0;
+    let previousResponseId: string | undefined;
+    let nextInput: unknown = [
+      {
+        role: 'user',
+        content: options.prompt,
+      },
+    ];
+
+    for (let turn = 0; turn < maxTurns; turn++) {
+      turnCount++;
+
+      const requestBody: Record<string, unknown> = {
+        model: options.model,
+        instructions: options.systemPrompt,
+        input: nextInput,
+        ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
+        ...(responseTools.length > 0 ? { tools: responseTools, tool_choice: 'auto' } : {}),
+        ...(mappedEffort ? { reasoning: { effort: mappedEffort } } : {}),
+        ...(textFormat ? { text: textFormat } : {}),
+      };
+
+      let response: ResponsesCreateResponse | null = null;
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        if (attempt > 0) {
+          const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+          console.error(`[OpenAI RETRY] Attempt ${attempt + 1}/${MAX_RETRIES + 1}, waiting ${backoffMs / 1000}s...`);
+          await sleep(backoffMs);
+        }
+
+        try {
+          const client = await this.getClient();
+          if (!client.responses?.create) {
+            throw new Error('client.responses.create is unavailable');
+          }
+          response = await withTimeout(
+            client.responses.create(requestBody) as Promise<ResponsesCreateResponse>,
+            PER_CALL_TIMEOUT_MS,
+            `openai_responses_${options.callName}_turn${turn}`,
+          );
+          break;
+        } catch (err) {
+          if (!isRetryable(err) || attempt === MAX_RETRIES) {
+            throw err;
+          }
+          console.error(
+            `[OpenAI RETRY] ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (!response) {
+        throw new Error('OpenAI Responses: no response after retries');
+      }
+
+      previousResponseId = response.id;
+      totalInputTokens += response.usage?.input_tokens ?? 0;
+      totalOutputTokens += response.usage?.output_tokens ?? 0;
+      stopReason = response.incomplete_details?.reason ?? response.status ?? null;
+
+      const text = extractResponsesText(response);
+      if (text) lastText = text;
+
+      const functionCalls = (response.output ?? []).filter(isResponsesFunctionCall);
+      if (functionCalls.length === 0) {
+        break;
+      }
+
+      const toolOutputs: Array<{ type: 'function_call_output'; call_id: string; output: string }> = [];
+      for (const call of functionCalls) {
+        const handler = toolHandlers.get(call.name);
+        let parsedArgs: Record<string, unknown>;
+        try {
+          parsedArgs = JSON.parse(call.arguments || '{}') as Record<string, unknown>;
+        } catch {
+          parsedArgs = {};
+        }
+
+        let output: string;
+        if (handler) {
+          const result = await handler(parsedArgs);
+          output = result.content.map((c) => c.text).join('\n');
+          allToolCalls.push({
+            toolName: call.name,
+            input: parsedArgs,
+          });
+        } else {
+          output = `Error: unknown tool '${call.name}'`;
+        }
+        toolOutputs.push({
+          type: 'function_call_output',
+          call_id: call.call_id,
+          output,
+        });
+      }
+
+      nextInput = toolOutputs;
+    }
+
+    const durationMs = Date.now() - startMs;
+
+    return {
+      text: lastText,
+      toolCalls: allToolCalls,
+      costUsd: estimateCost(options.model, totalInputTokens, totalOutputTokens),
+      usage: {
+        input_tokens: totalInputTokens,
+        output_tokens: totalOutputTokens,
+      },
+      durationMs,
+      stopReason,
+      sessionId: previousResponseId ?? null,
+      numTurns: turnCount,
+      providerStatus: stopReason,
+      diagnostics: {
+        api: 'responses',
+        tool_calls: allToolCalls.length,
+      },
+    };
+  }
+
+  private async callChatCompletionsWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {
+    const startMs = Date.now();
+
+    // Collect all available tools: user-provided + file tools if cwd is set
+    const allTools = this.buildTools(options);
 
     // Build handler map for tool execution
     const toolHandlers = new Map<string, ToolDefinition['handler']>();
@@ -388,6 +619,68 @@ function mapEffort(effort: EffortLevel): 'low' | 'medium' | 'high' | null {
     case 'max':
       return 'high';
   }
+}
+
+function isResponsesFunctionCall(item: unknown): item is ResponsesFunctionCall {
+  if (!item || typeof item !== 'object') return false;
+  const record = item as Record<string, unknown>;
+  return (
+    record.type === 'function_call' &&
+    typeof record.call_id === 'string' &&
+    typeof record.name === 'string' &&
+    typeof record.arguments === 'string'
+  );
+}
+
+function extractResponsesText(response: ResponsesCreateResponse): string {
+  if (typeof response.output_text === 'string' && response.output_text.length > 0) {
+    return response.output_text;
+  }
+
+  const parts: string[] = [];
+  for (const item of response.output ?? []) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as ResponsesOutputMessage;
+    if (record.type !== 'message' || !Array.isArray(record.content)) continue;
+    for (const content of record.content) {
+      if (typeof content.text === 'string') {
+        parts.push(content.text);
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
+function normalizeJsonSchemaForOpenAI(schema: Record<string, unknown>): Record<string, unknown> {
+  const normalized: Record<string, unknown> = { ...schema };
+
+  if (normalized.properties && typeof normalized.properties === 'object' && !Array.isArray(normalized.properties)) {
+    const properties = normalized.properties as Record<string, unknown>;
+    normalized.properties = Object.fromEntries(
+      Object.entries(properties).map(([key, value]) => [
+        key,
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? normalizeJsonSchemaForOpenAI(value as Record<string, unknown>)
+          : value,
+      ]),
+    );
+  }
+
+  if (normalized.items && typeof normalized.items === 'object' && !Array.isArray(normalized.items)) {
+    normalized.items = normalizeJsonSchemaForOpenAI(normalized.items as Record<string, unknown>);
+  }
+
+  if (
+    normalized.additionalProperties &&
+    typeof normalized.additionalProperties === 'object' &&
+    !Array.isArray(normalized.additionalProperties)
+  ) {
+    normalized.additionalProperties = normalizeJsonSchemaForOpenAI(
+      normalized.additionalProperties as Record<string, unknown>,
+    );
+  }
+
+  return normalized;
 }
 
 // ─── Cost Estimation ───────────────────────────────────────────────────────

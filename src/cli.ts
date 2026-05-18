@@ -22,6 +22,7 @@ import { existsSync } from 'fs';
 import chalk from 'chalk';
 import { getRouter, loadConfigFromEnv } from './providers/index.js';
 import type { ProviderName } from './providers/index.js';
+import { buildAuditOptions } from './cli-options.js';
 
 const program = new Command();
 
@@ -37,6 +38,8 @@ program
   .description('Run security audit on smart contract codebase')
   .option('-o, --output <file>', 'Write report to file')
   .option('-s, --scope <file>', 'Use explicit scope file (scope.txt format)')
+  .option('--include <glob...>', 'Include only files matching glob(s) relative to the target repo')
+  .option('--exclude <glob...>', 'Exclude files matching glob(s) relative to the target repo')
   .option('-i, --immunefi <url>', 'Immunefi bounty URL (fetches scope automatically)')
   .option('-p, --provider <name>', 'Model provider (auto, anthropic, claude-direct, openai, codex)', 'auto')
   .option('-e, --effort <level>', 'Audit effort (fast, balanced, thorough)', 'balanced')
@@ -46,6 +49,10 @@ program
   .option('--hunter-adversarial-model <name>', 'Override the adversarial hunter model')
   .option('--falsifier-model <name>', 'Override the falsifier model')
   .option('--validator-model <name>', 'Override the validator model')
+  .option('--rpc-url <url>', 'EVM RPC URL for executable Foundry PoC generation')
+  .option('--fork-block <number>', 'Fork block number for executable Foundry PoC generation')
+  .option('--chain-id <number>', 'EVM chain ID for executable Foundry PoC generation')
+  .option('--poc-work-dir <path>', 'Working directory for generated PoC harnesses')
   .action(async (path: string, options) => {
     const absolutePath = resolve(path);
 
@@ -76,12 +83,13 @@ program
     // Dynamic import to avoid loading heavy dependencies until needed
     const orchestrator = await import('./orchestrator-v2.js');
 
-    // Build audit options directly - no normalization
-    const auditOptions: import('./orchestrator-v2.js').AuditOptions = {};
-    if (options.scope) auditOptions.scopeFile = resolve(options.scope);
-    if (options.immunefi) auditOptions.immunefiUrl = options.immunefi;
-    if (options.effort === 'fast' || options.effort === 'balanced' || options.effort === 'thorough') {
-      auditOptions.effortProfile = options.effort;
+    let auditOptions: import('./orchestrator-v2.js').AuditOptions;
+    try {
+      auditOptions = buildAuditOptions(options);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(chalk.red(`Error: ${message}`));
+      process.exit(1);
     }
 
     await orchestrator.audit(

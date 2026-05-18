@@ -97,6 +97,15 @@ export interface HunterAssignmentEntry {
   passes?: string[];
 }
 
+export interface ExecutableProbeEntry {
+  name: string;
+  command: string[];
+  reason: string;
+  surfaces?: string[];
+  invariantKeywords?: string[];
+  timeoutMs?: number;
+}
+
 export interface ProtocolEntry {
   id: string;
   displayName: string;
@@ -118,6 +127,8 @@ export interface ProtocolEntry {
   postMortemAttackPlaybook?: PostMortemAttackPlaybookEntry[];
   /** Hunter-specific passes derived from post-mortem lessons. */
   hunterAssignments?: HunterAssignmentEntry[];
+  /** Bounded local commands that exercise protocol-specific invariants. */
+  executableProbes?: ExecutableProbeEntry[];
   /** Guidance for how protocol memory should be prioritized and merged. */
   memoryInjectionHints?: string[];
 }

@@ -29,7 +29,12 @@
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { auditCodebaseTool, auditCache } from './tools/audit.js';
+import {
+  auditCodebaseTool,
+  auditCache,
+  getAuditFromCacheOrDisk,
+  listPersistedAuditIds,
+} from './tools/audit.js';
 import { getFindingDetailsTool } from './tools/findings.js';
 import { searchVulnerabilityPatternsTool } from './tools/knowledge.js';
 
@@ -106,6 +111,13 @@ server.registerResource(
           name: `Audit Report: ${auditId}`,
         });
       }
+      for (const auditId of await listPersistedAuditIds()) {
+        if (auditCache.has(auditId)) continue;
+        resources.push({
+          uri: `argus://audits/${auditId}/report`,
+          name: `Audit Report: ${auditId}`,
+        });
+      }
       return { resources };
     },
   }),
@@ -116,7 +128,7 @@ server.registerResource(
   async (uri, params) => {
     // params.audit_id is extracted from the URI template
     const auditId = params.audit_id as string;
-    const cachedAudit = auditCache.get(auditId);
+    const cachedAudit = await getAuditFromCacheOrDisk(auditId);
 
     if (!cachedAudit) {
       throw new Error(`Audit ${auditId} not found in cache`);

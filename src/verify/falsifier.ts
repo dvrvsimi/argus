@@ -24,10 +24,18 @@ import { resolve } from 'path';
 import { jsonrepair } from 'jsonrepair';
 
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole } from '../engine/sdk-client.js';
+import type { CallGraph } from '../context/deterministic.js';
 import type { Tracer } from '../trace/tracer.js';
 import type { FindingV2, FalsificationResult, FalsificationAttempt } from '../types/index.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
+import type { InvariantTarget } from '../invariants/targets.js';
 import { buildValidatorContextBlock } from '../context/hunter-preamble.js';
+import { runStaticFindingChecks } from './static-checks.js';
+import type { ExecutionProbeResult, InvariantExecutionProbeResult } from './execution.js';
+import type { InvariantProbePlan } from '../invariants/probe-planner.js';
+import { formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
+import { formatLedgerModel, type LedgerModel } from './ledger.js';
+import { analyzeTaintTrace, type TaintTraceResult } from './taint.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -46,12 +54,24 @@ export interface FalsificationContext {
     components: string[];
     critical: boolean;
   }>;
+  /** Normalized invariant targets used as falsification work items. */
+  invariantTargets?: InvariantTarget[];
   /** Runtime EVM protocol signals derived from the loaded code/config. */
   protocolRuntimeSignals?: string[];
   /** Retrieved memory hints relevant to validation of this audit or finding class. */
   memoryContext?: string;
   /** Per-finding memory context keyed by finding id for sharper retrieval. */
   memoryContextByFindingId?: Map<string, string>;
+  /** Deterministic call graph/state-access map used for pre-model evidence gates. */
+  callGraph?: CallGraph;
+  /** One bounded repo-level execution probe result for this audit. */
+  executionProbe?: ExecutionProbeResult;
+  /** Bounded invariant-target probes selected from protocol knowledge. */
+  invariantProbeResults?: InvariantExecutionProbeResult[];
+  /** All planned invariant probes, including executable probes that were not run. */
+  invariantProbePlans?: InvariantProbePlan[];
+  /** Lightweight asset/liability model extracted from loaded implementation files. */
+  ledgerModel?: LedgerModel;
 }
 
 let validatorPromptPromise: Promise<string> | null = null;
@@ -217,6 +237,232 @@ function buildValidationIssueResult(
   };
 }
 
+function appendExecutionProbeAttempt(
+  parsed: ValidatorLikeResult,
+  executionProbe: ExecutionProbeResult | undefined,
+): ValidatorLikeResult {
+  if (!executionProbe || executionProbe.status === 'skipped') return parsed;
+
+  return {
+    ...parsed,
+    attempts: [
+      ...parsed.attempts,
+      {
+        method: 'invariant_check',
+        description: 'Repository execution probe',
+        result: 'inconclusive',
+        evidence: formatExecutionProbeEvidence(executionProbe),
+        execution_output: [executionProbe.stdout, executionProbe.stderr].filter(Boolean).join('\n').slice(0, 8_000),
+      },
+    ],
+  };
+}
+
+function appendInvariantProbeAttempt(
+  finding: FindingV2,
+  parsed: ValidatorLikeResult,
+  invariantProbeResults: InvariantExecutionProbeResult[] | undefined,
+  invariantTargets: InvariantTarget[] | undefined,
+): ValidatorLikeResult {
+  const relevantProbeResults = selectRelevantInvariantProbeResults(
+    finding,
+    invariantProbeResults,
+    invariantTargets,
+  );
+  if (relevantProbeResults.length === 0) return parsed;
+
+  return {
+    ...parsed,
+    attempts: [
+      ...parsed.attempts,
+      {
+        method: 'invariant_check',
+        description: 'Finding-relevant invariant execution probes',
+        result: relevantProbeResults.some((probe) => probe.status === 'failed')
+          ? 'confirmed'
+          : 'inconclusive',
+        evidence: formatInvariantProbeEvidence(relevantProbeResults),
+        execution_output: relevantProbeResults
+          .map((probe) => [probe.stdout, probe.stderr].filter(Boolean).join('\n'))
+          .filter(Boolean)
+          .join('\n\n')
+          .slice(0, 8_000),
+      },
+    ],
+  };
+}
+
+function plannedProbeText(plan: InvariantProbePlan): string {
+  return [
+    plan.id,
+    plan.reason,
+    plan.targetIds.join(' '),
+    plan.command.join(' '),
+    plan.recipe?.title ?? '',
+    plan.recipe?.invariantKeywords.join(' ') ?? '',
+    plan.recipe?.breakSignals.join(' ') ?? '',
+  ].join(' ').toLowerCase();
+}
+
+function findingProbeText(finding: FindingV2): string {
+  return [
+    finding.type,
+    finding.file,
+    finding.function ?? '',
+    finding.description,
+    finding.brokenAssumption ?? '',
+    finding.exploitScenario?.join(' ') ?? '',
+    finding.invariantTargetId ?? '',
+    finding.invariantTarget ?? '',
+  ].join(' ').toLowerCase();
+}
+
+function inferProofObligations(finding: FindingV2, parsed: ValidatorLikeResult): string[] {
+  if (parsed.status === 'confirmed' || parsed.status === 'disproved' || parsed.status === 'failed-validation') {
+    return [];
+  }
+
+  const obligations = new Set<string>();
+  const text = findingProbeText(finding);
+  if (/\b(poc|proof|repro|reproduce|test|fuzz|invariant|fork|runtime|exploit)\b/i.test(text)) {
+    obligations.add('Produce an executable PoC or invariant probe for the claimed attack path.');
+  }
+  if (/\b(withdraw|claim|redeem|transfer|drain|extract|loss|under[- ]?backed|insolvent|deficit|over[- ]?credit)\b/i.test(text)) {
+    obligations.add('Quantify value movement and show which asset/liability becomes under-covered.');
+  }
+  if (/\b(known|accepted|design|tradeoff|duplicate|scope|policy|reportable)\b/i.test(text)) {
+    obligations.add('Resolve reportability separately from exploit reachability by checking scope, known issues, and accepted-risk language.');
+  }
+  if (obligations.size === 0) {
+    obligations.add('Define the smallest concrete falsification probe that can confirm or reject this path.');
+  }
+  return [...obligations];
+}
+
+function inferCoverageWarnings(
+  finding: FindingV2,
+  invariantProbePlans: InvariantProbePlan[] | undefined,
+  invariantProbeResults: InvariantExecutionProbeResult[] | undefined,
+): string[] {
+  if (!invariantProbePlans || invariantProbePlans.length === 0) return [];
+
+  const executed = new Set((invariantProbeResults ?? []).map((result) => result.plan.id));
+  const relevantTargetIds = new Set<string>();
+  if (finding.invariantTargetId) relevantTargetIds.add(finding.invariantTargetId);
+  const text = findingProbeText(finding);
+  const findingTokens = new Set(text.split(/[^a-z0-9]+/).filter((token) => token.length >= 5));
+
+  const warnings: string[] = [];
+  for (const plan of invariantProbePlans) {
+    if (!plan.executable || executed.has(plan.id)) continue;
+    const targetMatched = plan.targetIds.some((targetId) => relevantTargetIds.has(targetId));
+    const probeText = plannedProbeText(plan);
+    const tokenOverlap = [...findingTokens].filter((token) => probeText.includes(token)).length;
+    if (targetMatched || tokenOverlap >= 2) {
+      warnings.push(`Relevant executable invariant probe was planned but not executed: ${plan.id} (${plan.command.join(' ')})`);
+    }
+  }
+  return warnings;
+}
+
+function applyProofState(
+  finding: FindingV2,
+  parsed: ValidatorLikeResult,
+  ctx: FalsificationContext,
+): ValidatorLikeResult {
+  const proofObligations = inferProofObligations(finding, parsed);
+  const coverageWarnings = inferCoverageWarnings(
+    finding,
+    ctx.invariantProbePlans,
+    ctx.invariantProbeResults,
+  );
+
+  if (proofObligations.length === 0 && coverageWarnings.length === 0) return parsed;
+
+  const status = parsed.status === 'needs-context' || parsed.status === 'validator-inconclusive'
+    ? 'needs-poc'
+    : parsed.status;
+
+  return {
+    ...parsed,
+    status,
+    survived: parsed.survived || status === 'needs-poc',
+    proofObligations,
+    coverageWarnings,
+    attempts: [
+      ...parsed.attempts,
+      {
+        method: 'invariant_check',
+        description: 'Proof-state obligations',
+        result: 'inconclusive',
+        evidence: [
+          ...proofObligations.map((item) => `obligation=${item}`),
+          ...coverageWarnings.map((item) => `coverage=${item}`),
+        ].join('; '),
+      },
+    ],
+  };
+}
+
+function normalizeText(value: string | undefined): string {
+  return (value ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function invariantTargetIdsForFinding(
+  finding: FindingV2,
+  invariantTargets: InvariantTarget[] | undefined,
+): Set<string> {
+  const ids = new Set<string>();
+  if (finding.invariantTargetId) ids.add(finding.invariantTargetId);
+
+  const claimedTarget = normalizeText(finding.invariantTarget);
+  if (!claimedTarget || !invariantTargets || invariantTargets.length === 0) return ids;
+
+  const brokenAssumption = normalizeText(finding.brokenAssumption);
+  for (const target of invariantTargets) {
+    const property = normalizeText(target.property);
+    if (!property) continue;
+    if (
+      claimedTarget === property ||
+      claimedTarget.includes(property) ||
+      property.includes(claimedTarget) ||
+      (brokenAssumption.length >= 24 && property.includes(brokenAssumption.slice(0, 80)))
+    ) {
+      ids.add(target.id);
+    }
+  }
+  return ids;
+}
+
+export function selectRelevantInvariantProbeResults(
+  finding: FindingV2,
+  invariantProbeResults: InvariantExecutionProbeResult[] | undefined,
+  invariantTargets: InvariantTarget[] | undefined = [],
+): InvariantExecutionProbeResult[] {
+  if (!invariantProbeResults || invariantProbeResults.length === 0) return [];
+  const relevantTargetIds = invariantTargetIdsForFinding(finding, invariantTargets);
+  if (relevantTargetIds.size === 0) return [];
+
+  return invariantProbeResults.filter((probe) =>
+    probe.targetIds.some((targetId) => relevantTargetIds.has(targetId)) ||
+    probe.plan.targetIds.some((targetId) => relevantTargetIds.has(targetId)),
+  );
+}
+
+function appendTaintTraceAttempt(
+  parsed: ValidatorLikeResult,
+  taintTrace: TaintTraceResult | null,
+): ValidatorLikeResult {
+  if (!taintTrace) return parsed;
+  return {
+    ...parsed,
+    attempts: [
+      taintTrace.attempt,
+      ...parsed.attempts,
+    ],
+  };
+}
+
 // ─── notABug Pre-Filter ─────────────────────────────────────────────────────
 
 /**
@@ -226,7 +472,183 @@ function buildValidationIssueResult(
  * This is a zero-cost pre-filter — skip the API call entirely for
  * findings that match curated "by design" patterns.
  */
-function matchesNotABug(
+const NOT_A_BUG_STOPWORDS = new Set([
+  'about',
+  'accepted',
+  'affect',
+  'after',
+  'already',
+  'also',
+  'and',
+  'are',
+  'because',
+  'before',
+  'being',
+  'beyond',
+  'but',
+  'can',
+  'cannot',
+  'claim',
+  'claims',
+  'concrete',
+  'current',
+  'design',
+  'does',
+  'each',
+  'from',
+  'have',
+  'into',
+  'issue',
+  'lists',
+  'must',
+  'need',
+  'not',
+  'only',
+  'path',
+  'prove',
+  'report',
+  'reports',
+  'requires',
+  'risk',
+  'rule',
+  'same',
+  'should',
+  'standalone',
+  'that',
+  'the',
+  'their',
+  'them',
+  'this',
+  'through',
+  'unless',
+  'with',
+  'without',
+]);
+
+function tokenizeForNotABug(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/0x[a-f0-9]{8,}/g, ' address ')
+    .split(/[^a-z0-9_]+/u)
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 3 && !NOT_A_BUG_STOPWORDS.has(token));
+}
+
+function phraseHits(rule: string, findingText: string): number {
+  return rule
+    .toLowerCase()
+    .split(/[,;.:\-—()]/u)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 12)
+    .filter((part) => findingText.includes(part))
+    .length;
+}
+
+function tokenOverlapScore(rule: string, findingText: string): {
+  overlap: number;
+  required: number;
+  ratio: number;
+} {
+  const ruleTokens = [...new Set(tokenizeForNotABug(rule))];
+  const findingTokens = new Set(tokenizeForNotABug(findingText));
+  const overlap = ruleTokens.filter((token) => findingTokens.has(token)).length;
+
+  // Long rules often include rationale text the hunter will not repeat. Cap the
+  // denominator so the matcher keys on the behavioral fingerprint, not every
+  // explanatory clause.
+  const required = Math.min(12, Math.max(3, ruleTokens.length));
+  return {
+    overlap,
+    required,
+    ratio: required > 0 ? overlap / required : 0,
+  };
+}
+
+const MATERIAL_IMPACT_TERMS = [
+  'drain',
+  'steal',
+  'theft',
+  'loss',
+  'lost funds',
+  'extract',
+  'extracted',
+  'externalize',
+  'withdraw',
+  'claim',
+  'redeem',
+  'under-backed',
+  'under backed',
+  'undercollateralized',
+  'under-collateralized',
+  'insolvent',
+  'insolvency',
+  'deficit',
+  'protocol-accounting violation',
+  'accounting violation',
+  'double-settlement',
+  'double settlement',
+  'double-spend',
+  'double spend',
+  'undercollection',
+  'undercharge',
+  'over-credit',
+  'over credit',
+  'bypass',
+  'unauthorized',
+  'quorum bypass',
+  'replay',
+  'duplicate',
+];
+
+const DESIGN_ONLY_TERMS = [
+  'intentionally',
+  'accepted',
+  'documented',
+  'by design',
+  'tradeoff',
+  'not a standalone bug',
+  'not rewardable',
+  'not itself',
+  'remain allowed',
+  'blocked while',
+];
+
+function containsAny(text: string, terms: string[]): boolean {
+  return terms.some((term) => text.includes(term));
+}
+
+function hasRuleExceptionClause(rule: string): boolean {
+  return /\b(unless|without|requires|reportability requires|report only if|need(?:s)?(?: to)? prove|must prove)\b/i.test(rule);
+}
+
+function describesAllowedTransitionOnly(rule: string): boolean {
+  const normalized = rule.toLowerCase();
+  return (
+    /\b(allowed|blocked|restricted|enabled|disabled|remain allowed|remain blocked)\b/.test(normalized) &&
+    !containsAny(normalized, MATERIAL_IMPACT_TERMS)
+  );
+}
+
+function requiresModelReviewDespiteNotABug(rule: string, findingText: string): boolean {
+  const normalizedRule = rule.toLowerCase();
+  const findingClaimsMaterialImpact = containsAny(findingText, MATERIAL_IMPACT_TERMS);
+  if (!findingClaimsMaterialImpact) return false;
+
+  // Rules that only describe which transitions are intentionally allowed cannot
+  // by themselves disprove a finding claiming value extraction, stale-state
+  // accounting drift, under-backing, or another material impact in that transition.
+  if (describesAllowedTransitionOnly(normalizedRule)) return true;
+
+  // If the rule has an explicit exception/reportability clause and the finding
+  // appears to claim that exception, preserve it for model/runtime falsification.
+  if (hasRuleExceptionClause(normalizedRule) && containsAny(normalizedRule, DESIGN_ONLY_TERMS)) {
+    return true;
+  }
+
+  return false;
+}
+
+export function matchesNotABug(
   finding: FindingV2,
   notABugRules: string[],
 ): string | null {
@@ -245,15 +667,17 @@ function matchesNotABug(
   ].join(' ').toLowerCase();
 
   for (const rule of notABugRules) {
-    const ruleLower = rule.toLowerCase();
-    // Extract key phrases from the rule (split on common delimiters)
-    const keywords = ruleLower
-      .split(/[,;.:\-—]/)
-      .map(s => s.trim())
-      .filter(s => s.length > 10); // only meaningful phrases
+    if (requiresModelReviewDespiteNotABug(rule, findingText)) {
+      continue;
+    }
 
-    // A rule matches if ALL its key phrases appear in the finding text
-    if (keywords.length > 0 && keywords.every(kw => findingText.includes(kw))) {
+    const directPhraseHits = phraseHits(rule, findingText);
+    if (directPhraseHits >= 1) {
+      return rule;
+    }
+
+    const overlap = tokenOverlapScore(rule, findingText);
+    if (overlap.overlap >= 4 && overlap.ratio >= 0.45) {
       return rule;
     }
   }
@@ -274,6 +698,39 @@ export async function falsifyFinding(
   parentSpanId: string,
 ): Promise<FindingV2> {
   const spanId = tracer.startSpan('falsification', `falsify_${finding.id}`, parentSpanId);
+
+  const staticFailure = runStaticFindingChecks(
+    finding,
+    {
+      fileContentMap: ctx.fileContentMap,
+      callGraph: ctx.callGraph,
+    },
+    spanId,
+  );
+  if (staticFailure) {
+    tracer.endSpan(spanId, {
+      finding_id: finding.id,
+      survived: false,
+      status: staticFailure.status,
+      method: 'deterministic_static_gate',
+      evidence: staticFailure.attempts[0]?.evidence.slice(0, 500),
+    });
+    return {
+      ...finding,
+      falsification: staticFailure,
+      reasoning: finding.reasoning
+        ? {
+            ...finding.reasoning,
+            evidence_against: [
+              ...finding.reasoning.evidence_against,
+              staticFailure.attempts[0]?.evidence ?? 'deterministic static gate failed',
+            ],
+            resolution: 'rejected_by_falsifier',
+            resolution_reason: staticFailure.attempts[0]?.description ?? 'deterministic static gate failed',
+          }
+        : undefined,
+    };
+  }
 
   // Pre-filter: check notABug rules before burning API tokens
   const notABugRules = ctx.protocolMatch?.entry.notABug ?? [];
@@ -337,6 +794,8 @@ export async function falsifyFinding(
     };
   }
 
+  const taintTrace = analyzeTaintTrace(finding, ctx.callGraph);
+
   const prompt = buildFalsificationPrompt(finding, ctx);
   const validatorPrompt = await loadValidatorPrompt();
   let lastProgressLine = '';
@@ -368,9 +827,21 @@ export async function falsifyFinding(
       spanId,
     );
 
-    const parsed = maybeCapArtifactConfirmation(
+    const parsed = applyProofState(
       finding,
-      parseValidatorAsFalsification(result.text, finding),
+      appendInvariantProbeAttempt(
+        finding,
+        appendExecutionProbeAttempt(
+          appendTaintTraceAttempt(maybeCapArtifactConfirmation(
+            finding,
+            parseValidatorAsFalsification(result.text, finding),
+          ), taintTrace),
+          ctx.executionProbe,
+        ),
+        ctx.invariantProbeResults,
+        ctx.invariantTargets,
+      ),
+      ctx,
     );
     const validatedSeverity = mapValidatedSeverity(parsed.validatedSeverity);
 
@@ -385,6 +856,7 @@ export async function falsifyFinding(
         evidence_summary: a.evidence.slice(0, 240),
       })),
       methods_used: parsed.attempts.map((a) => a.method),
+      taint_trace: taintTrace?.summary,
       cost_usd: result.costUsd,
     });
 
@@ -392,6 +864,9 @@ export async function falsifyFinding(
       ...finding,
       ...(validatedSeverity ? { severity: validatedSeverity } : {}),
       falsification: parsed,
+      proofStatus: parsed.status,
+      proofObligations: parsed.proofObligations,
+      coverageWarnings: parsed.coverageWarnings,
       reasoning: finding.reasoning
         ? {
             ...finding.reasoning,
@@ -449,12 +924,29 @@ export async function falsifyAll(
   parentSpanId: string,
 ): Promise<FindingV2[]> {
   const phaseSpanId = tracer.startSpan('phase', 'falsify', parentSpanId);
+  const concurrency = Math.max(
+    1,
+    Math.floor(Number(process.env.ARGUS_FALSIFIER_CONCURRENCY) || 3),
+  );
 
-  // Fire all falsifications in parallel
-  const settled = await Promise.allSettled(
-    findings.map(finding =>
-      falsifyFinding(finding, ctx, tracer, phaseSpanId),
-    ),
+  const settled: PromiseSettledResult<FindingV2>[] = new Array(findings.length);
+  let nextIndex = 0;
+  async function worker(): Promise<void> {
+    while (nextIndex < findings.length) {
+      const index = nextIndex++;
+      try {
+        settled[index] = {
+          status: 'fulfilled',
+          value: await falsifyFinding(findings[index], ctx, tracer, phaseSpanId),
+        };
+      } catch (reason) {
+        settled[index] = { status: 'rejected', reason };
+      }
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, findings.length) }, () => worker()),
   );
 
   // Collect results — on rejection (shouldn't happen since falsifyFinding
@@ -476,7 +968,7 @@ export async function falsifyAll(
 
   const survived = results.filter((f) => {
     const status = f.falsification?.status;
-    return status === 'confirmed' || status === 'needs-context';
+    return status === 'confirmed' || status === 'needs-context' || status === 'needs-poc';
   });
   const preFiltered = results.filter(
     f => f.falsification?.attempts.some(a => a.description.startsWith('Matches protocol not_a_bug'))
@@ -487,6 +979,7 @@ export async function falsifyAll(
     survived: survived.length,
     disproved: findings.length - survived.length,
     pre_filtered_not_a_bug: preFiltered,
+    concurrency,
     falsification_rate: findings.length > 0
       ? ((findings.length - survived.length) / findings.length * 100).toFixed(1) + '%'
       : '0%',
@@ -510,6 +1003,39 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
   if (findingMemoryContext) {
     parts.push('# Argus Memory\n');
     parts.push(findingMemoryContext);
+  }
+
+  const relevantInvariantTargets = (ctx.invariantTargets ?? []).filter((target) =>
+    target.id === finding.invariantTargetId ||
+    (finding.invariantTarget && target.property === finding.invariantTarget) ||
+    target.property.toLowerCase().includes((finding.brokenAssumption ?? '').toLowerCase().slice(0, 80)),
+  );
+  if (relevantInvariantTargets.length > 0) {
+    parts.push('# Invariant Target(s) to Falsify Against\n');
+    parts.push('```json');
+    parts.push(JSON.stringify(relevantInvariantTargets.slice(0, 3), null, 2));
+    parts.push('```');
+  }
+
+  const relevantInvariantProbeResults = selectRelevantInvariantProbeResults(
+    finding,
+    ctx.invariantProbeResults,
+    ctx.invariantTargets,
+  );
+  if (relevantInvariantProbeResults.length > 0) {
+    parts.push('# Executed Invariant Probe Evidence\n');
+    parts.push('These are bounded local commands selected from protocol knowledge. Treat failures as strong leads and passes only as limited negative evidence.');
+    parts.push('```');
+    parts.push(formatInvariantProbeEvidence(relevantInvariantProbeResults));
+    parts.push('```');
+  }
+
+  if (ctx.ledgerModel) {
+    parts.push('# Extracted Ledger Model\n');
+    parts.push('Use this as a generic asset/liability map. Do not treat it as proof by itself; use it to test whether a finding creates uncovered liabilities or externalizes value from shared assets.');
+    parts.push('```');
+    parts.push(formatLedgerModel(ctx.ledgerModel));
+    parts.push('```');
   }
 
   parts.push('# Finding to Validate\n');
@@ -591,6 +1117,13 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
     }
     parts.push('');
     parts.push('IMPORTANT: Trace this exploit path end-to-end. Verify the entry point reaches the sink operation with the claimed attacker control. Check every guard, modifier, and require statement along the path.');
+  }
+
+  const taintTrace = analyzeTaintTrace(finding, ctx.callGraph);
+  if (taintTrace) {
+    parts.push('\n**Deterministic Taint/Value-Flow Trace:**');
+    parts.push(`- ${taintTrace.attempt.evidence}`);
+    parts.push('Use this as a checkable hint, not as proof. If you disagree, cite the exact code edge or guard that invalidates it.');
   }
 
   // Targeted source code — only the finding's file + directly related files
