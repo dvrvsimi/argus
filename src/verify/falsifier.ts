@@ -26,14 +26,14 @@ import { jsonrepair } from 'jsonrepair';
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole } from '../engine/sdk-client.js';
 import type { CallGraph } from '../context/deterministic.js';
 import type { Tracer } from '../trace/tracer.js';
-import type { FindingV2, FalsificationResult, FalsificationAttempt } from '../types/index.js';
+import type { FindingV2, FalsificationResult, FalsificationAttempt, ProofLevel } from '../types/index.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import { buildValidatorContextBlock } from '../context/hunter-preamble.js';
 import { runStaticFindingChecks } from './static-checks.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from './execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
-import { formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
+import { classifyProbeFailure, formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
 import { formatLedgerModel, type LedgerModel } from './ledger.js';
 import { analyzeTaintTrace, type TaintTraceResult } from './taint.js';
 
@@ -207,6 +207,7 @@ function buildDeploymentContextDisproval(
     trace_id: '',
     survived: false,
     status: 'disproved',
+    proofLevel: 'static',
     attempts: [{
       method: 'invariant_check',
       description: 'Deployment-context check',
@@ -234,6 +235,8 @@ function buildValidationIssueResult(
       result: 'inconclusive',
       evidence,
     }],
+    proofLevel: 'none',
+    reportabilityBlocker: evidence,
   };
 }
 
@@ -249,11 +252,15 @@ function appendExecutionProbeAttempt(
       ...parsed.attempts,
       {
         method: 'invariant_check',
-        description: 'Repository execution probe',
+        description: 'Repository environment readiness probe',
         result: 'inconclusive',
         evidence: formatExecutionProbeEvidence(executionProbe),
         execution_output: [executionProbe.stdout, executionProbe.stderr].filter(Boolean).join('\n').slice(0, 8_000),
       },
+    ],
+    environmentEvidence: [
+      ...(parsed.environmentEvidence ?? []),
+      formatExecutionProbeEvidence(executionProbe),
     ],
   };
 }
@@ -270,15 +277,19 @@ function appendInvariantProbeAttempt(
     invariantTargets,
   );
   if (relevantProbeResults.length === 0) return parsed;
+  const proofBackedFailure = relevantProbeResults.some(isProofBackedInvariantFailure);
 
   return {
     ...parsed,
+    proofLevel: proofBackedFailure
+      ? 'invariant'
+      : parsed.proofLevel,
     attempts: [
       ...parsed.attempts,
       {
         method: 'invariant_check',
         description: 'Finding-relevant invariant execution probes',
-        result: relevantProbeResults.some((probe) => probe.status === 'failed')
+        result: proofBackedFailure
           ? 'confirmed'
           : 'inconclusive',
         evidence: formatInvariantProbeEvidence(relevantProbeResults),
@@ -290,6 +301,16 @@ function appendInvariantProbeAttempt(
       },
     ],
   };
+}
+
+export function isProofBackedInvariantFailure(probe: InvariantExecutionProbeResult): boolean {
+  if (probe.status !== 'failed') return false;
+  const failureKind = probe.failureKind ?? classifyProbeFailure(probe);
+  if (failureKind === 'proof-failure') return true;
+  if (failureKind !== 'unknown-failure') return false;
+
+  return probe.plan.kind === 'profile-provided' &&
+    /\b(exploit|poc|proof|invariant|fork|fuzz|property)\b/i.test(probe.plan.reason);
 }
 
 function plannedProbeText(plan: InvariantProbePlan): string {
@@ -387,6 +408,7 @@ function applyProofState(
     ...parsed,
     status,
     survived: parsed.survived || status === 'needs-poc',
+    reportabilityBlocker: parsed.reportabilityBlocker ?? proofObligations[0] ?? coverageWarnings[0],
     proofObligations,
     coverageWarnings,
     attempts: [
@@ -401,6 +423,77 @@ function applyProofState(
         ].join('; '),
       },
     ],
+  };
+}
+
+function strongestProofLevel(
+  parsed: ValidatorLikeResult,
+  taintTrace: TaintTraceResult | null,
+  relevantProbeResults: InvariantExecutionProbeResult[],
+): ProofLevel {
+  if (relevantProbeResults.some(isProofBackedInvariantFailure)) {
+    return 'invariant';
+  }
+  if (parsed.proofLevel && parsed.proofLevel !== 'none') return parsed.proofLevel;
+  if (taintTrace?.attempt.result === 'path-hint') return 'path-hint';
+  if (parsed.status === 'triage' || parsed.status === 'needs-poc' || parsed.status === 'needs-context') return 'static';
+  return 'none';
+}
+
+function canConfirmWithProof(proofLevel: ProofLevel | undefined): boolean {
+  return proofLevel === 'executable' ||
+    proofLevel === 'fork' ||
+    proofLevel === 'invariant' ||
+    proofLevel === 'deterministic';
+}
+
+function enforceProofFirstStatus(
+  finding: FindingV2,
+  parsed: ValidatorLikeResult,
+  ctx: FalsificationContext,
+  taintTrace: TaintTraceResult | null,
+): ValidatorLikeResult {
+  const relevantProbeResults = selectRelevantInvariantProbeResults(
+    finding,
+    ctx.invariantProbeResults,
+    ctx.invariantTargets,
+  );
+  const proofLevel = strongestProofLevel(parsed, taintTrace, relevantProbeResults);
+
+  if (parsed.status === 'confirmed' && !canConfirmWithProof(proofLevel)) {
+    const status = proofLevel === 'path-hint' || proofLevel === 'static' ? 'triage' : 'needs-poc';
+    return {
+      ...parsed,
+      status,
+      survived: true,
+      proofLevel,
+      reportabilityBlocker: parsed.reportabilityBlocker ?? 'Validator/model agreement is not proof; executable, fork, invariant, or deterministic proof is required for confirmation.',
+      proofObligations: [
+        ...(parsed.proofObligations ?? []),
+        'Attach executable, fork, invariant, or deterministic proof before marking this finding confirmed.',
+      ],
+    };
+  }
+
+  if (
+    parsed.status !== 'confirmed' &&
+    canConfirmWithProof(proofLevel) &&
+    relevantProbeResults.some(isProofBackedInvariantFailure)
+  ) {
+    return {
+      ...parsed,
+      status: 'confirmed',
+      survived: true,
+      proofLevel,
+      reportabilityBlocker: undefined,
+    };
+  }
+
+  return {
+    ...parsed,
+    proofLevel,
+    reportabilityBlocker: parsed.reportabilityBlocker ??
+      (parsed.status === 'confirmed' ? undefined : 'No executable or deterministic proof artifact is attached.'),
   };
 }
 
@@ -685,6 +778,13 @@ export function matchesNotABug(
   return null;
 }
 
+export function canAutoDisproveNotABug(finding: FindingV2, matchedRule: string): boolean {
+  if (finding.severity !== 'low' && finding.severity !== 'info') return false;
+  const text = normalizeText(textForDeploymentChecks(finding));
+  const rule = normalizeText(matchedRule);
+  return rule.length > 0 && text.includes(rule) && !containsAny(text, MATERIAL_IMPACT_TERMS);
+}
+
 // ─── Falsification Runner ────────────────────────────────────────────────────
 
 /**
@@ -736,6 +836,39 @@ export async function falsifyFinding(
   const notABugRules = ctx.protocolMatch?.entry.notABug ?? [];
   const matchedRule = matchesNotABug(finding, notABugRules);
   if (matchedRule) {
+    const materialImpact = containsAny(textForDeploymentChecks(finding), MATERIAL_IMPACT_TERMS);
+    const highImpact = finding.severity === 'critical' || finding.severity === 'high';
+    if (materialImpact || highImpact || !canAutoDisproveNotABug(finding, matchedRule)) {
+      const result: FalsificationResult = {
+        finding_id: finding.id,
+        trace_id: spanId,
+        survived: true,
+        status: highImpact ? 'needs-context' : 'triage',
+        proofLevel: 'static',
+        reportabilityBlocker: `Matches protocol not_a_bug guidance but material-impact or high-severity claims require context/proof before dismissal: ${matchedRule.slice(0, 240)}`,
+        attempts: [{
+          method: 'invariant_check',
+          description: `Protocol not_a_bug rule is treated as context, not disproval: ${matchedRule.slice(0, 300)}`,
+          result: 'inconclusive',
+          evidence: 'Known design guidance matched, but proof-first mode preserves this finding for manual review unless concrete negative evidence rules it out.',
+        }],
+      };
+      tracer.endSpan(spanId, {
+        finding_id: finding.id,
+        survived: true,
+        status: result.status,
+        method: 'not_a_bug_context_downgrade',
+        matched_rule: matchedRule.slice(0, 200),
+      });
+      return {
+        ...finding,
+        falsification: result,
+        proofStatus: result.status,
+        proofLevel: result.proofLevel,
+        reportabilityBlocker: result.reportabilityBlocker,
+      };
+    }
+
     tracer.endSpan(spanId, {
       finding_id: finding.id,
       survived: false,
@@ -749,6 +882,7 @@ export async function falsifyFinding(
         trace_id: spanId,
         survived: false,
         status: 'disproved',
+        proofLevel: 'static',
         attempts: [{
           method: 'invariant_check',
           description: `Matches protocol not_a_bug rule: ${matchedRule.slice(0, 300)}`,
@@ -827,7 +961,7 @@ export async function falsifyFinding(
       spanId,
     );
 
-    const parsed = applyProofState(
+    const parsedBeforeProofGate = applyProofState(
       finding,
       appendInvariantProbeAttempt(
         finding,
@@ -843,6 +977,7 @@ export async function falsifyFinding(
       ),
       ctx,
     );
+    const parsed = enforceProofFirstStatus(finding, parsedBeforeProofGate, ctx, taintTrace);
     const validatedSeverity = mapValidatedSeverity(parsed.validatedSeverity);
 
     tracer.endSpan(spanId, {
@@ -865,6 +1000,8 @@ export async function falsifyFinding(
       ...(validatedSeverity ? { severity: validatedSeverity } : {}),
       falsification: parsed,
       proofStatus: parsed.status,
+      proofLevel: parsed.proofLevel,
+      reportabilityBlocker: parsed.reportabilityBlocker,
       proofObligations: parsed.proofObligations,
       coverageWarnings: parsed.coverageWarnings,
       reasoning: finding.reasoning
@@ -1219,7 +1356,7 @@ const VALIDATOR_OUTPUT_SCHEMA: Record<string, unknown> = {
   properties: {
     verdict: {
       type: 'string',
-      enum: ['confirmed', 'false-positive', 'design-decision', 'needs-context'],
+      enum: ['confirmed', 'triage', 'false-positive', 'design-decision', 'needs-context', 'needs-poc'],
     },
     validatedSeverity: {
       type: ['string', 'null'],
@@ -1274,7 +1411,7 @@ function parseValidatorAsFalsification(
   try {
     const repaired = jsonrepair(text.trim());
     const parsed = JSON.parse(repaired) as {
-      verdict?: 'confirmed' | 'false-positive' | 'design-decision' | 'needs-context';
+      verdict?: 'confirmed' | 'triage' | 'false-positive' | 'design-decision' | 'needs-context' | 'needs-poc';
       validatedSeverity?: string | null;
       mitigationsChecked?: Array<{ check?: string; result?: string; location?: string | null }>;
       notes?: string | null;
@@ -1283,15 +1420,19 @@ function parseValidatorAsFalsification(
     };
 
     const verdict = parsed.verdict;
-    const survived = verdict === 'confirmed' || verdict === 'needs-context';
+    const survived = verdict === 'confirmed' || verdict === 'triage' || verdict === 'needs-context' || verdict === 'needs-poc';
     const status =
       verdict === 'confirmed'
         ? 'confirmed'
-        : verdict === 'needs-context'
-          ? 'needs-context'
-          : verdict === 'false-positive' || verdict === 'design-decision'
-            ? 'disproved'
-            : 'validator-inconclusive';
+        : verdict === 'triage'
+          ? 'triage'
+          : verdict === 'needs-context'
+            ? 'needs-context'
+            : verdict === 'needs-poc'
+              ? 'needs-poc'
+              : verdict === 'false-positive' || verdict === 'design-decision'
+                ? 'disproved'
+                : 'validator-inconclusive';
     const attempts: FalsificationAttempt[] = [];
 
     for (const mitigation of parsed.mitigationsChecked ?? []) {
@@ -1301,7 +1442,7 @@ function parseValidatorAsFalsification(
         result:
           verdict === 'confirmed'
             ? 'confirmed'
-            : verdict === 'needs-context'
+            : verdict === 'needs-context' || verdict === 'needs-poc' || verdict === 'triage'
               ? 'inconclusive'
               : verdict === 'false-positive' || verdict === 'design-decision'
                 ? 'disproved'
@@ -1317,7 +1458,7 @@ function parseValidatorAsFalsification(
         result:
           verdict === 'confirmed'
             ? 'confirmed'
-            : verdict === 'needs-context'
+            : verdict === 'needs-context' || verdict === 'needs-poc' || verdict === 'triage'
               ? 'inconclusive'
               : verdict === 'false-positive' || verdict === 'design-decision'
                 ? 'disproved'
@@ -1331,6 +1472,12 @@ function parseValidatorAsFalsification(
       trace_id: '',
       survived,
       status,
+      proofLevel: status === 'confirmed' || status === 'triage' || status === 'needs-poc' || status === 'needs-context' ? 'static' : 'none',
+      reportabilityBlocker: status === 'confirmed'
+        ? 'Validator/model agreement is not proof; executable, fork, invariant, or deterministic proof is required for confirmation.'
+        : status === 'triage' || status === 'needs-poc' || status === 'needs-context'
+          ? 'No executable or deterministic proof artifact is attached.'
+          : undefined,
       attempts,
       validatedSeverity: parsed.validatedSeverity ?? null,
     };
@@ -1344,6 +1491,7 @@ function parseValidatorAsFalsification(
         text.slice(0, 2000),
       ),
       validatedSeverity: null,
+      proofLevel: 'none',
     };
   }
 }

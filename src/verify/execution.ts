@@ -10,11 +10,22 @@ export interface ExecutionProbeResult {
   tool: 'forge' | 'cargo' | 'anchor' | 'npm' | 'npx' | 'command' | 'none';
   command: string[];
   status: 'passed' | 'failed' | 'skipped' | 'timeout' | 'tool-missing';
+  failureKind?: ProbeFailureKind;
   durationMs: number;
   stdout: string;
   stderr: string;
   reason?: string;
 }
+
+export type ProbeFailureKind =
+  | 'none'
+  | 'proof-failure'
+  | 'compile-error'
+  | 'setup-error'
+  | 'dependency-error'
+  | 'timeout'
+  | 'tool-missing'
+  | 'unknown-failure';
 
 export interface InvariantExecutionProbeResult extends ExecutionProbeResult {
   name: string;
@@ -140,23 +151,45 @@ function runCommand(
         };
 
         if (!error) {
-          resolve({ ...output, status: 'passed' });
+          resolve({ ...output, status: 'passed', failureKind: 'none' });
           return;
         }
 
         const err = error as NodeJS.ErrnoException & { signal?: NodeJS.Signals | null };
         if (err.code === 'ENOENT') {
-          resolve({ ...output, status: 'tool-missing', reason: `${command} not found on PATH` });
+          resolve({ ...output, status: 'tool-missing', failureKind: 'tool-missing', reason: `${command} not found on PATH` });
           return;
         }
         if (err.signal === 'SIGTERM' || err.signal === 'SIGKILL') {
-          resolve({ ...output, status: 'timeout', reason: `${command} exceeded ${timeoutMs / 1000}s timeout` });
+          resolve({ ...output, status: 'timeout', failureKind: 'timeout', reason: `${command} exceeded ${timeoutMs / 1000}s timeout` });
           return;
         }
-        resolve({ ...output, status: 'failed', reason: error.message });
+        const failed = { ...output, status: 'failed' as const, reason: error.message };
+        resolve({ ...failed, failureKind: classifyProbeFailure(failed) });
       },
     );
   });
+}
+
+export function classifyProbeFailure(result: Pick<ExecutionProbeResult, 'status' | 'stdout' | 'stderr' | 'reason'>): ProbeFailureKind {
+  if (result.status === 'passed' || result.status === 'skipped') return 'none';
+  if (result.status === 'timeout') return 'timeout';
+  if (result.status === 'tool-missing') return 'tool-missing';
+
+  const output = [result.stdout, result.stderr, result.reason].filter(Boolean).join('\n').toLowerCase();
+  if (/\b(cannot find module|module not found|enoent|not found on path|missing dependency|failed to resolve|could not resolve|package .* not found|no such file or directory)\b/i.test(output)) {
+    return 'dependency-error';
+  }
+  if (/\b(error:|compilation failed|compiler run failed|compileerror|syntaxerror|parsererror|typeerror|undeclared identifier|permission denied)\b/i.test(output)) {
+    return 'compile-error';
+  }
+  if (/\b(before each|beforeall|setup failed|fixture|deployment failed|failed to deploy|rpc error|fork url|invalid sender|insufficient funds for gas)\b/i.test(output)) {
+    return 'setup-error';
+  }
+  if (/\b(assertion failed|panic: assertion|invariant (violation|failed)|property (failed|falsified)|counterexample|fuzz.*fail|test result: failed|failures:|failing tests|revert reason|expected .* got)\b/i.test(output)) {
+    return 'proof-failure';
+  }
+  return 'unknown-failure';
 }
 
 export async function runInvariantExecutionProbes(
@@ -210,6 +243,7 @@ export async function runRepositoryExecutionProbe(
       tool: 'none',
       command: [],
       status: 'skipped',
+      failureKind: 'none',
       durationMs: 0,
       stdout: '',
       stderr: '',
@@ -238,6 +272,7 @@ export async function runRepositoryExecutionProbe(
     tool: 'none',
     command: [],
     status: 'skipped',
+    failureKind: 'none',
     durationMs: 0,
     stdout: '',
     stderr: '',
@@ -250,6 +285,7 @@ export function formatExecutionProbeEvidence(result: ExecutionProbeResult): stri
   const details = [
     `tool=${result.tool}`,
     `status=${result.status}`,
+    result.failureKind ? `failure_kind=${result.failureKind}` : '',
     `command=${command}`,
     `duration_ms=${result.durationMs}`,
     result.reason ? `reason=${result.reason}` : '',

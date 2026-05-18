@@ -755,6 +755,7 @@ ${context.huntMemoryContext}
   }
 
   const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
+  const evidenceCorpus = formatEvidenceCorpus(context, hunterType, codeContent);
 
   parts.push(
     `<audit_context>
@@ -796,12 +797,93 @@ ${context.huntMemoryContext}
   <runtime_signals>${(context.protocolRuntimeSignals ?? []).join(' | ')}</runtime_signals>
 </protocol_context>`
       : '',
+    evidenceCorpus,
     `<code_to_audit>
 ${codeContent}
 </code_to_audit>`,
   );
 
   return parts.join('\n\n');
+}
+
+function evidenceRetrievalQuery(context: AuditContext, hunterType: HunterType, codeContent: string): string {
+  const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
+  return [
+    hunterType,
+    context.files.map((file) => file.path).join(' '),
+    hunterIntent?.targetSurfaces.join(' ') ?? '',
+    hunterIntent?.evidenceFocus.join(' ') ?? '',
+    context.protocolMatch?.entry.displayName ?? '',
+    context.protocolRuntimeSignals?.join(' ') ?? '',
+    codeContent.slice(0, 12_000),
+  ].join(' ');
+}
+
+function scoreEvidenceFile(
+  file: NonNullable<AuditContext['evidenceFiles']>[number],
+  queryTokens: Set<string>,
+): number {
+  let score = 0;
+  if (file.evidenceClass === 'config') score += 80;
+  if (file.evidenceClass === 'abi') score += 70;
+  if (file.evidenceClass === 'tests') score += 55;
+  if (file.evidenceClass === 'docs') score += 35;
+  if (/(^|\/)(deploy|deployments|script|scripts)(\/|$)/i.test(file.path)) score += 95;
+  if (/(address|oracle|keeper|multisig|proxy|upgrade|role|admin|owner|chain|fork|mainnet|config)/i.test(file.path)) score += 45;
+
+  const pathTokens = new Set(tokenizeFingerprintText(file.path));
+  for (const token of pathTokens) {
+    if (queryTokens.has(token)) score += 12;
+  }
+
+  const sample = file.content.slice(0, 12_000).toLowerCase();
+  for (const token of queryTokens) {
+    if (token.length >= 5 && sample.includes(token)) score += 2;
+  }
+  return score;
+}
+
+export function selectRelevantEvidenceFiles(
+  context: AuditContext,
+  hunterType: HunterType,
+  codeContent: string,
+  maxFiles = 32,
+): NonNullable<AuditContext['evidenceFiles']> {
+  const evidenceFiles = context.evidenceFiles ?? [];
+  if (evidenceFiles.length === 0 || maxFiles <= 0) return [];
+  const queryTokens = new Set(tokenizeFingerprintText(evidenceRetrievalQuery(context, hunterType, codeContent)));
+  return evidenceFiles
+    .map((file, index) => ({ file, index, score: scoreEvidenceFile(file, queryTokens) }))
+    .filter(({ file }) => file.chars <= 80_000)
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .slice(0, maxFiles)
+    .map(({ file }) => file);
+}
+
+function formatEvidenceCorpus(context: AuditContext, hunterType: HunterType, codeContent: string): string {
+  const evidenceFiles = context.evidenceFiles ?? [];
+  if (evidenceFiles.length === 0) return '';
+
+  const selected = selectRelevantEvidenceFiles(context, hunterType, codeContent, 32);
+  if (selected.length === 0) {
+    return `<evidence_corpus count="${evidenceFiles.length}">
+  <note>Supporting evidence files were detected but omitted from hunter prompt due to size limits. Use repository tools for tests, configs, ABIs, deployments, docs, and scripts when needed.</note>
+</evidence_corpus>`;
+  }
+
+  const lines = [
+    `<evidence_corpus count="${evidenceFiles.length}" shown="${selected.length}">`,
+    '  <instruction>These files are supporting evidence only. They can explain deployment/config/test assumptions, but they do not confirm runtime exploitability without proof against audited source.</instruction>',
+  ];
+  for (const file of selected) {
+    lines.push(
+      `  <evidence_file path="${escapeXml(file.path)}" class="${escapeXml(file.evidenceClass ?? 'config')}">`,
+      escapeXml(truncateText(file.content, 4_000)),
+      '  </evidence_file>',
+    );
+  }
+  lines.push('</evidence_corpus>');
+  return lines.join('\n');
 }
 
 function formatInvariantTargets(context: AuditContext): string {
@@ -1107,6 +1189,46 @@ function deriveRootCauseKey(f: {
     .slice(0, 2);
   const discriminator = normalizeIdentifier(discriminators.join('-')) || 'generic-signal';
   return `${component}::${sink}::${mechanism}::${impact}::${discriminator}`;
+}
+
+function extractVariantToken(text: string, patterns: RegExp[]): string {
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    const value = match?.[2] ?? match?.[1];
+    if (value) return normalizeIdentifier(value).slice(0, 48);
+  }
+  return 'unspecified';
+}
+
+export function variantAwareFindingKey(f: FindingV2): string {
+  const root = f.rootCauseKey ?? deriveRootCauseKey(f);
+  const text = [
+    f.description,
+    f.brokenAssumption ?? '',
+    f.exploitScenario?.join(' ') ?? '',
+    f.prerequisites?.join(' ') ?? '',
+    f.hunterExploitPath?.sinkOperation ?? '',
+  ].join(' ').toLowerCase();
+  const actor = extractVariantToken(text, [
+    /\b(actor|attacker|caller|user|owner|admin|keeper|liquidator|borrower|depositor|staker)\s*[:=]\s*([a-z0-9_\-]{2,48})\b/i,
+    /\b(anyone|owner|admin|keeper|liquidator|borrower|depositor|staker|attacker)\b/i,
+  ]);
+  const asset = extractVariantToken(text, [
+    /\b(asset|token|collateral|debt|reward|share|underlying)\s*[:=]\s*([a-z0-9_\-]{2,48})\b/i,
+    /\b(usdc|usdt|dai|weth|eth|wbtc|share|reward|collateral|debt)\b/i,
+  ]);
+  const dependency = extractVariantToken(text, [
+    /\b(oracle|dex|pool|bridge|route|external protocol|market)\s*[:=]\s*([a-z0-9_\-]{2,48})\b/i,
+    /\b(chainlink|pyth|uniswap|curve|aave|compound|bridge|oracle|pool|router)\b/i,
+  ]);
+  const sink = normalizeSinkScope(f);
+  const variantParts = [
+    actor !== 'unspecified' ? `actor=${actor}` : '',
+    asset !== 'unspecified' ? `asset=${asset}` : '',
+    dependency !== 'unspecified' ? `dep=${dependency}` : '',
+    sink !== 'unknown-sink' ? `sink=${sink}` : '',
+  ].filter(Boolean);
+  return variantParts.length > 0 ? `${root}::${variantParts.join('::')}` : root;
 }
 
 async function runWithConcurrencyLimit<T>(
@@ -2284,7 +2406,7 @@ function ensureUniqueCandidateIds(candidates: CandidateV2[]): CandidateV2[] {
  * beats a vague critical because the falsifier needs evidence to work with.
  * Corroboration count and merged provenance are recorded.
  */
-function deduplicateFindings(findings: FindingV2[]): FindingV2[] {
+export function deduplicateFindings(findings: FindingV2[]): FindingV2[] {
   const severityOrder: Record<string, number> = {
     critical: 4,
     high: 3,
@@ -2298,11 +2420,16 @@ function deduplicateFindings(findings: FindingV2[]): FindingV2[] {
     sources: Set<string>;
     ids: Set<string>;
     types: Set<string>;
+    variants: Set<string>;
   }>();
 
   for (const f of findings) {
-    const key = f.rootCauseKey ?? `${f.file}::${f.function ?? ''}::${f.type}`;
+    const key = variantAwareFindingKey(f);
     const existing = seen.get(key);
+    const variant = [
+      f.hunterExploitPath?.sinkOperation ?? f.function ?? 'unknown-sink',
+      f.exploitScenario?.join(' -> ') ?? f.description.slice(0, 160),
+    ].join(' | ');
 
     if (!existing) {
       seen.set(key, {
@@ -2310,11 +2437,13 @@ function deduplicateFindings(findings: FindingV2[]): FindingV2[] {
         sources: new Set([f.perspective]),
         ids: new Set([f.id]),
         types: new Set([f.type]),
+        variants: new Set([variant]),
       });
     } else {
       existing.sources.add(f.perspective);
       existing.ids.add(f.id);
       existing.types.add(f.type);
+      existing.variants.add(variant);
       // Keep the better-evidenced version; severity is tiebreaker
       const newScore = evidenceScore(f);
       const oldScore = evidenceScore(existing.finding);
@@ -2329,12 +2458,13 @@ function deduplicateFindings(findings: FindingV2[]): FindingV2[] {
   }
 
   // Annotate findings with corroboration count (structured field + reasoning prose)
-  return ensureUniqueFindingIds(Array.from(seen.entries()).map(([rootCauseKey, { finding, sources, ids, types }]) => ({
+  return ensureUniqueFindingIds(Array.from(seen.entries()).map(([rootCauseKey, { finding, sources, ids, types, variants }]) => ({
     ...finding,
     rootCauseKey,
     corroborationCount: sources.size,
     mergedFindingIds: [...ids].sort(),
     variantTypes: [...types].sort(),
+    mergedVariants: [...variants].sort(),
     sourcePerspectives: [...sources].sort(),
     reasoning: finding.reasoning
       ? {

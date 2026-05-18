@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { CallGraph } from '../../src/context/deterministic.js';
 import type { FindingV2 } from '../../src/types/index.js';
-import { matchesNotABug } from '../../src/verify/falsifier.js';
+import { canAutoDisproveNotABug, isProofBackedInvariantFailure, matchesNotABug } from '../../src/verify/falsifier.js';
 import { selectRelevantInvariantProbeResults } from '../../src/verify/falsifier.js';
+import { classifyProbeFailure } from '../../src/verify/execution.js';
 import { runStaticFindingChecks } from '../../src/verify/static-checks.js';
 import { analyzeTaintTrace } from '../../src/verify/taint.js';
 import type { InvariantExecutionProbeResult } from '../../src/verify/execution.js';
 import type { InvariantTarget } from '../../src/invariants/targets.js';
+import { selectEvidencePaths } from '../../src/orchestrator-v2.js';
+import { deduplicateFindings, selectRelevantEvidenceFiles, variantAwareFindingKey } from '../../src/agents/coordinator.js';
 
 function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
@@ -61,7 +64,7 @@ describe('verification gates', () => {
     expect(result?.attempts[0].evidence).toContain('lacks exploit path');
   });
 
-  it('emits deterministic taint/value-flow evidence from call graph data', () => {
+  it('emits deterministic taint/value-flow path-hint evidence from call graph data', () => {
     const graph: CallGraph = {
       functions: [{
         name: 'withdraw',
@@ -90,7 +93,7 @@ describe('verification gates', () => {
 
     const result = analyzeTaintTrace(finding(), graph);
 
-    expect(result?.attempt.result).toBe('confirmed');
+    expect(result?.attempt.result).toBe('path-hint');
     expect(result?.attempt.evidence).toContain('sink_matched=true');
     expect(result?.summary.stateTouched).toContain('balances:write');
   });
@@ -156,6 +159,41 @@ describe('verification gates', () => {
     expect(result).toBeNull();
   });
 
+  it('only auto-disproves low/info exact not-a-bug matches without material impact', () => {
+    const rule = 'Dust deposits below the minimum share threshold are accepted design noise.';
+
+    expect(canAutoDisproveNotABug(
+      finding({
+        severity: 'low',
+        description: rule,
+        brokenAssumption: '',
+        codeSnippet: '',
+        exploitScenario: [],
+      }),
+      rule,
+    )).toBe(true);
+
+    expect(canAutoDisproveNotABug(
+      finding({
+        severity: 'medium',
+        description: rule,
+        brokenAssumption: '',
+        exploitScenario: [],
+      }),
+      rule,
+    )).toBe(false);
+
+    expect(canAutoDisproveNotABug(
+      finding({
+        severity: 'low',
+        description: `${rule} The attacker can drain user funds.`,
+        brokenAssumption: '',
+        exploitScenario: ['Attacker drains user funds.'],
+      }),
+      rule,
+    )).toBe(false);
+  });
+
   it('only attaches invariant probe results that map to the finding target', () => {
     const targets: InvariantTarget[] = [
       {
@@ -219,5 +257,136 @@ describe('verification gates', () => {
     );
 
     expect(relevant.map((item) => item.targetIds[0])).toEqual(['target-governance-auth']);
+  });
+
+  it('does not treat generic command failures as invariant proof', () => {
+    const probe: InvariantExecutionProbeResult = {
+      name: 'probe-compile-error',
+      reason: 'unit test fixture',
+      targetIds: ['target-asset-conservation'],
+      plan: {
+        id: 'plan-compile-error',
+        kind: 'existing-test',
+        runner: 'foundry',
+        command: ['forge', 'test'],
+        targetIds: ['target-asset-conservation'],
+        confidence: 0.8,
+        reason: 'existing invariant-like test',
+        source: 'existing-tests',
+        executable: true,
+      },
+      tool: 'forge',
+      command: ['forge', 'test'],
+      status: 'failed',
+      durationMs: 1,
+      stdout: '',
+      stderr: 'Error: Compiler run failed: cannot find module',
+    };
+
+    expect(isProofBackedInvariantFailure(probe)).toBe(false);
+    expect(classifyProbeFailure(probe)).toBe('dependency-error');
+    expect(isProofBackedInvariantFailure({
+      ...probe,
+      name: 'probe-assertion',
+      failureKind: 'proof-failure',
+      stderr: 'Invariant violation: total assets must cover liabilities\nCounterexample found',
+    })).toBe(true);
+    expect(classifyProbeFailure({
+      status: 'failed',
+      stdout: '',
+      stderr: 'Invariant violation: total assets must cover liabilities\nCounterexample found',
+    })).toBe('proof-failure');
+  });
+
+  it('ranks deployment/config evidence ahead of generic docs and unrelated json', () => {
+    const selected = selectEvidencePaths(
+      [
+        'docs/overview.md',
+        'misc/random.json',
+        'deployments/mainnet/Vault.addresses.json',
+        'hardhat.config.ts',
+        'test/Vault.withdraw.test.ts',
+      ],
+      new Set(['contracts/Vault.sol']),
+      new Set(),
+    );
+
+    expect(selected.slice(0, 3)).toEqual([
+      'deployments/mainnet/Vault.addresses.json',
+      'hardhat.config.ts',
+      'test/Vault.withdraw.test.ts',
+    ]);
+  });
+
+  it('retrieves evidence relevant to the hunter batch instead of fixed insertion order', () => {
+    const context = {
+      auditId: 'audit',
+      targetDir: '/repo',
+      repoPath: '/repo',
+      files: [{ path: 'contracts/Vault.sol', content: 'contract Vault {}', chars: 17 }],
+      evidenceFiles: [
+        { path: 'docs/overview.md', content: 'general overview', chars: 16, evidenceClass: 'docs' as const },
+        { path: 'deployments/mainnet/Vault.addresses.json', content: '{"vault":"0x1","oracle":"0x2","proxy":"0x3"}', chars: 43, evidenceClass: 'config' as const },
+        { path: 'test/Vault.withdraw.test.ts', content: 'withdraw stale accounting oracle regression', chars: 42, evidenceClass: 'tests' as const },
+      ],
+      sourceCode: '',
+      profile: {} as never,
+      protocolMatch: null,
+      recon: {
+        chain: 'evm',
+        framework: 'foundry',
+        language: 'solidity',
+        programs: [{ name: 'Vault', entryPoints: ['withdraw'] }],
+        hunters: ['adversarial'],
+      },
+      hunterSurfaceIntents: {
+        adversarial: {
+          targetSurfaces: ['vault oracle withdraw'],
+          evidenceFocus: ['config', 'tests'],
+          scopePolicy: 'implementation-first',
+          rationale: [],
+        },
+      },
+    };
+
+    const selected = selectRelevantEvidenceFiles(
+      context,
+      'adversarial',
+      'function withdraw() external { oracle.latestAnswer(); }',
+      2,
+    );
+
+    expect(selected.map((file) => file.path)).toEqual([
+      'deployments/mainnet/Vault.addresses.json',
+      'test/Vault.withdraw.test.ts',
+    ]);
+  });
+
+  it('uses stable structured variant keys and keeps distinct asset variants separate', () => {
+    const usdc = finding({
+      id: 'F-USDC',
+      rootCauseKey: 'vault::withdraw::accounting',
+      description: 'asset: USDC withdraw path uses stale accounting.',
+      exploitScenario: ['Withdraw stale USDC accounting'],
+    });
+    const weth = finding({
+      id: 'F-WETH',
+      rootCauseKey: 'vault::withdraw::accounting',
+      description: 'asset: WETH withdraw path uses stale accounting.',
+      exploitScenario: ['Different wording for the same stale accounting path'],
+    });
+    const duplicateUsdc = finding({
+      id: 'F-USDC-DUP',
+      rootCauseKey: 'vault::withdraw::accounting',
+      description: 'asset: USDC withdrawal has stale accounting with alternate wording.',
+      exploitScenario: ['Alternate prose should not make a new key'],
+    });
+
+    expect(variantAwareFindingKey(usdc)).toBe(variantAwareFindingKey(duplicateUsdc));
+    expect(variantAwareFindingKey(usdc)).not.toBe(variantAwareFindingKey(weth));
+
+    const deduped = deduplicateFindings([usdc, weth, duplicateUsdc]);
+    expect(deduped).toHaveLength(2);
+    expect(deduped.flatMap((item) => item.mergedFindingIds ?? [])).toContain('F-USDC-DUP');
   });
 });

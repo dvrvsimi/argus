@@ -48,6 +48,8 @@ function failedStaticResult(finding: FindingV2, traceId: string, reasons: string
     trace_id: traceId,
     survived: false,
     status: 'failed-validation',
+    proofLevel: 'none',
+    reportabilityBlocker: reasons.join('; '),
     attempts: [{
       method: 'invariant_check',
       description: 'Deterministic evidence gate failed',

@@ -1,0 +1,930 @@
+{
+  "id": "ens-v2",
+  "displayName": "ENSv2 Contracts",
+  "type": "naming",
+  "fingerprint": {
+    "deps": [
+      "@ens/contracts",
+      "@ensdomains/verifiable-factory",
+      "@openzeppelin/contracts",
+      "hardhat",
+      "foundry",
+      "rocketh"
+    ],
+    "dirs": [
+      "src/access-control",
+      "src/registry",
+      "src/registrar",
+      "src/migration",
+      "src/dns",
+      "src/resolver",
+      "src/universalResolver",
+      "test/unit",
+      "test/e2e"
+    ],
+    "symbols": [
+      "EnhancedAccessControl",
+      "PermissionedRegistry",
+      "RegistryRolesLib",
+      "ERC1155Singleton",
+      "ETHRegistrar",
+      "StandardRentPriceOracle",
+      "LockedMigrationController",
+      "UnlockedMigrationController",
+      "LockedWrapperReceiver",
+      "DNSTLDResolver",
+      "UniversalResolverV2",
+      "UpgradableUniversalResolverProxy",
+      "HCAContext",
+      "HCAEquivalence",
+      "VerifiableFactory"
+    ],
+    "testKeywords": [
+      "PermissionedRegistry",
+      "EnhancedAccessControl",
+      "ETHRegistrar",
+      "LockedMigrationController",
+      "UnlockedMigrationController",
+      "DNSTLDResolver",
+      "UniversalResolver",
+      "ApprovedUpgradeGate",
+      "HCA"
+    ]
+  },
+  "trustModel": "ENSv2 replaces the flat ENSv1 registry and NameWrapper fuse model with hierarchical ERC1155 registries, mutable token IDs, resource-scoped Enhanced Access Control, migration controllers, DNSSEC/CCIP-read resolution, and UUPS-upgradeable user registries/resolvers. Name owners, parent registries, delegated role holders, approved ENSv1 operators, ERC1155/ERC721 receivers, HCA factories, DNSSEC gateways, resolver contracts, rent price oracle owners, upgrade gate owners, deployers, and beneficiary/payment-token contracts are separate trust domains. Critical findings must show unauthorized ownership/role control, permanent or economically meaningful name impairment, incorrect migration of ENSv1 ownership/fuses/resolvers, registrar payment/expiry breakage, resolver/DNSSEC mis-resolution, or upgrade authority bypass without assuming malicious ENS operators unless the code lets an untrusted actor force the state.",
+  "invariants": [
+    "Ownership and authority conservation: after register, transfer, unregister, renew, role grant/revoke, migration, and token regeneration, exactly the current name owner has token admin authority and the previous owner cannot retain admin-equivalent control through stale resource IDs, stale token IDs, root roles, HCA sender equivalence, or delegated roles.",
+    "Mutable token ID safety: tokenVersionId changes must invalidate marketplace-visible old token IDs when roles change, while eacVersionId changes must invalidate old role resources only when a name is unregistered or re-registered; no stale token/resource ID should authorize writes or create fake ownership.",
+    "Parent/subregistry boundary: parent/root roles must not let a parent recover control over an emancipated child unless the child explicitly retained such permission; circular or malicious subregistry references must not create unauthorized ownership or resolver writes.",
+    "Registration safety: ETHRegistrar commitments must bind all registration parameters, cannot be front-run for a different owner/resolver/subregistry/duration/payment path, cannot be replayed, and cannot register or reserve an already live name.",
+    "Expiry safety: renewal must never shorten effective control, expired names must become available with fresh resources, and child/subregistry guarantees must not outlive or contradict parent registry guarantees in a way that lets a prior owner reassert control.",
+    "Payment safety: registration and renewal must collect the exact base/premium amount from an allowed ERC20 payment token before granting ownership, and price oracle rounding, halving, discount, duration, and token decimal logic must not create zero-price or underpriced registrations.",
+    "Migration safety: migration from ENSv1 BaseRegistrar or NameWrapper must only be initiated by the real V1 owner or approved operator, must reject mislabeled or wrong-source tokens, must clear/translate resolver and role/fuse state correctly, and must not permit double migration, role escalation, name loss, or resolver substitution.",
+    "Locked-name safety: locked ENSv1 names migrated through LockedMigrationController must preserve the relevant locked/fuse guarantees in WrapperRegistry/UserRegistry form and must not let a sender-chosen LibMigration.Data weaken controls that should be inherited from V1.",
+    "Resolver correctness: UniversalResolverV2 and LibRegistry traversal must resolve the deepest valid registry/resolver without infinite recursion, wildcard confusion, circular subregistry griefing beyond documented gas-bounded behavior, or incorrect ENSv1 .eth fallback.",
+    "DNSSEC correctness: DNSTLDResolver must only accept DNSSEC-verified TXT records for the exact DNS name and Internet TXT type, parse only valid ENS1 records, reject malformed TXT chunks, and avoid historical HexUtils/RecordParser/DNSSEC padding and wrong-domain trust-chain bugs.",
+    "Upgrade authority: UUPS upgrades for UserRegistry, PermissionedResolver, and UniversalResolver proxies must be reachable only by the intended root ROLE_UPGRADE or approved gate and must not be bypassable through implementation initialization, proxy selector confusion, or deployment script misconfiguration.",
+    "HCA sender safety: any _msgSender override via HCAContext/HCAEquivalence must not let an attacker-controlled proxy, malicious HCA factory, or equivalence mismatch obtain roles or resolver authority for a name they do not control."
+  ],
+  "historicalExploitClasses": [
+    "ENSv1 registrar front-running where the commitment was not bound to the owner, allowing an attacker to register from another user's commitment.",
+    "ENSv1 registrar/oracle arithmetic bugs where duration and price multiplication overflow or underflow created free or mispriced registration.",
+    "NameWrapper ERC1155 receiver reentrancy during transfer plus fuse burn that created wrapper token ownership detached from ENS registry ownership.",
+    "NameWrapper parent/child expiry drift after unwrap and rewrap, breaking child guarantee assumptions.",
+    "NameWrapper PARENT_CANNOT_CONTROL bypass by unwrapping the parent and rewriting child ownership through ENSRegistry before rewrapping.",
+    "NameWrapper marketplace front-running where a seller changes resolver to an attacker-controlled OwnedResolver and burns CANNOT_SET_RESOLVER before the sale settles.",
+    "DNSSEC/DNS resolver parser bugs: wrong-domain SOA checks, HexUtils truncation/padding, RecordParser key-value parsing, elliptic-curve coordinate mixups, missing recursive CCIP-read handling, and RSA PKCS#1 padding validation gaps.",
+    "Migration bugs where old owner/approved operator authority, resolver clearing, locked fuse translation, or reservation state is mishandled across ENSv1 to ENSv2.",
+    "Mutable-token marketplace bugs where role changes, token regeneration, and transfer ordering leave a listed token representing different rights than the buyer expects.",
+    "Root or token role separation bugs where an admin role can be externally granted, retained after transfer, inherited unexpectedly from ROOT_RESOURCE, or counted incorrectly near the 15-assignee role cap."
+  ],
+  "notABug": [
+    "Circular subregistries are a documented ENSv2 design decision: cycle detection is deferred to the indexer/off-chain layer and on-chain traversal relies on gas limits; reportability requires unauthorized control, resolver spoofing, or a practical denial of service beyond expected gas-bounded recursion.",
+    "Migration allows a V1 owner or approved operator to specify a different ENSv2 owner in LibMigration.Data; this is intended wallet migration behavior unless a non-owner/non-approved caller can trigger it or the supplied owner breaks locked-name guarantees.",
+    "Malicious DAO or authorized upgrade authority can upgrade NameWrapper or reduce name expiration; Immunefi lists these as known issues unless the report proves an untrusted path or bypass of the intended governance/upgrade boundary.",
+    "The NameWrapper race condition allowing fuses to be set inappropriately is listed as a known issue on the ENS Immunefi page; only report a new variant if it affects ENSv2 code, bypasses the documented mitigation model, or creates a distinct impact.",
+    "External dependency failure in DNSSEC gateways, third-party resolvers, HCA modules, or bridges may receive a reduced reward; do not classify as ENS-critical unless ENS contracts can mitigate or are the source of the exploitable state transition.",
+    "Testing on mainnet or public testnet deployed code is prohibited by the ENS Immunefi rules; proof should use local forks or local harnesses."
+  ],
+  "auditorHeuristics": [
+    "Start every authority finding with a before/after table: tokenId, resourceId, ownerOf, latestOwnerOf, getResource, roles(owner), roles(delegate), roleCount, expiry, resolver, subregistry, and root roles.",
+    "For every PermissionedRegistry role transition, trace _onRolesGranted/_onRolesRevoked -> _regenerate -> burn/mint and prove whether old token IDs, old resources, marketplace listings, and delegated roles still authorize anything.",
+    "For every transfer hypothesis, prove whether _update transfers only the intended roles, whether ROLE_CAN_TRANSFER_ADMIN can be revoked to make a name non-transferable, and whether delegated non-admin roles surviving transfer are intended or exploitable.",
+    "For every registration hypothesis, rebuild the commitment preimage and prove whether a front-runner can change owner, resolver, subregistry, duration, referrer, or payment token while reusing the commitment.",
+    "For every pricing hypothesis, compute rentPrice under boundary labels, durations, payment token decimals, discount points, halving timestamps, premium decay, and zero-unit checks; do not report theoretical rounding unless it registers or renews materially underpriced names.",
+    "For every migration hypothesis, test both BaseRegistrar ERC721 and NameWrapper ERC1155 sources, owner vs approved operator, wrong tokenId/label, locked vs unlocked target controller, sender-chosen resolver/subregistry/owner, and repeated migration.",
+    "For locked migration, compare V1 NameWrapper fuses/expiry/resolver to V2 roles/subregistry/resolver after migration; any weakening of CANNOT_UNWRAP, resolver immutability, or parent-control guarantees is high signal.",
+    "For DNS hypotheses, construct malformed TXT chunk encodings, multiple ENS1 records, resolver-as-address vs resolver-as-name, invalid-length hex strings, recursive CCIP-read resolver calls, and v1 resolver fallback edge cases.",
+    "For universal resolution, include circular subregistries, wildcard resolver behavior, ETH_RESOLVER override, empty label/root traversal, resolver returning offchain lookup, and names whose deepest registry differs from the intuitive parent.",
+    "For HCA hypotheses, test a malicious or unexpected HCA factory/proxy returning a different effective sender and prove whether _msgSender changes role checks in EAC, registrars, resolvers, or migration controllers.",
+    "For upgrade hypotheses, call implementation contracts directly, try uninitialized implementations, proxy upgrades, approved gate bypasses, and selector collisions; only live proxy-state impact should be confirmed.",
+    "Use deployments and deploy scripts as evidence for root roles, upgrade gates, registrar roles, resolver overrides, DNSSEC oracle addresses, beneficiary/payment tokens, and whether an issue affects latest mainnet/testnet eligible releases."
+  ],
+  "entryPoints": [
+    "grantRoles",
+    "grantRootRoles",
+    "revokeRoles",
+    "revokeRootRoles",
+    "setSubregistry",
+    "setResolver",
+    "setParent",
+    "register",
+    "unregister",
+    "renew",
+    "safeTransferFrom",
+    "commit",
+    "setRentPriceOracle",
+    "onERC721Received",
+    "finishERC1155Migration",
+    "onERC1155Received",
+    "resolve",
+    "findResolver",
+    "getResolver",
+    "getResolverCallback",
+    "resolveOracleCallback",
+    "parseDNSSECRecord",
+    "getDNSSECRecordsCallback",
+    "upgradeToAndCall",
+    "initialize"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "src/access-control/EnhancedAccessControl.sol",
+      "functions": [
+        "grantRoles",
+        "grantRootRoles",
+        "revokeRoles",
+        "revokeRootRoles",
+        "_grantRoles",
+        "_revokeRoles",
+        "_transferRoles",
+        "hasRoles",
+        "getAssigneeCount"
+      ],
+      "vulnerabilities": [
+        "admin role self-grant",
+        "root role leakage",
+        "role count overflow or underflow",
+        "role transfer leaves previous owner authority",
+        "HCA _msgSender impersonation"
+      ],
+      "searchPatterns": [
+        "_roles[ROOT_RESOURCE]",
+        "_roleCount",
+        "_checkCanGrantRoles",
+        "_getSettableRoles",
+        "_getRevokableRoles",
+        "_msgSender()"
+      ],
+      "surface": "access-control",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/registry/PermissionedRegistry.sol",
+      "functions": [
+        "register",
+        "unregister",
+        "renew",
+        "setSubregistry",
+        "setResolver",
+        "_update",
+        "_regenerate",
+        "_constructResource",
+        "_constructTokenId"
+      ],
+      "vulnerabilities": [
+        "stale token ID authority",
+        "previous owner role retention",
+        "token regeneration marketplace misrepresentation",
+        "expiry/resource mismatch",
+        "parent-control bypass"
+      ],
+      "searchPatterns": [
+        "tokenVersionId",
+        "eacVersionId",
+        "_regenerate",
+        "_transferRoles",
+        "ROLE_CAN_TRANSFER_ADMIN",
+        "_constructResource",
+        "_isExpired"
+      ],
+      "surface": "registry-authority",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/registrar/ETHRegistrar.sol",
+      "functions": [
+        "commit",
+        "register",
+        "renew",
+        "makeCommitment",
+        "setRentPriceOracle",
+        "_consumeCommitment"
+      ],
+      "vulnerabilities": [
+        "commitment front-running",
+        "underpriced or free registration",
+        "renewal expiry shortening",
+        "malicious ERC20 payment behavior",
+        "oracle replacement authority bypass"
+      ],
+      "searchPatterns": [
+        "makeCommitment",
+        "commitmentAt",
+        "safeTransferFrom",
+        "rentPrice",
+        "MIN_COMMITMENT_AGE",
+        "MAX_COMMITMENT_AGE",
+        "ROLE_SET_ORACLE"
+      ],
+      "surface": "registrar-pricing",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/registrar/StandardRentPriceOracle.sol",
+      "functions": [
+        "rentPrice",
+        "setPaymentToken",
+        "setDiscount",
+        "setPremium",
+        "isValid"
+      ],
+      "vulnerabilities": [
+        "duration or rate arithmetic boundary",
+        "zero-unit payment",
+        "discount amplification",
+        "premium decay underflow",
+        "invalid label accepted"
+      ],
+      "searchPatterns": [
+        "ceil",
+        "duration",
+        "decimals",
+        "paymentToken",
+        "discount",
+        "premium",
+        "halving"
+      ],
+      "surface": "registrar-pricing",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/migration/UnlockedMigrationController.sol",
+      "functions": [
+        "onERC721Received",
+        "_migrateWrapped",
+        "_inject"
+      ],
+      "vulnerabilities": [
+        "non-owner migration",
+        "mislabeled token migration",
+        "resolver substitution",
+        "unlocked wrapper misclassification",
+        "double migration"
+      ],
+      "searchPatterns": [
+        "NameDataMismatch",
+        "NAME_WRAPPER.getData",
+        "_REGISTRAR_V1",
+        "safeTransferFrom",
+        "md.owner",
+        "md.resolver",
+        "md.subregistry"
+      ],
+      "surface": "migration",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/migration/LockedMigrationController.sol",
+      "functions": [
+        "_inject",
+        "_getRegistry",
+        "getWrappedNode"
+      ],
+      "vulnerabilities": [
+        "locked fuse weakening",
+        "reserved expiry misuse",
+        "wrapper registry deployment confusion",
+        "locked name resolver overwrite"
+      ],
+      "searchPatterns": [
+        "LockedWrapperReceiver",
+        "WrapperRegistry",
+        "ROLE_REGISTER_RESERVED",
+        "expiry",
+        "roleBitmap"
+      ],
+      "surface": "migration",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/migration/LockedWrapperReceiver.sol",
+      "functions": [
+        "_migrateWrapped",
+        "_inject",
+        "_createSubregistry",
+        "_decodeData"
+      ],
+      "vulnerabilities": [
+        "fuse-to-role translation bug",
+        "subregistry owner mismatch",
+        "malicious ERC1155 receiver sequencing",
+        "resolver or registry overwrite"
+      ],
+      "searchPatterns": [
+        "CANNOT_UNWRAP",
+        "PARENT_CANNOT_CONTROL",
+        "safeTransferFrom",
+        "VerifiableFactory",
+        "roleBitmap",
+        "resolver"
+      ],
+      "surface": "migration",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/dns/DNSTLDResolver.sol",
+      "functions": [
+        "getDNSSECRecords",
+        "getDNSSECRecordsCallback",
+        "getResolver",
+        "getResolverCallback",
+        "resolve",
+        "resolveOracleCallback",
+        "parseDNSSECRecord",
+        "_verifyDNSSEC",
+        "_parseResolver",
+        "_readTXT"
+      ],
+      "vulnerabilities": [
+        "DNSSEC wrong-name acceptance",
+        "TXT parser memory or bounds bug",
+        "invalid hex resolver accepted",
+        "recursive CCIP-read failure",
+        "v1 resolver fallback confusion"
+      ],
+      "searchPatterns": [
+        "DNSSEC_ORACLE.verifyRRSet",
+        "TXT_PREFIX",
+        "HexUtils.hexToAddress",
+        "_readTXT",
+        "OffchainLookup",
+        "_determineMainnetResolver",
+        "ResolverCaller"
+      ],
+      "surface": "dns-resolution",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/universalResolver/UniversalResolverV2.sol",
+      "functions": [
+        "findResolver",
+        "resolve",
+        "reverse"
+      ],
+      "vulnerabilities": [
+        "wrong deepest resolver",
+        "wildcard resolver confusion",
+        "recursive call handling failure",
+        "ENSv1 override bypass"
+      ],
+      "searchPatterns": [
+        "LibRegistry.findResolver",
+        "OffchainLookup",
+        "wildcard",
+        "reverse",
+        "callResolver"
+      ],
+      "surface": "universal-resolution",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/universalResolver/libraries/LibRegistry.sol",
+      "functions": [
+        "findResolver",
+        "findCanonicalName"
+      ],
+      "vulnerabilities": [
+        "circular subregistry traversal",
+        "canonical name mismatch",
+        "resolver shadowing",
+        "parent registry spoofing"
+      ],
+      "searchPatterns": [
+        "getSubregistry",
+        "getResolver",
+        "getParent",
+        "while",
+        "NameCoder"
+      ],
+      "surface": "universal-resolution",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/hca/HCAContext.sol",
+      "functions": [
+        "_msgSender"
+      ],
+      "vulnerabilities": [
+        "proxy sender spoofing",
+        "HCA factory trust boundary bypass",
+        "equivalence mismatch"
+      ],
+      "searchPatterns": [
+        "IHCAFactoryBasic",
+        "_msgSender",
+        "msg.sender",
+        "supportsInterface"
+      ],
+      "surface": "hca",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "doc/AUDIT_README.md",
+      "functions": [
+        "Key Areas of Concern",
+        "Known Design Decisions",
+        "Trust Assumptions"
+      ],
+      "vulnerabilities": [
+        "spec/code mismatch",
+        "known issue boundary",
+        "deployment trust mismatch"
+      ],
+      "searchPatterns": [
+        "CVE-2020-5232",
+        "GHSA",
+        "Known Design Decisions",
+        "Trusted External Contracts",
+        "Static Deployment Permissions"
+      ],
+      "surface": "audit-evidence",
+      "evidenceClass": "docs"
+    },
+    {
+      "file": "deploy/*.ts",
+      "functions": [
+        "deploy",
+        "execute",
+        "grantRoles",
+        "grantRootRoles"
+      ],
+      "vulnerabilities": [
+        "deployment role mismatch",
+        "wrong implementation wired",
+        "upgrade gate misconfiguration",
+        "resolver override mismatch"
+      ],
+      "searchPatterns": [
+        "ROLE_UPGRADE",
+        "grantRootRoles",
+        "setParent",
+        "setSubregistry",
+        "setResolver",
+        "beneficiary",
+        "DNSSEC"
+      ],
+      "surface": "deployment-realism",
+      "evidenceClass": "config"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "role change regenerates token without preserving old authority",
+      "path": "PermissionedRegistry.grantRoles/revokeRoles -> EnhancedAccessControl._grantRoles/_revokeRoles -> PermissionedRegistry._onRolesGranted/_onRolesRevoked -> _regenerate -> ERC1155 burn/mint -> marketplace-visible owner/token state",
+      "check": "Prove old tokenId no longer has owner or write authority, resource roles are unchanged only as intended, delegated non-admin roles do not become admin-equivalent, and a buyer cannot receive a token whose rights were changed immediately before settlement.",
+      "surface": "registry-authority"
+    },
+    {
+      "name": "transfer moves admin authority and strips previous owner",
+      "path": "ERC1155 safeTransferFrom -> PermissionedRegistry._update -> ROLE_CAN_TRANSFER_ADMIN check -> _transferRoles(resource, from, to) -> ownerOf/latestOwnerOf/roles",
+      "check": "Prove previous owner loses all admin roles, cannot grant/revoke after transfer, and cannot recover control through stale tokenId/resourceId or root role inheritance.",
+      "surface": "access-control"
+    },
+    {
+      "name": "expired name re-registration resets resource and token state",
+      "path": "PermissionedRegistry expiry boundary -> _constructResource uses eacVersionId + 1 -> ETHRegistrar.register or registry.register -> burn old token if needed -> mint new owner roles",
+      "check": "At timestamp == expiry and after unregister/re-register, prove old owner/delegates cannot write resolver/subregistry/renew/transfer on the new resource.",
+      "surface": "registry-authority"
+    },
+    {
+      "name": "commit-reveal registration cannot be front-run",
+      "path": "ETHRegistrar.commit -> commitmentAt -> register(label, owner, secret, subregistry, resolver, duration, paymentToken, referrer) -> _consumeCommitment -> safeTransferFrom -> REGISTRY.register",
+      "check": "Try changing each parameter while reusing another account's commitment; only the exact preimage should register, and payment must be collected before ownership/roles are granted.",
+      "surface": "registrar-pricing"
+    },
+    {
+      "name": "registrar pricing and renewal boundaries",
+      "path": "ETHRegistrar.register/renew -> rentPriceOracle.rentPrice -> StandardRentPriceOracle -> paymentToken safeTransferFrom -> REGISTRY.register/renew",
+      "check": "Fuzz label length, duration, token decimals, discount/premium/halving parameters, and expiry addition for zero price, underpayment, overflow, or renewal shortening.",
+      "surface": "registrar-pricing"
+    },
+    {
+      "name": "unlocked ENSv1 migration",
+      "path": "BaseRegistrar.safeTransferFrom or NameWrapper.safeTransferFrom -> UnlockedMigrationController.onERC721Received/_migrateWrapped -> V1 resolver clearing -> ETH_REGISTRY.register",
+      "check": "Prove only the V1 owner/approved operator can migrate, tokenId and label match, md.owner cannot be zero or invalid receiver, resolver/subregistry are intentionally caller-chosen, and the same name cannot be migrated twice.",
+      "surface": "migration"
+    },
+    {
+      "name": "locked ENSv1 migration preserves wrapper guarantees",
+      "path": "NameWrapper.safeTransferFrom locked .eth -> LockedWrapperReceiver -> VerifiableFactory wrapper registry deployment -> LockedMigrationController._inject -> ETH_REGISTRY.register",
+      "check": "Translate CANNOT_UNWRAP, PARENT_CANNOT_CONTROL, resolver immutability, expiry, and subregistry owner into V2 roles; prove the sender cannot weaken locked-name guarantees through LibMigration.Data.",
+      "surface": "migration"
+    },
+    {
+      "name": "DNSSEC TXT resolution",
+      "path": "DNSTLDResolver.resolve/getResolver -> OffchainLookup -> DNSSEC.verifyRRSet -> RRUtils.iterateRRs -> _isTXTForName -> _readTXT -> parseDNSSECRecord -> _parseResolver -> downstream resolver call",
+      "check": "Use exact-name and wrong-name RRsets, malformed TXT chunks, multiple ENS1 records, invalid hex addresses, resolver names that resolve through ENSv2, and recursive CCIP-read resolvers.",
+      "surface": "dns-resolution"
+    },
+    {
+      "name": "Universal resolver traversal",
+      "path": "UniversalResolverV2/ENSV2Resolver -> LibRegistry.findResolver/findCanonicalName -> registry.getSubregistry/getResolver/getParent -> resolver call",
+      "check": "Prove deepest-registry resolution, wildcard fallback, ETH_RESOLVER override, circular subregistry behavior, and canonical-name output cannot spoof ownership or resolver authority.",
+      "surface": "universal-resolution"
+    },
+    {
+      "name": "HCA effective sender controls EAC",
+      "path": "HCA proxy or equivalent contract call -> HCAContext._msgSender -> EnhancedAccessControl role check -> registry/resolver/registrar mutation",
+      "check": "Use a malicious HCA-like sender and a normal EOA to prove only the intended real owner can exercise roles through HCA equivalence.",
+      "surface": "hca"
+    },
+    {
+      "name": "UUPS upgrade authority",
+      "path": "UserRegistry/PermissionedResolver/UniversalResolver proxy -> upgradeToAndCall -> _authorizeUpgrade -> EAC root ROLE_UPGRADE or ApprovedUpgradeGate",
+      "check": "Direct implementation calls, uninitialized implementation calls, wrong resource role, root role, approved gate acceptance, and deployment-script role assignments must all match the documented upgrade model.",
+      "surface": "upgradeability"
+    }
+  ],
+  "specificChecks": [
+    {
+      "check": "Diff doc/AUDIT_README.md Known Design Decisions against implementation: circular subregistries and V1-owner-chosen V2 owner are accepted only if they do not create unauthorized resolver/name control.",
+      "surface": "audit-evidence",
+      "evidenceClass": "docs"
+    },
+    {
+      "check": "For PermissionedRegistry, create a table for role changes that includes tokenId/resource before and after grantRoles, revokeRoles, transfer, unregister, expiry, and re-register.",
+      "surface": "registry-authority",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For PermissionedRegistry transfers, explicitly test non-owner delegates: grant ROLE_SET_RESOLVER or ROLE_SET_SUBREGISTRY to a third party, transfer the token to a buyer, and prove whether that delegate can still mutate the buyer's name.",
+      "surface": "registry-authority",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For ETHRegistrar, assert the commitment hash includes label, owner, secret, subregistry, resolver, duration, and referrer; then try to register with each field changed.",
+      "surface": "registrar-pricing",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For StandardRentPriceOracle, fuzz durations and payment-token decimal configurations around zero, one unit, maximum duration, premium halving boundaries, and discount thresholds.",
+      "surface": "registrar-pricing",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For migration, compare unlocked ERC721 migration, unlocked ERC1155 migration, locked ERC1155 migration, approval-based migration, batch migration, wrong target controller, wrong label, invalid owner, invalid receiver, and repeated migration.",
+      "surface": "migration",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For locked migration, explicitly test whether CANNOT_UNWRAP and PARENT_CANNOT_CONTROL style guarantees survive migration into WrapperRegistry roles and token transfer restrictions.",
+      "surface": "migration",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For DNSTLDResolver, add a malformed TXT corpus: oversize chunks, truncated chunks, odd-length hex address, >20-byte hex address, lower/upper-case hex, multiple ENS1 records, TXT for sibling name, and recursive resolver name.",
+      "surface": "dns-resolution",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For LibRegistry and UniversalResolverV2, generate a circular subregistry graph and a deep resolver graph; confirm behavior is bounded and cannot return a resolver for the wrong canonical name.",
+      "surface": "universal-resolution",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For PermissionedResolver aliases, test cycles longer than two hops; getAlias only compares the current match to the previous match, so a three-node cycle must be proven bounded or treated as configuration-level resolution DoS.",
+      "surface": "universal-resolution",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For HCAContext/HCAEquivalence, use a mock HCA factory returning an attacker-chosen effective sender and prove EAC checks do not accept it unless configured equivalence is intentional.",
+      "surface": "hca",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For UUPS proxies and deploy scripts, verify _disableInitializers on implementations, initialize access, ROLE_UPGRADE assignment, ApprovedUpgradeGate gating, and that deployment grants do not overlap root and token-level roles unexpectedly.",
+      "surface": "upgradeability",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Use ENS Contract Deployments wiki addresses as evidence for mainnet deployed components, but do not test on mainnet; reproduce exploitability on a local fork or local harness.",
+      "surface": "deployment-realism",
+      "evidenceClass": "config"
+    },
+    {
+      "check": "Before reporting a NameWrapper-like race or fuse issue, compare against Immunefi known issues and the 2024 NameWrapper front-running disclosure; require a distinct ENSv2 path or a bypass of the listed known issue.",
+      "surface": "known-issue-boundary",
+      "evidenceClass": "audit-history"
+    }
+  ],
+  "postMortemAttackPlaybook": [
+    {
+      "incident": "ENS permanent registrar audit 2019: owner-unbound commitments, price overflow, SOA wrong-domain checks, and Buffer memory corruption",
+      "source": "https://github.com/ConsenSysDiligence/ens-audit-report-2019-02",
+      "attackLesson": "ENS bugs often live at the boundary between apparently simple name operations and hidden assumptions: commitment preimages, duration arithmetic, DNS trust-chain domain matching, and low-level bytes parsing.",
+      "waysToBreak": [
+        "Try to reuse another user's commitment with one changed registration field.",
+        "Push duration and token decimal boundaries until price rounds down or overflows.",
+        "Use DNS proofs for adjacent names or malformed record encodings to test exact-name checks.",
+        "Stress bytes/string parsing with odd lengths, truncation, padding, and empty fields."
+      ],
+      "entryPoints": [
+        "ETHRegistrar.commit",
+        "ETHRegistrar.register",
+        "StandardRentPriceOracle.rentPrice",
+        "DNSTLDResolver._readTXT",
+        "DNSTLDResolver.parseDNSSECRecord"
+      ],
+      "validImpactShape": "A local test showing unauthorized registration, materially underpriced registration, wrong DNS resolver acceptance, or parser output that resolves to an attacker-chosen address."
+    },
+    {
+      "incident": "Code4rena ENS 2022 NameWrapper highs: fake ERC1155 token, parent/child expiry drift, PARENT_CANNOT_CONTROL bypass",
+      "source": "https://code4rena.com/reports/2022-07-ens",
+      "attackLesson": "The dangerous ENS class is mismatch between visible token ownership and underlying registry authority, especially when callbacks, unwrap/rewrap, fuses/roles, or expiries change in the middle of a sequence.",
+      "waysToBreak": [
+        "Look for callbacks during token transfer before authority/fuse/role state is finalized.",
+        "Unregister, expire, transfer, or regenerate a parent while a child still relies on its guarantees.",
+        "Try to rewrap or re-register a name so old child permissions or marketplace assumptions become false.",
+        "Check whether resolver/role changes mutate the token ID before a buyer receives it."
+      ],
+      "entryPoints": [
+        "PermissionedRegistry._update",
+        "PermissionedRegistry._regenerate",
+        "PermissionedRegistry.unregister",
+        "PermissionedRegistry.register",
+        "LockedMigrationController._inject"
+      ],
+      "validImpactShape": "A reproducible test where the ERC1155 token, registry owner, resolver, roles, or expiry disagree in a way that lets a seller/parent/previous owner steal or permanently impair a name."
+    },
+    {
+      "incident": "Code4rena ENS 2023 DNS/offchain resolver mediums",
+      "source": "https://code4rena.com/reports/2023-04-ens",
+      "attackLesson": "DNS and offchain resolver bugs are usually parser and recursion bugs: invalid addresses accepted, wrong resolver located, key-value parsing errors, and recursive CCIP-read assumptions.",
+      "waysToBreak": [
+        "Resolve malformed ENS1 TXT records with invalid hex, odd byte lengths, and extra context.",
+        "Return a resolver name that resolves through another registry/resolver boundary.",
+        "Force recursive CCIP-read and verify the caller handles the next OffchainLookup correctly.",
+        "Use DNS records that are validly signed but not for the exact expected name."
+      ],
+      "entryPoints": [
+        "DNSTLDResolver.getResolverCallback",
+        "DNSTLDResolver.resolveOracleCallback",
+        "DNSTLDResolver._parseResolver",
+        "UniversalResolverV2.resolve",
+        "LibRegistry.findResolver"
+      ],
+      "validImpactShape": "A local proof that DNS or offchain resolution returns an attacker-chosen resolver/address, bricks a valid name, or accepts malformed records that should be rejected."
+    },
+    {
+      "incident": "ENS DAO 2024 NameWrapper front-running disclosure",
+      "source": "https://discuss.ens.domains/t/front-running-vulnerability-in-namewrapper/19938",
+      "attackLesson": "A malicious seller can exploit the gap between listed token state and settlement-time rights by changing resolver/fuses immediately before a buyer's purchase; ENSv2's token regeneration is meant to make this class visible, so test the exact ordering.",
+      "waysToBreak": [
+        "List a token, change resolver or delegated roles, then transfer in the same or following block.",
+        "Check whether token ID regeneration actually prevents stale marketplace listings from representing current rights.",
+        "Try to preserve enough delegated authority after transfer to extort or impair the buyer."
+      ],
+      "entryPoints": [
+        "PermissionedRegistry.setResolver",
+        "PermissionedRegistry.grantRoles",
+        "PermissionedRegistry.revokeRoles",
+        "PermissionedRegistry._regenerate",
+        "PermissionedRegistry._update"
+      ],
+      "validImpactShape": "A local proof where a buyer receives a name whose resolver, transferability, or role guarantees differ from the listed token state and the seller retains leverage or control."
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "adversarial",
+      "goal": "Search for multi-transaction ownership/role attacks that let a previous owner, parent, delegated operator, migration sender, or HCA proxy change resolver/subregistry/expiry after the user believes the name is safe.",
+      "playbookInputs": [
+        "NameWrapper fake token",
+        "NameWrapper front-running",
+        "PARENT_CANNOT_CONTROL bypass",
+        "mutable token ID regeneration"
+      ],
+      "passes": [
+        "seller front-runs buyer with role/resolver change",
+        "parent/subregistry reasserts control after child transfer",
+        "old token/resource ID remains usable after regenerate or expiry"
+      ]
+    },
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Model registrar price, duration, expiry, renewal, premium, and payment-token accounting so underpriced registration or unintended expiry shortening is caught.",
+      "playbookInputs": [
+        "2019 SimplePriceOracle overflow",
+        "2022 renewal/fuse mismatch",
+        "Immunefi funds-at-risk reward model"
+      ],
+      "passes": [
+        "duration and price overflow/rounding",
+        "renewal cannot shorten",
+        "payment collected before state grant"
+      ]
+    },
+    {
+      "hunter": "path-hunter",
+      "goal": "Trace exact call paths through migration, DNS resolution, universal resolution, and UUPS upgrades where authority depends on external contracts or callback sequencing.",
+      "playbookInputs": [
+        "migration owner mismatch",
+        "DNS parser bugs",
+        "recursive CCIP-read bugs",
+        "upgrade gate trust boundary"
+      ],
+      "passes": [
+        "ENSv1 to ENSv2 migration path",
+        "DNSSEC TXT proof to resolver call",
+        "proxy upgrade authorization path"
+      ]
+    },
+    {
+      "hunter": "precision-boundaries",
+      "goal": "Stress byte/string parsing and bit-packed roles: DNS TXT chunks, hex address parsing, label length, role bitmaps, role counts, token version bits, and canonical IDs.",
+      "playbookInputs": [
+        "Buffer memory corruption",
+        "HexUtils parse truncation",
+        "RecordParser readKeyValue",
+        "EAC 4-bit assignee counts"
+      ],
+      "passes": [
+        "odd/oversize bytes",
+        "role bitmap with admin/base overlap",
+        "version-bit canonical ID collisions"
+      ]
+    }
+  ],
+  "executableProbes": [
+    {
+      "name": "registry authority and token regeneration tests",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/unit/registry/PermissionedRegistry.t.sol"
+      ],
+      "reason": "Exercises core ownership, role transfer, token regeneration, expiry, and registry mutation behavior.",
+      "surfaces": [
+        "registry-authority",
+        "access-control"
+      ],
+      "invariantKeywords": [
+        "tokenVersionId",
+        "eacVersionId",
+        "ROLE_CAN_TRANSFER_ADMIN",
+        "grantRoles",
+        "revokeRoles",
+        "transfer"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "enhanced access control role bitmap tests",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/unit/access-control/EnhancedAccessControl.t.sol"
+      ],
+      "reason": "Targets root/resource role separation, admin role restrictions, and assignee count boundaries.",
+      "surfaces": [
+        "access-control"
+      ],
+      "invariantKeywords": [
+        "ROOT_RESOURCE",
+        "admin roles",
+        "roleCount",
+        "grantRootRoles",
+        "revokeRootRoles"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "registrar commit reveal and price tests",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/unit/registrar/*.t.sol"
+      ],
+      "reason": "Exercises commit-reveal binding, registration/renewal payment flow, pricing, expiry, and duration boundaries.",
+      "surfaces": [
+        "registrar-pricing"
+      ],
+      "invariantKeywords": [
+        "commitment",
+        "rentPrice",
+        "duration",
+        "safeTransferFrom",
+        "renew"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "migration controller unit tests",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/unit/migration/*.t.sol"
+      ],
+      "reason": "Exercises ENSv1 BaseRegistrar and NameWrapper migration input validation, locked/unlocked paths, label matching, resolver clearing, and double-migration boundaries.",
+      "surfaces": [
+        "migration"
+      ],
+      "invariantKeywords": [
+        "NameDataMismatch",
+        "NameIsLocked",
+        "InvalidOwner",
+        "ROLE_REGISTER_RESERVED",
+        "resolverV1"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "dns resolver parser tests",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/unit/dns/DNSTLDResolver.t.sol"
+      ],
+      "reason": "Exercises TXT parsing, address/name resolver parsing, and malformed TXT rejection for DNSSEC resolution paths.",
+      "surfaces": [
+        "dns-resolution"
+      ],
+      "invariantKeywords": [
+        "TXT_PREFIX",
+        "HexUtils",
+        "_readTXT",
+        "parseDNSSECRecord",
+        "InvalidTXT"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "argus stale delegate transfer probe",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/argus/RegistryStaleDelegateProbe.t.sol"
+      ],
+      "reason": "Confirms or invalidates the marketplace-style hypothesis that a delegated resolver operator can retain write authority after the owner transfers the ENSv2 name token to a buyer.",
+      "surfaces": [
+        "registry-authority",
+        "marketplace-transfer",
+        "access-control"
+      ],
+      "invariantKeywords": [
+        "ROLE_SET_RESOLVER",
+        "ROLE_CAN_TRANSFER_ADMIN",
+        "delegate survived transfer",
+        "stale delegate controls resolver"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "argus resolver alias cycle probe",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/argus/ResolverAliasCycleProbe.t.sol"
+      ],
+      "reason": "Confirms or invalidates whether a three-node alias cycle can exhaust bounded resolution gas because getAlias only detects immediate alias repetition.",
+      "surfaces": [
+        "resolver",
+        "universal-resolution",
+        "configuration-dos"
+      ],
+      "invariantKeywords": [
+        "setAlias",
+        "getAlias",
+        "alias cycle",
+        "bounded resolution gas"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "universal resolver and migration e2e tests",
+      "command": [
+        "bun",
+        "run",
+        "test:e2e"
+      ],
+      "reason": "Runs end-to-end migration and resolution flows, including ENSv1/ENSv2 resolver behavior and prepared migration role handoff.",
+      "surfaces": [
+        "migration",
+        "universal-resolution",
+        "deployment-realism"
+      ],
+      "invariantKeywords": [
+        "migration",
+        "resolve",
+        "premigration",
+        "resolver",
+        "grantRootRoles"
+      ],
+      "timeoutMs": 240000
+    }
+  ],
+  "memoryInjectionHints": [
+    "Prioritize ENS-specific ownership and resolver correctness over generic ERC1155 issues; valid impact usually changes who controls a name, what a name resolves to, whether it can be transferred/renewed, or whether migration preserves ENSv1 guarantees.",
+    "Treat docs, deployment scripts, and doc/AUDIT_README.md as high-value evidence: they define known design decisions, role matrices, deployer permissions, external dependencies, and explicit audit concerns.",
+    "Do not auto-disprove known NameWrapper/fuse issues if the path is through ENSv2 PermissionedRegistry, migration controllers, mutable token IDs, HCA sender equivalence, or UniversalResolverV2.",
+    "A confirmed finding needs an executable local test or deterministic proof; historical ENS bug similarity is only a search prior."
+  ]
+}

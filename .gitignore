@@ -21,6 +21,7 @@ dist/
 coverage/
 test/*
 !test/vulnerable-repos/
+test/vulnerable-repos/*
 !test/vulnerable-repos/evm/
 !test/vulnerable-repos/evm/simple-vault/
 !test/vulnerable-repos/evm/simple-vault/**

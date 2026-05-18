@@ -134,13 +134,13 @@ export function analyzeTaintTrace(
 
   const result =
     entryMatched && sinkMatched && attackerControlClaimed
-      ? 'confirmed'
+      ? 'path-hint'
       : 'inconclusive';
 
   return {
     attempt: {
       method: 'value_bound_analysis',
-      description: 'Deterministic taint/value-flow trace over extracted call graph',
+      description: 'Deterministic taint/value-flow path hint over extracted call graph',
       result,
       evidence,
     },

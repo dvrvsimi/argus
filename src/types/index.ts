@@ -327,13 +327,14 @@ export type FalsificationMethod =
 export interface FalsificationAttempt {
   method: FalsificationMethod;
   description: string;
-  result: 'disproved' | 'inconclusive' | 'confirmed';
+  result: 'disproved' | 'inconclusive' | 'confirmed' | 'path-hint';
   evidence: string;
   execution_output?: string;
 }
 
 export type FalsificationStatus =
   | 'confirmed'
+  | 'triage'
   | 'disproved'
   | 'needs-poc'
   | 'needs-context'
@@ -342,12 +343,27 @@ export type FalsificationStatus =
   | 'validator-inconclusive'
   | 'failed-validation';
 
+export type ProofLevel =
+  | 'none'
+  | 'path-hint'
+  | 'static'
+  | 'executable'
+  | 'fork'
+  | 'invariant'
+  | 'deterministic';
+
 export interface FalsificationResult {
   finding_id: string;
   trace_id: string;
   survived: boolean;
   status: FalsificationStatus;
+  /** Strongest proof class attached to this finding. Only executable/fork/invariant/deterministic can confirm. */
+  proofLevel?: ProofLevel;
+  /** Why this survived finding is not yet reportable as confirmed. */
+  reportabilityBlocker?: string;
   attempts: FalsificationAttempt[];
+  /** Build/readiness output that contextualizes validation but is not exploit proof. */
+  environmentEvidence?: string[];
   /** Concrete proof work still required before reportability can be claimed. */
   proofObligations?: string[];
   /** Relevant probes that were planned but not executed or not bound to this finding. */
@@ -380,6 +396,8 @@ export interface FindingV2 extends Finding {
   mergedFindingIds?: string[];
   /** Variant vulnerability types collapsed into this canonical finding. */
   variantTypes?: string[];
+  /** Distinct exploit variants collapsed only when their actor/asset/path shape is equivalent. */
+  mergedVariants?: string[];
   /** Perspectives that contributed to this merged finding. */
   sourcePerspectives?: string[];
   /** Structured exploit path from hunter tool output — used by falsifier for path tracing. */
@@ -399,6 +417,10 @@ export interface FindingV2 extends Finding {
   invariantTarget?: string;
   /** Falsification lifecycle state independent from bounty/reportability policy. */
   proofStatus?: FalsificationStatus;
+  /** Strongest proof class attached to this finding. */
+  proofLevel?: ProofLevel;
+  /** Why this finding is not reportable as confirmed yet. */
+  reportabilityBlocker?: string;
   /** Human-readable proof obligations attached by the falsifier. */
   proofObligations?: string[];
   /** Coverage gaps relevant to this finding's proof state. */
@@ -441,6 +463,8 @@ export interface AuditContext {
   repoPath: string;
   /** Loaded source files with paths and char counts. */
   files: Array<{ path: string; content: string; chars: number }>;
+  /** Non-runtime evidence files: tests, configs, docs, ABIs, deployment scripts, and operational playbooks. */
+  evidenceFiles?: Array<{ path: string; content: string; chars: number; evidenceClass?: EvidenceClass }>;
   /** Concatenated source code (kept for backward compat / report gen). */
   sourceCode: string;
   /** Recon profile from Phase 1. */
