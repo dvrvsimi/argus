@@ -1,0 +1,623 @@
+{
+  "id": "felix",
+  "displayName": "Felix feUSD CDP",
+  "type": "vault",
+  "fingerprint": {
+    "dirs": [
+      "src",
+      "src/PriceFeeds",
+      "src/Zappers",
+      "src/Misc",
+      "broadcast",
+      "test"
+    ],
+    "symbols": [
+      "CollateralRegistry",
+      "StabilityPool",
+      "BorrowerOperations",
+      "TroveManager",
+      "TroveManagerLst",
+      "PriceFeed",
+      "SortedTroves",
+      "AddressesRegistry",
+      "BaseAdminController",
+      "AdminController",
+      "Wrapper",
+      "WrapperFactory",
+      "WHYPEZapper",
+      "GasCompZapper",
+      "MetadataNFT",
+      "feUSDToken",
+      "HLPriceFeed",
+      "provideToSP",
+      "withdrawFromSP",
+      "redeemCollateral",
+      "offset",
+      "shutdown",
+      "resume",
+      "urgentRedemption",
+      "shutdownFromOracleFailure",
+      "resumeFromShutdown"
+    ],
+    "symbolGroups": [
+      [
+        "feUSD",
+        "WHYPE",
+        "CollateralRegistry",
+        "StabilityPool",
+        "BorrowerOperations",
+        "TroveManager",
+        "PriceFeed",
+        "SortedTroves",
+        "AddressesRegistry",
+        "WHYPEZapper"
+      ],
+      [
+        "UBTC",
+        "feUBTC",
+        "CollateralRegistry",
+        "StabilityPool",
+        "BorrowerOperations",
+        "TroveManager",
+        "PriceFeed",
+        "SortedTroves",
+        "AddressesRegistry",
+        "Wrapper",
+        "WrapperZappers"
+      ]
+    ],
+    "testKeywords": [
+      "trove",
+      "stability pool",
+      "redemption",
+      "liquidation",
+      "shutdown",
+      "branch",
+      "oracle",
+      "wrapper",
+      "zapper",
+      "batch",
+      "interest"
+    ]
+  },
+  "trustModel": "Felix is a Liquity-v2-derived multi-branch CDP system with a global CollateralRegistry and feUSDToken, branch-local BorrowerOperations/TroveManager/TroveNFT/StabilityPool/PriceFeed/SortedTroves state, temporary and permanent shutdown logic, and wrapper/zapper periphery for WHYPE and sub-18-decimal collateral. Borrowers, redeemers, liquidators, stability-pool depositors, batch managers, hint providers, flash-loan callers, exchange modules, wrapper users, and any collateral or reward recipient are untrusted. AdminController roles, proxy admins, wrapper creation, and oracle-management addresses are trusted boundaries by default; reportable findings must show an untrusted actor can cause insolvency, wrongful liquidation, unauthorized value movement, or durable accounting breakage without assuming malicious governance.",
+  "invariants": [
+    "Branch solvency: for each collateral branch, recorded system debt plus pending interest must remain consistent with trove debt, active/default pool balances, stability-pool offsets, and redemption burns before and after liquidation, shutdown, and resume transitions.",
+    "Trove conservation: open, adjust, close, liquidate, redeem, and urgent-redemption flows must never create or destroy collateral or debt outside the intended fee, burn, redistribution, and surplus-accounting paths.",
+    "Redemption correctness: CollateralRegistry branch selection and per-branch redeem amounts must be computed from current redeemability, unbacked portions, and prices so a redeemer cannot under-burn feUSD, overdraw collateral, or steer value into the wrong branch.",
+    "Price-feed correctness: every solvency-critical read must use the correct oracle domain, scale, freshness, and branch/collateral mapping; a stale or mis-scaled price must not make a healthy trove liquidatable or an insolvent trove appear safe.",
+    "Shutdown/resume safety: branch shutdown, temporary shutdown, and resume flows must preserve aggregate debt, interest periods, trove ordering assumptions, and redemption/liquidation preconditions without resetting or double-applying debt growth.",
+    "Stability-pool conservation: provide, withdraw, claim, reward, and offset flows must preserve compounded deposit accounting, collateral gain accounting, and total feUSD deposits across partial failures and repeated liquidations.",
+    "Pool conservation: ActivePool, DefaultPool, GasPool, and CollateralSurplusPool balances must move in lockstep with trove status transitions; surplus or gas-compensation balances must not be siphoned or stranded through branch-state edge cases.",
+    "Ordering and hint safety: SortedTroves and hint-helper guidance may optimize insertion, but stale or attacker-chosen hints must not break order-dependent safety checks or let an attacker bypass collateral-ratio predicates.",
+    "Wrapper and decimal-normalization safety: wrapper assets and decimal adapters must mint, burn, deposit, and withdraw at the intended exchange ratio without letting an attacker desynchronize recorded debt/collateral from the wrapped asset balance.",
+    "Upgrade and initialization safety: proxy implementations, initialization entrypoints, and mutable branch parameters must not let an untrusted caller seize ownership, rewrite oracle/registry pointers, or alter debt/collateral accounting rules."
+  ],
+  "historicalExploitClasses": [
+    "Oracle domain or decimal mismatch making solvency checks use the wrong price scale.",
+    "Aggregate debt or pending-interest drift during emergency shutdown, branch restart, or temporary resumption.",
+    "Liquidation or redemption ordering bugs that under-burn debt or over-credit collateral gains.",
+    "Stability-pool compounded-deposit accounting drift after repeated liquidations and partial withdrawals.",
+    "Hint or sorted-list manipulation that pushes troves through the wrong branch ordering path.",
+    "Upgradeable-proxy and initialization mistakes around branch contracts and registries.",
+    "Wrapper-token mint/burn normalization bugs on non-18-decimal collateral paths.",
+    "Collateral surplus or gas-compensation accounting bugs that freeze or leak user collateral after liquidation."
+  ],
+  "notABug": [
+    "The Felix Immunefi page explicitly accepts ETH_GAS_COMPENSATION = 0 as a known issue; do not report variants that reduce only to that design choice.",
+    "The Felix Immunefi page explicitly excludes current LST fetchRedemption price logic from bounty eligibility; only report adjacent accounting bugs that do not depend on that accepted limitation.",
+    "Previously reported or acknowledged Liquity v2 issues and prior Felix audit findings are not bounty-valid unless the report proves an adjacent unfixed path, a regression, or a distinct impact shape.",
+    "Pure governance or oracle-operator compromise is not a live exploit unless the code lets an untrusted actor force the same state transition.",
+    "README-known issue 2 acknowledges temporary Stability Pool deposits can skew redemption routing; only report a stronger path if it creates a distinct theft, insolvency, or freeze impact beyond that documented limitation.",
+    "README-known issue 10 acknowledges branch shutdown can crystallize bad debt; only report shutdown paths that exceed the documented tradeoff through a new exploit sequence or materially worse accounting outcome.",
+    "README-known issues 12, 13, 14, and 15 already acknowledge batch-manager trust, average-rate sandwich griefing, SP compounding edge rewards, and urgent-redemption premium effects; do not restate them without a distinct untrusted critical impact."
+  ],
+  "auditorHeuristics": [
+    "Diff every acquired Felix branch contract against Liquity v2 assumptions before trusting names; Felix-specific shutdown, proxy, oracle, and wrapper changes are the highest-signal delta.",
+    "For every solvency claim, build a before/after table with branch debt, pending aggregate interest, active-pool collateral, default-pool debt/collateral, stability-pool deposits, and surplus balances.",
+    "For every shutdown or temporary-shutdown hypothesis, trace the exact debt/interest snapshot variables used before shutdown, during paused state, and after resume or urgent redemption.",
+    "For every redemption hypothesis, compute unbacked portions, redeemability flags, per-branch redeem amount, base-rate update, and final feUSD burn; reject claims that do not survive the final burn/accounting path.",
+    "For every liquidation hypothesis, compare the price-feed domain, collateral ratio predicate, stability-pool offset, redistribution path, and surplus payout path under both healthy and edge-case troves.",
+      "For every stability-pool hypothesis, trace compounded deposits, depositor snapshots, yield-gain sums, offset accounting, and reward-trigger paths together; single-function reasoning is not enough.",
+    "For every wrapper or decimal-normalization claim, compare raw token decimals, normalized accounting units, mint/burn ratios, leftover rounding, and the underlying balance actually held by the wrapper or branch.",
+    "For every zapper hypothesis, trace the full sequence including wrapper deposit/withdraw, flash-loan repayment, borrower operation, and leftover return path; periphery bugs are only valid if they break core value conservation.",
+    "For every proxy or initialization claim, prove live impact through the configured implementation/admin topology rather than direct implementation calls on isolated code."
+  ],
+  "entryPoints": [
+    "redeemCollateral",
+    "getRedemptionRate",
+    "getRedemptionRateWithDecay",
+    "provideToSP",
+    "provideToSpOnBehalfOf",
+    "withdrawFromSP",
+    "claimAllCollGains",
+    "triggerfeUSDRewards",
+    "offset",
+    "openTrove",
+    "adjustTrove",
+    "closeTrove",
+    "liquidate",
+    "batchLiquidateTroves",
+    "urgentRedemption",
+    "shutdown",
+    "resume",
+    "setPriceFeed",
+    "initialize"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "src/CollateralRegistry.sol",
+      "functions": [
+        "redeemCollateral",
+        "addCollateral",
+        "getRedemptionRateWithDecay",
+        "getRedemptionRateForRedeemedAmount"
+      ],
+      "vulnerabilities": [
+        "cross-branch redemption misallocation",
+        "base-rate or fee under-accounting",
+        "wrong-branch price usage",
+        "under-burn after partial redemption"
+      ],
+      "searchPatterns": [
+        "getUnbackedPortionPriceAndRedeemability",
+        "getEntireBranchDebt",
+        "_getUpdatedBaseRateFromRedemption",
+        "redeemCollateral(",
+        "feUSDToken.burn"
+      ],
+      "surface": "redemption-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/StabilityPool.sol",
+      "functions": [
+        "provideToSP",
+        "withdrawFromSP",
+        "claimAllCollGains",
+        "triggerfeUSDRewards",
+        "offset"
+      ],
+      "vulnerabilities": [
+        "compounded-deposit drift",
+        "collateral-gain overcredit",
+        "reward-accounting desync",
+        "offset ordering bug"
+      ],
+      "searchPatterns": [
+        "_updateTotalfeUSDDeposits",
+        "_sendCollGainToDepositor",
+        "_sendfeUSDToDepositor",
+        "_updateDepositAndSnapshots",
+        "yieldGains"
+      ],
+      "surface": "stability-pool",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/BorrowerOperations.sol|src/TroveManager.sol|src/TroveManagerLst.sol|src/BaseAdminController.sol|src/AdminController.sol",
+      "functions": [
+        "openTrove",
+        "adjustTrove",
+        "closeTrove",
+        "liquidate",
+        "batchLiquidateTroves",
+        "shutdown",
+        "resume",
+        "urgentRedemption"
+      ],
+      "vulnerabilities": [
+        "aggregate-debt drift on shutdown or resume",
+        "wrongful liquidation after oracle or debt-state transition",
+        "temporary shutdown bypass",
+        "interest-period reset"
+      ],
+      "searchPatterns": [
+        "shutdown",
+        "resume",
+        "urgentRedemption",
+        "agg",
+        "pendingInterest",
+        "lastDebtUpdateTime",
+        "entireSystemDebt",
+        "priceFeed"
+      ],
+      "surface": "branch-core",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/PriceFeeds/*.sol",
+      "functions": [
+        "fetchPrice",
+        "setPriceFeed",
+        "shutdownFromOracleFailure",
+        "setAddresses"
+      ],
+      "vulnerabilities": [
+        "oracle domain mismatch",
+        "decimal scaling error",
+        "stale-price acceptance",
+        "branch-to-oracle misbinding"
+      ],
+      "searchPatterns": [
+        "fetchPrice",
+        "stale",
+        "decimals",
+        "scale",
+        "oracle",
+        "fallback",
+        "roundId"
+      ],
+      "surface": "oracle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/Misc/Wrapper.sol|src/Zappers/WrapperZappers.sol|src/Zappers/WHYPEZapper.sol|src/Zappers/GasCompZapper.sol|src/Zappers/LeverageWHYPEZapper.sol",
+      "functions": [
+        "deposit",
+        "withdraw",
+        "openTroveWithUnderlying",
+        "adjustTroveWithUnderlying",
+        "closeTroveToUnderlying",
+        "openTroveWithRawHYPE",
+        "adjustTroveWithRawHYPE",
+        "closeTroveToRawHYPE"
+      ],
+      "vulnerabilities": [
+        "decimal normalization drift",
+        "rounding-induced value trapping",
+        "leftover return mismatch",
+        "flash-loan close/open accounting break"
+      ],
+      "searchPatterns": [
+        "_scaleUpAmount",
+        "_scaleDownAmount",
+        "_wrapUnderlying",
+        "_unwrapUnderlying",
+        "_returnLeftovers",
+        "approve(",
+        "safeTransfer"
+      ],
+      "surface": "wrappers-zappers",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "branch borrow and ordering",
+      "path": "borrower entrypoint -> price fetch -> fee/interest calculation -> active-pool debt+collateral update -> trove state write -> sorted-trove insertion/update",
+      "check": "A caller must not obtain more debt, less collateral requirement, or a better ordering position than the final accounting permits.",
+      "surface": "branch-core"
+    },
+    {
+      "name": "liquidation to stability-pool offset",
+      "path": "price fetch -> trove eligibility -> trove liquidation -> stability-pool offset or redistribution -> surplus/gas compensation settlement",
+      "check": "Liquidation must consume exactly the intended debt and collateral without over-crediting depositors, liquidators, or surplus pools.",
+      "surface": "stability-pool"
+    },
+    {
+      "name": "cross-branch redemption",
+      "path": "CollateralRegistry.redeemCollateral -> per-branch unbacked computation -> TroveManager.redeemCollateral on each redeemable branch -> base-rate update -> final feUSD burn",
+      "check": "The sum of branch-level redeemed debt and the final burn must agree, and no branch may receive redemption credit on stale price or stale debt data.",
+      "surface": "redemption-accounting"
+    },
+    {
+      "name": "shutdown and resume debt continuity",
+      "path": "shutdown or temporary shutdown trigger -> aggregate debt / interest snapshot -> paused-state operations -> resume or urgent-redemption path",
+      "check": "Debt growth, pending interest, and branch availability must continue from the correct snapshot rather than resetting, skipping, or double-counting.",
+      "surface": "branch-core"
+    }
+  ],
+  "specificChecks": [
+    {
+      "check": "Search every acquired branch-core contract for shutdown/resume/urgent-redemption state variables and prove whether aggregate debt or pending interest can be reset, skipped, or double-applied across that transition.",
+      "surface": "branch-core",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Compare branch-local price-feed fetch logic against collateral decimals and redemption/liquidation callers; reject any hypothesis that does not survive exact scale propagation into solvency math.",
+      "surface": "oracle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Trace StabilityPool.provideToSP/withdrawFromSP/offset together and verify compounded deposit, collateral gain, and feUSD reward snapshots cannot be desynchronized by partial withdraw-then-claim sequences.",
+      "surface": "stability-pool",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For each collateral branch, verify CollateralRegistry redemption allocation cannot use a redeemable flag or unbacked-portion snapshot that becomes stale before the final burn and fee update.",
+      "surface": "redemption-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Trace Wrapper.deposit/withdraw and WrapperZappers open/adjust/close flows together and prove whether scale-up/scale-down rounding, fee-on-transfer assumptions, or leftover return logic can trap, mint, or leak value.",
+      "surface": "wrappers-zappers",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Trace adminShutdown, shutdownFromOracleFailure, shutdown, resumeFromShutdown, and urgentRedemption together and verify temporary-vs-permanent shutdown state cannot be abused to reopen unsafe operations or strand debt accounting.",
+      "surface": "branch-core",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "postMortemAttackPlaybook": [
+    {
+      "incident": "Felix second audit: shutdown aggregate-debt and interest-period regressions",
+      "source": "https://dedaub.com/audits/felix/felix-2nd-audit-january-21-2025/",
+      "attackLesson": "Emergency-mode logic is a high-signal place for accounting drift because it snapshots debt and interest in a different mode than normal liquidation/redemption execution.",
+      "waysToBreak": [
+        "Enter shutdown or temporary shutdown with debt already accrued but not fully settled.",
+        "Resume the branch or use urgent-redemption paths and compare aggregate debt / pending-interest continuity.",
+        "Try branch-local rather than system-wide shutdown assumptions."
+      ],
+      "entryPoints": [
+        "shutdown",
+        "resume",
+        "urgentRedemption",
+        "redeemCollateral"
+      ],
+      "validImpactShape": "Wrongful liquidation, protocol insolvency, or under-burn/over-credit caused by debt-state discontinuity."
+    },
+    {
+      "incident": "Liquity-style oracle and redemption invariants",
+      "source": "test/vulnerable-repos/felix-contracts/README.md",
+      "attackLesson": "In a multi-branch CDP, pricing and redemption math must stay aligned across branch-local and global accounting or small scale mismatches compound into solvency mistakes.",
+      "waysToBreak": [
+        "Mix different collateral decimals with redemption or liquidation paths.",
+        "Force branch-state transitions near redeemability thresholds.",
+        "Compare branch-local fee math with the global CollateralRegistry burn path."
+      ],
+      "entryPoints": [
+        "fetchPrice",
+        "redeemCollateral",
+        "liquidate",
+        "batchLiquidateTroves"
+      ],
+      "validImpactShape": "Wrongful liquidation, insolvency, or permanent collateral impairment."
+    },
+    {
+      "incident": "Felix README known issues and mitigations",
+      "source": "test/vulnerable-repos/felix-contracts/README.md",
+      "attackLesson": "The project already documents redemption-routing bypasses, shutdown bad debt, batch trust edges, SP compounding quirks, and urgent-redemption side effects; the profitable path is to mutate those into stronger, unacknowledged impacts.",
+      "waysToBreak": [
+        "Turn a documented griefing or accounting imperfection into theft, permanent freeze, or measurable insolvency.",
+        "Look for branch-local and wrapper-specific variants of the documented issues.",
+        "Compare README mitigations against the current implementation, especially around admin shutdown and wrapper flows."
+      ],
+      "entryPoints": [
+        "redeemCollateral",
+        "provideToSP",
+        "withdrawFromSP",
+        "shutdown",
+        "resumeFromShutdown",
+        "urgentRedemption",
+        "openTroveWithUnderlying"
+      ],
+      "validImpactShape": "Distinct exploit variant that exceeds the acknowledged limitation."
+    }
+  ],
+  "researchReferences": [
+    {
+      "title": "Felix Immunefi information page",
+      "source": "https://immunefi.com/bug-bounty/felix/information/",
+      "takeaway": "The program explicitly excludes ETH_GAS_COMPENSATION = 0 and current LST fetchRedemption pricing, and it rewards only fresh paths beyond prior Liquity/Felix audit findings.",
+      "offensiveUse": "Do not waste hunt budget re-proving accepted issues; mutate adjacent shutdown, liquidation, and redemption paths instead."
+    },
+    {
+      "title": "Felix local README architecture and known issues",
+      "source": "test/vulnerable-repos/felix-contracts/README.md",
+      "takeaway": "The repo documents the exact branch architecture, public entrypoints, shutdown semantics, wrapper assumptions, and acknowledged limitations the judges will use against weak reports.",
+      "offensiveUse": "Treat the README as an attack map: aim for adjacent paths, fix regressions, and implementation mismatches against the documented mitigations."
+    },
+    {
+      "title": "Dedaub Felix audit",
+      "source": "https://dedaub.com/audits/felix/felix-dec-18-2024/",
+      "takeaway": "Early Felix deltas concentrated in proxy configuration, mutable parameters, oracle plumbing, and non-standard deployment assumptions.",
+      "offensiveUse": "Re-test those boundaries after later refactors, especially when shutdown/resume and branch wrappers were added."
+    },
+    {
+      "title": "Dedaub Felix 2nd audit",
+      "source": "https://dedaub.com/audits/felix/felix-2nd-audit-january-21-2025/",
+      "takeaway": "The highest-value audited issues were branch-shutdown and aggregate-debt continuity problems rather than generic ERC20 bugs.",
+      "offensiveUse": "Prioritize debt continuity, paused-mode edge cases, and break-the-fix variants around emergency logic."
+    }
+  ],
+  "fixRegressionChecks": [
+    {
+      "issue": "Aggregate debt drift across shutdown and resume",
+      "lesson": "Debt snapshot variables can be initialized or resumed from the wrong baseline when a branch leaves normal mode.",
+      "attackerObjective": "Create a state where borrowers or redeemers benefit from debt understatement or where healthy troves become liquidatable.",
+      "targets": [
+        "shutdown",
+        "resume",
+        "urgentRedemption",
+        "redeemCollateral"
+      ],
+      "probeIdeas": [
+        "Open or adjust troves immediately before shutdown, then compare aggregate debt and pending interest before and after resume.",
+        "Use a partially liquidated or borderline redeemable branch when transitioning into and out of shutdown.",
+        "Compare branch debt reported to CollateralRegistry against branch-local debt used in TroveManager."
+      ],
+      "falsifiesIf": [
+        "All debt and interest snapshot variables remain continuous across shutdown/resume in branch-local and global accounting.",
+        "Urgent-redemption and normal redemption consume the same debt state once the branch resumes."
+      ]
+    },
+    {
+      "issue": "Oracle scale or freshness regression",
+      "lesson": "Later branch additions and wrappers tend to regress previously correct price-scaling assumptions.",
+      "attackerObjective": "Make liquidation/redemption use a stale or mis-scaled price for one branch while another branch remains sane.",
+      "targets": [
+        "fetchPrice",
+        "liquidate",
+        "batchLiquidateTroves",
+        "redeemCollateral"
+      ],
+      "probeIdeas": [
+        "Compare WHYPE and UBTC branch price paths under extreme decimals and stale-data conditions.",
+        "Trace whether normalized wrapper decimals and raw collateral decimals stay aligned into collateral-ratio math.",
+        "Force threshold-edge troves and compare liquidatability before and after oracle updates."
+      ],
+      "falsifiesIf": [
+        "Price scaling and freshness checks are identical in every solvency-critical caller for the branch.",
+        "Wrapper or collateral decimal normalization cannot move a trove across its liquidation or redemption threshold."
+      ]
+    },
+    {
+      "issue": "Wrapper and zapper normalization drift",
+      "lesson": "Sub-18-decimal wrapper flows and zapper leftovers are a fork-specific surface absent from upstream Liquity.",
+      "attackerObjective": "Trap value in the wrapper, leak excess collateral or debt through rounding, or create a mismatch between branch accounting and actual underlying balances.",
+      "targets": [
+        "deposit",
+        "withdraw",
+        "openTroveWithUnderlying",
+        "adjustTroveWithUnderlying",
+        "closeTroveToUnderlying",
+        "closeTroveFromCollateral"
+      ],
+      "probeIdeas": [
+        "Test one-unit and near-rounding-boundary amounts through wrap -> borrow -> repay -> unwrap cycles.",
+        "Compare underlying balances and wrapped balances before and after partial trove adjustments.",
+        "Try flash-loan close/open paths where wrapper rounding and leftover returns interact."
+      ],
+      "falsifiesIf": [
+        "Every wrap/unwrap and zapper path conserves value across underlying and wrapped units for boundary amounts.",
+        "No leftover-return or flash-loan close path can strand or leak collateral."
+      ]
+    }
+  ],
+  "criticalBugPatterns": [
+    {
+      "pattern": "Shutdown-mode accounting discontinuity",
+      "whyCritical": "A branch that resumes from the wrong debt or interest baseline can create insolvency, wrongful liquidation, or under-burned redemption with one transition.",
+      "attackerGoal": "Exploit paused-mode or resume-mode state to move collateral or debt on terms unavailable in steady state.",
+      "mustTrace": [
+        "shutdown/resume state variables",
+        "aggregate debt snapshots",
+        "pending interest accumulation",
+        "urgent-redemption branches"
+      ],
+      "invariantsToBreak": [
+        "Branch solvency",
+        "Trove conservation",
+        "Shutdown/resume safety"
+      ],
+      "skepticalChecks": [
+        "Prove the state transition is reachable by an untrusted actor or is triggered by public market conditions rather than trusted governance intent alone.",
+        "Show exact debt and collateral deltas before claiming insolvency or wrongful liquidation."
+      ]
+    },
+    {
+      "pattern": "Oracle-domain mismatch in solvency math",
+      "whyCritical": "A wrong branch price or wrong decimal scale can instantly flip liquidation or redemption eligibility.",
+      "attackerGoal": "Push a healthy trove into liquidation or redeem collateral at an underpriced rate.",
+      "mustTrace": [
+        "oracle fetch",
+        "scale normalization",
+        "liquidation predicates",
+        "redemption predicates"
+      ],
+      "invariantsToBreak": [
+        "Price-feed correctness",
+        "Branch solvency"
+      ],
+      "skepticalChecks": [
+        "Do not report generic stale-oracle risk unless the branch code actually accepts stale data.",
+        "Show the exact price path that reaches the wrong collateral ratio."
+      ]
+    },
+    {
+      "pattern": "Cross-branch redemption under-burn or over-allocation",
+      "whyCritical": "Global redemption routing can leak value if branch-local state and the final feUSD burn disagree.",
+      "attackerGoal": "Receive more collateral than the final burned feUSD justifies or force branch debt onto others.",
+      "mustTrace": [
+        "CollateralRegistry.redeemCollateral",
+        "branch redeemability flags",
+        "unbacked portions",
+        "final feUSD burn"
+      ],
+      "invariantsToBreak": [
+        "Redemption correctness",
+        "Trove conservation"
+      ],
+      "skepticalChecks": [
+        "Reject any claim that does not survive the final branch-level redeemedAmount and the post-loop burn.",
+        "Prove branch prices and unbacked values are attacker-reachable at the moment of redemption."
+      ]
+    },
+    {
+      "pattern": "Wrapper or zapper unit-mismatch",
+      "whyCritical": "A fork-specific decimal adapter can leak or strand collateral with no equivalent upstream protection.",
+      "attackerGoal": "Exploit scale conversion, rounding, or flash-loan-assisted periphery flows to move value on more favorable terms than core accounting expects.",
+      "mustTrace": [
+        "Wrapper.deposit/withdraw",
+        "WrapperZappers unit conversions",
+        "leftover return paths",
+        "underlying versus wrapped balances"
+      ],
+      "invariantsToBreak": [
+        "Wrapper and decimal-normalization safety",
+        "Pool conservation",
+        "Trove conservation"
+      ],
+      "skepticalChecks": [
+        "Reject pure fee-on-transfer or rebasing-token reports because Wrapper explicitly disclaims support there.",
+        "Show actual underlying-balance drift or trapped value, not just rounding loss to the caller."
+      ]
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "hunter-accounting",
+      "goal": "Break branch debt continuity across shutdown, liquidation, redemption, and resume.",
+      "playbookInputs": [
+        "Shutdown-mode accounting discontinuity",
+        "Aggregate debt drift across shutdown and resume"
+      ],
+      "passes": [
+        "branch-core",
+        "redemption-accounting"
+      ]
+    },
+    {
+      "hunter": "hunter-oracle",
+      "goal": "Find a branch-local price or decimal mismatch that changes solvency outcomes.",
+      "playbookInputs": [
+        "Oracle-domain mismatch in solvency math",
+        "Oracle scale or freshness regression"
+      ],
+      "passes": [
+        "oracle",
+        "branch-core"
+      ]
+    },
+    {
+      "hunter": "hunter-sp",
+      "goal": "Stress liquidation-to-stability-pool accounting and compounded deposit drift.",
+      "playbookInputs": [
+        "Cross-branch redemption under-burn or over-allocation"
+      ],
+      "passes": [
+        "stability-pool"
+      ]
+    },
+    {
+      "hunter": "hunter-periphery",
+      "goal": "Break wrapper and zapper unit conversions or leftover handling without relying on excluded token behavior.",
+      "playbookInputs": [
+        "Wrapper or zapper unit-mismatch",
+        "Wrapper and zapper normalization drift"
+      ],
+      "passes": [
+        "wrappers-zappers",
+        "branch-core"
+      ]
+    }
+  ],
+  "memoryInjectionHints": [
+    "Prioritize branch-core accounting, shutdown/resume continuity, and oracle scaling evidence over generic ERC20 hygiene findings.",
+    "Use the local repo and README as the primary source of truth for Felix; explorer acquisition is now only a reconciliation layer for deployed addresses.",
+    "Do not resubmit README-acknowledged limitations unless the path proves a distinct higher-severity impact.",
+    "Give fork-specific surfaces extra weight: wrappers, zappers, admin shutdown/resume, branch duplication, and HL/RedStone price-feed plumbing are better hunting grounds than generic upstream Liquity logic."
+  ]
+}

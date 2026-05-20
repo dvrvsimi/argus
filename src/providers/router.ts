@@ -115,8 +115,12 @@ export class ModelRouter {
       const key = `${provider.name}:builtin-tools`;
       if (!warnedCapabilities.has(key)) {
         warnedCapabilities.add(key);
+        const detail =
+          provider.name === 'codex'
+            ? "doesn't expose Anthropic-style Read/Grep/Glob tools through this provider; using Codex native repo inspection or Argus custom file tooling"
+            : "doesn't have built-in file tools, using custom implementations";
         console.warn(
-          `[Router] Provider '${provider.name}' doesn't have built-in file tools, using custom implementations`,
+          `[Router] Provider '${provider.name}' ${detail}`,
         );
       }
     }

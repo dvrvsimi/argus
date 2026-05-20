@@ -90,6 +90,31 @@ export interface PostMortemAttackPlaybookEntry {
   validImpactShape?: string;
 }
 
+export interface ResearchReferenceEntry {
+  title: string;
+  source?: string;
+  takeaway: string;
+  offensiveUse: string;
+}
+
+export interface FixRegressionCheckEntry {
+  issue: string;
+  lesson: string;
+  attackerObjective: string;
+  targets?: string[];
+  probeIdeas: string[];
+  falsifiesIf: string[];
+}
+
+export interface CriticalBugPatternEntry {
+  pattern: string;
+  whyCritical: string;
+  attackerGoal: string;
+  mustTrace: string[];
+  invariantsToBreak: string[];
+  skepticalChecks: string[];
+}
+
 export interface HunterAssignmentEntry {
   hunter: string;
   goal: string;
@@ -125,6 +150,12 @@ export interface ProtocolEntry {
   specificChecks?: Array<string | SpecificCheckEntry>;
   /** Post-mortem-derived attack priors rendered as high-priority hunter memory. */
   postMortemAttackPlaybook?: PostMortemAttackPlaybookEntry[];
+  /** References to prior incidents or audits, with explicit offensive use instructions. */
+  researchReferences?: ResearchReferenceEntry[];
+  /** Break-the-fix work items derived from prior incidents and patches. */
+  fixRegressionChecks?: FixRegressionCheckEntry[];
+  /** Critical exploit families that should be forced into the hunt up front. */
+  criticalBugPatterns?: CriticalBugPatternEntry[];
   /** Hunter-specific passes derived from post-mortem lessons. */
   hunterAssignments?: HunterAssignmentEntry[];
   /** Bounded local commands that exercise protocol-specific invariants. */

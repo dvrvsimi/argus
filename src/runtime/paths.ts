@@ -41,9 +41,16 @@ export function manualRunDir(): string {
   return runtimePath('manual-run');
 }
 
+export function acquiredCodeDir(auditId?: string): string {
+  return auditId
+    ? runtimePath('reports', 'acquired-code', auditId)
+    : runtimePath('reports', 'acquired-code');
+}
+
 export async function ensureRuntimeScaffold(): Promise<void> {
   await mkdir(reportsDir(), { recursive: true });
   await mkdir(generatedProbesDir(), { recursive: true });
+  await mkdir(acquiredCodeDir(), { recursive: true });
   await mkdir(memoryDir(), { recursive: true });
   await mkdir(blackboardsDir(), { recursive: true });
   await mkdir(manualRunDir(), { recursive: true });

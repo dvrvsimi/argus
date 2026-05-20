@@ -65,6 +65,86 @@ function specificCheckText(check: string | SpecificCheckEntry): string {
   return typeof check === 'string' ? check : check.check;
 }
 
+function renderCriticalBugPatternsBlock(
+  patterns: NonNullable<ProtocolMatch['entry']['criticalBugPatterns']>,
+  indent = '  ',
+): string {
+  if (!patterns || patterns.length === 0) return '';
+  return `${indent}<critical_bug_patterns>
+${patterns.map((pattern, i) => {
+  const lines = [
+    `${indent}  <pattern id="CBP-${i + 1}">`,
+    `${indent}    <name>${esc(pattern.pattern)}</name>`,
+    `${indent}    <why_critical>${esc(pattern.whyCritical)}</why_critical>`,
+    `${indent}    <attacker_goal>${esc(pattern.attackerGoal)}</attacker_goal>`,
+  ];
+  if (pattern.mustTrace.length > 0) {
+    lines.push(`${indent}    <must_trace>${pattern.mustTrace.map(esc).join(' | ')}</must_trace>`);
+  }
+  if (pattern.invariantsToBreak.length > 0) {
+    lines.push(`${indent}    <invariants_to_break>${pattern.invariantsToBreak.map(esc).join(' | ')}</invariants_to_break>`);
+  }
+  if (pattern.skepticalChecks.length > 0) {
+    lines.push(`${indent}    <skeptical_checks>${pattern.skepticalChecks.map(esc).join(' | ')}</skeptical_checks>`);
+  }
+  lines.push(`${indent}  </pattern>`);
+  return lines.join('\n');
+}).join('\n')}
+${indent}</critical_bug_patterns>`;
+}
+
+function renderFixRegressionChecksBlock(
+  checks: NonNullable<ProtocolMatch['entry']['fixRegressionChecks']>,
+  indent = '  ',
+): string {
+  if (!checks || checks.length === 0) return '';
+  return `${indent}<fix_regression_checks>
+${checks.map((check, i) => {
+  const lines = [
+    `${indent}  <regression id="FRC-${i + 1}">`,
+    `${indent}    <issue>${esc(check.issue)}</issue>`,
+    `${indent}    <lesson>${esc(check.lesson)}</lesson>`,
+    `${indent}    <attacker_objective>${esc(check.attackerObjective)}</attacker_objective>`,
+  ];
+  if (check.targets && check.targets.length > 0) {
+    lines.push(`${indent}    <targets>${check.targets.map(esc).join(' | ')}</targets>`);
+  }
+  if (check.probeIdeas.length > 0) {
+    lines.push(`${indent}    <probe_ideas>${check.probeIdeas.map(esc).join(' | ')}</probe_ideas>`);
+  }
+  if (check.falsifiesIf.length > 0) {
+    lines.push(`${indent}    <falsifies_if>${check.falsifiesIf.map(esc).join(' | ')}</falsifies_if>`);
+  }
+  lines.push(`${indent}  </regression>`);
+  return lines.join('\n');
+}).join('\n')}
+${indent}</fix_regression_checks>`;
+}
+
+function renderResearchContextBlock(
+  references: NonNullable<ProtocolMatch['entry']['researchReferences']>,
+  indent = '  ',
+): string {
+  if (!references || references.length === 0) return '';
+  return `${indent}<research_context>
+${references.map((reference, i) => {
+  const lines = [
+    `${indent}  <reference id="REF-${i + 1}">`,
+    `${indent}    <title>${esc(reference.title)}</title>`,
+  ];
+  if (reference.source) {
+    lines.push(`${indent}    <source>${esc(reference.source)}</source>`);
+  }
+  lines.push(
+    `${indent}    <takeaway>${esc(reference.takeaway)}</takeaway>`,
+    `${indent}    <offensive_use>${esc(reference.offensiveUse)}</offensive_use>`,
+    `${indent}  </reference>`,
+  );
+  return lines.join('\n');
+}).join('\n')}
+${indent}</research_context>`;
+}
+
 /**
  * <vulnerability_hypotheses> — Specific attack patterns to test, derived from
  * semantic-vulnerability graph traversal.  Uses CausalLink.relevantHunterClasses
@@ -203,6 +283,33 @@ ${renderItems(runtimeSignals, '    ')}
          Prioritize checking for these patterns over generic scanning. -->
 ${e.historicalExploitClasses.map(ec => `    <class>${esc(ec)}</class>`).join('\n')}
   </historical_exploit_classes>`;
+  }
+
+  if (e.criticalBugPatterns && e.criticalBugPatterns.length > 0) {
+    contextBlock += `
+
+  <!-- Force these exploit families into your first-pass reasoning. For each
+       pattern: trace the state transition, the asset/control objective, and
+       the invariant that should fail if the pattern is real. -->
+${renderCriticalBugPatternsBlock(e.criticalBugPatterns)}`;
+  }
+
+  if (e.fixRegressionChecks && e.fixRegressionChecks.length > 0) {
+    contextBlock += `
+
+  <!-- Prior bugs and patches are not closure. Mutate the old exploit, trace
+       neighboring code paths, and try to break the fix under a new state
+       sequence or trust boundary. -->
+${renderFixRegressionChecksBlock(e.fixRegressionChecks)}`;
+  }
+
+  if (e.researchReferences && e.researchReferences.length > 0) {
+    contextBlock += `
+
+  <!-- These references are attack-generation inputs, not defensive reading.
+       Extract the broken assumption, then test whether the same assumption
+       or a mutated version still exists in the current code. -->
+${renderResearchContextBlock(e.researchReferences)}`;
   }
 
   // Render per-file attack surface targeting — the most operationally valuable
@@ -1081,6 +1188,27 @@ ${renderItems(runtimeHeuristics, '    ')}
   <runtime_signals>
 ${renderItems(runtimeSignals, '    ')}
   </runtime_signals>`;
+  }
+
+  if (e.criticalBugPatterns && e.criticalBugPatterns.length > 0) {
+    contextBlock += `
+
+  <!-- Compact critical exploit families relevant to validator classification. -->
+${renderCriticalBugPatternsBlock(e.criticalBugPatterns)}`;
+  }
+
+  if (e.fixRegressionChecks && e.fixRegressionChecks.length > 0) {
+    contextBlock += `
+
+  <!-- Compact prior-issue regression work items relevant to validator skepticism. -->
+${renderFixRegressionChecksBlock(e.fixRegressionChecks)}`;
+  }
+
+  if (e.researchReferences && e.researchReferences.length > 0) {
+    contextBlock += `
+
+  <!-- Compact prior references so validator can reason about repeated exploit shapes. -->
+${renderResearchContextBlock(e.researchReferences)}`;
   }
 
   contextBlock += `

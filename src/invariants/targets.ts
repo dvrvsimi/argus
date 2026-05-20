@@ -3,7 +3,7 @@ import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { CodebaseProfile } from '../types/index.js';
 import type { VulnerabilityHypothesis } from '../context/semantic-detector.js';
 
-export type InvariantSource = 'protocol' | 'generic-protocol' | 'recon' | 'semantic';
+export type InvariantSource = 'protocol' | 'generic-protocol' | 'recon' | 'semantic' | 'regression';
 export type InvariantProbeType = 'static' | 'unit' | 'fuzz' | 'invariant' | 'fork' | 'manual';
 
 export interface InvariantTarget {
@@ -203,6 +203,21 @@ export function buildInvariantTargets(input: BuildInvariantTargetsInput): Invari
     if (invariant) {
       push('semantic', invariant, hypothesis.pattern.id, hypothesis.confidence >= 0.45, [hypothesis.semanticName, hypothesis.mechanism]);
     }
+  }
+  for (const regression of input.protocolMatch?.entry.fixRegressionChecks ?? []) {
+    const property = [
+      regression.issue,
+      regression.lesson,
+      regression.attackerObjective,
+      ...regression.probeIdeas,
+    ].join('. ');
+    push(
+      'regression',
+      property,
+      'regression-check',
+      true,
+      [...(regression.targets ?? []), regression.issue],
+    );
   }
 
   return targets

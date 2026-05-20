@@ -172,6 +172,69 @@ function maybeCapArtifactConfirmation(
   };
 }
 
+function isMockOrPlaceholderPath(path: string): boolean {
+  return /(^|\/)(test|tests|spec|specs|mocks?|fixtures?)\//i.test(path) ||
+    /(^|\/)deploy\/.*mock/i.test(path) ||
+    /\bmock/i.test(path);
+}
+
+function mockOrPlaceholderEvidenceText(finding: FindingV2): string {
+  return [
+    finding.file,
+    finding.codeSnippet ?? '',
+    finding.description,
+    finding.brokenAssumption ?? '',
+    Array.isArray(finding.exploitScenario) ? finding.exploitScenario.join(' ') : '',
+    Array.isArray(finding.prerequisites) ? finding.prerequisites.join(' ') : '',
+    finding.reasoning?.evidence_for.join(' ') ?? '',
+    finding.reasoning?.evidence_against.join(' ') ?? '',
+  ].join(' ').toLowerCase();
+}
+
+function dependsOnMockOrPlaceholderEvidence(finding: FindingV2): boolean {
+  const text = mockOrPlaceholderEvidenceText(finding);
+  const hasMockEvidence = /\b(mock[a-z0-9_]*|fixture|fixtures?|placeholder)\b/i.test(text) ||
+    /(^|[^a-z0-9_])test\/(mocks?|fixtures?)/i.test(text) ||
+    /todo:\s*deploy the actual/i.test(text);
+  if (!hasMockEvidence && !isMockOrPlaceholderPath(finding.file)) return false;
+
+  const hasLiveProductionEvidence = /\b(live|mainnet|deployed|production|release artifact|verified address|on-chain)\b/i.test(text);
+  return !hasLiveProductionEvidence;
+}
+
+function capMockOrPlaceholderEvidence(
+  finding: FindingV2,
+  parsed: ValidatorLikeResult,
+): ValidatorLikeResult {
+  if (
+    parsed.status === 'disproved' ||
+    parsed.status === 'validator-error' ||
+    parsed.status === 'validator-parse-error' ||
+    !dependsOnMockOrPlaceholderEvidence(finding)
+  ) {
+    return parsed;
+  }
+
+  return {
+    ...parsed,
+    survived: true,
+    status: 'needs-context',
+    proofLevel: parsed.proofLevel === 'invariant' || parsed.proofLevel === 'executable' || parsed.proofLevel === 'fork'
+      ? parsed.proofLevel
+      : 'static',
+    reportabilityBlocker: 'Current evidence depends on mock/test/placeholder deployment code. Promotion requires an in-scope release or live deployment proving the same dependency is production-configured.',
+    attempts: [
+      ...parsed.attempts,
+      {
+        method: 'invariant_check',
+        description: 'Mock/test/placeholder evidence cap',
+        result: 'inconclusive',
+        evidence: 'Mocks, fixtures, local probes, or TODO deployment placeholders can demonstrate a pattern, but they cannot establish production exploitability or bounty scope without release/deployment evidence.',
+      },
+    ],
+  };
+}
+
 function buildDeploymentContextDisproval(
   finding: FindingV2,
   ctx: FalsificationContext,
@@ -323,6 +386,67 @@ function plannedProbeText(plan: InvariantProbePlan): string {
     plan.recipe?.invariantKeywords.join(' ') ?? '',
     plan.recipe?.breakSignals.join(' ') ?? '',
   ].join(' ').toLowerCase();
+}
+
+function tokenizeProbeRelevanceText(value: string): Set<string> {
+  const stop = new Set([
+    'protocol',
+    'recon',
+    'naming',
+    'critical',
+    'target',
+    'targets',
+    'source',
+    'profile',
+    'provided',
+    'test',
+    'tests',
+    'unit',
+    'integration',
+    'invariant',
+    'safety',
+    'property',
+    'properties',
+    'contract',
+    'contracts',
+    'function',
+    'source',
+  ]);
+  return new Set(value
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/u)
+    .filter((token) => token.length >= 4 && !stop.has(token)));
+}
+
+function probeTokenOverlap(finding: FindingV2, plan: InvariantProbePlan): number {
+  const findingTokens = tokenizeProbeRelevanceText(findingProbeText(finding));
+  const probeTokens = tokenizeProbeRelevanceText(plannedProbeText(plan));
+  let overlap = 0;
+  for (const token of findingTokens) {
+    if (probeTokens.has(token)) overlap++;
+  }
+  return overlap;
+}
+
+export function isInvariantProbeRelevantToFinding(
+  finding: FindingV2,
+  probe: Pick<InvariantExecutionProbeResult, 'targetIds' | 'plan'>,
+  invariantTargets: InvariantTarget[] | undefined = [],
+): boolean {
+  const relevantTargetIds = invariantTargetIdsForFinding(finding, invariantTargets);
+  const targetMatched =
+    relevantTargetIds.size > 0 &&
+    (probe.targetIds.some((targetId) => relevantTargetIds.has(targetId)) ||
+      probe.plan.targetIds.some((targetId) => relevantTargetIds.has(targetId)));
+  const overlap = probeTokenOverlap(finding, probe.plan);
+  const commandText = probe.plan.command.join(' ').toLowerCase();
+  const fileLeaf = finding.file.split('/').pop()?.toLowerCase();
+  const functionName = finding.function?.toLowerCase();
+  const directPathOrFunctionMatch =
+    Boolean(fileLeaf && commandText.includes(fileLeaf)) ||
+    Boolean(functionName && functionName.length >= 4 && commandText.includes(functionName));
+
+  return directPathOrFunctionMatch || (targetMatched && overlap >= 2) || (!targetMatched && overlap >= 4);
 }
 
 function findingProbeText(finding: FindingV2): string {
@@ -533,12 +657,8 @@ export function selectRelevantInvariantProbeResults(
   invariantTargets: InvariantTarget[] | undefined = [],
 ): InvariantExecutionProbeResult[] {
   if (!invariantProbeResults || invariantProbeResults.length === 0) return [];
-  const relevantTargetIds = invariantTargetIdsForFinding(finding, invariantTargets);
-  if (relevantTargetIds.size === 0) return [];
-
   return invariantProbeResults.filter((probe) =>
-    probe.targetIds.some((targetId) => relevantTargetIds.has(targetId)) ||
-    probe.plan.targetIds.some((targetId) => relevantTargetIds.has(targetId)),
+    isInvariantProbeRelevantToFinding(finding, probe, invariantTargets),
   );
 }
 
@@ -968,7 +1088,10 @@ export async function falsifyFinding(
         appendExecutionProbeAttempt(
           appendTaintTraceAttempt(maybeCapArtifactConfirmation(
             finding,
-            parseValidatorAsFalsification(result.text, finding),
+            capMockOrPlaceholderEvidence(
+              finding,
+              parseValidatorAsFalsification(result.text, finding),
+            ),
           ), taintTrace),
           ctx.executionProbe,
         ),
@@ -1105,10 +1228,13 @@ export async function falsifyAll(
 
   const survived = results.filter((f) => {
     const status = f.falsification?.status;
-    return status === 'confirmed' || status === 'needs-context' || status === 'needs-poc';
+    return status === 'confirmed' || status === 'triage' || status === 'needs-context' || status === 'needs-poc';
   });
   const preFiltered = results.filter(
-    f => f.falsification?.attempts.some(a => a.description.startsWith('Matches protocol not_a_bug'))
+    f => f.falsification?.attempts.some(a =>
+      a.description.startsWith('Matches protocol not_a_bug') ||
+      a.description.startsWith('Protocol not_a_bug rule is treated as context'),
+    )
   ).length;
 
   tracer.endSpan(phaseSpanId, {

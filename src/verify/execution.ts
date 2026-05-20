@@ -237,6 +237,7 @@ export async function runInvariantExecutionProbes(
 export async function runRepositoryExecutionProbe(
   repoPath: string,
   chain: ChainType,
+  framework?: Framework | string | null,
 ): Promise<ExecutionProbeResult> {
   if (process.env.ARGUS_EXECUTION_PROBES === 'false') {
     return {
@@ -253,11 +254,20 @@ export async function runRepositoryExecutionProbe(
 
   const timeoutMs = Number(process.env.ARGUS_EXECUTION_PROBE_TIMEOUT_MS) || 120_000;
   const hasFoundry = existsSync(join(repoPath, 'foundry.toml')) || existsSync(join(repoPath, 'remappings.txt'));
+  const hasHardhat = existsSync(join(repoPath, 'hardhat.config.ts')) || existsSync(join(repoPath, 'hardhat.config.js'));
   const hasCargo = existsSync(join(repoPath, 'Cargo.toml'));
   const hasAnchor = existsSync(join(repoPath, 'Anchor.toml'));
 
+  if (chain === 'evm' && hasHardhat && framework === 'hardhat') {
+    return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs);
+  }
+
   if (chain === 'evm' && hasFoundry) {
     return runCommand('forge', ['build'], repoPath, timeoutMs);
+  }
+
+  if (chain === 'evm' && hasHardhat) {
+    return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs);
   }
 
   if (chain === 'solana' && hasAnchor) {

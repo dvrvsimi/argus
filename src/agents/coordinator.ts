@@ -715,7 +715,7 @@ function parseDirectHunterFindings(
   }
 }
 
-function buildHunterPayload(
+export function buildHunterPayload(
   priorContext: string,
   context: AuditContext,
   hunterType: HunterType,
@@ -919,7 +919,11 @@ function formatPostMortemAttackMemory(context: AuditContext, hunterType: HunterT
   const assignments = entry.hunterAssignments ?? [];
   const hints = entry.memoryInjectionHints ?? [];
 
-  if (playbook.length === 0 && assignments.length === 0 && hints.length === 0) {
+  if (
+    playbook.length === 0 &&
+    assignments.length === 0 &&
+    hints.length === 0
+  ) {
     return '';
   }
 

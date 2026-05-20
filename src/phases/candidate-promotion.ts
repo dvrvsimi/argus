@@ -12,6 +12,43 @@ function isTestLikePath(path: string): boolean {
     /\.(t|test|spec)\.(sol|rs|ts|js)$/i.test(path);
 }
 
+function candidateEvidenceText(candidate: CandidateV2): string {
+  return [
+    candidate.hypothesis,
+    candidate.evidence,
+    candidate.nextProbe,
+    candidate.blocker,
+    candidate.runtimeDependency,
+    candidate.severityRationale,
+    candidate.duplicateRisk,
+    candidate.falsificationCondition,
+  ].filter(Boolean).join(' ').toLowerCase();
+}
+
+function candidateCurrentEvidenceText(candidate: CandidateV2): string {
+  return [
+    candidate.hypothesis,
+    candidate.evidence,
+    candidate.blocker,
+    candidate.runtimeDependency,
+    candidate.severityRationale,
+    candidate.duplicateRisk,
+  ].filter(Boolean).join(' ').toLowerCase();
+}
+
+function dependsOnMockOrPlaceholderEvidence(candidate: CandidateV2): boolean {
+  const text = candidateEvidenceText(candidate);
+  const hasMockEvidence = /\b(mock[a-z0-9_]*|fixture|fixtures?|placeholder)\b/i.test(text) ||
+    /(^|[^a-z0-9_])test\/(mocks?|fixtures?)/i.test(text) ||
+    /todo:\s*deploy the actual/i.test(text);
+  if (!hasMockEvidence) return false;
+
+  const hasLiveProductionEvidence = /\b(live|mainnet|deployed|production|release artifact|verified address|on-chain)\b/i.test(candidateCurrentEvidenceText(candidate));
+  if (hasLiveProductionEvidence) return false;
+
+  return true;
+}
+
 function slugify(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'candidate';
 }
@@ -30,6 +67,7 @@ function extractCandidateSnippet(candidate: CandidateV2, files: FileContent[]): 
 export function isPromotableCandidate(candidate: CandidateV2): boolean {
   if (!isImplementationFile(candidate.file)) return false;
   if (isTestLikePath(candidate.file)) return false;
+  if (dependsOnMockOrPlaceholderEvidence(candidate)) return false;
   if (!['unproven', 'needs-poc', 'needs-context'].includes(candidate.status)) return false;
   if (!['critical', 'high', 'medium'].includes(candidate.severityGuess ?? '')) return false;
   if (!candidate.lines && !candidate.function) return false;

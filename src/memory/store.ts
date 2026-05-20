@@ -758,7 +758,9 @@ export function formatHuntMemoryContext(bundle: MemoryRetrieval): string {
     parts.push('<attack_memory priority="high" source="public_casebook">');
     for (const entry of bundle.auditBankCases.exploitPatterns.slice(0, 4)) {
       parts.push(`- [${entry.hunters[0]}] ${entry.title}: ${entry.summary}`);
-      parts.push(`  checks: ${entry.skeptical_checks.join(' | ')}`);
+      if (entry.exploit_shape) parts.push(`  exploit shape: ${entry.exploit_shape}`);
+      parts.push(`  prove with: ${entry.validation_hint}`);
+      parts.push(`  skepticism: ${entry.skeptical_checks.join(' | ')}`);
     }
     parts.push('</attack_memory>');
   }
@@ -776,6 +778,7 @@ export function formatHuntMemoryContext(bundle: MemoryRetrieval): string {
     parts.push('<public_noise_filters>');
     for (const entry of bundle.auditBankCases.falsePositiveFilters.slice(0, 4)) {
       parts.push(`- [${entry.hunters[0]}] ${entry.title}: ${entry.summary}`);
+      if (entry.false_positive_shape) parts.push(`  common failure mode: ${entry.false_positive_shape}`);
       parts.push(`  reject unless: ${entry.skeptical_checks.join(' | ')}`);
     }
     parts.push('</public_noise_filters>');
@@ -817,6 +820,7 @@ export function formatValidationMemoryContext(bundle: MemoryRetrieval): string {
     parts.push('<public_noise_filters>');
     for (const entry of bundle.auditBankCases.falsePositiveFilters.slice(0, 4)) {
       parts.push(`- ${entry.title}: ${entry.summary}`);
+      if (entry.false_positive_shape) parts.push(`  common failure mode: ${entry.false_positive_shape}`);
       parts.push(`  reject unless: ${entry.skeptical_checks.join(' | ')}`);
     }
     parts.push('</public_noise_filters>');
@@ -826,6 +830,8 @@ export function formatValidationMemoryContext(bundle: MemoryRetrieval): string {
     parts.push('<public_casebook>');
     for (const entry of bundle.auditBankCases.exploitPatterns.slice(0, 3)) {
       parts.push(`- ${entry.title}: ${entry.root_cause_family}`);
+      if (entry.exploit_shape) parts.push(`  exploit shape: ${entry.exploit_shape}`);
+      parts.push(`  prove with: ${entry.validation_hint}`);
       parts.push(`  checks: ${entry.skeptical_checks.join(' | ')}`);
     }
     parts.push('</public_casebook>');

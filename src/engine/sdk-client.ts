@@ -227,6 +227,25 @@ export interface AgentCallOptions {
   onProgress?: (phase: string, progress: number, message?: string) => void;
 }
 
+function hasInteractiveTooling(options: AgentCallOptions): boolean {
+  if (options.cwd) return true; // enables repo/file inspection in provider paths
+  if ((options.customTools?.length ?? 0) > 0) return true;
+  if ((options.tools?.length ?? 0) > 0) return true;
+  if (options.mcpServers && Object.keys(options.mcpServers).length > 0) return true;
+  return false;
+}
+
+function normalizeMaxTurns(options: AgentCallOptions): number | undefined {
+  const requested = options.maxTurns;
+  if (requested === undefined) return undefined;
+  if (!hasInteractiveTooling(options)) return requested;
+
+  // Tool-using calls routinely need several loops: inspect files, refine the
+  // search, then emit the final structured answer. A floor of 2 still strands
+  // Claude Code in `tool_use` on real repos, so keep a higher generic minimum.
+  return Math.max(6, requested);
+}
+
 // ─── Response ────────────────────────────────────────────────────────────────
 
 export interface AgentCallResult {
@@ -310,7 +329,7 @@ export async function agentCall(
       // Don't pass options.tools (string[]) as ModelCallOptions.tools (ToolDefinition[])
       // The provider auto-adds built-in tools when cwd is set
       allowedTools: allAllowedTools,
-      maxTurns: options.maxTurns,
+      maxTurns: normalizeMaxTurns(options),
       cwd: options.cwd,
       effort: options.effort,
       resume: options.resume,
@@ -405,7 +424,7 @@ export async function agentCallRouted(
       callName: options.callName,
       tools: options.customTools,
       allowedTools: allAllowedTools,
-      maxTurns: options.maxTurns,
+      maxTurns: normalizeMaxTurns(options),
       cwd: options.cwd,
       effort: options.effort,
       resume: options.resume,

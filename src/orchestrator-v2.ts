@@ -68,6 +68,7 @@ import {
 import { expandContext } from './context/context-expander.js';
 import { detectSemantics, generateHypotheses } from './context/semantic-detector.js';
 import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, type DetectedScope } from './context/scope-detector.js';
+import { prepareImmunefiCodebase } from './acquisition/immunefi.js';
 import { filterScope } from './scope-filter.js';
 import {
   buildInvariantTargets,
@@ -1837,16 +1838,59 @@ export async function audit(
     // ─── Scope Detection (pre-recon) ────────────────────────────────────
     let detectedScope: DetectedScope | null = null;
     let excludedPaths = new Set<string>();
+    let effectiveRepoPath = repoPath;
 
     if (_options?.exclude && _options.exclude.length > 0) {
-      const resolvedExcludes = await resolveGlobs(repoPath, _options.exclude);
+      const resolvedExcludes = await resolveGlobs(effectiveRepoPath, _options.exclude);
       excludedPaths = new Set(resolvedExcludes);
       log(`\n[SCOPE] Applying ${resolvedExcludes.length} caller-specified exclusions`);
     }
 
+    if (_options?.immunefiUrl) {
+      log(`\n[SCOPE] Checking local repo against Immunefi scope before remote acquisition: ${_options.immunefiUrl}`);
+      try {
+        const localImmunefiScope = await createImmunefiScope(_options.immunefiUrl, repoPath);
+        if (localImmunefiScope.inScope.length > 0) {
+          detectedScope = {
+            ...localImmunefiScope,
+            inScope: localImmunefiScope.inScope.filter((file) => !excludedPaths.has(file)),
+            outOfScope: [...new Set([...localImmunefiScope.outOfScope, ...excludedPaths])],
+          };
+          log(`[SCOPE] Using local repo corpus with ${detectedScope.inScope.length} Immunefi-scoped files. Skipping remote acquisition.`);
+        } else {
+          log(`[SCOPE] Local repo did not yield any Immunefi-scoped files. Falling back to remote acquisition.`);
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        log(`[SCOPE] Local Immunefi scope check failed: ${msg}`);
+        log(`[SCOPE] Falling back to remote acquisition.`);
+      }
+
+      if (!detectedScope) {
+        log(`\n[ACQUIRE] Resolving full in-scope code corpus from Immunefi assets: ${_options.immunefiUrl}`);
+        const acquisition = await prepareImmunefiCodebase(
+          _options.immunefiUrl,
+          repoPath,
+          auditId,
+          (message) => log(message),
+        );
+        effectiveRepoPath = acquisition.effectiveRepoPath;
+        detectedScope = acquisition.detectedScope;
+        log(`[ACQUIRE] Mode: ${acquisition.mode}. Resolved ${acquisition.resolvedAssets.length} in-scope assets.`);
+        log(`[ACQUIRE] Manifest: ${acquisition.manifestPath}`);
+        if (effectiveRepoPath !== repoPath) {
+          log(`[ACQUIRE] Using materialized corpus: ${effectiveRepoPath}`);
+        }
+        if (_options?.exclude && _options.exclude.length > 0) {
+          const resolvedExcludes = await resolveGlobs(effectiveRepoPath, _options.exclude);
+          excludedPaths = new Set(resolvedExcludes);
+        }
+      }
+    }
+
     // Priority: CLI flags > auto-detection
     if (_options?.scope && _options.scope.length > 0) {
-      const inScope = await resolveGlobs(repoPath, _options.scope);
+      const inScope = await resolveGlobs(effectiveRepoPath, _options.scope);
       detectedScope = {
         platform: 'unknown',
         source: 'caller scope globs',
@@ -1855,10 +1899,10 @@ export async function audit(
         explicit: true,
       };
       log(`\n[SCOPE] Using caller-specified scope globs (${detectedScope.inScope.length} files)`);
-    } else if (_options?.immunefiUrl) {
+    } else if (_options?.immunefiUrl && !detectedScope) {
       log(`\n[SCOPE] Fetching Immunefi scope from: ${_options.immunefiUrl}`);
       try {
-        detectedScope = await createImmunefiScope(_options.immunefiUrl, repoPath);
+        detectedScope = await createImmunefiScope(_options.immunefiUrl, effectiveRepoPath);
         if (detectedScope.inScope.length > 0) {
           detectedScope.inScope = detectedScope.inScope.filter((file) => !excludedPaths.has(file));
           detectedScope.outOfScope = [...new Set([...detectedScope.outOfScope, ...excludedPaths])];
@@ -1891,9 +1935,9 @@ export async function audit(
       } catch (e) {
         log(`[SCOPE] Warning: Could not read scope file: ${_options.scopeFile}`);
       }
-    } else {
+    } else if (!detectedScope) {
       // Auto-detect from repo
-      detectedScope = await detectScope(repoPath);
+      detectedScope = await detectScope(effectiveRepoPath);
       if (detectedScope?.explicit) {
         log(`\n[SCOPE] Detected ${detectedScope.platform.toUpperCase()} scope: ${detectedScope.inScope.length} in-scope files`);
       }
@@ -1902,7 +1946,7 @@ export async function audit(
     // ─── Step 1: Filesystem Enumeration (deterministic, no LLM) ────────────
     // Enumerate every file in the repo BEFORE any LLM runs.
     // This is the single source of truth for what exists on disk.
-    const allRepoFiles = await getAllFiles(repoPath);
+    const allRepoFiles = await getAllFiles(effectiveRepoPath);
     const allRepoFileSet = new Set(allRepoFiles);
 
     // ─── Step 2: Build File Set (scope-first, filesystem-first) ──────────
@@ -1950,7 +1994,7 @@ export async function audit(
     let loadedFiles: FileContent[] = [];
     for (const filePath of selectedPaths) {
       try {
-        const content = await readFile(join(repoPath, filePath), 'utf-8');
+        const content = await readFile(join(effectiveRepoPath, filePath), 'utf-8');
         loadedFiles.push({ path: filePath, content, chars: content.length });
       } catch (err) {
         log(`  Warning: Could not load ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1973,11 +2017,11 @@ export async function audit(
         log(`\n[FILES] This appears to be a monorepo. Found ${contractsInPackages.length} contract files in:`);
         for (const d of packageDirs.slice(0, 5)) log(`  - ${d}`);
         if (packageDirs.length > 5) log(`  ... and ${packageDirs.length - 5} more`);
-        log(`\nTip: argus audit ${repoPath}/${packageDirs[0]}`);
+        log(`\nTip: argus audit ${effectiveRepoPath}/${packageDirs[0]}`);
       }
 
       throw new Error(
-        `No auditable contract files found in ${repoPath}.\n` +
+        `No auditable contract files found in ${effectiveRepoPath}.\n` +
         `Searched ${allRepoFiles.length} files, found 0 matching ${CONTRACT_EXTENSIONS.join(', ')} after scope filtering.` +
         (detectedScope?.explicit
           ? `\nExplicit scope (${detectedScope.platform}) resolved ${detectedScope.inScope.length} paths.`
@@ -1991,7 +2035,7 @@ export async function audit(
     // Its file selection is advisory — we validate and merge, never replace.
     const scopeContext = detectedScope ? formatScopeForRecon(detectedScope) : undefined;
     const recon = await runRecon(
-      repoPath,
+      effectiveRepoPath,
       tracer,
       rootSpanId,
       scopeContext,
@@ -2002,7 +2046,7 @@ export async function audit(
     // ─── Step 6: Scope Filter (deterministic, needs recon.chain) ─────────
     // Remove non-auditable files: tests, benchmarks, proc-macro crates, etc.
     if (loadedFiles.length > 0) {
-      const scopeResult = await filterScope(loadedFiles, repoPath, recon.chain as 'solana' | 'evm' | 'stellar');
+      const scopeResult = await filterScope(loadedFiles, effectiveRepoPath, recon.chain as 'solana' | 'evm' | 'stellar');
       if (scopeResult.excluded.length > 0) {
         log(`[SCOPE FILTER] Excluded ${scopeResult.excluded.length} non-auditable files:`);
         for (const ex of scopeResult.excluded) log(`  ✗ ${ex.path} — ${ex.reason}`);
@@ -2041,7 +2085,7 @@ export async function audit(
       for (const p of reconValid) {
         if (!loadedPathSet.has(p) && !excludedPaths.has(p)) {
           try {
-            const content = await readFile(join(repoPath, p), 'utf-8');
+            const content = await readFile(join(effectiveRepoPath, p), 'utf-8');
             loadedFiles.push({ path: p, content, chars: content.length });
             loadedPathSet.add(p);
             reconAdditions++;
@@ -2061,7 +2105,7 @@ export async function audit(
     const evidenceFiles: Array<FileContent & { evidenceClass?: EvidenceClass }> = [];
     for (const evidencePath of selectEvidencePaths(allRepoFiles, loadedPathSet, excludedPaths)) {
       try {
-        const content = await readFile(join(repoPath, evidencePath), 'utf-8');
+        const content = await readFile(join(effectiveRepoPath, evidencePath), 'utf-8');
         evidenceFiles.push({
           path: evidencePath,
           content,
@@ -2085,7 +2129,7 @@ export async function audit(
     }
 
     // ─── Deterministic Context (no API call) ─────────────────────────────
-    const deterministicCtx = await extractDeterministic(repoPath, loadedFiles);
+    const deterministicCtx = await extractDeterministic(effectiveRepoPath, loadedFiles);
 
     // ─── Protocol Match (no API call) ────────────────────────────────────
     let protocolMatch = await matchProtocol(deterministicCtx);
@@ -2162,7 +2206,7 @@ export async function audit(
         for (const candidate of candidates) {
           if (loadedPathSet.has(candidate) || excludedPaths.has(candidate)) continue;
           try {
-            const content = await readFile(join(repoPath, candidate), 'utf-8');
+            const content = await readFile(join(effectiveRepoPath, candidate), 'utf-8');
             loadedFiles.push({ path: candidate, content, chars: content.length });
             loadedPathSet.add(candidate);
             injectedCount++;
@@ -2203,7 +2247,7 @@ export async function audit(
       for (const auxiliaryPath of auxiliaryPaths) {
         if (loadedPathSet.has(auxiliaryPath) || excludedPaths.has(auxiliaryPath)) continue;
         try {
-          const content = await readFile(join(repoPath, auxiliaryPath), 'utf-8');
+          const content = await readFile(join(effectiveRepoPath, auxiliaryPath), 'utf-8');
           loadedFiles.push({ path: auxiliaryPath, content, chars: content.length });
           loadedPathSet.add(auxiliaryPath);
           auxiliaryInjected++;
@@ -2353,8 +2397,8 @@ export async function audit(
 
     const context: AuditContext = {
       auditId,
-      targetDir: repoPath,
-      repoPath,
+      targetDir: effectiveRepoPath,
+      repoPath: effectiveRepoPath,
       files: loadedFiles,
       evidenceFiles,
       sourceCode,
@@ -2429,7 +2473,7 @@ export async function audit(
     log(`\n${chalk.bold('[VERIFY PREFLIGHT]')} Running execution and invariant probes...`);
     const verificationPreflight = await runVerificationPreflight({
       auditId,
-      repoPath,
+      repoPath: effectiveRepoPath,
       chain: recon.chain,
       invariantTargets,
       protocolMatch,
@@ -2443,7 +2487,7 @@ export async function audit(
     const materializedProbeSet = verificationPreflight.materializedProbeSet;
 
     const falsificationPrep = await buildFalsificationContext({
-      repoPath,
+      repoPath: effectiveRepoPath,
       chain: recon.chain,
       files: loadedFiles,
       findings: coordResult.findings,
@@ -2510,7 +2554,7 @@ export async function audit(
         log(`\n${chalk.bold('[POC]')} Generating executable Foundry PoCs for ${pocFindings.length} finding(s)...`);
         const pocConfig: PoCConfig = {
           ..._options.poc,
-          workDir: _options.poc.workDir ?? join(repoPath, '.argus-poc'),
+          workDir: _options.poc.workDir ?? join(effectiveRepoPath, '.argus-poc'),
         };
         pocResults = await generateAllPoCs(
           pocFindings,
@@ -2536,7 +2580,7 @@ export async function audit(
 
     const markdown = generateMarkdownReport(
       auditId,
-      repoPath,
+      effectiveRepoPath,
       enrichedFindings,
       profile,
       coordResult.totalFindingsRaw,

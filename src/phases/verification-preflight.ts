@@ -39,7 +39,7 @@ export async function runVerificationPreflight(
   input: VerificationPreflightInput,
 ): Promise<VerificationPreflightResult> {
   log(input, '[EXEC] Running bounded repository execution probe...');
-  const executionProbe = await runRepositoryExecutionProbe(input.repoPath, input.chain);
+  const executionProbe = await runRepositoryExecutionProbe(input.repoPath, input.chain, input.framework);
   log(input, `[EXEC] ${executionProbe.tool}: ${executionProbe.status}${executionProbe.reason ? ` (${executionProbe.reason})` : ''}`);
 
   log(input, '[INVARIANTS] Running protocol invariant probes...');

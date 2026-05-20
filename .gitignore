@@ -20,21 +20,6 @@ dist/
 # Test artifacts
 coverage/
 test/*
-!test/vulnerable-repos/
-test/vulnerable-repos/*
-!test/vulnerable-repos/evm/
-!test/vulnerable-repos/evm/simple-vault/
-!test/vulnerable-repos/evm/simple-vault/**
-test/vulnerable-repos/ssv-network/
-src/knowledge
-!src/knowledge/
-!src/knowledge/semantic-graph.ts
-!src/knowledge/audit-bank.ts
-!src/knowledge/loader.ts
-!src/knowledge/exploits-by-type.json
-!src/knowledge/protocols/
-!src/knowledge/protocols/**
-src/v1
 
 
 # Foundry (in test repos)

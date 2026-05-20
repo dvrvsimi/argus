@@ -198,14 +198,17 @@ function recipePlans(
   return targets.map((target, index) => {
     const recipe = selectGenericProbeRecipe(targetText(target), target.breakSignals);
     const runner = recipe.runnerHints.find((hint) => runners.includes(hint as ProbeRunner)) as ProbeRunner | undefined;
+    const regression = target.source === 'regression';
     return {
       id: `recipe-${recipe.id}-${index + 1}`,
       kind: recipe.kind,
       runner: runner ?? runners[0] ?? 'unknown',
       command: [],
       targetIds: [target.id],
-      confidence: 0.35,
-      reason: `No matching executable test was selected; use generic recipe "${recipe.title}" to generate a harness.`,
+      confidence: regression ? 0.45 : 0.35,
+      reason: regression
+        ? `Fix-regression check has no matching executable test; use generic recipe "${recipe.title}" to mutate the prior issue into a concrete harness.`
+        : `No matching executable test was selected; use generic recipe "${recipe.title}" to generate a harness.`,
       source: 'generic-recipe',
       recipe,
       executable: false,

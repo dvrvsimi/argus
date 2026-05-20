@@ -20,6 +20,29 @@ import { glob } from 'glob';
 
 export type ScopePlatform = 'code4rena' | 'sherlock' | 'codehawks' | 'immunefi' | 'unknown';
 
+export interface ImmunefiProgramAsset {
+  id?: string;
+  type: string;
+  url?: string;
+  description: string;
+  isPrimacyOfImpact?: boolean;
+  contractNames: string[];
+}
+
+export function isLikelyNonCodeImmunefiAsset(asset: Pick<ImmunefiProgramAsset, 'description' | 'url'>): boolean {
+  const description = asset.description.trim().toLowerCase();
+  if (description !== 'primacy of impact') return false;
+
+  if (!asset.url) return true;
+
+  try {
+    const parsed = new URL(asset.url);
+    return parsed.hostname === 'immunefi.com' || parsed.hostname.endsWith('.immunefi.com');
+  } catch {
+    return false;
+  }
+}
+
 export interface DetectedScope {
   platform: ScopePlatform;
   source: string;           // file path or URL
@@ -230,7 +253,7 @@ function parseScopeMd(content: string): { inScope: string[]; outOfScope: string[
  * @param immunefiUrl - Full Immunefi URL (e.g., https://immunefi.com/bug-bounty/layerzero/scope/)
  * @returns Array of contract names from the scope
  */
-export async function fetchImmunefiScope(immunefiUrl: string): Promise<string[]> {
+export async function fetchImmunefiAssets(immunefiUrl: string): Promise<ImmunefiProgramAsset[]> {
   // Extract program ID: immunefi.com/bug-bounty/{id}/... → {id}
   const match = immunefiUrl.match(/bug-bounty\/([^\/]+)/);
   if (!match) {
@@ -263,17 +286,26 @@ export async function fetchImmunefiScope(immunefiUrl: string): Promise<string[]>
   // Extract contract names from smart_contract assets.
   // Immunefi descriptions are not consistently filename-shaped:
   // examples include "Foo.sol V2", "Bar V2", or "Baz.sol (EVM)".
-  const contractNames = unique(
-    data.assets
-      .filter(a => a.type === 'smart_contract' && !a.isPrimacyOfImpact)
-      .map(a => a.description)
-      .filter((desc): desc is string => Boolean(desc))
-      .flatMap(normalizeImmunefiContractDescription),
-  );
+  const assets = data.assets
+    .filter(a => a.type === 'smart_contract')
+    .map((asset) => ({
+      id: asset.id,
+      type: asset.type,
+      url: asset.url,
+      description: asset.description ?? '',
+      isPrimacyOfImpact: asset.isPrimacyOfImpact,
+      contractNames: asset.description ? normalizeImmunefiContractDescription(asset.description) : [],
+    }))
+    .filter((asset) => !isLikelyNonCodeImmunefiAsset(asset));
 
-  console.log(`[SCOPE] Found ${contractNames.length} contracts in Immunefi scope for '${data.project}'`);
+  console.log(`[SCOPE] Found ${assets.length} smart contract assets in Immunefi scope for '${data.project}'`);
 
-  return contractNames;
+  return assets;
+}
+
+export async function fetchImmunefiScope(immunefiUrl: string): Promise<string[]> {
+  const assets = await fetchImmunefiAssets(immunefiUrl);
+  return unique(assets.flatMap((asset) => asset.contractNames));
 }
 
 function normalizeImmunefiContractDescription(description: string): string[] {
@@ -284,6 +316,23 @@ function normalizeImmunefiContractDescription(description: string): string[] {
     .replace(/\s+/g, ' ');
 
   const candidates = new Set<string>();
+  const addFromSegment = (segment: string): void => {
+    const piece = segment.trim();
+    if (!piece) return;
+    addCandidate(piece);
+
+    const solMatch = piece.match(/([A-Za-z_][A-Za-z0-9_]*)\.sol\b/i);
+    if (solMatch) addCandidate(solMatch[1]);
+
+    const spacedVersionMatch = piece.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+(V\d+)$/i);
+    if (spacedVersionMatch) {
+      addCandidate(`${spacedVersionMatch[1]}${spacedVersionMatch[2]}`);
+      addCandidate(spacedVersionMatch[1]);
+    }
+
+    const leadingIdentifierMatch = piece.match(/^([A-Za-z_][A-Za-z0-9_]*)(?:\s*[:\-–—].*)?$/);
+    if (leadingIdentifierMatch) addCandidate(leadingIdentifierMatch[1]);
+  };
 
   const addCandidate = (value: string) => {
     const normalized = value.trim().replace(/\s+/g, '');
@@ -292,26 +341,10 @@ function normalizeImmunefiContractDescription(description: string): string[] {
     candidates.add(normalized);
   };
 
-  addCandidate(cleaned);
+  addFromSegment(cleaned);
 
-  // If a Solidity filename appears anywhere in the description, prefer the
-  // exact basename before ".sol" and ignore trailing version/prose.
-  const solMatch = cleaned.match(/([A-Za-z_][A-Za-z0-9_]*)\.sol\b/i);
-  if (solMatch) {
-    addCandidate(solMatch[1]);
-  }
-
-  // Handle separated version labels like "StakedUSDe V2" -> "StakedUSDeV2".
-  const spacedVersionMatch = cleaned.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+(V\d+)$/i);
-  if (spacedVersionMatch) {
-    addCandidate(`${spacedVersionMatch[1]}${spacedVersionMatch[2]}`);
-    addCandidate(spacedVersionMatch[1]);
-  }
-
-  // Strip trailing separators and prose after a likely identifier.
-  const leadingIdentifierMatch = cleaned.match(/^([A-Za-z_][A-Za-z0-9_]*)(?:\s*[:\-–—].*)?$/);
-  if (leadingIdentifierMatch) {
-    addCandidate(leadingIdentifierMatch[1]);
+  for (const segment of cleaned.split(/\s*(?:,|\/|&|\band\b)\s*/i)) {
+    addFromSegment(segment);
   }
 
   return [...candidates];
@@ -424,7 +457,7 @@ function relatedByFamily(candidateName: string, unmatchedName: string): boolean 
  * widen to the local artifact neighborhood so the audit still has enough
  * deployment-facing context to reason about the scoped live surface.
  */
-async function expandArtifactBackedScope(
+export async function expandArtifactBackedScope(
   initialPaths: string[],
   repoPath: string,
 ): Promise<string[]> {
@@ -585,7 +618,7 @@ export async function matchContractNamesToFiles(
   return unique(matches);
 }
 
-async function completeScopedContractFamilies(
+export async function completeScopedContractFamilies(
   contractNames: string[],
   matchedFiles: string[],
   repoPath: string,
