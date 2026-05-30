@@ -47,6 +47,94 @@ import type { Tracer } from '../trace/tracer.js';
 import type { AuditContext, FindingV2 } from '../types/index.js';
 import { inferReasoningFromRawFinding } from '../reasoning/chains.js';
 import { capSeverity } from '../memory/store.js';
+import { citedGraphNodes } from '../verify/static-checks.js';
+
+// ─── Chain-hunter prompt-wiring helpers ─────────────────────────────────────
+
+/**
+ * Directive injected ABOVE the legacy preamble when the relational
+ * pre-flight failed or produced an empty graph. Tells the chain-hunter to
+ * stop pretending the graph is ground truth and fall back to source-reading.
+ */
+export const RELATIONAL_UNAVAILABLE_DIRECTIVE =
+  '<relational_context_unavailable>The relational graph was unavailable for this audit (pre-flight failed or produced an empty graph). Do NOT cite graph edges. Instead, read source files directly via the Read tool to trace cross-contract chains. Each chain step must cite a specific file:line, not a graph edge.</relational_context_unavailable>';
+
+/**
+ * Strip the legacy `<call_graph>` and `<state_dependencies>` XML blocks
+ * from a hunter preamble. Used ONLY for chain-hunter/path-hunter dispatch
+ * so they don't double-pay tokens for the same call-graph view they
+ * already get via `<relational_context>`. The blocks are matched with
+ * `[\s\S]` so newlines inside are consumed.
+ *
+ * Exported for unit-test access (D4 regression coverage).
+ */
+export function stripLegacyGraphBlocks(preamble: string): string {
+  return preamble
+    .replace(/<call_graph>[\s\S]*?<\/call_graph>\s*/g, '')
+    .replace(/<state_dependencies>[\s\S]*?<\/state_dependencies>\s*/g, '');
+}
+
+/**
+ * Build the chain-hunter's relational-graph-related prompt segment:
+ * either the personalized `<relational_context>` slice (when the graph
+ * is available) OR the `<relational_context_unavailable>` directive
+ * (when the pre-flight failed). Used by the meta + single dispatch paths
+ * and exposed for D3 regression coverage.
+ *
+ * Returns `{ directive, slice }` so callers can splice them into the
+ * larger prompt with appropriate ordering. When the graph is unavailable,
+ * `slice` is always empty so we never inject the misleading empty XML
+ * envelope.
+ */
+export function buildChainHunterRelationalSegment(
+  hunterType: string,
+  context: AuditContext,
+): { directive: string; slice: string } {
+  const isChainOrPath = hunterType === 'chain-hunter' || hunterType === 'path-hunter';
+  if (!isChainOrPath) {
+    return {
+      directive: '',
+      slice: context.relationalContextByHunter?.[hunterType]?.injectionText ?? '',
+    };
+  }
+  if (context.relationalAvailable === false) {
+    return { directive: RELATIONAL_UNAVAILABLE_DIRECTIVE, slice: '' };
+  }
+  return {
+    directive: '',
+    slice: context.relationalContextByHunter?.[hunterType]?.injectionText ?? '',
+  };
+}
+
+/**
+ * Emit chain-hunter citation telemetry: how many of the graph nodes we
+ * injected into the chain-hunter's slice actually got cited back in its
+ * findings. Log shape:
+ *
+ *   [CHAIN-HUNTER] cited X of Y graph nodes in N findings (Z findings cited none)
+ *
+ * Where X = unique cited node ids, Y = injected node ids, N = findings
+ * total, Z = findings that cited zero nodes. Called from both the meta
+ * dispatch and the single-call dispatch paths.
+ */
+function logChainHunterCitations(
+  context: AuditContext,
+  hunterType: string,
+  findings: FindingV2[],
+): void {
+  if (hunterType !== 'chain-hunter' && hunterType !== 'path-hunter') return;
+  const slice = context.relationalContextByHunter?.[hunterType];
+  const includedNodes = slice?.includedNodes ?? [];
+  const Y = includedNodes.length;
+  const N = findings.length;
+  // Skip telemetry if there's nothing to measure (no slice and no findings).
+  if (Y === 0 && N === 0) return;
+  const includedSet = new Set<string>(includedNodes);
+  const { uniqueCitedIds, perFindingCounts } = citedGraphNodes(findings, includedSet);
+  const X = uniqueCitedIds.size;
+  const Z = perFindingCounts.filter((c) => c === 0).length;
+  console.error(`[CHAIN-HUNTER] cited ${X} of ${Y} graph nodes in ${N} findings (${Z} findings cited none)`);
+}
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -128,7 +216,15 @@ export interface HunterOutputIssue {
   rawOutputChars: number;
 }
 
-const ANTHROPIC_PARALLEL_LIMIT = 2;
+// Per-round parallel-call cap for the Anthropic provider. The default was 2,
+// which serialized large audits (e.g. 11 hunters → 2 concurrent) and added
+// hours of wall-clock without lowering cost. The actual SDK-side bottleneck
+// is the per-tier RPM/TPM ceiling; 8 stays well under standard paid tiers
+// while letting hunter dispatch breathe. Override via ARGUS_PARALLEL_LIMIT.
+const ANTHROPIC_PARALLEL_LIMIT = Math.max(
+  1,
+  Number(process.env.ARGUS_PARALLEL_LIMIT ?? '') || 8,
+);
 // ─── Prompt Loading ─────────────────────────────────────────────────────────
 
 /**
@@ -999,8 +1095,9 @@ ${renderedPlaybook}
 </post_mortem_attack_memory>`;
 }
 
-function escapeXml(text: string): string {
-  return text
+function escapeXml(text: string | undefined | null): string {
+  if (text == null) return '';
+  return String(text)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -1008,8 +1105,10 @@ function escapeXml(text: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function truncateText(text: string, maxLength: number): string {
-  return text.length > maxLength ? `${text.slice(0, maxLength - 3)}...` : text;
+function truncateText(text: string | undefined | null, maxLength: number): string {
+  if (text == null) return '';
+  const s = String(text);
+  return s.length > maxLength ? `${s.slice(0, maxLength - 3)}...` : s;
 }
 
 function buildRootCauseContext(
@@ -1649,7 +1748,13 @@ export async function runCoordinator(
     const metaSpanId = tracer.startSpan('phase', 'hunt_meta', phaseSpanId);
     console.error(`\n[HUNT] Running ${metaConfigs.length} meta-hunter(s) with ${cumulativeFindings.length} prior findings and ${cumulativeCandidates.length} candidates...`);
 
+    // Track which (hunterType, batchIdx) each promise corresponds to so we
+    // can attribute rejections correctly. Without this, the catch-side
+    // hardcoded `hunter: 'path-hunter'`, mislabeling every chain-hunter /
+    // adversarial crash as a path-hunter error.
+    type PromiseMeta = { hunterType: string; batchIdx: number };
     const metaPromises: Array<Promise<SingleRunResult>> = [];
+    const metaPromiseOwners: PromiseMeta[] = [];
 
     for (const metaConfig of metaConfigs) {
       const batches = hunterBatches.get(metaConfig.type) ?? [];
@@ -1668,13 +1773,16 @@ export async function runCoordinator(
             metaSpanId,
           ),
         );
+        metaPromiseOwners.push({ hunterType: metaConfig.type, batchIdx });
       }
     }
 
     const metaResults = await Promise.allSettled(metaPromises);
     let metaFindingsCount = 0;
 
-    for (const settled of metaResults) {
+    for (let i = 0; i < metaResults.length; i++) {
+      const settled = metaResults[i];
+      const owner = metaPromiseOwners[i] ?? { hunterType: 'unknown', batchIdx: 0 };
       if (settled.status === 'fulfilled') {
         const r = settled.value;
         allHunterResults.push({
@@ -1714,9 +1822,9 @@ export async function runCoordinator(
           ? settled.reason.message
           : String(settled.reason);
         allHunterResults.push({
-          hunter: 'path-hunter',
+          hunter: owner.hunterType,
           round: 0,
-          batch: 0,
+          batch: owner.batchIdx,
           model: 'unknown',
           findingsCount: 0,
           candidatesCount: 0,
@@ -1742,7 +1850,9 @@ export async function runCoordinator(
     const fallbackConfigs = metaConfigs.filter((config) => config.type === 'path-hunter');
     console.error('\n[HUNT] Running fallback path-hunter pass after barren round 1...');
 
+    type PromiseMeta = { hunterType: string; batchIdx: number };
     const metaPromises: Array<Promise<SingleRunResult>> = [];
+    const metaPromiseOwners: PromiseMeta[] = [];
     for (const metaConfig of fallbackConfigs) {
       const batches = hunterBatches.get(metaConfig.type) ?? [];
       for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
@@ -1760,13 +1870,16 @@ export async function runCoordinator(
             metaSpanId,
           ),
         );
+        metaPromiseOwners.push({ hunterType: metaConfig.type, batchIdx });
       }
     }
 
     const metaResults = await Promise.allSettled(metaPromises);
     let metaFindingsCount = 0;
 
-    for (const settled of metaResults) {
+    for (let i = 0; i < metaResults.length; i++) {
+      const settled = metaResults[i];
+      const owner = metaPromiseOwners[i] ?? { hunterType: 'path-hunter', batchIdx: 0 };
       if (settled.status === 'fulfilled') {
         const r = settled.value;
         allHunterResults.push({
@@ -1806,9 +1919,9 @@ export async function runCoordinator(
           ? settled.reason.message
           : String(settled.reason);
         allHunterResults.push({
-          hunter: 'path-hunter',
+          hunter: owner.hunterType,
           round: 0,
-          batch: 0,
+          batch: owner.batchIdx,
           model: 'unknown',
           findingsCount: 0,
           candidatesCount: 0,
@@ -1890,7 +2003,10 @@ async function runMetaHunterCall(
     console.log(line);
   };
 
-  // Path-hunter uses its own preamble builder that includes call graph + prior findings.
+  // Chain-hunter (and legacy path-hunter alias) get the same call-graph-driven
+  // preamble. Both consume the relational graph injected below, but the
+  // preamble adds the legacy `<call_graph>` view + value-locations + role
+  // map + prior findings so the model has multiple complementary lenses.
   const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
   const priorFindingSummary = priorFindings.map(f => ({
     id: f.id,
@@ -1899,7 +2015,8 @@ async function runMetaHunterCall(
   }));
 
   let preamble = '';
-  if (config.type === 'path-hunter' && context.protocolMatch && callGraph) {
+  const isChainOrPath = config.type === 'chain-hunter' || config.type === 'path-hunter';
+  if (isChainOrPath && context.protocolMatch && callGraph) {
     preamble = buildPathHunterPreamble(
       context.protocolMatch,
       callGraph,
@@ -1911,7 +2028,24 @@ async function runMetaHunterCall(
       context.stateDependencies,
       context.unresolvedDependencies,
     );
+    // D4: strip the legacy <call_graph>/<state_dependencies> blocks for
+    // chain-hunter/path-hunter — they already get the same content (and
+    // more) via the personalized <relational_context> slice. Other hunters
+    // keep the legacy blocks intact.
+    preamble = stripLegacyGraphBlocks(preamble);
   }
+
+  // Splice the pre-computed relational-graph slice (personalized for this
+  // hunter type) ABOVE the preamble. Chain-hunter relies on it, but pattern
+  // hunters also benefit (cross-contract context the per-file batch wouldn't
+  // otherwise see).
+  //
+  // D3: when the relational graph is unavailable (pre-flight failed OR
+  // empty), DROP the empty `<relational_context>` slice for chain-hunter
+  // and instead inject `<relational_context_unavailable>` so the prompt
+  // doesn't keep claiming the graph is ground truth.
+  const { directive: unavailableDirective, slice: relationalSlice } =
+    buildChainHunterRelationalSegment(config.type, context);
 
   const priorContext = [
     buildRootCauseContext(priorFindings, priorRejections),
@@ -1932,7 +2066,7 @@ async function runMetaHunterCall(
     priorContext,
     context,
     config.type as HunterType,
-    [synthesisDirective, preamble, codeContent].filter(Boolean).join('\n\n'),
+    [synthesisDirective, unavailableDirective, relationalSlice, preamble, codeContent].filter(Boolean).join('\n\n'),
   );
 
   try {
@@ -1992,6 +2126,11 @@ async function runMetaHunterCall(
       raw_output_chars: result.text.length,
       cost_usd: result.costUsd,
     });
+
+    // C4: emit graph-citation telemetry for chain-hunter (and path-hunter
+    // alias). Reveals how many of the nodes we injected actually got cited
+    // back, so we can tell whether the slice is doing useful work.
+    logChainHunterCitations(context, config.type, findings);
 
     return {
       hunterType: config.type,
@@ -2076,8 +2215,9 @@ async function runSingleHunterCall(
 
   const codeContent = formatBatchCode(batch, context.profile.language);
   const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
-  const preamble =
-    config.type === 'path-hunter' && context.protocolMatch && callGraph
+  const isChainOrPathSingle = config.type === 'chain-hunter' || config.type === 'path-hunter';
+  let preamble =
+    isChainOrPathSingle && context.protocolMatch && callGraph
       ? buildPathHunterPreamble(
           context.protocolMatch,
           callGraph,
@@ -2090,11 +2230,24 @@ async function runSingleHunterCall(
           context.unresolvedDependencies,
         )
       : '';
+  // D4: strip the legacy <call_graph>/<state_dependencies> blocks for
+  // chain-hunter/path-hunter — they get the same content via the
+  // personalized <relational_context> slice.
+  if (isChainOrPathSingle && preamble) {
+    preamble = stripLegacyGraphBlocks(preamble);
+  }
+  // Pull pre-computed relational-graph slice (per-hunter personalized).
+  //
+  // D3: when the graph is unavailable for chain-hunter/path-hunter, drop
+  // the empty slice and inject the unavailable directive instead so the
+  // prompt knows it must fall back to source-reading.
+  const { directive: unavailableDirectiveSingle, slice: relationalSliceSingle } =
+    buildChainHunterRelationalSegment(config.type, context);
   const userPrompt = buildHunterPayload(
     priorContext,
     context,
     config.type as HunterType,
-    [preamble, codeContent].filter(Boolean).join('\n\n'),
+    [unavailableDirectiveSingle, relationalSliceSingle, preamble, codeContent].filter(Boolean).join('\n\n'),
   );
 
   try {
@@ -2158,6 +2311,11 @@ async function runSingleHunterCall(
       cost_usd: result.costUsd,
       token_usage: result.usage,
     });
+
+    // C4: emit chain-hunter graph-citation telemetry from the single-call
+    // path too (covers fallback path-hunter pass + any future direct
+    // chain-hunter dispatch outside the meta path).
+    logChainHunterCitations(context, config.type, findings);
 
     return {
       hunterType: config.type,

@@ -58,7 +58,9 @@ import { buildFalsificationContext } from './phases/falsification-prep.js';
 
 // Kept from v1
 import { extractDeterministic } from './context/deterministic.js';
-import { matchProtocol, type ProtocolEntry, type ProtocolMatch, type SpecificCheckEntry } from './context/protocol-context.js';
+import { runRelationalPipeline } from './context/relational-pipeline.js';
+import type { RankableHunter } from './context/relational-rank.js';
+import { augmentMatchWithPublicSources, matchProtocol, type ProtocolEntry, type ProtocolMatch, type SpecificCheckEntry } from './context/protocol-context.js';
 import {
   assessScopeSufficiency,
   classifyEvidenceClass,
@@ -191,7 +193,40 @@ function extractAndRepairJSON(text: string): string {
     while (lines.length && lines[lines.length - 1].trim().startsWith('```')) lines.pop();
     cleaned = lines.join('\n');
   }
-  return jsonrepair(cleaned);
+  // Strip leading prose / quotes / banners until we hit the first JSON delimiter,
+  // and trailing junk after the last delimiter. Handles `'json\n{...}'`,
+  // `Here is the JSON:\n{...}`, `{...}\n\nThanks!`, plus single-quoted JSON keys
+  // that some Claude variants emit when not strict-mode constrained.
+  const firstBrace = cleaned.search(/[\{\[]/);
+  if (firstBrace > 0) cleaned = cleaned.slice(firstBrace);
+  const lastBrace = Math.max(cleaned.lastIndexOf('}'), cleaned.lastIndexOf(']'));
+  if (lastBrace >= 0 && lastBrace < cleaned.length - 1) cleaned = cleaned.slice(0, lastBrace + 1);
+
+  // First-pass: raw JSON.parse — fastest path for compliant outputs.
+  try {
+    JSON.parse(cleaned);
+    return cleaned;
+  } catch {
+    // continue
+  }
+
+  // Second-pass: jsonrepair on the trimmed payload.
+  try {
+    return jsonrepair(cleaned);
+  } catch (e) {
+    // Third-pass: hand-convert single-quoted keys/strings to double quotes
+    // (some Claude haiku outputs serialize Python-style dicts) and retry.
+    const requoted = cleaned
+      .replace(/([\{,]\s*)'([^'\\]+)'(\s*:)/g, '$1"$2"$3') // single-quoted keys
+      .replace(/:\s*'([^'\\]*)'/g, ': "$1"');               // single-quoted string values
+    try {
+      JSON.parse(requoted);
+      return requoted;
+    } catch {
+      // continue
+    }
+    return jsonrepair(requoted);
+  }
 }
 
 const MAX_RECON_FILE_LIST = 400;
@@ -497,6 +532,7 @@ interface FindingPartitions {
   triage: FindingV2[];
   needsPoc: FindingV2[];
   needsContext: FindingV2[];
+  preDeploymentRegression: FindingV2[];
   failedValidation: FindingV2[];
   validatorError: FindingV2[];
   validatorParseError: FindingV2[];
@@ -506,6 +542,7 @@ interface FindingPartitions {
   excludedTriage: FindingV2[];
   excludedNeedsPoc: FindingV2[];
   excludedNeedsContext: FindingV2[];
+  excludedPreDeploymentRegression: FindingV2[];
   excludedFailedValidation: FindingV2[];
   excludedValidatorError: FindingV2[];
   excludedValidatorParseError: FindingV2[];
@@ -515,6 +552,11 @@ interface FindingPartitions {
   excludedBreaker: FindingV2[];
   survivedTotal: FindingV2[];
   survivedExcluded: FindingV2[];
+  /** Deployment-status buckets across ALL findings (survived + excluded). */
+  deploymentDeployed: FindingV2[];
+  deploymentLocalOnly: FindingV2[];
+  deploymentBoth: FindingV2[];
+  deploymentUnknown: FindingV2[];
 }
 
 function isBreakerExclusion(finding: FindingV2): boolean {
@@ -526,6 +568,7 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const triage = findings.filter((f) => f.falsification?.status === 'triage' && !f.excluded);
   const needsPoc = findings.filter((f) => f.falsification?.status === 'needs-poc' && !f.excluded);
   const needsContext = findings.filter((f) => f.falsification?.status === 'needs-context' && !f.excluded);
+  const preDeploymentRegression = findings.filter((f) => f.falsification?.status === 'pre-deployment-regression' && !f.excluded);
   const failedValidation = findings.filter((f) => f.falsification?.status === 'failed-validation' && !f.excluded);
   const validatorError = findings.filter((f) => f.falsification?.status === 'validator-error' && !f.excluded);
   const validatorParseError = findings.filter((f) => f.falsification?.status === 'validator-parse-error' && !f.excluded);
@@ -536,6 +579,7 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const excludedTriage = findings.filter((f) => f.falsification?.status === 'triage' && f.excluded);
   const excludedNeedsPoc = findings.filter((f) => f.falsification?.status === 'needs-poc' && f.excluded);
   const excludedNeedsContext = findings.filter((f) => f.falsification?.status === 'needs-context' && f.excluded);
+  const excludedPreDeploymentRegression = findings.filter((f) => f.falsification?.status === 'pre-deployment-regression' && f.excluded);
   const excludedFailedValidation = findings.filter((f) => f.falsification?.status === 'failed-validation' && f.excluded);
   const excludedValidatorError = findings.filter((f) => f.falsification?.status === 'validator-error' && f.excluded);
   const excludedValidatorParseError = findings.filter((f) => f.falsification?.status === 'validator-parse-error' && f.excluded);
@@ -547,15 +591,34 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const excludedBreaker = excludedAll.filter((f) => isBreakerExclusion(f));
   const survivedTotal = findings.filter((f) => {
     const status = f.falsification?.status;
-    return status === 'confirmed' || status === 'triage' || status === 'needs-context' || status === 'needs-poc';
+    return status === 'confirmed' ||
+      status === 'triage' ||
+      status === 'needs-context' ||
+      status === 'needs-poc' ||
+      status === 'pre-deployment-regression';
   });
-  const survivedExcluded = [...excludedConfirmed, ...excludedTriage, ...excludedNeedsPoc, ...excludedNeedsContext];
+  const survivedExcluded = [
+    ...excludedConfirmed,
+    ...excludedTriage,
+    ...excludedNeedsPoc,
+    ...excludedNeedsContext,
+    ...excludedPreDeploymentRegression,
+  ];
+
+  // Deployment-status buckets — orthogonal to falsification status, computed
+  // across ALL findings (survived + excluded). Findings without a tag default
+  // to `unknown` so totals always equal findings.length.
+  const deploymentDeployed = findings.filter((f) => f.deploymentStatus === 'deployed');
+  const deploymentLocalOnly = findings.filter((f) => f.deploymentStatus === 'local-only');
+  const deploymentBoth = findings.filter((f) => f.deploymentStatus === 'both');
+  const deploymentUnknown = findings.filter((f) => !f.deploymentStatus || f.deploymentStatus === 'unknown');
 
   return {
     confirmed,
     triage,
     needsPoc,
     needsContext,
+    preDeploymentRegression,
     failedValidation,
     validatorError,
     validatorParseError,
@@ -565,6 +628,7 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
     excludedTriage,
     excludedNeedsPoc,
     excludedNeedsContext,
+    excludedPreDeploymentRegression,
     excludedFailedValidation,
     excludedValidatorError,
     excludedValidatorParseError,
@@ -574,6 +638,10 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
     excludedBreaker,
     survivedTotal,
     survivedExcluded,
+    deploymentDeployed,
+    deploymentLocalOnly,
+    deploymentBoth,
+    deploymentUnknown,
   };
 }
 
@@ -854,8 +922,10 @@ async function runRecon(
     recon = JSON.parse(extractAndRepairJSON(text)) as ReconResult;
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
-    log(`[RECON] JSON parse failed: ${msg}, attempting deeper repair...`);
-    recon = JSON.parse(jsonrepair(text)) as ReconResult;
+    log(`[RECON] JSON parse failed: ${msg}`);
+    log(`[RECON] First 400 chars of model output: ${JSON.stringify(text.slice(0, 400))}`);
+    log(`[RECON] Last 200 chars of model output: ${JSON.stringify(text.slice(-200))}`);
+    throw new Error(`Recon model returned unparseable output. Set ARGUS_RECON_MODEL=claude-sonnet-4-6 or run with --recon-model claude-sonnet-4-6 to get strict JSON. Original error: ${msg}`);
   }
 
   // Defaults
@@ -1079,6 +1149,7 @@ function generateMarkdownReport(
     triage,
     needsPoc,
     needsContext,
+    preDeploymentRegression,
     failedValidation,
     validatorError,
     validatorParseError,
@@ -1088,6 +1159,10 @@ function generateMarkdownReport(
     excludedBreaker,
     survivedTotal,
     survivedExcluded,
+    deploymentDeployed,
+    deploymentLocalOnly,
+    deploymentBoth,
+    deploymentUnknown,
   } = partitions;
 
   // Summary
@@ -1106,7 +1181,12 @@ function generateMarkdownReport(
     }
   }
   lines.push('');
-  lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${disproved.length + partitions.excludedDisproved.length} disproved`);
+  lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${disproved.length + partitions.excludedDisproved.length} disproved`);
+  // Deployment-status counters — orthogonal to falsification status. `deployed`
+  // / `both` = immediately submittable; `local-only` = real bug pending the
+  // next contract upgrade (F1-class); `unknown` = couldn't verify either way.
+  const submittableNow = deploymentDeployed.length + deploymentBoth.length;
+  lines.push(`**Deployment status:** ${submittableNow} immediately submittable (${deploymentDeployed.length} deployed, ${deploymentBoth.length} both), ${deploymentLocalOnly.length} pending deployment (local-only / F1-class), ${deploymentUnknown.length} unknown`);
   lines.push(`**Invariant targets:** ${invariantTargets.length} normalized safety propert${invariantTargets.length === 1 ? 'y' : 'ies'} used as search work items`);
   lines.push(`**Invariant probe coverage:** ${invariantProbePlans.filter((plan) => plan.executable).length} executable plan(s), ${invariantProbePlans.filter((plan) => !plan.executable).length} generated recipe/static plan(s), ${invariantProbeResults.length} executed`);
   lines.push(`**Candidate ledger:** ${candidates.length} unconfirmed attack path${candidates.length === 1 ? '' : 's'} preserved for follow-up`);
@@ -1273,6 +1353,16 @@ function generateMarkdownReport(
     }
   }
 
+  if (preDeploymentRegression.length > 0) {
+    lines.push(`## Pre-Deployment Regression (${preDeploymentRegression.length})`);
+    lines.push('');
+    lines.push('These findings cite code that exists in the local repo / `main` branch but is OUTSIDE the pre-loaded scope set (treated as a proxy for deployed bytecode). They are F1-class: a real bug pending the next contract upgrade. Preserve and re-evaluate after deployment so the regression can be intercepted before reaching mainnet.');
+    lines.push('');
+    for (const f of preDeploymentRegression) {
+      renderFinding(f, lines);
+    }
+  }
+
   if (failedValidation.length > 0) {
     lines.push(`## Failed Validation (${failedValidation.length})`);
     lines.push('');
@@ -1390,6 +1480,10 @@ function renderFinding(f: FindingV2, lines: string[]): void {
   }
   if (f.invariantTargetId || f.invariantTarget) {
     lines.push(`**Invariant Target:** ${[f.invariantTargetId, f.invariantTarget].filter(Boolean).join(' — ')}`);
+  }
+  if (f.deploymentStatus) {
+    const evidence = f.deploymentEvidence ? ` — ${f.deploymentEvidence}` : '';
+    lines.push(`**Deployment Status:** ${f.deploymentStatus}${evidence}`);
   }
   lines.push('');
 
@@ -1744,6 +1838,7 @@ export interface AuditResult {
     triage: FindingV2[];
     needsContext: FindingV2[];
     needsPoc: FindingV2[];
+    preDeploymentRegression: FindingV2[];
     failedValidation: FindingV2[];
     validatorError: FindingV2[];
     validatorParseError: FindingV2[];
@@ -1752,11 +1847,23 @@ export interface AuditResult {
     excludedConfirmed?: FindingV2[];
     excludedTriage?: FindingV2[];
     excludedNeedsContext?: FindingV2[];
+    excludedPreDeploymentRegression?: FindingV2[];
     excludedFailedValidation?: FindingV2[];
     excludedValidatorError?: FindingV2[];
     excludedValidatorParseError?: FindingV2[];
     excludedValidatorInconclusive?: FindingV2[];
     excludedDisproved?: FindingV2[];
+  };
+  /**
+   * Findings grouped by deployment status (orthogonal to falsification
+   * status). `deployed` + `both` = immediately submittable; `local-only` =
+   * F1-class pre-deployment regressions pending the next contract upgrade.
+   */
+  findingsByDeploymentStatus: {
+    deployed: FindingV2[];
+    localOnly: FindingV2[];
+    both: FindingV2[];
+    unknown: FindingV2[];
   };
   /** Count summary after falsification and dedup. */
   statusSummary: {
@@ -1766,6 +1873,7 @@ export interface AuditResult {
     triage: number;
     needsContext: number;
     needsPoc: number;
+    preDeploymentRegression: number;
     failedValidation: number;
     validatorError: number;
     validatorParseError: number;
@@ -1775,6 +1883,10 @@ export interface AuditResult {
     survivedExcluded?: number;
     demoted: number;
     candidates: number;
+    deploymentStatusDeployed: number;
+    deploymentStatusLocalOnly: number;
+    deploymentStatusBoth: number;
+    deploymentStatusUnknown: number;
   };
   /** Hunter output issues that require review even if the run completed. */
   hunterOutputIssues: HunterOutputIssue[];
@@ -2132,7 +2244,13 @@ export async function audit(
     const deterministicCtx = await extractDeterministic(effectiveRepoPath, loadedFiles);
 
     // ─── Protocol Match (no API call) ────────────────────────────────────
-    let protocolMatch = await matchProtocol(deterministicCtx);
+    // Pass Immunefi URL (when present) so the matcher can do an
+    // authoritative slug-based lookup before falling back to fingerprint
+    // scoring. Critical for monorepos where workspace-level package.json
+    // doesn't expose the protocol's identifying dependencies.
+    let protocolMatch = await matchProtocol(deterministicCtx, {
+      immunefi: _options?.immunefiUrl,
+    });
     if (recon.chain === 'evm') {
       const runtimeProtocolSignals = buildEvmRuntimeProtocolSignals(loadedFiles);
       protocolMatch = {
@@ -2142,9 +2260,20 @@ export async function audit(
       };
     }
     protocolMatch = maybeApplySurfaceConditioning(protocolMatch, loadedFiles, hasExplicitScope);
+
+    // Auto-augment notABug with public sources (Immunefi knownIssues mirror +
+    // repo-side KNOWN_ISSUES/AUDIT/SECURITY files). Protocol-agnostic;
+    // best-effort. Never fails the run.
+    const notABugBeforeAugment = protocolMatch.entry.notABug.length;
+    protocolMatch = await augmentMatchWithPublicSources(protocolMatch, {
+      immunefiUrl: _options?.immunefiUrl,
+      repoRoot: effectiveRepoPath,
+    });
+    const notABugAdded = protocolMatch.entry.notABug.length - notABugBeforeAugment;
+
     log(`[CONTEXT] Protocol match: ${protocolMatch.entry.id} (confidence=${protocolMatch.confidence.toFixed(2)})`);
     log(`[CONTEXT]   reason: ${protocolMatch.matchReason}`);
-    log(`[CONTEXT]   not_a_bug rules: ${protocolMatch.entry.notABug.length}`);
+    log(`[CONTEXT]   not_a_bug rules: ${protocolMatch.entry.notABug.length} (curated: ${notABugBeforeAugment}, auto-fetched: ${notABugAdded})`);
     log(`[CONTEXT]   historical exploits loaded: ${protocolMatch.relevantExploits.length}`);
     if ((protocolMatch.runtimeSignals?.length ?? 0) > 0) {
       log(`[CONTEXT]   runtime signals: ${protocolMatch.runtimeSignals!.length}`);
@@ -2395,6 +2524,41 @@ export async function audit(
       log(`[MEMORY] Suppressed hunters: ${memoryPolicyAdjustment.policy.suppressedHunters.join(', ')}`);
     }
 
+    // ─── Relational graph pre-compute (cache → extract → augment → rank) ─
+    // One-shot per audit. Produces a repo-wide graph + per-hunter injection
+    // slices that the coordinator splices into each hunter prompt. Slither
+    // is tried first; we fall back to the regex extractor if Slither isn't
+    // installed or fails. Errors are non-fatal — empty graph just means the
+    // legacy preamble path is the only relational context.
+    let relationalGraph: AuditContext['relationalGraph'];
+    let relationalContextByHunter: AuditContext['relationalContextByHunter'];
+    let relationalAvailable = false;
+    try {
+      const hunterTypes: RankableHunter[] = (recon.hunters ?? []).map((h) => h as RankableHunter);
+      // Always include chain-hunter so the meta phase has a personalized slice
+      // even if recon didn't request it explicitly.
+      if (!hunterTypes.includes('chain-hunter')) hunterTypes.push('chain-hunter');
+      const pipelineResult = await runRelationalPipeline({
+        repoRoot: effectiveRepoPath,
+        files: loadedFiles,
+        hunters: hunterTypes,
+        logger: log,
+      });
+      relationalGraph = pipelineResult.graph;
+      relationalContextByHunter = pipelineResult.contextByHunter;
+      // Mark the graph as available only if at least one node was extracted.
+      // An empty graph is functionally the same as a pre-flight failure for
+      // chain-hunter purposes — its citation surface is gone.
+      relationalAvailable = !!relationalGraph && relationalGraph.nodes.size > 0;
+      if (!relationalAvailable) {
+        log('[GRAPH] Pre-compute produced an empty graph — chain-hunter will fall back to source-reading');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`[GRAPH] Pre-compute failed (continuing without): ${msg}`);
+      relationalAvailable = false;
+    }
+
     const context: AuditContext = {
       auditId,
       targetDir: effectiveRepoPath,
@@ -2427,6 +2591,9 @@ export async function audit(
       deterministic: {
         callGraph: deterministicCtx.callGraph,
       },
+      relationalGraph,
+      relationalContextByHunter,
+      relationalAvailable,
     };
 
     // ─── Phase 5: Coordinator (V1 hunters × multi-run) ──────────────────
@@ -2501,6 +2668,10 @@ export async function audit(
       invariantProbePlans: invariantProbeResults.plans,
       surfaceContext,
       memoryStore,
+      immunefiUrl: _options?.immunefiUrl,
+      // Thread the relational graph through so the chain-hunter citation
+      // validator can reject findings with invented graph node ids.
+      relationalGraph,
       logger: log,
     });
 
@@ -2535,7 +2706,8 @@ export async function audit(
       }
     }
     let partitions = partitionFindings(enrichedFindings);
-    log(`[FALSIFY] ${partitions.confirmed.length} proof-confirmed, ${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
+    log(`[FALSIFY] ${partitions.confirmed.length} proof-confirmed, ${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
+    log(`[FALSIFY] Deployment: ${partitions.deploymentDeployed.length + partitions.deploymentBoth.length} immediately submittable (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
     if (artifactExcludedIds.size > 0) {
       log(`[EXCLUDE] ${artifactExcludedIds.size} artifact/context finding(s) excluded after validation`);
     }
@@ -2614,11 +2786,16 @@ export async function audit(
       findings_triage: partitions.triage.length,
       findings_needs_context: partitions.needsContext.length,
       findings_needs_poc: partitions.needsPoc.length,
+      findings_pre_deployment_regression: partitions.preDeploymentRegression.length,
       findings_failed_validation: partitions.failedValidation.length,
       findings_validator_error: partitions.validatorError.length,
       findings_validator_parse_error: partitions.validatorParseError.length,
       findings_validator_inconclusive: partitions.validatorInconclusive.length,
       findings_disproved: partitions.disproved.length + partitions.excludedDisproved.length,
+      deployment_status_deployed: partitions.deploymentDeployed.length,
+      deployment_status_local_only: partitions.deploymentLocalOnly.length,
+      deployment_status_both: partitions.deploymentBoth.length,
+      deployment_status_unknown: partitions.deploymentUnknown.length,
       excluded_artifact_findings: partitions.excludedArtifact.length,
       excluded_breaker_findings: partitions.excludedBreaker.length,
       hunter_output_issues: coordResult.hunterOutputIssues.length,
@@ -2662,6 +2839,7 @@ export async function audit(
         triage: partitions.triage.length,
         needs_context: partitions.needsContext.length,
         needs_poc: partitions.needsPoc.length,
+        pre_deployment_regression: partitions.preDeploymentRegression.length,
         failed_validation: partitions.failedValidation.length,
         validator_error: partitions.validatorError.length,
         validator_parse_error: partitions.validatorParseError.length,
@@ -2679,12 +2857,20 @@ export async function audit(
         invariant_probe_recipe: invariantProbeResults.plans.filter((plan) => !plan.executable).length,
         invariant_probe_executed: invariantProbeResults.results.length,
         invariant_probe_artifacts: materializedProbeSet?.artifacts.length ?? 0,
+        // Deployment-status counters — orthogonal to falsification status.
+        // `deployed` + `both` = immediately submittable; `local-only` =
+        // pending the next contract upgrade (F1-class regressions).
+        deployment_status_deployed: partitions.deploymentDeployed.length,
+        deployment_status_local_only: partitions.deploymentLocalOnly.length,
+        deployment_status_both: partitions.deploymentBoth.length,
+        deployment_status_unknown: partitions.deploymentUnknown.length,
       },
       findings_by_status: {
         confirmed: activeConfirmed.map(f => f.id),
         triage: partitions.triage.map(f => f.id),
         needs_context: partitions.needsContext.map(f => f.id),
         needs_poc: partitions.needsPoc.map(f => f.id),
+        pre_deployment_regression: partitions.preDeploymentRegression.map(f => f.id),
         failed_validation: partitions.failedValidation.map(f => f.id),
         validator_error: partitions.validatorError.map(f => f.id),
         validator_parse_error: partitions.validatorParseError.map(f => f.id),
@@ -2694,12 +2880,19 @@ export async function audit(
         excluded_needs_poc: partitions.excludedNeedsPoc.map(f => f.id),
         excluded_triage: partitions.excludedTriage.map(f => f.id),
         excluded_confirmed: partitions.excludedConfirmed.map(f => f.id),
+        excluded_pre_deployment_regression: partitions.excludedPreDeploymentRegression.map(f => f.id),
         excluded_failed_validation: partitions.excludedFailedValidation.map(f => f.id),
         excluded_validator_error: partitions.excludedValidatorError.map(f => f.id),
         excluded_validator_parse_error: partitions.excludedValidatorParseError.map(f => f.id),
         excluded_validator_inconclusive: partitions.excludedValidatorInconclusive.map(f => f.id),
         excluded_artifact: partitions.excludedArtifact.map(f => f.id),
         excluded_breaker: partitions.excludedBreaker.map(f => f.id),
+      },
+      findings_by_deployment_status: {
+        deployed: partitions.deploymentDeployed.map(f => f.id),
+        local_only: partitions.deploymentLocalOnly.map(f => f.id),
+        both: partitions.deploymentBoth.map(f => f.id),
+        unknown: partitions.deploymentUnknown.map(f => f.id),
       },
       invariant_targets: invariantTargets,
       invariant_probe_coverage: {
@@ -2736,7 +2929,8 @@ export async function audit(
 
     log(`\n${chalk.bold('═'.repeat(60))}`);
     log(chalk.bold(`AUDIT COMPLETE`));
-    log(`Findings: ${activeConfirmed.length} proof-confirmed (${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
+    log(`Findings: ${activeConfirmed.length} proof-confirmed (${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
+    log(`Deployment: ${partitions.deploymentDeployed.length + partitions.deploymentBoth.length} immediately submittable (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
     log(`Candidates: ${coordResult.candidates.length}`);
     log(`Cost: $${coordResult.totalCostUsd.toFixed(4)}`);
     log(`Duration: ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
@@ -2757,11 +2951,19 @@ export async function audit(
         triage: partitions.triage,
         needsContext: partitions.needsContext,
         needsPoc: partitions.needsPoc,
+        preDeploymentRegression: partitions.preDeploymentRegression,
         failedValidation: partitions.failedValidation,
         validatorError: partitions.validatorError,
         validatorParseError: partitions.validatorParseError,
         validatorInconclusive: partitions.validatorInconclusive,
         disproved: [...partitions.disproved, ...partitions.excludedDisproved],
+        excludedPreDeploymentRegression: partitions.excludedPreDeploymentRegression,
+      },
+      findingsByDeploymentStatus: {
+        deployed: partitions.deploymentDeployed,
+        localOnly: partitions.deploymentLocalOnly,
+        both: partitions.deploymentBoth,
+        unknown: partitions.deploymentUnknown,
       },
       statusSummary: {
         raw: coordResult.totalFindingsRaw,
@@ -2770,6 +2972,7 @@ export async function audit(
         triage: partitions.triage.length,
         needsContext: partitions.needsContext.length,
         needsPoc: partitions.needsPoc.length,
+        preDeploymentRegression: partitions.preDeploymentRegression.length,
         failedValidation: partitions.failedValidation.length,
         validatorError: partitions.validatorError.length,
         validatorParseError: partitions.validatorParseError.length,
@@ -2779,6 +2982,10 @@ export async function audit(
         survivedExcluded: partitions.survivedExcluded.length,
         demoted: demotedCount,
         candidates: coordResult.candidates.length,
+        deploymentStatusDeployed: partitions.deploymentDeployed.length,
+        deploymentStatusLocalOnly: partitions.deploymentLocalOnly.length,
+        deploymentStatusBoth: partitions.deploymentBoth.length,
+        deploymentStatusUnknown: partitions.deploymentUnknown.length,
       },
       hunterOutputIssues: coordResult.hunterOutputIssues,
       reportPath: outputBase,

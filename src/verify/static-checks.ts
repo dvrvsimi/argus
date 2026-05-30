@@ -1,5 +1,14 @@
+import { existsSync } from 'fs';
+import { isAbsolute, join, resolve, sep } from 'path';
+
 import type { CallGraph } from '../context/deterministic.js';
-import type { FalsificationResult, FindingV2, Severity } from '../types/index.js';
+import type {
+  DeploymentStatus,
+  FalsificationResult,
+  FindingV2,
+  RelationalGraph,
+  Severity,
+} from '../types/index.js';
 
 const PLACEHOLDER_PATTERNS = [
   /\bsome amount\b/i,
@@ -29,6 +38,57 @@ function severityRequiresExploitPath(severity: Severity): boolean {
   return severity === 'critical' || severity === 'high' || severity === 'medium';
 }
 
+/**
+ * Path segments that are categorically out-of-scope regardless of whether
+ * the cited file exists on disk. A finding pointing at any of these is
+ * rejected with a categorical-exclusion blocker. Matched on path SEGMENTS
+ * (not substrings) so e.g. "contracts/mocks/Foo.sol" matches but
+ * "tests-utils.sol" (no segment "tests") does not.
+ *
+ * Mirrors the audit-time SCOPE_IGNORE list in scope-detector.ts — these
+ * are dirs that never carry production-exploitable code (test fixtures,
+ * mock contracts, vendored deps, build artifacts).
+ */
+const OUT_OF_SCOPE_PATH_SEGMENTS = new Set([
+  'test', 'tests', 'spec', 'specs',
+  'mock', 'mocks',
+  'fixture', 'fixtures',
+  'external',
+  'node_modules',
+  'lib', 'forge-std',
+  // Compiled / generated output dirs — same set the scope resolver excludes.
+  'build', 'artifacts', 'cache', 'cache_forge',
+  'dist', '.next', 'out',
+  'typechain', 'typechain-types',
+]);
+
+function pathSegments(path: string): string[] {
+  return path.replace(/\\/g, '/').split('/').filter((s) => s.length > 0);
+}
+
+function isCategoricallyOutOfScope(path: string): boolean {
+  return pathSegments(path).some((seg) => OUT_OF_SCOPE_PATH_SEGMENTS.has(seg.toLowerCase()));
+}
+
+/**
+ * Resolve a finding-cited file path against the audit repo root and return
+ * true iff the file actually exists on disk. Accepts:
+ *   - Absolute paths (returned as-is if they live UNDER repoRoot)
+ *   - Repo-relative paths (joined with repoRoot)
+ * Refuses to climb outside the repo (defense against ".." traversal).
+ * Returns false when repoRoot is unset OR the resolved path escapes the repo.
+ */
+function fileExistsRelativeToRepo(filePath: string, repoRoot: string | undefined): boolean {
+  if (!repoRoot) return false;
+  const repoRootResolved = resolve(repoRoot);
+  const candidate = isAbsolute(filePath) ? resolve(filePath) : resolve(join(repoRootResolved, filePath));
+  // Guard: candidate must stay inside the repo root.
+  if (candidate !== repoRootResolved && !candidate.startsWith(repoRootResolved + sep)) {
+    return false;
+  }
+  return existsSync(candidate);
+}
+
 function collectStrings(value: unknown, out: string[], depth = 0): void {
   if (depth > 10) return;
   if (typeof value === 'string') {
@@ -40,6 +100,55 @@ function collectStrings(value: unknown, out: string[], depth = 0): void {
       collectStrings(item, out, depth + 1);
     }
   }
+}
+
+export interface DeploymentStatusResult {
+  status: DeploymentStatus;
+  evidence: string;
+}
+
+/**
+ * First-pass deployment status detector. Uses the pre-loaded scope set
+ * (`fileContentMap`) as a proxy for the deployed bytecode surface:
+ *
+ *   - file in fileContentMap → `deployed` (was selected for the scoped
+ *     audit, so we treat it as part of the deployed surface)
+ *   - file on disk but NOT in fileContentMap → `local-only` (the file
+ *     exists in the local repo / `main` branch but is outside the
+ *     pre-loaded scope — typical for upcoming-but-unshipped code; this
+ *     is the F1-class pre-deployment regression case)
+ *   - file neither in map nor on disk under repoPath → `unknown` (we
+ *     can't make a deployment claim; the static gate will reject for
+ *     other reasons, but this keeps the deployment tag honest)
+ *   - no repoPath supplied (legacy callers / fixtures) → `unknown`
+ *
+ * Second-pass (TODO, see manual-run notes): at scope-detection time,
+ * fetch deployed source for each in-scope address via Blockscout, build
+ * a `{address → {file_path → contents}}` registry, and compare the
+ * cited file's normalized contents against the deployed copy to
+ * distinguish `deployed` vs `both` vs `local-only` with bytecode-level
+ * accuracy.
+ */
+export function detectDeploymentStatus(
+  finding: FindingV2,
+  ctx: { fileContentMap: Map<string, string>; repoPath?: string },
+): DeploymentStatusResult {
+  if (ctx.fileContentMap.has(finding.file)) {
+    return {
+      status: 'deployed',
+      evidence: `file is in pre-loaded scope set (treated as deployed surface): ${finding.file}`,
+    };
+  }
+  if (ctx.repoPath && fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
+    return {
+      status: 'local-only',
+      evidence: `file exists on disk outside pre-loaded scope set — likely pre-deployment regression (file: ${finding.file})`,
+    };
+  }
+  return {
+    status: 'unknown',
+    evidence: `could not determine deployment status: file not in pre-loaded scope set and ${ctx.repoPath ? 'not present on disk under repoPath' : 'no repoPath supplied'}`,
+  };
 }
 
 function failedStaticResult(finding: FindingV2, traceId: string, reasons: string[]): FalsificationResult {
@@ -64,6 +173,15 @@ export function runStaticFindingChecks(
   ctx: {
     fileContentMap: Map<string, string>;
     callGraph?: CallGraph;
+    /**
+     * Absolute path to the audited repo root. When provided, the file gate
+     * accepts findings whose cited file exists on disk under this root,
+     * even if the file wasn't in the pre-loaded fileContentMap — hunters
+     * with file-system access (Read tool) routinely follow transitive
+     * imports beyond the pre-loaded scope set, and rejecting their
+     * findings on that basis throws away real cross-file bugs.
+     */
+    repoPath?: string;
   },
   traceId: string,
 ): FalsificationResult | null {
@@ -72,7 +190,31 @@ export function runStaticFindingChecks(
   const content = ctx.fileContentMap.get(finding.file);
 
   if (!content) {
-    reasons.push(`finding references file not loaded in audit scope: ${finding.file}`);
+    // Pre-loaded-set membership is a SOFT signal: hunters with the Read
+    // tool follow imports across the repo, and the pre-loaded set is
+    // necessarily a subset of the audit-relevant surface. The hard rejection
+    // criteria are:
+    //   (a) the cited path is categorically out-of-scope (test/, mocks/,
+    //       node_modules/, build artifacts) — same set as scope-detector.ts;
+    //   (b) the cited path doesn't exist on disk under the repo root at all.
+    // Anything else is a warning, not a blocker — the finding still goes
+    // through to the LLM falsifier, which can read the file itself.
+    if (isCategoricallyOutOfScope(finding.file)) {
+      reasons.push(`finding references file in categorically out-of-scope path: ${finding.file} (test/mock/external/build artifact)`);
+    } else if (ctx.repoPath) {
+      // We have a repoPath — verify the file is on disk. Missing-on-disk is
+      // a hard reject (hunter cited a path that doesn't exist).
+      if (!fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
+        reasons.push(`finding references file not present on disk: ${finding.file}`);
+      } else {
+        warnings.push(`finding references file outside pre-loaded scope set (${finding.file}) — file exists on disk; hunter likely followed a transitive import`);
+      }
+    } else {
+      // No repoPath — preserve legacy behavior so old call sites stay safe.
+      // The orchestrator threads repoPath through; only fixtures / unit
+      // tests hit this branch.
+      reasons.push(`finding references file not loaded in audit scope: ${finding.file}`);
+    }
   }
 
   if (!finding.codeSnippet || finding.codeSnippet.trim().length < 8) {
@@ -154,4 +296,140 @@ export function runStaticFindingChecks(
   }
 
   return null;
+}
+
+// ─── Graph-citation validator (chain-hunter / path-hunter only) ─────────────
+
+/**
+ * Parse finding text for graph node-id citations matching the pattern
+ * `<file>::<contract>::<sig>` (the chain-hunter prompt's required citation
+ * format) AND qualified `Contract.function` references. Assert each cited
+ * identifier resolves to a real RelationalNode. Returns a failure result if
+ * any citation is invented; null if all citations resolve (or none exist).
+ *
+ * Rationale: the chain-hunter prompt at src/prompts/hunters/chain-hunter.md
+ * requires every step in a chain finding to "cite a graph edge that exists
+ * in <relational_context>" — but nothing enforces this. Without validation,
+ * the model can hallucinate edges and the report ships. This validator
+ * makes the prompt constraint mandatory.
+ *
+ * Scope: applied only to findings whose `perspective` starts with
+ * 'chain-hunter' or 'path-hunter'. Other hunters don't claim to cite graph
+ * edges, so applying this to them would cause false rejections.
+ */
+export function validateGraphCitations(
+  finding: FindingV2,
+  graph: RelationalGraph | undefined,
+  traceId: string,
+): FalsificationResult | null {
+  if (!graph || graph.nodes.size === 0) return null;
+  const perspective = (finding.perspective ?? '').toLowerCase();
+  if (!perspective.includes('chain-hunter') && !perspective.includes('path-hunter')) {
+    return null;
+  }
+
+  // Collect all citation-bearing text fields.
+  const text = textForCitationScan(finding);
+
+  // (1) Full graph-id citations: `<file>::<contract>::<sig>`. The chain-hunter
+  // prompt requires this exact format. Match must resolve to a known node.
+  const idMatches = new Set<string>();
+  const idRe = /([\w./_-]+\.sol)::([A-Z][A-Za-z0-9_]*)::([A-Za-z_][\w]*\([^)]*\))/g;
+  let m: RegExpExecArray | null;
+  while ((m = idRe.exec(text)) !== null) {
+    idMatches.add(`${m[1]}::${m[2]}::${m[3]}`);
+  }
+
+  const invalidIds: string[] = [];
+  for (const id of idMatches) {
+    if (!graph.nodes.has(id)) invalidIds.push(id);
+  }
+
+  // (2) Qualified `Contract.function` references in chain-hunter findings.
+  // We don't require these to resolve (the prompt allows brevity), but if
+  // they're present we sanity-check that the contract+function pair exists
+  // SOMEWHERE in the graph. Unknown pairs are a soft warning, not a hard
+  // reject — too easy to false-positive on naming variants.
+  const contractIndex = new Map<string, Set<string>>();
+  for (const node of graph.nodes.values()) {
+    if (node.kind !== 'function' || !node.contract) continue;
+    const set = contractIndex.get(node.contract) ?? new Set<string>();
+    set.add(node.name);
+    contractIndex.set(node.contract, set);
+  }
+  const cfRe = /\b([A-Z][A-Za-z0-9_]{2,})\.([a-z_][\w]{2,})\b/g;
+  const unknownPairs: string[] = [];
+  while ((m = cfRe.exec(text)) !== null) {
+    const [, contract, fn] = m;
+    // Skip very common false-positive prefixes (camelCase fields, etc.).
+    if (/^(Math|Address|String|Strings|SafeERC|SafeMath|MerkleProof|ECDSA|Counters|Arrays|Bits|EnumerableSet|EnumerableMap)$/.test(contract)) continue;
+    const fnSet = contractIndex.get(contract);
+    if (!fnSet) continue; // unknown contract — skip (likely external lib or noise)
+    if (!fnSet.has(fn)) unknownPairs.push(`${contract}.${fn}`);
+  }
+
+  if (invalidIds.length > 0) {
+    return failedStaticResult(finding, traceId, [
+      `chain-hunter finding cites graph node id(s) that do not exist: ${invalidIds.slice(0, 3).join(', ')}${invalidIds.length > 3 ? `, +${invalidIds.length - 3} more` : ''}`,
+      'failed-validation: invented-graph-citation',
+    ]);
+  }
+  // Unknown pairs are soft — don't fail.
+  void unknownPairs;
+  return null;
+}
+
+/**
+ * Count distinct graph-node-id citations that resolve to nodes in
+ * `includedNodes` (the per-hunter slice). Used by the chain-hunter
+ * citation-telemetry log: how many of the nodes we injected actually got
+ * cited back in the model's findings.
+ *
+ * Recognizes the same `<file>::<contract>::<sig>` pattern as
+ * `validateGraphCitations`. Returns the count of UNIQUE matched node ids
+ * across all supplied findings (deduped at the caller level).
+ *
+ * `includedNodeIds` is the authoritative pool — only ids in that set
+ * count as "cited a graph node we gave the hunter". Unknown ids (which
+ * `validateGraphCitations` would flag as invented) are ignored here.
+ */
+export function citedGraphNodes(
+  findings: FindingV2[],
+  includedNodeIds: ReadonlySet<string>,
+): { uniqueCitedIds: Set<string>; perFindingCounts: number[] } {
+  const uniqueCitedIds = new Set<string>();
+  const perFindingCounts: number[] = [];
+  const idRe = /([\w./_-]+\.sol)::([A-Z][A-Za-z0-9_]*)::([A-Za-z_][\w]*\([^)]*\))/g;
+  for (const finding of findings) {
+    const text = textForCitationScan(finding);
+    const local = new Set<string>();
+    idRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = idRe.exec(text)) !== null) {
+      const id = `${m[1]}::${m[2]}::${m[3]}`;
+      if (includedNodeIds.has(id)) {
+        local.add(id);
+        uniqueCitedIds.add(id);
+      }
+    }
+    perFindingCounts.push(local.size);
+  }
+  return { uniqueCitedIds, perFindingCounts };
+}
+
+function textForCitationScan(finding: FindingV2): string {
+  const parts: string[] = [
+    finding.description ?? '',
+    finding.brokenAssumption ?? '',
+    finding.codeSnippet ?? '',
+  ];
+  if (Array.isArray(finding.exploitScenario)) parts.push(...finding.exploitScenario);
+  else if (typeof finding.exploitScenario === 'string') parts.push(finding.exploitScenario);
+  if (Array.isArray(finding.prerequisites)) parts.push(...finding.prerequisites);
+  else if (typeof finding.prerequisites === 'string') parts.push(finding.prerequisites);
+  if (finding.hunterExploitPath) {
+    parts.push(finding.hunterExploitPath.entryPoint);
+    parts.push(finding.hunterExploitPath.sinkOperation);
+  }
+  return parts.join(' ');
 }

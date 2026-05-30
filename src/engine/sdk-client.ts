@@ -43,7 +43,10 @@ export type { EffortLevel, ToolCallRecord };
 const MODEL_ROLES = {
   recon: 'claude-haiku-4-5-20251001',
   hunter: 'claude-sonnet-4-6',
-  hunter_adversarial: 'claude-opus-4-6',
+  // Opus 4.7 is the optimal target for `xhigh` effort (see DEFAULT_EFFORT
+  // below). Per platform docs, xhigh is the best setting for agentic and
+  // coding-heavy work and is what Claude Code uses internally.
+  hunter_adversarial: 'claude-opus-4-7',
   validator: 'claude-sonnet-4-6',
   falsifier: 'claude-sonnet-4-6',
 } as const;
@@ -54,7 +57,7 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
   anthropic: {
     recon: 'claude-haiku-4-5-20251001',
     hunter: 'claude-sonnet-4-6',
-    hunter_adversarial: 'claude-opus-4-6',
+    hunter_adversarial: 'claude-opus-4-7',
     validator: 'claude-sonnet-4-6',
     falsifier: 'claude-sonnet-4-6',
   },
@@ -75,7 +78,7 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
   'claude-direct': {
     recon: 'claude-haiku-4-5-20251001',
     hunter: 'claude-sonnet-4-6',
-    hunter_adversarial: 'claude-opus-4-6',
+    hunter_adversarial: 'claude-opus-4-7',
     validator: 'claude-sonnet-4-6',
     falsifier: 'claude-sonnet-4-6',
   },
@@ -236,14 +239,22 @@ function hasInteractiveTooling(options: AgentCallOptions): boolean {
 }
 
 function normalizeMaxTurns(options: AgentCallOptions): number | undefined {
+  const envOverride = Number(process.env.ARGUS_MAX_TURNS);
+  const hasEnvOverride = Number.isFinite(envOverride) && envOverride > 0;
   const requested = options.maxTurns;
-  if (requested === undefined) return undefined;
-  if (!hasInteractiveTooling(options)) return requested;
 
-  // Tool-using calls routinely need several loops: inspect files, refine the
-  // search, then emit the final structured answer. A floor of 2 still strands
-  // Claude Code in `tool_use` on real repos, so keep a higher generic minimum.
-  return Math.max(6, requested);
+  // Honour the env override even when the call site didn't ask for a turn count.
+  if (requested === undefined && !hasEnvOverride) return undefined;
+
+  // Tool-using calls routinely need a few loops: inspect, refine, emit the
+  // final structured answer. Floor of 10 gives enough headroom for typical
+  // hunters (3-6 turns normally, 7-9 on bigger files) without letting them
+  // spin into deep-reasoning loops at high effort and burn the 600s timeout.
+  // The env var is a ceiling-raise — callers requesting smaller budgets
+  // explicitly still keep them up to whatever ARGUS_MAX_TURNS sets.
+  const floor = hasInteractiveTooling(options) ? 10 : 1;
+  const base = requested ?? floor;
+  return Math.max(floor, hasEnvOverride ? Math.max(envOverride, base) : base);
 }
 
 // ─── Response ────────────────────────────────────────────────────────────────

@@ -56,7 +56,7 @@
     "Ownership and authority conservation: after register, transfer, unregister, renew, role grant/revoke, migration, and token regeneration, exactly the current name owner has token admin authority and the previous owner cannot retain admin-equivalent control through stale resource IDs, stale token IDs, root roles, HCA sender equivalence, or delegated roles.",
     "Mutable token ID safety: tokenVersionId changes must invalidate marketplace-visible old token IDs when roles change, while eacVersionId changes must invalidate old role resources only when a name is unregistered or re-registered; no stale token/resource ID should authorize writes or create fake ownership.",
     "Parent/subregistry boundary: parent/root roles must not let a parent recover control over an emancipated child unless the child explicitly retained such permission; circular or malicious subregistry references must not create unauthorized ownership or resolver writes.",
-    "Registration safety: ETHRegistrar commitments must bind all registration parameters, cannot be front-run for a different owner/resolver/subregistry/duration/payment path, cannot be replayed, and cannot register or reserve an already live name.",
+    "Registration safety: ETHRegistrar commitments bind label, owner, secret, subregistry, resolver, duration, and referrer (ETHRegistrar.sol:240-251); paymentToken is NOT in the hash, so a front-runner can complete another user's registration with a different paymentToken — verify whether that produces material impact in the price oracle bookkeeping. The commitment cannot be replayed within MIN_COMMITMENT_AGE / MAX_COMMITMENT_AGE and cannot register an already live name.",
     "Expiry safety: renewal must never shorten effective control, expired names must become available with fresh resources, and child/subregistry guarantees must not outlive or contradict parent registry guarantees in a way that lets a prior owner reassert control.",
     "Payment safety: registration and renewal must collect the exact base/premium amount from an allowed ERC20 payment token before granting ownership, and price oracle rounding, halving, discount, duration, and token decimal logic must not create zero-price or underpriced registrations.",
     "Migration safety: migration from ENSv1 BaseRegistrar or NameWrapper must only be initiated by the real V1 owner or approved operator, must reject mislabeled or wrong-source tokens, must clear/translate resolver and role/fuse state correctly, and must not permit double migration, role escalation, name loss, or resolver substitution.",
@@ -79,12 +79,27 @@
     "Root or token role separation bugs where an admin role can be externally granted, retained after transfer, inherited unexpectedly from ROOT_RESOURCE, or counted incorrectly near the 15-assignee role cap."
   ],
   "notABug": [
-    "Circular subregistries are a documented ENSv2 design decision: cycle detection is deferred to the indexer/off-chain layer and on-chain traversal relies on gas limits; reportability requires unauthorized control, resolver spoofing, or a practical denial of service beyond expected gas-bounded recursion.",
-    "Migration allows a V1 owner or approved operator to specify a different ENSv2 owner in LibMigration.Data; this is intended wallet migration behavior unless a non-owner/non-approved caller can trigger it or the supplied owner breaks locked-name guarantees.",
-    "Malicious DAO or authorized upgrade authority can upgrade NameWrapper or reduce name expiration; Immunefi lists these as known issues unless the report proves an untrusted path or bypass of the intended governance/upgrade boundary.",
-    "The NameWrapper race condition allowing fuses to be set inappropriately is listed as a known issue on the ENS Immunefi page; only report a new variant if it affects ENSv2 code, bypasses the documented mitigation model, or creates a distinct impact.",
+    "Circular subregistries are a documented ENSv2 design decision (doc/AUDIT_README.md §6 'Known Design Decisions'): cycle detection is deferred to the indexer/off-chain layer and on-chain traversal relies on gas limits; reportability requires unauthorized control, resolver spoofing, or a practical denial of service beyond expected gas-bounded recursion.",
+    "Migration allows a V1 owner or approved operator to specify a different ENSv2 owner in LibMigration.Data (doc/AUDIT_README.md §6); this is intended wallet migration behavior unless a non-owner/non-approved caller can trigger it or the supplied owner breaks locked-name guarantees.",
+    "Malicious DAO or authorized upgrade authority can upgrade NameWrapper or reduce name expiration (discuss.ens.domains 2023-08-16, GHSA-rrxv-q8m4-wch3). Specifically: (a) any candidate whose impact requires the DAO/timelock to perform a malicious NameWrapper upgrade is auto-reject unless the path bypasses governance entirely; (b) any candidate where a privileged controller shortens duration on renew is auto-reject unless an unprivileged path can shorten.",
+    "The NameWrapper race condition allowing fuses to be set inappropriately (discuss.ens.domains/t/19938, 2023-09-30) is a pre-disclosed Immunefi known issue. Any seller-front-runs-buyer race on NameWrapper fuse/resolver is auto-reject. Only file if the variant lives in ENSv2 PermissionedRegistry/mutable-tokenId AND is DISTINCT from the documented mitigation model.",
     "External dependency failure in DNSSEC gateways, third-party resolvers, HCA modules, or bridges may receive a reduced reward; do not classify as ENS-critical unless ENS contracts can mitigate or are the source of the exploitable state transition.",
-    "Testing on mainnet or public testnet deployed code is prohibited by the ENS Immunefi rules; proof should use local forks or local harnesses."
+    "Testing on mainnet or public testnet deployed code is prohibited by the ENS Immunefi rules; proof should use local forks or local harnesses.",
+    "HCA Factory (Rhinestone ENS Modules) is OUT OF v2 SCOPE per doc/AUDIT_README.md §3 and §7: 'Custom HCA module and cross-chain intent for registration/renewal (**separate audit scope**)'. Any candidate that requires a malicious or misconfigured HCA factory is unreportable here unless the bug is in the ENSv2 HCAContext/_msgSender consumption code itself, not the factory.",
+    "Bespoke single-admin upgrade authority on UpgradableUniversalResolverProxy is a documented design choice; the admin EOA/multisig has unilateral upgrade power. 'If admin is compromised/misset' is the catch-all centralization-risk class explicitly EXCLUDED by Immunefi unless an unauthenticated bypass exists that lets a non-admin call upgradeTo.",
+    "StandardRentPriceOracle owner is OpenZeppelin `Ownable` and is documented (doc/AUDIT_README.md §7 'Non-EAC Privileged Roles') as having full power over base rates, discount points, payment token configurations, halving parameters. 'Oracle owner whitelists a fee-on-transfer / deflationary / nonstandard-return ERC20' is privileged-action misuse, not a bug, unless the contract allows the misconfig to be triggered without the owner role.",
+    "DNSSEC oracle is set as an immutable constructor parameter and documented as a 'Trusted External Contracts' dependency (doc/AUDIT_README.md §7); DNSSEC.verifyRRSet correctness is not in scope. Only DNSTLDResolver's PARSING/dispatch of verified records is in scope. The Feb 2025 GHSA-c6rr-7pmc-73wc RSA PKCS#1 padding bug was a v1-oracle bug; check whether the v2 codebase still points at the patched oracle and whether its consumers correctly assume verification holds.",
+    "CCIP-Read via ENSv1 CCIPReader/CCIPBatcher and Unruggable Gateways is documented as a trusted external dependency (doc/AUDIT_README.md §7); gateway operator misbehavior is out of scope. Only the ENSv2-side parsing of gateway responses (parameter binding, callback selector handling) is in scope.",
+    "L2ReverseRegistrar.syncName(addr) is permissionless by design: it copies whatever `IContractName(addr).contractName()` returns into the reverse record. The synced contract opts in by implementing `contractName()`. 'Anyone can call syncName' is not a bug — the contract authored its own contractName() return value. Only file if the *caller* can influence what is written beyond what the synced contract itself returned (e.g., via reentrancy, view-call manipulation, or write-during-read).",
+    "Audit cycle commits between 2026-03-16 and 2026-05-06 (`ffe4a73`) ran the team's private review. Any class that appears in those audit fix commits is already considered resolved; before filing, grep `git log --since=2026-03-16 --until=2026-05-06` for matching fix patterns. The team's internal audit corpus is not public, so a near-miss may still survive.",
+    "UserRegistry UUPS `_authorizeUpgrade` only checks `ROLE_UPGRADE` on `ROOT_RESOURCE` with no `ApprovedUpgradeGate` (distinct from `WrapperRegistry` which does use the gate). This is intentional: `UserRegistry` is a per-user proxy deployed via `VerifiableFactory`; the user owns their proxy and is the upgrade authority. `WrapperRegistry` uses the gate because it is shared infrastructure (one instance per migrated v1 .eth 2LD, used by all subdomain owners). Findings of the shape 'UserRegistry can upgrade to malicious / non-UUPS / arbitrary impl with ROLE_UPGRADE' are auto-reject as centralization-by-design — the per-user upgrade authority is the design intent.",
+    "PermissionedResolver UUPS `_authorizeUpgrade` mirrors `UserRegistry`: per-user resolver, user owns the upgrade authority, no `ApprovedUpgradeGate`. Same auto-reject rule as the `UserRegistry` UUPS line above.",
+    "`L2ReverseRegistrar.syncName` does not advance the inception timestamp — that is intentional. `_advanceInception` is gated to EOA/contract-of-record signature paths (`setNameForAddrWithSignature` etc.). `syncName` is a contract opting itself in via its own `contractName()`; there is no signature to validate and no replay window to defend, so inception does not move. Findings of the shape 'syncName does not advance inception, signature replay possible' are auto-reject — the inception machinery exists for signed paths only.",
+    "ERC1155 transfers in `PermissionedRegistry` fire EXACTLY ONE `onERC1155Received` callback per `safeTransferFrom` because `_update` calls `_transferRoles(executeCallbacks=false)` — which skips `_onRolesGranted`/`_onRolesRevoked` — which means `_regenerate` does NOT fire during a transfer. Findings of the shape 'double callback during transfer', 'regenerate burns new owner during transfer', or 'stale tokenId in final callback' are auto-reject and falsified by `test/argus/RegenerateDoubleCallbackProbe.t.sol` (4/4 passing).",
+    "`integratedDiscount(t + duration)` uses `uint64 + uint64` which is checked arithmetic in Solidity 0.8+; overflow reverts rather than producing a small value. Findings of the shape 't + duration overflow underprices registration' are auto-reject — the language semantics provide the bound.",
+    "`_regenerate` calling `_mint(owner, newTokenId, 1, '')` fires `onERC1155Received(operator, address(0), owner, newTokenId, 1, '')` on contract holders — and contracts that reject `from==address(0)` as a defensive 'no unsolicited mints' pattern will revert the enclosing `grantRoles`/`revokeRoles` call. This is not a vulnerability: (1) no attacker action involved — the DAO bricks itself by its own receiver choice, (2) regenerate-on-role-change is the documented marketplace-staleness protection (see 2026-05-18 RegistryStaleDelegateProbe), (3) trivial workarounds exist (OpenZeppelin's `ERC1155Holder` accepts all callbacks; the strict `from==0` check is non-standard hardening that conflicts with standard ERC1155 ownership semantics). Findings of the shape 'DAO/vault/multisig cannot delegate roles on held name', 'grantRoles reverts on strict ERC1155 receiver', or 'unexpected mint callback on role change' are auto-reject — documented in `test/argus/DaoBrickedByGrantRolesRegenerateProbe.t.sol` as integration constraint, not bug.",
+    "Pre-sale role-strip marketplace trap is documented design. The seller pre-revokes ROLE_SET_RESOLVER / ROLE_SET_SUBREGISTRY (and admins) before transfer; buyer inherits stripped token and cannot recover; seller's pre-deployed resolver/subregistry continues to answer post-sale. This entire attack chain is documented as INTENDED BEHAVIOR by the ENS team: (a) ENSv2 architecture blog (ens.domains/blog/post/ensv2-architecture): 'This structure enables self-revocation of admin roles, which can be used to create permanent restrictions'; (b) docs.ens.domains/contracts/ensv2/overview/: 'When a subname is transferred to a new owner, any roles that were granted to the previous owner are automatically transferred to the new owner, but roles granted to other accounts remain unmodified' — describes the _transferRoles current-state semantics exactly; (c) same doc: 'It is important that apps facilitating trading of names verify the set of roles granted to external accounts' — the protocol explicitly assigns pre-sale role verification to marketplaces/integrators. Findings of the shape 'pre-sale role strip / buyer cannot setResolver post-purchase', 'resolver/subregistry retains seller authority post-sale', 'permanent freeze of buyer's name control via revokeRoles', or '_transferRoles does not restore REGISTRATION_ROLE_BITMAP' are auto-reject — documented in `test/argus/PreSaleRoleRevocationTrapProbe.t.sol` (4/4 passing) as design semantics, not bug. The buyer-side mitigation IS the documented integrator responsibility.",
+    "Seller-deployed resolver/subregistry retaining post-transfer authority is documented architectural decoupling: per-user satellite contracts (PermissionedResolver, UserRegistry) have independent EAC state from the parent ERC1155 token. The buyer's documented mitigation is to call `setResolver` / `setSubregistry` post-purchase to switch to a fresh satellite. Findings of the shape 'resolver upgrade authority survives name sale' or 'subregistry upgrade authority survives parent sale' are auto-reject as Medium — trivial integrator-side mitigation downgrades severity per Immunefi rules. Only reportable if combined with a primitive that BLOCKS the setResolver/setSubregistry escape (e.g., pre-sale role-strip — which is itself rejected as documented design per the rule above)."
   ],
   "auditorHeuristics": [
     "Start every authority finding with a before/after table: tokenId, resourceId, ownerOf, latestOwnerOf, getResource, roles(owner), roles(delegate), roleCount, expiry, resolver, subregistry, and root roles.",
@@ -744,6 +759,37 @@
         "role bitmap with admin/base overlap",
         "version-bit canonical ID collisions"
       ]
+    },
+    {
+      "hunter": "centralization-aware skeptic",
+      "goal": "Filter out admin-required and trusted-external-dependency findings BEFORE promotion. Demand an unauthenticated bypass for every centralization-shaped hypothesis. Reject candidates whose hypothesis collapses to 'if admin/owner/oracle does X' without a non-admin path.",
+      "playbookInputs": [
+        "doc/AUDIT_README.md §7 Trust Assumptions & Privileged Roles",
+        "Immunefi explicit known-issues list",
+        "doc/AUDIT_README.md §3 Out-of-scope (Rhinestone HCA, Unruggable Gateways, DNSSEC oracle)",
+        "Immunefi centralization-risk exclusion clause"
+      ],
+      "passes": [
+        "If exploit requires the StandardRentPriceOracle owner role (Ownable), reject as centralization risk unless an unauthenticated path exists.",
+        "If exploit requires the protocol-admin role on UpgradableUniversalResolverProxy, reject unless an unauthenticated upgradeTo path exists.",
+        "If exploit requires the HCA factory to be malicious/upgradeable/permissionless, reject (Rhinestone, separate audit). Only file if the ENSv2 _msgSender CONSUMER side has a bug independent of factory behavior.",
+        "If exploit requires the DNSSEC oracle to be wrong, reject (trusted external, immutable). Only file if the DNSTLDResolver consumer mis-parses an oracle-verified record.",
+        "If exploit requires Unruggable Gateways to misbehave, reject (trusted external)."
+      ]
+    },
+    {
+      "hunter": "fresh-audit-regression",
+      "goal": "Grep `git log --since=2026-03-16 --until=2026-05-06` for fix patterns from the just-closed private audit cycle. Any candidate whose root cause is already addressed in those commits is regression-falsified.",
+      "playbookInputs": [
+        "Commit ffe4a73 (fix cycle end, 2026-05-06)",
+        "Commit range 2026-03-16 to 2026-05-06",
+        "Argus falsifiedHypothesesLog"
+      ],
+      "passes": [
+        "Search commit messages for keywords matching the candidate (e.g., 'stale', 'authority', 'regenerate', 'migration', 'commitment').",
+        "If a commit fixes the same root cause, demote candidate to 'pre-audit-fixed' unless the fix is incomplete.",
+        "If no matching commit, retain candidate."
+      ]
     }
   ],
   "executableProbes": [
@@ -925,6 +971,749 @@
     "Prioritize ENS-specific ownership and resolver correctness over generic ERC1155 issues; valid impact usually changes who controls a name, what a name resolves to, whether it can be transferred/renewed, or whether migration preserves ENSv1 guarantees.",
     "Treat docs, deployment scripts, and doc/AUDIT_README.md as high-value evidence: they define known design decisions, role matrices, deployer permissions, external dependencies, and explicit audit concerns.",
     "Do not auto-disprove known NameWrapper/fuse issues if the path is through ENSv2 PermissionedRegistry, migration controllers, mutable token IDs, HCA sender equivalence, or UniversalResolverV2.",
-    "A confirmed finding needs an executable local test or deterministic proof; historical ENS bug similarity is only a search prior."
-  ]
+    "A confirmed finding needs an executable local test or deterministic proof; historical ENS bug similarity is only a search prior.",
+    "Centralization risk is the #1 false-positive class for this profile. Before promoting any 'if admin/owner/oracle does X' candidate, write out the unauthenticated bypass explicitly. If you can't, demote to investigatedSoftFinding.",
+    "HCA, DNSSEC oracle, Unruggable Gateways are trusted external dependencies. The ENSv2 consumer side is in scope; the dependency itself is not. Always cite the consumer file:line, not the dependency.",
+    "The ENSv2 private audit cycle closed 2026-05-06 (commit ffe4a73). Run a regression-grep against fix commits before promoting any candidate that touches code modified in that window.",
+    "**SINGLE SOURCE OF TRUTH FOR REJECTIONS**: `notABug` is the consolidated list of documented design decisions, known issues, intended behavior, and trivial-workaround claims for this protocol. AUTO-REJECT any candidate finding whose mechanism, broken assumption, or exploit scenario matches an entry. Do not file a finding that re-discovers a notABug class even if the surface or wording is novel — the rejection is by mechanism, not by phrasing. If you believe a candidate is a TRUE variant (different attacker, different impact, different unprivileged path), state the deviation from the notABug entry EXPLICITLY in the finding body."
+  ],
+  "bountyMeta": {
+    "program": "https://immunefi.com/bug-bounty/ens/",
+    "scopePage": "https://immunefi.com/bug-bounty/ens/scope/",
+    "informationPage": "https://immunefi.com/bug-bounty/ens/information/",
+    "severityTiers": {
+      "smartContract": {
+        "critical": {
+          "min": 10000,
+          "max": 250000,
+          "rule": "10% of funds-at-risk cap; theft or permanent freezing of funds"
+        },
+        "high": {
+          "min": 25000,
+          "max": 100000,
+          "rule": "Temporary freeze; theft of unclaimed yield; testnet code slated for mainnet ($25k–$75k subrange)"
+        },
+        "medium": {
+          "flat": 10000
+        },
+        "low": {
+          "flat": 2500
+        }
+      },
+      "websiteApp": {
+        "critical": {
+          "flat": 25000
+        },
+        "high": {
+          "min": 5000,
+          "max": 20000
+        },
+        "medium": {
+          "flat": 2500
+        },
+        "low": {
+          "flat": 1000
+        }
+      }
+    },
+    "vaultCaveat": "Vault is currently approximately $132k — Critical headline of $250k is capped by available vault liquidity in practice.",
+    "pocRequirement": "Mandatory for ALL severities. Local fork or local harness only. Mainnet/public-testnet testing is explicitly forbidden.",
+    "payoutCurrency": "Vault deposit currency (typically USDC/ETH). KYC required for payout.",
+    "eligibleCommits": "Only commits tagged vX.X.X-RCX, vX.X.X-testnet, or vX.X.X are eligible. Untagged HEAD changes are not eligible until tagged.",
+    "v1MigrationCaveat": "ENS v1 remains in scope DURING migration; will be removed when migration completes. ENSv2 is the active focus."
+  },
+  "outOfScopeContracts": [
+    {
+      "module": "Rhinestone HCA Factory",
+      "repo": "https://github.com/rhinestone-external/ens-modules",
+      "reason": "Documented separate audit (doc/AUDIT_README.md §3, §7). ENSv2 trusts it as an external dependency.",
+      "consequence": "Reject candidates whose hypothesis requires factory misbehavior. ENSv2-side HCAContext consumer bugs ARE in scope (e.g., role check failing to handle equivalence reverts, _msgSender override mishandled by EAC)."
+    },
+    {
+      "module": "Unruggable Gateways (CCIP-Read)",
+      "repo": "https://github.com/unruggable-eth/unruggable-gateways",
+      "reason": "Trusted external (doc/AUDIT_README.md §7). ENSv1 CCIPReader/CCIPBatcher transitively depends on it.",
+      "consequence": "Reject gateway-operator-misbehavior candidates. UniversalResolverV2 consumer-side parsing IS in scope."
+    },
+    {
+      "module": "ENSv1 DNSSEC Oracle",
+      "location": "Set as immutable constructor parameter in DNSTLDResolver",
+      "reason": "Trusted external (doc/AUDIT_README.md §7). DNSSEC.verifyRRSet correctness is not in scope.",
+      "consequence": "Reject candidates that require the oracle to verify a forged proof. DNSTLDResolver parsing/dispatch of verified records IS in scope. The Feb 2025 RSA PKCS#1 padding issue (GHSA-c6rr-7pmc-73wc) was an oracle-side bug, now fixed."
+    },
+    {
+      "module": "ENSv1 vendored contracts",
+      "location": "contracts/lib/ens-contracts/",
+      "reason": "Vendored for reference and migration; not part of ENSv2 scope per AUDIT_README.",
+      "consequence": "Findings against vendored v1 code are out of scope unless they affect migration controller behavior in v2."
+    },
+    {
+      "module": "Test and deploy helpers",
+      "location": "test/**, deploy/**, scripts/**",
+      "reason": "Excluded per Immunefi scope.",
+      "consequence": "Use as evidence only; do not file findings against them."
+    },
+    {
+      "module": "ens.dev frontend",
+      "location": "Frontend site",
+      "reason": "Listed as out of scope per Immunefi.",
+      "consequence": "Reject. Web/app vectors require the in-scope ethena.fi-style frontend assets (none currently for ENS beyond app surface)."
+    }
+  ],
+  "centralizationRiskBoundary": {
+    "doctrine": "An admin/owner-required exploit is reward-eligible ONLY if the candidate also identifies one of: (a) an unauthenticated bypass path that lets a non-role-holder trigger the same effect; (b) a misconfiguration that the protocol's deployment scripts/initialization itself produces (deployment-realism); (c) a code path where the trust model document explicitly says the role does NOT have that power (privilege escalation vs. design).",
+    "rejectionSignals": [
+      "Hypothesis text starts with 'If admin...', 'If owner...', 'If oracle owner whitelists...', 'If DAO upgrades...', 'If governance misconfigures...'",
+      "Falsification condition reads 'The deployed admin is honest/closed/multisig'",
+      "Blocker text reads 'depends on the deployed factory/oracle/admin's real trust model'",
+      "Impact requires multi-step privileged setup (whitelist + halving + duration) before unprivileged action"
+    ],
+    "acceptanceSignals": [
+      "The unauthenticated path is explicit: 'attacker calls X with no special role'",
+      "The admin role is bypassable via initialize/upgrade/HCA-sender override or selector collision",
+      "The deployment script itself sets the dangerous state (pre-tagged release)",
+      "The role check is correct but a CONSUMER contract assumes a stronger guarantee than the role provides"
+    ]
+  },
+  "auditCycleStatus": {
+    "currentCycle": {
+      "auditor": "Private (multiple firms per team statement)",
+      "startCommit": "Mar 2026 (pre-audit commit ~2026-03-16)",
+      "endCommit": "ffe4a73 (2026-05-06)",
+      "scope": "ENSv2 contracts-v2 repo (61 files / 4,410 LoC)",
+      "publicReport": false,
+      "stateAsOfProfile": "Fixes merged. No public findings list yet. Treat the commit range as a regression filter, not a complete known-issues source."
+    },
+    "regressionFilterCommand": "git -C /Users/dvrvsimi/projects/argus/test/vulnerable-repos/ens-contracts-v2 log --since=2026-03-16 --oneline -- contracts/src/ ; # widened to HEAD because two post-cycle fixes exist: b8c09470 Add Storage Gaps (#295) and a subsequent batch-transfer fix",
+    "publishedV2AuditCount": 0,
+    "v1AuditCorpus": [
+      "Martin Holst Swende (Apr 2017, ENS core v1)",
+      "ConsenSys Diligence (2019, Permanent Registrar v1)",
+      "ChainSecurity (Sep 2021, NameWrapper v1)",
+      "Code4rena (Jul 2022, ENS contracts v1)",
+      "Code4rena (Apr 2023, ENS contracts v1)"
+    ],
+    "v1AdvisoriesToCheck": [
+      "GHSA-8f9f-pc5v-9r5h / CVE-2020-5232 (Jan 2020, Critical) — re-registration retains prior owner access",
+      "GHSA-rrxv-q8m4-wch3 (Aug 2023, Medium) — controller shortens duration on renew",
+      "GHSA-c6rr-7pmc-73wc (Feb 2025, Low) — DNSSEC RSA PKCS#1 v1.5 padding missing, enables Bleichenbacher on .cc/.name"
+    ]
+  },
+  "falsifiedHypothesesLog": [
+    {
+      "id": "falsified-usdt-nonstandard-return",
+      "hypothesis": "USDT-style ERC20 with no return value, or returning false, breaks ETHRegistrar.register payment handling.",
+      "falsifiedReason": "ETHRegistrar uses SafeERC20.safeTransferFrom which handles both no-return and false-return tokens correctly. Codebase pattern is consistent; no consumer assumes ERC20.transferFrom returns true.",
+      "round": "run2 R1+R2 (2026-05-19)",
+      "doNotReraise": true
+    },
+    {
+      "id": "falsified-uups-uninit-impl",
+      "hypothesis": "Directly initializing UUPS implementation contracts (UserRegistry, PermissionedResolver) seizes upgrade authority over deployed proxies.",
+      "falsifiedReason": "Implementation contracts disable initializers in their constructor (_disableInitializers). Even if initialize is callable on the impl, it does not affect proxy storage. Verified across UserRegistry, PermissionedResolver, UniversalResolverV2.",
+      "round": "run2 R2 (2026-05-19)",
+      "doNotReraise": true
+    },
+    {
+      "id": "falsified-permissionedresolver-multicall-uups-bypass",
+      "hypothesis": "PermissionedResolver.multicall() self-delegatecalls to reach upgradeToAndCall, bypassing the proxy boundary and triggering upgrade authorization in implementation context.",
+      "falsifiedReason": "upgradeToAndCall on UUPS executes _authorizeUpgrade which checks EAC roles via _msgSender. A self-delegatecall preserves msg.sender semantics; the caller still needs ROLE_UPGRADE on the relevant resource. No bypass.",
+      "round": "run2 R2 (2026-05-19)",
+      "doNotReraise": true
+    },
+    {
+      "id": "falsified-userregistry-authorizeupgrade-bypass",
+      "hypothesis": "A non-admin caller bypasses UUPS authorization to replace UserRegistry/PermissionedResolver implementations.",
+      "falsifiedReason": "_authorizeUpgrade is gated by ROLE_UPGRADE on the resource (or ROOT_RESOURCE if assigned at root). EAC enforces the bitmap check. No bypass path identified in the EAC implementation.",
+      "round": "run2 R3 (2026-05-19)",
+      "doNotReraise": true
+    }
+  ],
+  "priorityAttackCenters": [
+    {
+      "rank": 1,
+      "center": "Mutable token-ID + role-regeneration ordering",
+      "files": [
+        "src/registry/PermissionedRegistry.sol",
+        "src/access-control/EnhancedAccessControl.sol"
+      ],
+      "rationale": "Novel substrate (no prior auditor pattern). Direct historical precedent: CVE-2020-5232 (state reset on re-registration). The team itself flags this as a top concern (doc/AUDIT_README.md §5.3). Token-id regeneration + EAC bitmap interactions are the densest novel surface.",
+      "specificQuestions": [
+        "Can a delegated role-holder (non-owner) retain authority after token regeneration in any path other than _onRolesGranted/_onRolesRevoked?",
+        "Does eacVersionId increment for ALL state transitions that should invalidate old role IDs (transfer, unregister, expiry, re-register)?",
+        "Are there any non-EAC-gated functions on PermissionedRegistry that operate on a tokenId without checking the current resource roles?"
+      ]
+    },
+    {
+      "rank": 2,
+      "center": "Migration controller owner-substitution + locked-fuse translation",
+      "files": [
+        "src/migration/UnlockedMigrationController.sol",
+        "src/migration/LockedMigrationController.sol",
+        "src/migration/LockedWrapperReceiver.sol"
+      ],
+      "rationale": "AUDIT_README §6 explicitly designs in 'V1 owner can specify a different V2 owner'. The 'safe because only V1 owner can initiate' assumption depends on every onERC721Received/onERC1155Received path. Any operator-approval or contract-receiver-callback that lets a non-owner initiate breaks the safety claim.",
+      "specificQuestions": [
+        "Does the NameWrapper-side approval mechanism let an arbitrary operator forward an ERC1155 token to the migration controller with attacker-chosen LibMigration.Data.owner?",
+        "Can a reentrancy from the LockedWrapperReceiver back into NameWrapper before VerifiableFactory deploys WrapperRegistry produce inconsistent state?",
+        "Does CANNOT_UNWRAP translate completely into v2 role denial, or is there a path (e.g., parent reasserting setSubregistry) that effectively unwraps?",
+        "Can the same V1 token be presented to UnlockedMigrationController.onERC721Received AND LockedMigrationController in a single tx via crafted return-data?"
+      ]
+    },
+    {
+      "rank": 3,
+      "center": "ETHRegistrar commit-reveal binding completeness",
+      "files": [
+        "src/registrar/ETHRegistrar.sol"
+      ],
+      "rationale": "Historical class (2019 ConsenSys finding). The commitment must bind every parameter that influences ownership/state. Any parameter not in the preimage is a front-run vector.",
+      "specificQuestions": [
+        "VERIFIED via ETHRegistrar.sol:240-251: makeCommitment binds (label, owner, secret, subregistry, resolver, duration, referrer). paymentToken is NOT bound. Probe whether a front-runner using a different paymentToken can cause material impact: (a) underpayment via a token whose oracle returns a price >0 but where the attacker controls supply; (b) ERC20 hook reentry from a malicious paymentToken during _consumeCommitment.",
+        "Is there a register variant that consumes a commitment but uses a different parameter set than what was committed?",
+        "What happens at the boundary between commit and register if MIN_COMMITMENT_AGE is bypassed via timestamp manipulation or if the oracle's rentPrice changes mid-window?",
+        "Does any third-party delegate role granted on a tokenId BEFORE transfer persist AFTER transfer? _update calls _transferRoles(executeCallbacks=false) which only moves the previous-owner's roles — delegate roles on the same resource are NOT migrated and NOT revoked. File as buyer-rugging if confirmed."
+      ]
+    },
+    {
+      "rank": 4,
+      "center": "DNSTLDResolver consumer-side parsing (oracle output)",
+      "files": [
+        "src/dns/DNSTLDResolver.sol"
+      ],
+      "rationale": "DNSSEC oracle is trusted (out of scope), but parser/dispatch of verified records is in scope. 2019 ConsenSys + 2023 C4 both found DNS parser bugs. Feb 2025 RSA bug was oracle-side; the v2 consumer may still mishandle edge cases the oracle now returns.",
+      "specificQuestions": [
+        "Are TXT records for adjacent names (e.g., 'sub.target.com' vs 'target.com') correctly rejected by _isTXTForName?",
+        "Multiple ENS1 records in a single RRSet: which one wins, and can ordering be attacker-influenced?",
+        "Recursive CCIP-Read where the next OffchainLookup points back through DNSTLDResolver — does the resolver guard against unbounded recursion?",
+        "HexUtils.hexToAddress on odd-length / >40-char inputs: does it fail closed?"
+      ]
+    },
+    {
+      "rank": 5,
+      "center": "UUPS authorization gating in UserRegistry/PermissionedResolver/UniversalResolverV2",
+      "files": [
+        "src/registry/UserRegistry.sol",
+        "src/resolver/PermissionedResolver.sol",
+        "src/universalResolver/UniversalResolverV2.sol"
+      ],
+      "rationale": "Already partially probed in run2 (multiple falsifications). Residual surface: ApprovedUpgradeGate logic, selector collisions between user-facing functions and UUPS internals, fallback behavior.",
+      "specificQuestions": [
+        "ApprovedUpgradeGate.gate logic: under what conditions does it accept an upgradeTo from a non-EAC-ROLE_UPGRADE holder?",
+        "Selector collision between a user-facing function and upgradeTo/upgradeToAndCall: does the proxy's _delegate dispatch the wrong target?",
+        "Cross-contract: can a UserRegistry instance configured by attacker reach a shared resolver's upgrade path?"
+      ]
+    },
+    {
+      "rank": 6,
+      "center": "HCAContext _msgSender CONSUMER side (not factory)",
+      "files": [
+        "src/hca/HCAContext.sol",
+        "src/hca/HCAEquivalence.sol",
+        "src/access-control/EnhancedAccessControl.sol"
+      ],
+      "rationale": "Factory is out of scope but the CONSUMER's handling of equivalence is in scope. The pattern 'if (HCA_FACTORY.getAccountOwner(msg.sender) != 0) sender = ...' may have subtle issues independent of factory honesty.",
+      "specificQuestions": [
+        "What happens if HCA_FACTORY reverts? Does the consumer fail closed or open?",
+        "Is the HCA path consulted on EVERY role check, or only at top-level entrypoints? Are there functions that bypass HCA equivalence?",
+        "If a user has roles BOTH under msg.sender AND under HCA-resolved sender, which wins for the EAC check?",
+        "Is hasRoles called with consistent _msgSender across grant/revoke vs. action paths?"
+      ]
+    }
+  ],
+  "priorityAttackCenters_2026-05-24": [
+    {
+      "rank": 1,
+      "center": "DNS TXT parser edge cases on DNSSEC-verified records",
+      "files": [
+        "src/dns/DNSTLDResolver.sol",
+        "src/dns/libraries/DNSTXTParserLib.sol"
+      ],
+      "rationale": "DNSSEC oracle is trusted external (out of scope) — but the CONSUMER-side parsing of verified records IS in scope. Existing unit tests at test/unit/dns/ cover happy paths but no adversarial fuzz against the parser. The 2019 ConsenSys audit + 2023 C4 audit both found DNS parser bugs in the v1 codebase; v2 inherits the same problem space with a refactored parser.",
+      "specificQuestions": [
+        "Construct a TXT RRSet with multiple `ENS1 <addr>` entries. Which one wins? Is the order attacker-influenceable by the DNS provider (which has only opaque interaction with the oracle but controls which record gets signed first)?",
+        "Force a TXT chunk boundary mid-`ENS1` prefix — does the parser reassemble correctly across chunks or accept a truncated/misaligned record?",
+        "HexUtils.hexToAddress on odd-length hex, >40-char hex, mixed-case hex with embedded whitespace — does the parser fail closed?",
+        "Recursive CCIP-Read where the next OffchainLookup callback selector points BACK through DNSTLDResolver — is there a depth guard?",
+        "TXT record for a sibling name (DNSSEC-verified for `foo.com` but presented as `bar.foo.com`) — does `_isTXTForName` correctly reject?"
+      ]
+    },
+    {
+      "rank": 2,
+      "center": "UniversalResolverV2 circular subregistry traversal under bounded gas",
+      "files": [
+        "src/universalResolver/UniversalResolverV2.sol",
+        "src/universalResolver/libraries/LibRegistry.sol"
+      ],
+      "rationale": "§6 explicitly permits circular subregistries with the rationale 'gas is the natural bound'. Probe: does the bound actually bite cleanly, or does the contract return a wrong (stale) resolver before running out of gas? Wrong-resolver-returned for a circular graph would be a real attack on resolution correctness.",
+      "specificQuestions": [
+        "Construct a 3-node subregistry cycle A -> B -> C -> A. Does findResolver/findCanonicalName return the right answer, or does it return whatever was first in the traversal order?",
+        "Deeply-nested non-circular chain (10+ hops) — does the gas bound bite uniformly or can an attacker shape the chain to make traversal finish but return a poisoned resolver?",
+        "Cycle introduced AFTER initial registration via setSubregistry — is there a TOCTOU window where a resolved name briefly returns the wrong resolver?"
+      ]
+    },
+    {
+      "rank": 3,
+      "center": "EAC bitmap exhaustion / role overlap",
+      "files": [
+        "src/access-control/EnhancedAccessControl.sol",
+        "src/access-control/libraries/EACBaseRolesLib.sol"
+      ],
+      "rationale": "Role bitmap is bit-packed with admin nybbles at position +128 of their regular counterparts. _getSettableRoles handles ADMIN-vs-regular nybble logic. 15-assignee cap per role per resource. None of this has been exhaustively fuzzed.",
+      "specificQuestions": [
+        "Grant a role to 15 accounts. Attempt the 16th grant — does it revert cleanly or wrap around silently?",
+        "Grant ROLE_X to alice on ROOT_RESOURCE. Grant ROLE_X on a token resource. When alice acts on the token, which counter increments? Can alice 'launder' her count by binding to root?",
+        "Construct a roleBitmap that sets BOTH ROLE_X_ADMIN and ROLE_X simultaneously and pass to grantRoles. Does the admin-only nybble handling correctly separate the two, or can an ADMIN grant smuggle a regular grant?",
+        "Self-grant: alice has ROLE_X_ADMIN, grants ROLE_X to alice. Does her own admin grant unlock self-grants of the regular role across the entire resource scope?"
+      ]
+    },
+    {
+      "rank": 4,
+      "center": "L2ReverseRegistrar signature paths and cross-chain replay",
+      "files": [
+        "src/reverse-registrar/L2ReverseRegistrar.sol",
+        "src/reverse-registrar/L2ReverseRegistrarWithMigration.sol",
+        "src/reverse-registrar/StandaloneReverseRegistrar.sol"
+      ],
+      "rationale": "Three signature paths (EOA, ERC1271, ERC6492) plus inception model. The inception-stays-still-for-syncName is intentional, but signed paths use _advanceInception. Cross-chain replay via different chainIds in the signed message is the classic risk for multi-chain reverse registrars.",
+      "specificQuestions": [
+        "Same signature for the same address — replay on a DIFFERENT chainId — does the contract reject? Inspect ChainIdsBuilderLib for the per-chain salt.",
+        "ERC6492 counterfactual wallet: signature for an undeployed wallet. Does verification correctly deploy-and-check OR is there a window where the verification result and the actual wallet state disagree?",
+        "Inception advanced via setNameForAddrWithSignature — does it correctly invalidate prior valid-but-now-stale signatures (esp. ones with future signedAt timestamps queued from a malicious signer)?",
+        "MigrationWithMigration.migrateFromV1: can the migration path bypass the inception check, allowing a stale v1 record to leapfrog the current v2 inception?"
+      ]
+    },
+    {
+      "rank": 5,
+      "center": "ApprovedUpgradeGate keying semantics",
+      "files": [
+        "src/registry/ApprovedUpgradeGate.sol",
+        "src/registry/WrapperRegistry.sol"
+      ],
+      "rationale": "WrapperRegistry uses the gate (because it's shared infrastructure). UserRegistry / PermissionedResolver do not (per-user). The gate's approval is the load-bearing centralized check on WrapperRegistry upgrades. How is approval keyed? Per-address or per-target-version? Is approval revocable, and what's the upgrade-in-flight semantics?",
+      "specificQuestions": [
+        "Gate-owner approves implementation X. Time passes. Gate-owner UN-approves X. Is an in-flight upgrade tx using X blocked, or does it succeed if mined before the un-approval?",
+        "Selector collision between a user-facing function on the implementation and upgradeToAndCall — can a non-ROLE_UPGRADE caller hit the upgrade slot via a malicious-but-approved impl?",
+        "Approval per address only: deploy impl X at address A. Gate approves A. Redeploy NEW code at A via CREATE2 (different bytecode). Does the gate still approve, allowing a bait-and-switch?",
+        "Multi-version: gate approves both X (v1) and Y (v2). Upgrade X -> Y -> X (downgrade). Does the gate block the downgrade?"
+      ]
+    },
+    {
+      "rank": 6,
+      "center": "ENSV2Resolver fallback to ENSV1Resolver during v1->v2 migration",
+      "files": [
+        "src/resolver/ENSV2Resolver.sol",
+        "src/resolver/ENSV1Resolver.sol"
+      ],
+      "rationale": "Migration is in-flight for a long window; a name can exist in both v1 and v2 simultaneously. The resolver-fallback path is how the universal resolver decides which side answers. Wrong-side answers = identity-theft via poisoning.",
+      "specificQuestions": [
+        "Name exists in v1 with resolver A AND in v2 with resolver B. Which wins? Test both pre-migration-complete and post-migration-complete states.",
+        "Unmigrated v1 name with a v1 resolver set to a malicious contract — can the v1 resolver shadow a v2 .eth registration that the user has already done (under a different label)?",
+        "v1 name X is wrapped. v2 .eth registrar registers X (impossible in production?). What does universal resolution return — and could a misconfiguration ever permit this dual-registration?"
+      ]
+    },
+    {
+      "rank": 7,
+      "center": "Audit cycle diff review (2026-03-16 to 2026-05-06 + post-cycle)",
+      "files": [
+        "git history"
+      ],
+      "rationale": "The team's private audit (Mar–May 2026, ending at commit ffe4a73) fixed unknown findings. Reading the diffs would identify which classes the auditors caught (so we don't re-discover) and which near-misses might survive.",
+      "specificQuestions": [
+        "git log --since=2026-03-16 --until=2026-05-06 --oneline -- contracts/src/ — what was changed?",
+        "Look at post-cycle commit b8c09470 'Add Storage Gaps' — does the gap insertion preserve existing slot assignments? Any pre-cycle RC-tagged deployments at risk of slot collision on upgrade?",
+        "Search the commit-range for keywords matching the falsified findings (CANNOT_SET_RESOLVER, getApproved, _regenerate, _transferRoles, executeCallbacks) — confirm none introduces a regression."
+      ]
+    }
+  ],
+  "researchReferences": [
+    "doc/AUDIT_README.md (in-repo, primary scope + invariants + known design decisions + trust assumptions)",
+    "contracts/README.md (access-control + static deployment permissions)",
+    "AGENTS.md (in-repo)",
+    "https://immunefi.com/bug-bounty/ens/ + /information/ + /scope/",
+    "https://discuss.ens.domains/t/front-running-vulnerability-in-namewrapper/19938 (Sept 2023, NameWrapper fuse race — explicit Immunefi exclusion)",
+    "GHSA-8f9f-pc5v-9r5h / CVE-2020-5232 (Jan 2020 re-registration bug, the historical precedent class)",
+    "GHSA-rrxv-q8m4-wch3 (Aug 2023, controller shortens duration — explicit Immunefi exclusion)",
+    "GHSA-c6rr-7pmc-73wc (Feb 2025, DNSSEC RSA padding — oracle-side, now-fixed)",
+    "https://code4rena.com/reports/2022-07-ens",
+    "https://code4rena.com/reports/2023-04-ens",
+    "https://github.com/ConsenSysDiligence/ens-audit-report-2019-02",
+    "https://github.com/rhinestone-external/ens-modules (out of scope — separate audit)",
+    "https://github.com/unruggable-eth/unruggable-gateways (out of scope — trusted external)",
+    "Apr 2026 eth.limo DNS hijack via EasyDNS (off-chain, not contract bug — included for situational awareness)"
+  ],
+  "sessionLearnings_2026-05-19": [
+    "Hunter behavior on run2 produced 23 candidates / 0 reported findings — but 5 distinct false-positive attractors recur across rounds: HCA factory trust, UpgradableUniversalResolverProxy admin model, syncName permissionless overwrite, fee-on-transfer payment, oracle ratio domain misconfig. All 5 collapse to centralization-risk.",
+    "The dominant gap is that hunters lack a 'centralization-aware skeptic' filter. Added in this profile update.",
+    "HCA candidates burned ~10 minutes per round on an out-of-scope module. Profile now marks Rhinestone HCA as out-of-scope with explicit valid-pivot guidance.",
+    "Run2 successfully falsified 4 hypotheses (USDT non-standard return, UUPS uninit impl, multicall self-delegatecall, UserRegistry _authorizeUpgrade bypass). These are now logged so they don't re-emerge.",
+    "Normalization warnings flagged repeated 'nextProbe is not concrete enough for durable memory' on the same 4-5 candidates. Indicates the hunter prompt template needs to demand concrete file:line + reproduction step before declaring a candidate."
+  ],
+  "nextSweepTargets_2026-05-23": [
+    "Run a fresh sweep with the updated profile (notABug + 2 new hunter assignments + priorityAttackCenters). Expect FP rate to drop and surviving candidates to cluster around priorityAttackCenters rank 1–4.",
+    "Primary target: emancipated-branch resolver-fuse drop. Build test/argus/EmancipatedNotLockedResolverBypassProbe.t.sol. VERIFIED: LockedWrapperReceiver lines 152-165 use caller-chosen md.resolver/md.subregistry with no fuse-to-role translation, so an emancipated child (PARENT_CANNOT_CONTROL set, CANNOT_UNWRAP NOT set, IS_DOT_ETH NOT set) that ALSO has CANNOT_SET_RESOLVER fuse burned silently loses resolver immutability on migration. Compare to lines 117-121 in the _isLocked branch which DOES respect CANNOT_SET_RESOLVER. Distinct from manual-run findings.",
+    "Secondary target: setApprovalForAll bypass on locked migration. Build test/argus/LockedMigrationOperatorForwardProbe.t.sol. VERIFIED: LockedWrapperReceiver:112-114 only checks getApproved (single-token), not isApprovedForAll. A v1 NameWrapper user with isApprovedForAll(true) to a malicious operator can be migrated through with operator-controlled md.owner. Distinct from manual-run findings.",
+    "Tertiary: regenerate reentrancy via ERC1155 receiver. Build test/argus/RegenerateReentrancyProbe.t.sol. PermissionedRegistry._regenerate (lines 463-473) does _burn then _mint; the _mint call invokes onERC1155Received on a contract owner. If the contract owner reenters grantRoles or setResolver, the role-state may be inconsistent with emitted events.",
+    "Quaternary: HCAContext grant-target asymmetry. Build test/argus/HCAEquivalenceGrantTargetProbe.t.sol. When Alice's HCA proxy calls grantRoles(account=HCA_PROXY, …), the role is stored under HCA_PROXY's address, NOT Alice. Subsequent action by the HCA proxy resolves _msgSender = Alice (the real owner), and hasRoles(resource, role, Alice) returns FALSE. This is a delegate-target consumer bug independent of factory honesty.",
+    "Run the fresh-audit-regression hunter against post-cycle commits (b8c09470 Add Storage Gaps, post-2026-05-06) on every surviving candidate."
+  ],
+  "manualRunHistory_2026-05-18": {
+    "sourceArtifacts": [
+      "/Users/dvrvsimi/projects/argus/manual-run/ens-manual-orchestrated-run-2026-05-18.md",
+      "/Users/dvrvsimi/projects/argus/manual-run/ens-argus-cross-exam-fix-notes-2026-05-18.md"
+    ],
+    "probeFiles": [
+      "test/argus/HCAFactoryImpersonationProbe.t.sol",
+      "test/argus/RegistryStaleDelegateProbe.t.sol",
+      "test/argus/ETHRegistrarPaymentProbe.t.sol",
+      "test/argus/ResolverAliasCycleProbe.t.sol"
+    ],
+    "result": "6 passed; 0 failed; 0 skipped",
+    "provenButConditional": [
+      {
+        "id": "manual-1-hca-mock-deploy-impersonation",
+        "title": "Deployed HCA factory script uses an unrestricted mock, allowing arbitrary HCA owner spoofing",
+        "status": "confirmed-by-probe",
+        "scopeCaveat": "Critical IF deploy scripts are in Immunefi scope or used for release. Otherwise deployment-blocker/release-blocking misconfig.",
+        "evidence": "deploy/00_HCAFactory.ts:5 has TODO: deploy the actual HCAFactory; deploys MockHCAFactoryBasic under production-looking name HCAFactory. MockHCAFactoryBasic lets any caller set any hca->owner mapping. HCAEquivalence at src/hca/HCAEquivalence.sol:37-41 trusts factory output and substitutes msg.sender.",
+        "probe": "HCAFactoryImpersonationProbe.t.sol::test_unrestrictedHcaFactoryLetsAttackerUseAdminRootRoles",
+        "doNotRediscover": true
+      },
+      {
+        "id": "manual-2-stale-delegate-resolver-survives-transfer",
+        "title": "Stale delegated registry roles survive ERC1155 name transfer; delegate retains setResolver",
+        "status": "confirmed-by-probe-documented-design",
+        "scopeCaveat": "Documented in contracts/README.md as delegated roles remaining after transfer; conflicts with audit/security invariant that transfer prevents previous-owner control. Best framing: unsafe transfer semantics / marketplace footgun.",
+        "evidence": "PermissionedRegistry.sol:147-153 (setResolver by role, not ownership); PermissionedRegistry.sol:417-435 (transfer hook only calls _transferRoles(resource, from, to, false)); EnhancedAccessControl.sol:223-235 (_transferRoles moves only roles held by srcAccount).",
+        "probe": "RegistryStaleDelegateProbe.t.sol::test_staleDelegateCanStillSetResolverAfterNameTransfer",
+        "doNotRediscover": true
+      },
+      {
+        "id": "manual-3-stale-delegate-unregister-after-transfer",
+        "title": "Stale delegated destructive roles can burn buyer's token (ROLE_UNREGISTER)",
+        "status": "confirmed-by-probe-conditional",
+        "scopeCaveat": "Default ETHRegistrar role bitmap does NOT include ROLE_UNREGISTER_ADMIN, so this is not a default .eth path. Remains relevant for custom PermissionedRegistry, UserRegistry, migration, or admin-issued registrations with broader role bitmaps.",
+        "evidence": "PermissionedRegistry.sol:180-193 (unregister checks ROLE_UNREGISTER and burns token); RegistryRolesLib.sol:23-26 (ROLE_UNREGISTER admin counterpart). Same stale-role mechanics as #2.",
+        "probe": "RegistryStaleDelegateProbe.t.sol::test_staleDelegateCanUnregisterNameAfterTransfer",
+        "doNotRediscover": true
+      },
+      {
+        "id": "manual-4-fee-on-transfer-underpayment",
+        "title": "Fee-on-transfer payment tokens underpay while registration succeeds",
+        "status": "confirmed-by-probe-conditional",
+        "scopeCaveat": "Depends on FoT/rebasing token being admitted as payment token by oracle owner. Currently a centralization-gated path. Materially exploitable only if such a token gets whitelisted OR a previously-whitelisted token mutates into FoT (e.g., upgradeable ERC20).",
+        "evidence": "ETHRegistrar.sol:171-173 computes price, calls SafeERC20.safeTransferFrom, then registers — no beneficiary balance-delta check. StandardRentPriceOracle.sol:239-257 lets owner add payment tokens with arbitrary nonzero ratios.",
+        "probe": "ETHRegistrarPaymentProbe.t.sol::test_feeOnTransferPaymentTokenUnderpaysButRegistrationSucceeds",
+        "doNotRediscover": true,
+        "validPivot": "Probe an upgradeable ERC20 whitelisted before its upgrade introduces FoT behavior — that mutation is not admin-gated post-whitelist."
+      },
+      {
+        "id": "manual-5-commitment-missing-paymentToken",
+        "title": "Registration commitment does not bind paymentToken",
+        "status": "confirmed-by-probe-low-impact-alone",
+        "scopeCaveat": "Alone, an attacker generally pays and the victim receives the name, so impact is limited. Combined with FoT/mispriced supported tokens, becomes a useful bypass primitive.",
+        "evidence": "ETHRegistrar.sol:149-157 register includes paymentToken; ETHRegistrar.sol:240-250 makeCommitment omits it. Comment at lines 31-34 says commitment binds all registration parameters, which is false for payment path.",
+        "probe": "ETHRegistrarPaymentProbe.t.sol::test_commitmentDoesNotBindPaymentToken",
+        "doNotRediscover": true
+      },
+      {
+        "id": "manual-6-resolver-alias-cycle-dos",
+        "title": "Resolver alias cycles can exhaust bounded resolution gas",
+        "status": "confirmed-by-probe-conditional",
+        "scopeCaveat": "Medium if alias-setting is delegated to untrusted operators; otherwise privileged config footgun.",
+        "evidence": "PermissionedResolver.sol:258 sets aliases; :696 loops in getAlias; loop only breaks when next match equals immediately previous match — cycles longer than direct repeat can continue until gas exhaustion.",
+        "probe": "ResolverAliasCycleProbe.t.sol::test_threeAliasCycleExhaustsGasInGetAlias",
+        "doNotRediscover": true
+      }
+    ],
+    "downgradedNotCurrentlyReportable": [
+      "Universal resolver proxy admin can upgrade to arbitrary code — centralization, not HCA-aware. Needs governance/key-compromise assumptions.",
+      "PermissionedResolver / UserRegistry upgrades lack approved-target gate — privileged upgrade can choose any compatible impl. Not unprivileged without HCA mock.",
+      "ENSv1 resolver priority over DNSSEC in DNSTLDResolver — likely intended migration behavior; needs proof that stale ENSv1 state persists after DNS ownership changes.",
+      "DNS alias self-rewrite / canonical registry parent-cycle DoS — plausible privileged/config DoS paths, not converted to high-value findings."
+    ],
+    "pipelineLessonsForArgus": [
+      "Execution probe polarity missing: probes pass but Argus does not know whether 'passed' means invariant held or exploit reproduced.",
+      "Finding-bound execution not automatic: candidates with concrete nextProbe should auto-create/run targeted harness.",
+      "Falsifier evidence polarity wrong: fee-on-transfer was marked disproved despite supporting evidence.",
+      "Broad tests over-weighted: passing forge test --match-path on unrelated tests was treated as negative evidence.",
+      "Duplicate candidate inflation high: universal-resolver-proxy-admin-model appeared 6 times, FoT 5 times, storage-collision/syncName/uninit-UUPS 4 times each.",
+      "Hunter anchoring wasted rounds: later rounds repeated paths instead of mutating validated leads into sibling variants.",
+      "Variant mutation too weak: stale delegate found for resolver but not mutated to subregistry/unregister/renew variants (we now have unregister probe, but not subregistry).",
+      "Commitment binding invariant not operationalized: profile said payment path must be bound; hunters did not diff register parameters against makeCommitment.",
+      "Trace telemetry inconsistent: tree.falsify.attributes said survived: 0, disproved: 2, while report summary said triage: 1, disproved: 1.",
+      "Candidate statuses incomplete: need confirmed-behavior-needs-context status for conditionally-real findings."
+    ]
+  },
+  "manualRunHistory_2026-05-24": {
+    "sourceArtifacts": [
+      "/Users/dvrvsimi/projects/argus/manual-run/ens-manual-orchestrated-run-2026-05-24.md"
+    ],
+    "probeFiles": [
+      "test/argus/MigrationEmancipatedFuseBypassProbe.t.sol",
+      "test/argus/MigrationEmancipatedFuseBypassE2EProbe.t.sol",
+      "test/argus/RegenerateDoubleCallbackProbe.t.sol",
+      "test/argus/DaoBrickedByGrantRolesRegenerateProbe.t.sol"
+    ],
+    "result": "23 passed; 0 failed; 0 skipped across full test/argus suite",
+    "confirmedFindings": [],
+    "falsifiedFindings": [
+      {
+        "id": "manual-2024-05-24-1-emancipated-branch-fuse-bypass",
+        "title": "Migration emancipated-branch silently drops CANNOT_SET_RESOLVER and CANNOT_CREATE_SUBDOMAIN fuses",
+        "status": "falsified-structurally-unreachable",
+        "verdict": "REJECT. v1 NameWrapper._canFusesBeBurned enforces: 'if (fuses & ~PARENT_CONTROLLED_FUSES != 0 && fuses & (PARENT_CANNOT_CONTROL | CANNOT_UNWRAP) != (PARENT_CANNOT_CONTROL | CANNOT_UNWRAP)) revert'. Any non-parent-controlled fuse (CANNOT_SET_RESOLVER, CANNOT_CREATE_SUBDOMAIN, CANNOT_TRANSFER, CANNOT_SET_TTL, CANNOT_BURN_FUSES, CANNOT_APPROVE) can ONLY be burned when BOTH PARENT_CANNOT_CONTROL AND CANNOT_UNWRAP are also burned. With CANNOT_UNWRAP burned, LockedWrapperReceiver._isLocked returns true and migration routes through the LOCKED branch (which translates fuses to roles correctly via _tokenRoleBitmapFromFuses). The emancipated branch only ever sees names whose only burnt fuse is PARENT_CANNOT_CONTROL — no child fuses to translate. The asymmetry in code is real but has no exploitable instance.",
+        "proof": "test/argus/MigrationEmancipatedFuseBypassE2EProbe.t.sol::test_FALSIFIED_resolverFuseRequiresCannotUnwrap (3/3 passing)",
+        "doNotRediscover": true
+      },
+      {
+        "id": "manual-2024-05-24-2-isapprovedforall-migration-bypass",
+        "title": "isApprovedForAll operators bypass LockedWrapperReceiver's getApproved guard",
+        "status": "rejected-as-design",
+        "verdict": "REJECT. doc/AUDIT_README.md §6 verbatim: 'only the V1 owner (or approved operator) can initiate the transfer via safeTransferFrom, and specifying a different V2 address is a valid use case'. §6 explicitly ratifies operator-initiated migration with caller-chosen md.owner. The getApproved revert in the locked branch is a conservative extra guard on single-token approvals; not evidence the team intended to block all operator-initiated migration. Combined with finding #1's falsification (no fuse can actually be dropped), there is no escalation path beyond what §6 already accepts.",
+        "doNotRediscover": true
+      },
+      {
+        "id": "manual-2024-05-24-3-regenerate-reentrancy",
+        "title": "_regenerate reentrancy via _mint receiver hook during transfer",
+        "status": "falsified-does-not-fire-on-transfer",
+        "verdict": "REJECT. PermissionedRegistry._update calls _transferRoles(executeCallbacks=false) which skips _onRolesGranted/_onRolesRevoked. Therefore _regenerate does NOT run during a transfer. State is consistent. The hypothesis was based on an incorrect mental model.",
+        "proof": "test/argus/RegenerateDoubleCallbackProbe.t.sol::test_transferDoesNotRegenerateTokenId + ::test_transferFiresExactlyOneReceiverCallback (4/4 passing)",
+        "doNotRediscover": true
+      },
+      {
+        "id": "argus-run3-8-9-erc1155-double-callback",
+        "title": "ERC1155 double-receiver-callback / regenerate-burns-new-owner on transfer (Argus run3 #8 + #9)",
+        "status": "falsified-by-regression-probe",
+        "verdict": "REJECT. Same root cause as manual-2024-05-24-3: _transferRoles(executeCallbacks=false) skips the regenerate trigger. Single callback per transfer, live tokenId, no burned-id confusion. Falsification probe records the truth as a permanent regression guard.",
+        "proof": "test/argus/RegenerateDoubleCallbackProbe.t.sol (4/4 passing)",
+        "doNotRediscover": true
+      }
+    ],
+    "pipelineLessonsForArgus": [
+      "Argus run3 (audit 4ca5ef50) lost 8/12 hunter calls to idle-timeout at 180s baseline; fixed via per-effort idle-timeout scaling in anthropic.ts.",
+      "Surface-aware routing originally tuned only for DeFi families silently skipped path-hunter + adversarial meta-hunters on naming protocols. Fixed by extending shouldOpenMetaHunters to recognize registry/registrar/migration/hca/universal-resolution/dns-resolution/access-control/upgradeability and adding ENS-flavoured signal patterns to hasCrossStateDependencySignals.",
+      "Even with the scaled idle-timeout (180s baseline x 3 for xhigh = 540s, x 5 for max = 900s), some hunter calls STILL hit the new ceilings (3 timeouts in new run vs 8 in run3). Need 6x-10x scaling for max/xhigh effort calls, OR a different stall-vs-progress signal entirely.",
+      "Adversarial and path-hunter prompts are DeFi-shaped ('locate the money', 'TVL', 'flash loan', 'pool', 'vault.redeem'). On naming protocols where value = control-of-name → control-of-resolution, they correctly returned ZERO findings because their phase-1 'value mapping' artifact gates them out. Updating prompts to recognize identity-protocol value targets (name takeover, resolver hijack, registration-fee extraction, ENS DAO treasury) would unlock them on these protocols. Tracked but not yet done."
+    ]
+  },
+  "argusRunHistory_NEW_RUN": {
+    "auditId": "38734108",
+    "duration_sec": 6130,
+    "cost_usd": 14.81,
+    "candidatesRaised": 41,
+    "uniqueClassesAfterDedupe": 11,
+    "candidateClassToFateMapping": {
+      "ethregistrar-commitment-missing-payment-token (6 variants)": "RE-DISCOVERY of manualRunHistory_2026-05-18 — REJECT",
+      "hca-factory-sender-spoofing (3 variants)": "RE-DISCOVERY of manualRunHistory_2026-05-18 + OUT-OF-SCOPE (Rhinestone) — REJECT",
+      "oracle-payment-token-decimal-mismatch (8 variants)": "investigatedSoftFindings.soft-oracle-payment-ratio-domain-misconfig — REJECT centralization",
+      "ethregistrar-fee-on-transfer-payment-token (3 variants)": "manualRunHistory_2026-05-18.manual-4 + investigatedSoftFindings.soft-fee-on-transfer-undercollection — REJECT centralization-gated",
+      "user-registry-uups-arbitrary-upgrade-target (6 variants)": "REJECT centralization-by-design: UserRegistry is per-user; the user owns their proxy and is the upgrade authority. Distinct from WrapperRegistry which uses ApprovedUpgradeGate because WrapperRegistry is shared infrastructure.",
+      "permissioned-resolver-uups-no-approved-upgrade-gate (1)": "Same logic as UserRegistry — per-user proxy. REJECT centralization-by-design.",
+      "l2-reverse-registrar-syncname-permissionless-override (2 variants)": "investigatedSoftFindings.soft-l2reverse-syncname-permissionless — REJECT permissionless-by-design. NEW SUB-CLAIM: 'does not advance inception'. Verified: syncName intentionally does not advance inception because the contract is the caller; only EOA/contract-of-record signatures advance inception. Not a bug.",
+      "erc1155-{double-callback,stale-tokenid-in-final-callback,regenerate-burns-new-owner} (5 variants)": "REJECT by test/argus/RegenerateDoubleCallbackProbe.t.sol (4/4 passing). _transferRoles(executeCallbacks=false) means _regenerate does not fire on transfer.",
+      "integratedDiscount-t-plus-duration-uint64-overflow (1)": "REJECT: Solidity 0.8+ checked arithmetic on uint64 + uint64 reverts on overflow. Argus's own falsifier disproved.",
+      "role-can-transfer-admin-dead-regular-bit (1)": "Self-falsified by Argus.",
+      "locked-migration-proxy-collision-griefing (adversarial-meta)": "Self-falsified: VerifiableFactory's salt is namespace + tokenId; pre-deploying at a different attacker-controlled salt does not collide with the legitimate migration's deterministic address."
+    },
+    "netReportableFindings": 0,
+    "errorsThisRun": [
+      "access-control round2 idle-timeout at 540s (xhigh)",
+      "precision-boundaries round2 idle-timeout at 180s (medium)",
+      "access-control round3 idle-timeout at 900s (max)"
+    ]
+  },
+  "nextSweepTargets_2026-05-24": [
+    "DEPRECATED nextSweepTargets_2026-05-23 (probe 1 falsified). Replace with: under-probed surfaces that have NOT yielded findings yet and where structural attack surface plausibly exists.",
+    "DNS TXT parser edge cases — src/dns/libraries/DNSTXTParserLib.sol + src/dns/DNSTLDResolver.sol. Specifically: (a) malformed TXT chunks crossing chunk boundaries; (b) multiple ENS1 records in one RRSet — which one wins, is order attacker-influenceable via DNS provider; (c) recursive CCIP-Read where the next OffchainLookup points back through DNSTLDResolver; (d) HexUtils.hexToAddress on odd-length / >40-char / mixed-case inputs. Existing test coverage at test/unit/dns/ but no fuzz/adversarial sweep.",
+    "UniversalResolverV2 circular subregistry traversal under bounded gas — src/universalResolver/UniversalResolverV2.sol + src/universalResolver/libraries/LibRegistry.sol. §6 documents 'circular subregistries are permitted; gas limit is the natural bound'. Probe: how deep can you go before the gas bound bites; does the bound report a useful error or silently return a stale resolver.",
+    "EAC bitmap exhaustion — src/access-control/EnhancedAccessControl.sol + EACBaseRolesLib. Role assignee count at 15-cap boundary, root-resource role overlap with token-resource role, ROLE_*_ADMIN nybble vs regular nybble interactions during _getSettableRoles.",
+    "L2ReverseRegistrar signature paths — setNameForAddrWithSignature + setNameForOwnableWithSignature + _validateSignature + _validateAndUpdateInception. Cross-chain signature reuse via different chainIds, ERC6492 deployment-payload edge cases (counterfactual wallet), inception not advanced on syncName (just rejected by recent run — keep tested).",
+    "ApprovedUpgradeGate selector collisions or expiry edge cases — src/registry/ApprovedUpgradeGate.sol. Approved implementation list mutation timing: can a deprecated impl be re-listed and used to break storage layout assumptions; is approval per-target-version (proxiableUUID + bytecode hash) or just per-address?",
+    "ENSV2Resolver fallback path to ENSV1Resolver — src/resolver/ENSV2Resolver.sol + ENSV1Resolver. During v1->v2 migration, what happens to a name that exists in both? Which resolver wins; can the v1 resolver shadow a v2 update; can an unmigrated name have its v1 resolution poisoned?",
+    "Audit cycle commit range 2026-03-16 to 2026-05-06 (commit ffe4a73) — read the diffs to find fix patterns and confirm none regressed. Especially focus on commits touching access-control, migration, ApprovedUpgradeGate.",
+    "Post-cycle commits b8c09470 (Add Storage Gaps) — verify the gap insertion preserves existing slot assignments and that no proxy deployed under a pre-cycle RC tag would suffer slot collision on upgrade."
+  ],
+  "auditCycleFixCommits_2026_Q2": {
+    "purpose": "Reference list of all 'Fix' commits the ENS team landed during the March-May 2026 private audit cycle. Anything matching a class on this list was already CAUGHT by their auditors and is at risk of false-positive re-discovery. For each, hunters should check: (a) is the fix complete? (b) are there sibling code paths the fix didn't touch?",
+    "commits": [
+      {
+        "sha": "b682ca4c",
+        "date": "2026-05-04",
+        "title": "Fix PermissionedRegistry Batch Transfer Behavior (#296)",
+        "areas": [
+          "registry-batch-transfer"
+        ]
+      },
+      {
+        "sha": "580c60a2",
+        "date": "2026-04-30",
+        "title": "fix/l2-reverse-registrar-inception (#289)",
+        "areas": [
+          "reverse-registrar-inception"
+        ]
+      },
+      {
+        "sha": "db72f192",
+        "date": "2026-04-30",
+        "title": "fix/wrapper-registry-upgrade-gate (#290)",
+        "areas": [
+          "wrapper-registry-upgrade",
+          "approved-upgrade-gate"
+        ]
+      },
+      {
+        "sha": "4ee42184",
+        "date": "2026-04-29",
+        "title": "fix: gate wrapper registry upgrades",
+        "areas": [
+          "wrapper-registry-upgrade",
+          "approved-upgrade-gate"
+        ]
+      },
+      {
+        "sha": "602dd8e8",
+        "date": "2026-04-29",
+        "title": "fix: advance reverse registrar inception on direct writes",
+        "areas": [
+          "reverse-registrar-inception"
+        ]
+      },
+      {
+        "sha": "376a0c33",
+        "date": "2026-04-27",
+        "title": "Fix revoke of fine-grained PermissionedResolver roles (#279)",
+        "areas": [
+          "permissioned-resolver",
+          "fine-grained-roles"
+        ]
+      },
+      {
+        "sha": "f3576f55",
+        "date": "2026-04-27",
+        "title": "Fix ResolverProfileRewriterLib memory overflow [Again] (#283)",
+        "areas": [
+          "resolver-profile-rewriter",
+          "memory-overflow"
+        ],
+        "highRiskFlag": "Title says 'Again' — patched twice. Past attempts were incomplete. New fix added bounds checks + tests for malicious calldata, but malicious-jumps-count path (huge bytes[] length causing gas exhaustion on inner loop) is not obviously bounds-checked. Worth a fresh fuzz."
+      },
+      {
+        "sha": "9f26a8f0",
+        "date": "2026-04-24",
+        "title": "Fix refactor PermissionedRegistry.register() permission avoidance (#281)",
+        "areas": [
+          "registry-permission-check"
+        ],
+        "fixSummary": "Added internal _register(..., bool checkRoles). register() calls with true; WrapperRegistry._inject() calls with false. Cleans up a permission-check path that was apparently ambiguous before."
+      },
+      {
+        "sha": "9e8042d5",
+        "date": "2026-04-24",
+        "title": "Fix transfer of expired PermissionedRegistry tokens (#278)",
+        "areas": [
+          "registry-transfer",
+          "expiry"
+        ]
+      },
+      {
+        "sha": "2667b370",
+        "date": "2026-04-23",
+        "title": "Fix EAC and PermissionedRegistry onRoles callback event ordering (#273)",
+        "areas": [
+          "eac",
+          "registry-onroles",
+          "event-ordering"
+        ]
+      },
+      {
+        "sha": "f52cca03",
+        "date": "2026-04-23",
+        "title": "Fix LockedMigrationReceiver to support Unlocked Emancipated 3LD+ (#265)",
+        "areas": [
+          "migration",
+          "emancipated-child"
+        ],
+        "relatesToFalsifiedProbe": "manualRunHistory_2026-05-24.falsifiedFindings[0] — my probe 1 attempted the emancipated branch from a different angle (CANNOT_SET_RESOLVER fuse) and was structurally unreachable. The team's #265 fix targeted the SAME branch for a different reason (3LD+ support). Both confirm this branch is fragile and worth re-fuzzing."
+      },
+      {
+        "sha": "c2892997",
+        "date": "2026-04-23",
+        "title": "Assert resource != 0 during PermissionedRegistry.register() (#268)",
+        "areas": [
+          "registry-register",
+          "input-validation"
+        ]
+      },
+      {
+        "sha": "e8696c67",
+        "date": "2026-03-19",
+        "title": "fix/permreg-transfer-0 (#252)",
+        "areas": [
+          "registry-transfer",
+          "zero-address"
+        ]
+      },
+      {
+        "sha": "9e5b67d3",
+        "date": "2026-03-18",
+        "title": "add StrictERC1155Holder",
+        "areas": [
+          "erc1155-holder",
+          "strict-receiver"
+        ],
+        "noteFromManualRun": "Predates my 2026-05-24 'DAO bricked by grantRoles regenerate' soft-finding. The team had StrictERC1155Holder on their mind during the audit — they knew strict receivers exist. The team's deliberate decision to NOT update _regenerate to skip receiver callbacks suggests they accept this as 'integrators must use ERC1155Holder'. Reinforces my downgrade of that finding to integration-constraint-by-design."
+      }
+    ],
+    "useAsContext": "For every new candidate, grep this list for matching keywords (e.g., 'transfer', 'register', 'inception', 'upgrade-gate'). If a match exists AND the team's fix appears complete, classify the candidate as 'fixed-in-cycle, only file if the fix is incomplete'.",
+    "highValueResidual": [
+      "f3576f55 (ResolverProfileRewriterLib) — patched twice; the malicious-jumps-count gas-exhaustion path is not obviously addressed by the new bounds check. The fix focuses on memory writes; runtime gas exhaustion via huge bytes[] count is a different vector. Worth a fuzz test.",
+      "f52cca03 (LockedMigrationReceiver emancipated 3LD+) — area is structurally complex, the team has touched it multiple times in different commits. Probably exhausted but worth checking commit 9e5b67d3's predecessor history."
+    ]
+  },
+  "argusRunHistory_5766c903": {
+    "auditId": "5766c903",
+    "trigger": "Run AFTER profile improvements (auditCycleFixCommits + extended investigatedSoftFindings + meta-hunter routing fix + idle-timeout-per-effort fix)",
+    "report": "reports/ens-v2-final.json",
+    "candidatesRaised": 30,
+    "promotedFindings": 7,
+    "candidateClassToFateMapping": {
+      "ethregistrar-commitment-missing-paymentToken (4 variants)": "RE-DISCOVERY of manualRunHistory_2026-05-18 + investigatedSoftFindings — REJECT",
+      "hca-factory-sender-spoofing (3 variants)": "RE-DISCOVERY + OUT-OF-SCOPE (Rhinestone) — REJECT",
+      "user-registry-uups (6 variants)": "REJECT centralization-by-design (per-user proxy, user is upgrade authority)",
+      "l2-reverse-sync-name (3 variants)": "REJECT permissionless-by-design (covered in investigatedSoftFindings + notABug)",
+      "oracle-payment-decimal (3 variants)": "REJECT centralization (covered in investigatedSoftFindings)",
+      "upgradable-universal-resolver-proxy (4 variants)": "REJECT centralization-by-design (admin-EOA upgrade authority is documented)",
+      "permanent-resolver-trap-via-pre-sale-role-revocation": "NOT A BUG -- see notABug.not-a-bug-pre-sale-role-strip-marketplace-trap. Refuted by 3 explicit ENS public-doc quotes. Initial HIGH claim was over-confident; I failed to check docs.ens.domains before confirming.",
+      "candidate-user-registry-subregistry-post-sale-upgrade-trap": "Soft finding — see investigatedSoftFindings.soft-subregistry-upgrade-authority-survives-parent-sale. Trivial workaround (buyer setSubregistry) blocks Medium claim",
+      "candidate-permissioned-resolver-post-transfer-upgrade-authority-retained": "Soft finding — see investigatedSoftFindings.soft-resolver-upgrade-authority-survives-name-sale. Trivial workaround (buyer setResolver) blocks Medium claim. NB: pre-sale-strip variant CONFIRMED separately because it eliminates this workaround",
+      "candidate-user-registry-uups-no-upgrade-gate (1)": "REJECT centralization-by-design (same as 6-variant above)",
+      "l2-reverse-batch-set-name-no-inception-advance (1)": "RE-DISCOVERY of l2reverse-syncname-inception class — REJECT (batchSetName from a contract-of-record DOES advance inception; the candidate body is conflated)"
+    },
+    "netReportableFindings": 0,
+    "noteOnNovelty": "The single confirmed finding came from the ADVERSARIAL meta-hunter, which only dispatched on this run because of the surface-context fix recognizing identity/naming surfaces as cross-state-heavy. Confirms the meta-hunter routing fix is paying off",
+    "noteOnRedundancy": "27 of 30 candidates were re-discoveries of previously-rejected classes. Profile dedup is now strong; the meta-hunters are still the value-add path"
+  },
+  "attackClass_post_sale_authority_retention": {
+    "_doc": "Cross-protocol attack class: when a protocol lets users deploy their own contracts (resolvers, subregistries, satellites) and those contracts have their OWN access-control state (decoupled from a parent NFT/token), a malicious seller can retain post-sale authority on the satellite contract because parent-NFT transfer does NOT touch satellite state.",
+    "applicableProtocols": [
+      "ENS v2 (confirmed)",
+      "any naming/identity protocol with user-deployed satellites",
+      "any indexing/curation protocol where signal/subgraph contracts are user-deployed (relevant for The Graph)"
+    ],
+    "variants": {
+      "variant-A-resolver-upgrade": "Seller deploys resolver with self-admin, never transfers admin; after parent NFT sale, seller upgrades resolver to malicious impl. Mitigation: buyer setResolver. Severity: usually low-medium",
+      "variant-B-subregistry-upgrade": "Same shape, subregistry. Mitigation: buyer setSubregistry (loses subdomain history). Severity: usually medium",
+      "variant-C-pre-sale-role-strip": "Seller pre-revokes the buyer's ability to setResolver/setSubregistry BEFORE transfer, by exploiting that self-administering roles can be self-revoked AND the protocol root has no re-grant authority. Mitigation: NONE (the strip blocks every recovery path). Severity: HIGH — direct theft of buyer's funds + ongoing drain",
+      "variant-D-subregistry-pre-population": "Seller pre-populates subregistry with subdomains that point to attacker addrs. Same setSubregistry mitigation. Severity: usually low"
+    },
+    "auditChecks": [
+      "Does the protocol allow user-deployed satellite contracts (resolvers, subregistries, indexers)?",
+      "Do satellite contracts have INDEPENDENT access-control state from the parent NFT/token?",
+      "Does parent transfer cascade to satellite admin transfer? (Almost never)",
+      "Can the SELLER pre-revoke buyer-side recovery roles on the parent? (THE killer question — checks for variant-C)",
+      "Is there a protocol-root authority that can RE-GRANT roles that were revoked? (If not, the strip is permanent)",
+      "Does the marketplace integration surface per-role assignee state to the buyer? (If not, the attack is plausible)"
+    ],
+    "graphRelevance": "The Graph has subgraph manifests, dispute arbitration, indexer/curator delegation. Check if subgraph deployers retain post-publish authority over published manifests; check if delegators have a 'strip' primitive analogous to revokeRoles"
+  }
 }

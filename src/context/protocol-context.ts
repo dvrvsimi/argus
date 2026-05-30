@@ -14,6 +14,12 @@ import { readFile, readdir } from 'fs/promises';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import type { DeterministicContext } from './deterministic.js';
+import {
+  fetchImmunefiKnownIssues,
+  exclusionsToNotABug,
+  findKnownIssuesInRepo,
+  repoKnownIssuesToNotABug,
+} from './scope-detector.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -140,6 +146,35 @@ export interface ProtocolEntry {
   invariants: string[];
   historicalExploitClasses: string[];
   notABug: string[];
+  /**
+   * Optional explicit Immunefi slug (e.g. "thegraph", "ens", "ethena").
+   * If absent, the loader derives it from `bountyMeta.program` URL.
+   * When the caller invokes matchProtocol with an Immunefi slug from the
+   * acquisition pipeline, the matcher prefers a profile whose
+   * immunefiSlug matches over any fingerprint score — same protocol,
+   * authoritatively keyed.
+   */
+  immunefiSlug?: string;
+  /**
+   * Optional bounty metadata block. Profiles use a free shape:
+   *   { program: "https://immunefi.com/bug-bounty/<slug>/", ... }
+   * The loader extracts the slug from `program` and back-fills
+   * `immunefiSlug` so the matcher can look it up uniformly.
+   */
+  bountyMeta?: Record<string, unknown> & { program?: string };
+  /**
+   * LEGACY structured fields. Older profiles split rejection rules across
+   * three sections (notABug, investigatedSoftFindings, immunefiExclusions).
+   * The runtime now consumes a single source — these are merged into
+   * notABug at load time. Keep declared so they don't get silently dropped
+   * by JSON.parse / type assertion. New profiles should put everything in
+   * notABug.
+   */
+  /** Free-shape — different profiles use different field names. Loader pulls
+   *  whichever of {verdict, matchRule, hypothesis, why_likely_rejected,
+   *  root_cause, title, description} contains the rejection summary. */
+  investigatedSoftFindings?: Array<Record<string, unknown> & { id?: string }>;
+  immunefiExclusions?: Array<Record<string, unknown> & { id?: string }>;
   auditorHeuristics: string[];
   entryPoints?: string[];
   /** Per-file attack surface targeting — rendered to hunters as concrete search directives. */
@@ -208,7 +243,8 @@ export async function loadProtocols(): Promise<ProtocolEntry[]> {
     for (const file of files) {
       if (!file.endsWith('.json')) continue;
       const content = await readFile(join(dir, file), 'utf-8');
-      entries.push(JSON.parse(content) as ProtocolEntry);
+      const raw = JSON.parse(content) as ProtocolEntry;
+      entries.push(backfillImmunefiSlug(mergeLegacyRejectionFields(raw)));
     }
   } catch (e) {
     // If the dir doesn't exist, return empty — matcher will fall through to unknown
@@ -216,6 +252,113 @@ export async function loadProtocols(): Promise<ProtocolEntry[]> {
   }
   _protocolCache = entries;
   return entries;
+}
+
+/**
+ * Derive `immunefiSlug` from `bountyMeta.program` if the profile didn't set
+ * it explicitly. Recognized URL shapes:
+ *   - https://immunefi.com/bug-bounty/<slug>/...
+ *   - https://immunefi.com/bug-bounty/<slug>
+ *
+ * If neither an explicit immunefiSlug nor a parseable program URL exists,
+ * the field stays undefined — slug-based lookup is skipped for that profile.
+ *
+ * Protocol-agnostic: works for any program-id. No hardcoded protocol names.
+ */
+function backfillImmunefiSlug(entry: ProtocolEntry): ProtocolEntry {
+  if (entry.immunefiSlug && entry.immunefiSlug.trim().length > 0) return entry;
+
+  const programUrl = entry.bountyMeta?.program;
+  if (typeof programUrl !== 'string' || programUrl.trim().length === 0) return entry;
+
+  const match = programUrl.match(/immunefi\.com\/bug-bounty\/([^\/?#]+)/i);
+  if (!match) return entry;
+
+  return { ...entry, immunefiSlug: match[1].toLowerCase() };
+}
+
+/**
+ * Extract an Immunefi-style program slug from a full URL or pre-extracted
+ * slug. Accepts:
+ *   - "thegraph"
+ *   - "https://immunefi.com/bug-bounty/thegraph/"
+ *   - "https://immunefi.com/bug-bounty/thegraph/scope/"
+ *
+ * Returns the lowercased slug, or null if the input doesn't look like
+ * either. Tolerant: trims whitespace, ignores trailing slashes.
+ */
+export function extractImmunefiSlug(input: string | undefined | null): string | null {
+  if (!input) return null;
+  const trimmed = input.trim();
+  if (trimmed.length === 0) return null;
+  const urlMatch = trimmed.match(/immunefi\.com\/bug-bounty\/([^\/?#]+)/i);
+  if (urlMatch) return urlMatch[1].toLowerCase();
+  // Bare slug — must look like a program id (no scheme, no slash, no spaces)
+  if (/^[a-z0-9][a-z0-9_-]*$/i.test(trimmed)) return trimmed.toLowerCase();
+  return null;
+}
+
+/**
+ * Auto-promote legacy `investigatedSoftFindings.verdict` and
+ * `immunefiExclusions.matchRule` into `notABug` so the runtime sees ONE
+ * source of rejection rules. Profiles that have already migrated
+ * (everything-in-notABug) pass through unchanged. Profiles that still use
+ * the old split schema (ethena, graph-horizon, hyperbridge as of
+ * 2026-05-24) get auto-merged in memory — no data loss, no behavior split.
+ */
+function mergeLegacyRejectionFields(entry: ProtocolEntry): ProtocolEntry {
+  const promoted: string[] = [];
+
+  // Field name varies across profiles: hyperbridge uses `why_likely_rejected`
+  // / `root_cause`, ens-v2 used `verdict`, others use `matchRule`. Pull
+  // whichever field has the rejection summary.
+  const pickRejectionText = (obj: Record<string, unknown>): string | undefined => {
+    const candidates = [
+      'verdict',
+      'why_likely_rejected',
+      'matchRule',
+      'match_rule',
+      'root_cause',
+      'rootCause',
+      'hypothesis',
+      'description',
+      'title',
+    ];
+    for (const key of candidates) {
+      const v = obj[key];
+      if (typeof v === 'string' && v.trim().length > 0) return v.trim();
+    }
+    return undefined;
+  };
+
+  for (const soft of entry.investigatedSoftFindings ?? []) {
+    const text = pickRejectionText(soft as Record<string, unknown>);
+    if (text) {
+      const idPart = soft.id ? `[soft:${soft.id}] ` : '';
+      promoted.push(`${idPart}${text}`);
+    }
+  }
+
+  for (const excl of entry.immunefiExclusions ?? []) {
+    const text = pickRejectionText(excl as Record<string, unknown>);
+    if (text) {
+      const source = typeof (excl as Record<string, unknown>).source === 'string'
+        ? ` (source: ${(excl as Record<string, unknown>).source as string})`
+        : '';
+      promoted.push(`Immunefi exclusion list: ${text}${source}.`);
+    }
+  }
+
+  if (promoted.length === 0) return entry;
+
+  // Dedup by exact-string match against existing notABug entries.
+  const existing = new Set((entry.notABug ?? []).map((s) => s.toLowerCase()));
+  const novel = promoted.filter((p) => !existing.has(p.toLowerCase()));
+
+  return {
+    ...entry,
+    notABug: [...(entry.notABug ?? []), ...novel],
+  };
 }
 
 /** Load the exploit catalog keyed by protocol type. */
@@ -357,13 +500,105 @@ function scoreMatch(entry: ProtocolEntry, ctx: DeterministicContext): number {
 }
 
 /**
+ * Assemble a ProtocolMatch around a chosen primary entry. Centralizes the
+ * generic-entry lookup + exploit-catalog merge so both the slug-based fast
+ * path and the fingerprint-scoring path produce identical-shape matches.
+ */
+function buildMatch(
+  entry: ProtocolEntry,
+  protocols: ProtocolEntry[],
+  catalog: ExploitCatalog,
+  ctx: DeterministicContext,
+  opts: { confidence: number; matchReason: string },
+): ProtocolMatch {
+  const genericEntry = entry.type && entry.type !== 'unknown'
+    ? protocols.find((p) => p.id === `${entry.type}-generic`) ?? null
+    : null;
+
+  const relevantExploits: ExploitEntry[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (entries: ExploitEntry[] | undefined): void => {
+    if (!entries) return;
+    for (const ex of entries) {
+      if (seen.has(ex.name)) continue;
+      seen.add(ex.name);
+      relevantExploits.push(ex);
+    }
+  };
+  pushUnique(catalog[entry.type]);
+  pushUnique(catalog['_generic']);
+
+  return {
+    entry,
+    genericEntry,
+    confidence: opts.confidence,
+    matchReason: opts.matchReason,
+    relevantExploits,
+    overflowChecksEnabled: ctx.buildFlags.overflowChecks,
+    readmeSnippet: ctx.readmeSnippet || '',
+  };
+}
+
+/**
+ * Optional input signals for protocol matching beyond the deterministic
+ * fingerprint. Provided by orchestrators that know the bounty surface
+ * (e.g., when the audit was launched against an Immunefi URL).
+ *
+ * Slug-based lookup is AUTHORITATIVE: if a profile in the library declares
+ * the same Immunefi slug, it's returned at confidence=1.0 regardless of
+ * fingerprint score. This handles monorepos where the deterministic
+ * fingerprint can miss the dependency surface (workspace-level package.json
+ * doesn't list `@graphprotocol/contracts`, etc.).
+ */
+export interface ProtocolMatchOptions {
+  /**
+   * Immunefi slug or full bounty URL. Examples:
+   *   - "thegraph"
+   *   - "https://immunefi.com/bug-bounty/thegraph/"
+   *   - "https://immunefi.com/bug-bounty/thegraph/scope/"
+   */
+  immunefi?: string;
+}
+
+/**
  * Match a target's deterministic context against the protocol library.
  * Returns both the best specific match (or generic fallback) AND the generic-for-type entry.
  * This gives hunters the full picture: specific invariants + broad class wisdom.
+ *
+ * When `options.immunefi` is provided and any profile declares a matching
+ * immunefiSlug (explicit or derived from bountyMeta.program), that profile
+ * wins immediately at confidence=1.0. Fingerprint scoring is the FALLBACK
+ * path for repos without an Immunefi URL, not the primary path.
  */
-export async function matchProtocol(ctx: DeterministicContext): Promise<ProtocolMatch> {
+export async function matchProtocol(
+  ctx: DeterministicContext,
+  options: ProtocolMatchOptions = {},
+): Promise<ProtocolMatch> {
   const protocols = await loadProtocols();
   const catalog = await loadExploitCatalog();
+
+  // 0. Slug-based authoritative match — if the caller passed an Immunefi
+  //    slug (or full bounty URL), look it up against every profile's
+  //    immunefiSlug field. Win immediately if found.
+  const requestedSlug = extractImmunefiSlug(options.immunefi);
+  if (requestedSlug) {
+    const slugMatch = protocols.find(
+      (p) =>
+        !p.id.endsWith('-generic') &&
+        p.id !== 'unknown' &&
+        typeof p.immunefiSlug === 'string' &&
+        p.immunefiSlug.toLowerCase() === requestedSlug,
+    );
+    if (slugMatch) {
+      return buildMatch(slugMatch, protocols, catalog, ctx, {
+        confidence: 1.0,
+        matchReason: `Matched ${slugMatch.id} by Immunefi slug '${requestedSlug}' (bountyMeta.program → immunefiSlug). Slug lookup is authoritative for bountied audits — fingerprint score not consulted.`,
+      });
+    }
+    // No slug match — fall through to fingerprint scoring. Log so the
+    // operator notices a missing profile rather than silently degrading.
+    console.warn(`[protocol-context] Immunefi slug '${requestedSlug}' has no matching profile in the curated library; falling back to fingerprint scoring.`);
+  }
 
   // 1. Score every NON-generic protocol entry
   const scored = protocols
@@ -450,5 +685,67 @@ export async function matchProtocol(ctx: DeterministicContext): Promise<Protocol
     relevantExploits,
     overflowChecksEnabled: ctx.buildFlags.overflowChecks,
     readmeSnippet: ctx.readmeSnippet || '',
+  };
+}
+
+/**
+ * Augment a ProtocolMatch with auto-fetched public known-issues sources:
+ * 1. Immunefi mirror `knownIssues` + `customOutOfScopeInformation` +
+ *    `defaultOutOfScopeSmartContract` + `customProhibitedActivities`
+ * 2. Repo-side known-issues / audit-notes / threat-model files
+ *
+ * Both sources are best-effort — network or filesystem failures do not
+ * throw, they just produce zero augmentation. Protocol-agnostic: works
+ * for any program ID and any repository.
+ *
+ * Returns a new ProtocolMatch with `entry.notABug` extended. Original
+ * entry is not mutated (cache safety).
+ *
+ * @param match The base ProtocolMatch from `matchProtocol`.
+ * @param opts.immunefiUrl Optional Immunefi bounty URL. If provided,
+ *                         pulls knownIssues from the public mirror.
+ * @param opts.repoRoot Optional repository root. If provided, scans for
+ *                      KNOWN_ISSUES.md / AUDIT.md / SECURITY.md / etc.
+ */
+export async function augmentMatchWithPublicSources(
+  match: ProtocolMatch,
+  opts: { immunefiUrl?: string; repoRoot?: string },
+): Promise<ProtocolMatch> {
+  const added: string[] = [];
+
+  if (opts.immunefiUrl) {
+    try {
+      const exclusions = await fetchImmunefiKnownIssues(opts.immunefiUrl);
+      added.push(...exclusionsToNotABug(exclusions));
+    } catch (err) {
+      console.warn(`[protocol-context] Immunefi known-issues fetch failed (continuing): ${(err as Error).message}`);
+    }
+  }
+
+  if (opts.repoRoot) {
+    try {
+      const files = await findKnownIssuesInRepo(opts.repoRoot);
+      added.push(...repoKnownIssuesToNotABug(files));
+    } catch (err) {
+      console.warn(`[protocol-context] Repo known-issues scan failed (continuing): ${(err as Error).message}`);
+    }
+  }
+
+  if (added.length === 0) return match;
+
+  // Dedup by case-insensitive exact match against the entry's existing notABug.
+  const existing = new Set(match.entry.notABug.map((s) => s.toLowerCase()));
+  const novel = added.filter((rule) => !existing.has(rule.toLowerCase()));
+
+  if (novel.length === 0) return match;
+
+  console.log(`[protocol-context] Augmented '${match.entry.id}' notABug with ${novel.length} auto-fetched rule(s) from public sources`);
+
+  return {
+    ...match,
+    entry: {
+      ...match.entry,
+      notABug: [...match.entry.notABug, ...novel],
+    },
   };
 }

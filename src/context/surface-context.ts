@@ -126,6 +126,7 @@ function hasPrecisionBoundarySignals(files: FileContent[]): boolean {
 export function shouldOpenMetaHunters(surfaceContext: SurfaceContext | undefined): boolean {
   const surfaces = surfaceSet(surfaceContext);
   return [
+    // DeFi / bridge surfaces — original cross-state-heavy seed.
     'accountant',
     'settlement',
     'precompile-reader',
@@ -139,6 +140,22 @@ export function shouldOpenMetaHunters(surfaceContext: SurfaceContext | undefined
     'distribution',
     'bridge',
     'vault',
+    // Identity / naming / authority surfaces — also cross-state-heavy:
+    // role propagation, registry hierarchy, migration translation, recursive
+    // resolution, sender-equivalence overrides. Originally this gate was
+    // tuned only for DeFi and silently skipped meta-hunters on naming /
+    // identity protocols where multi-step authority chains and migration
+    // translation are the dominant attack vectors.
+    'registry',
+    'registry-authority',
+    'registrar',
+    'registrar-pricing',
+    'migration',
+    'universal-resolution',
+    'dns-resolution',
+    'hca',
+    'access-control',
+    'upgradeability',
   ].some((surface) => surfaces.has(surface));
 }
 
@@ -164,7 +181,13 @@ function hasCrossStateDependencySignals(files: FileContent[]): boolean {
       (
         /(?:escrow|bridge)/i.test(file.content) &&
         /(?:claim|redeem|yield|surplus|pending|obligation|reserve|settle)/i.test(file.content)
-      )
+      ) ||
+      // Identity / naming / authority cross-state signals: role propagation,
+      // migration translation, registry-hierarchy traversal, sender-equivalence.
+      // These create multi-function value-control chains that meta-hunters
+      // are designed to chase — e.g., role X granted in fn A flows into role
+      // check in fn B which then authorizes mutation in fn C.
+      /(?:_regenerate|_transferRoles|_onRolesGranted|_onRolesRevoked|setSubregistry|setResolver|migrationController|wrapperReceiver|_msgSenderWithHcaEquivalence|findCanonicalName|getResolverCallback|_inject)\s*\(/i.test(file.content)
     ),
   );
 }

@@ -3,7 +3,11 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     environment: 'node',
-    include: ['test/unit/**/*.test.ts', 'tests/unit/**/*.test.ts'],
+    include: [
+      'test/unit/**/*.test.ts',
+      'tests/unit/**/*.test.ts',
+      'tests/integration/**/*.test.ts',
+    ],
     exclude: [
       'dist/**',
       'node_modules/**',
@@ -11,5 +15,6 @@ export default defineConfig({
       'test/results/**',
       'test/output/**',
     ],
+    testTimeout: 60_000, // integration tests load real repos
   },
 });

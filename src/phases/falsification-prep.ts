@@ -9,11 +9,16 @@ import {
 } from '../context/surface-context.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import { formatValidationMemoryContext, type MemoryStore } from '../memory/store.js';
-import type { FileContent, FindingV2, SurfaceContext } from '../types/index.js';
+import type { FileContent, FindingV2, RelationalGraph, SurfaceContext } from '../types/index.js';
 import type { FalsificationContext } from '../verify/falsifier.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from '../verify/execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
 import { extractLedgerModel } from '../verify/ledger.js';
+import {
+  extractExcludedAttackClasses,
+  fetchImmunefiKnownIssues,
+  type ExcludedAttackClass,
+} from '../context/scope-detector.js';
 
 export interface BuildFalsificationContextInput {
   repoPath: string;
@@ -30,6 +35,17 @@ export interface BuildFalsificationContextInput {
   invariantProbePlans?: InvariantProbePlan[];
   surfaceContext?: SurfaceContext;
   memoryStore: MemoryStore;
+  /**
+   * Pre-computed relational graph (call/storage/trust map). Used by the
+   * chain-hunter citation validator to reject findings that cite graph
+   * node ids not in the actual graph (invented-graph-citation gate).
+   */
+  relationalGraph?: RelationalGraph;
+  /**
+   * Immunefi bounty URL — when present, the categorical out-of-scope
+   * attack-class filter is populated for the falsifier pre-filter.
+   */
+  immunefiUrl?: string;
   logger?: (message: string) => void;
 }
 
@@ -54,6 +70,25 @@ export async function buildFalsificationContext(
     fileContentMap.set(file.path, file.content);
   }
 
+  // Extract program-published out-of-scope attack classes for the
+  // categorical pre-filter. Best-effort — no network or no key = empty
+  // list, falsifier proceeds without class-level filtering.
+  let excludedAttackClasses: ExcludedAttackClass[] = [];
+  if (input.immunefiUrl) {
+    try {
+      const exclusions = await fetchImmunefiKnownIssues(input.immunefiUrl);
+      excludedAttackClasses = extractExcludedAttackClasses(exclusions);
+      if (excludedAttackClasses.length > 0) {
+        input.logger?.(
+          `[FALSIFY] Loaded ${excludedAttackClasses.length} out-of-scope attack class(es) ` +
+          `for categorical pre-filter: ${excludedAttackClasses.map((c) => c.label).join(', ')}`
+        );
+      }
+    } catch (err) {
+      input.logger?.(`[FALSIFY] Out-of-scope class extraction failed (continuing): ${(err as Error).message}`);
+    }
+  }
+
   const context: FalsificationContext = {
     fileContentMap,
     repoPath: input.repoPath,
@@ -65,7 +100,9 @@ export async function buildFalsificationContext(
     executionProbe: input.executionProbe,
     invariantProbeResults: input.invariantProbeResults,
     invariantProbePlans: input.invariantProbePlans,
+    excludedAttackClasses,
     ledgerModel: extractLedgerModel(input.files),
+    relationalGraph: input.relationalGraph,
   };
 
   const protocolId = normalizeProtocolIdFromTarget(input.repoPath);

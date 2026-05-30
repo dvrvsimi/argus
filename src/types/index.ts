@@ -10,6 +10,156 @@ export interface FileContent {
   chars: number;
 }
 
+// ─── Relational Graph (Phase: cross-contract context layer) ─────────────────
+// Protocol-agnostic deterministic graph computed at scope time. Every hunter
+// gets a personalized slice of this graph injected into its prompt so it can
+// reason across files/contracts without re-discovering relations.
+//
+// Nodes are function-level (plus modifiers/variables/events as adjacent
+// metadata). Edges encode calls, inheritance, reads/writes, and bounded
+// reachability. The chain-hunter consumes the graph directly — it does not
+// re-extract relations.
+
+/** Kinds of nodes the graph tracks. */
+export type RelationalNodeKind = 'function' | 'modifier' | 'variable' | 'event' | 'contract';
+
+/** Distinguishes the call-type semantics for an edge. */
+export type RelationalCallType =
+  | 'internal'
+  | 'external'
+  | 'library'
+  | 'delegatecall'
+  | 'staticcall'
+  | 'create'
+  | 'unknown';
+
+/** Kinds of edges the graph tracks. */
+export type RelationalEdgeKind =
+  | 'calls'          // function → function (with callType detail)
+  | 'inherits'       // contract → contract
+  | 'reads'          // function → storage variable
+  | 'writes'         // function → storage variable
+  | 'modifies'       // function → modifier (decorates)
+  | 'reaches'        // bounded BFS reachability (function → function)
+  | 'gates'          // modifier → role
+  | 'transitions'    // function → state-variable transition
+  | 'passes-memory'  // function → callee; arg is a memory/calldata local/struct snapshot
+  | 'temporal-after';// intra-function ordering (currently encoded as node metadata, not edges)
+
+/** A single function (or modifier/variable/event/contract) node. */
+export interface RelationalNode {
+  /** Stable id: `<file>::<contract>::<symbol>[(<paramTypes>)]` */
+  id: string;
+  /** Repo-relative file path. */
+  file: string;
+  /** Contract/library/interface that owns the symbol; `null` if free-floating. */
+  contract: string | null;
+  /** Bare symbol name. */
+  name: string;
+  /** Kind of node. */
+  kind: RelationalNodeKind;
+  /** 1-indexed start line in the file. */
+  line?: number;
+  /** Function signature with paramTypes, e.g. `presentPOI(address,bytes32,uint256)`. */
+  signature?: string;
+  /** Solidity visibility. */
+  visibility?: 'public' | 'external' | 'internal' | 'private' | 'unknown';
+  /** Mutability modifiers (`view`, `pure`, `payable`). */
+  mutability?: string;
+  /** Modifier-chain names applied to the function. */
+  modifiers?: string[];
+  /** Role identifiers parsed from `onlyRole(ROLE_X)` modifier args. */
+  roles?: string[];
+  /** Storage state-variables this function reads. */
+  reads?: string[];
+  /** Storage state-variables this function writes. */
+  writes?: string[];
+  /** External calls in raw `Target.method` form. */
+  calls?: string[];
+  /** Inheritance lineage (for `contract` nodes). */
+  inherits?: string[];
+  /** Crude arithmetic-density count (`+ - * / %` operator hits). */
+  arithmeticOps?: number;
+  /** Returns at least one cross-contract `.call*` / `delegatecall` low-level edge. */
+  hasLowLevelCall?: boolean;
+  /**
+   * Conditions captured from `require(cond, ...)` calls inside the body.
+   * Deduped, sorted, capped at 16 entries (each entry ≤ 80 chars). Empty/
+   * absent when the symbol is an interface stub or has no requires.
+   */
+  requires?: string[];
+  /**
+   * Per-function ordered log of body operations, used by the chain-hunter to
+   * spot temporal patterns like "write then external call". Read/write/call
+   * entries are recorded in source order, capped at 32 entries to bound
+   * payload size.
+   */
+  temporalOrdering?: Array<{
+    kind: 'read' | 'write' | 'call';
+    target: string;
+    line: number;
+  }>;
+}
+
+/** A typed edge between two nodes (by id). */
+export interface RelationalEdge {
+  from: string;
+  to: string;
+  kind: RelationalEdgeKind;
+  /** Optional sub-type (e.g. `delegatecall` for a `calls` edge). */
+  callType?: RelationalCallType;
+  /** Optional source line for the edge (for `calls`/`reads`/`writes`). */
+  line?: number;
+}
+
+/** A role mapping: function → modifier → role → holders. */
+export interface RoleEdge {
+  /** Function id that is gated by the role. */
+  functionId: string;
+  /** Role identifier (e.g. `DEFAULT_ADMIN_ROLE`). */
+  role: string;
+  /** Concrete static holders resolved from `_grantRole(role, addr)` (best-effort). */
+  staticHolders: string[];
+}
+
+/** A storage variable that behaves as a state machine + functions that transition it. */
+export interface StateMachineRecord {
+  /** Storage variable name (assumed enum-like). */
+  variable: string;
+  /** Contract that owns the variable. */
+  contract: string;
+  /** Function ids that write the variable. */
+  transitionFunctions: string[];
+}
+
+/** The complete relational graph for a repo. */
+export interface RelationalGraph {
+  /** Indexed by node id. */
+  nodes: Map<string, RelationalNode>;
+  /** All edges. Order is deterministic (insertion order). */
+  edges: RelationalEdge[];
+  /** Role-gating edges (function ↔ role ↔ holders). */
+  roleMap?: RoleEdge[];
+  /** Detected enum-like state machines and the functions that transition them. */
+  stateMachines?: StateMachineRecord[];
+  /** Which extractor produced this graph (for logging/debug). */
+  extractor: 'slither' | 'fallback' | 'merged' | 'empty';
+  /** Per-file extractor used (for partial-merge cases). */
+  fileExtractors?: Record<string, 'slither' | 'fallback'>;
+}
+
+/** Personalized slice of the graph injected into a hunter prompt. */
+export interface RelationalContext {
+  /** Pre-formatted XML-wrapped injection string ready to splice into a hunter prompt. */
+  injectionText: string;
+  /** Tokenizer estimate (chars/4 heuristic). */
+  tokenEstimate: number;
+  /** Node ids included in the injection, in rank order. */
+  includedNodes: string[];
+  /** Human-readable label of the personalization seed used. */
+  rankPersonalization: string;
+}
+
 // Chain and language detection
 export type ChainType = 'solana' | 'evm' | 'stellar';
 export type Language = 'rust' | 'solidity' | 'vyper';
@@ -338,10 +488,29 @@ export type FalsificationStatus =
   | 'disproved'
   | 'needs-poc'
   | 'needs-context'
+  | 'pre-deployment-regression'
   | 'validator-error'
   | 'validator-parse-error'
   | 'validator-inconclusive'
   | 'failed-validation';
+
+/**
+ * Where does the cited code path live, relative to the deployed bytecode?
+ *
+ * - `deployed`: cited file is in the scope-loaded source set (treated as a
+ *   proxy for the deployed bytecode). Immediately exploitable, highest
+ *   submission priority.
+ * - `local-only`: cited file exists in the local repo / `main` branch but
+ *   NOT in the scope-loaded set — typically because the bug is in
+ *   upcoming-but-unshipped code (F1-class). A real bug pending the next
+ *   contract upgrade; preserve, do not drop.
+ * - `both`: in both scope-loaded set AND deployed source. Same priority
+ *   as `deployed`. (Second-pass implementation — currently equivalent to
+ *   `deployed` until Blockscout pre-fetch lands.)
+ * - `unknown`: couldn't verify either way — no deployed source available,
+ *   no in-scope address mapped.
+ */
+export type DeploymentStatus = 'deployed' | 'local-only' | 'both' | 'unknown';
 
 export type ProofLevel =
   | 'none'
@@ -368,6 +537,10 @@ export interface FalsificationResult {
   proofObligations?: string[];
   /** Relevant probes that were planned but not executed or not bound to this finding. */
   coverageWarnings?: string[];
+  /** Where does the cited code path live, relative to the deployed bytecode? Mirrored from the finding. */
+  deploymentStatus?: DeploymentStatus;
+  /** Short string explaining how deploymentStatus was determined. Mirrored from the finding. */
+  deploymentEvidence?: string;
 }
 
 // ─── V2 Finding Extension ────────────────────────────────────────────────────
@@ -425,6 +598,19 @@ export interface FindingV2 extends Finding {
   proofObligations?: string[];
   /** Coverage gaps relevant to this finding's proof state. */
   coverageWarnings?: string[];
+  /**
+   * Where does the cited code path live, relative to the deployed bytecode?
+   * Set by the falsifier's static checks. `local-only` flags F1-class
+   * findings (real bug on `main`, pending the next contract upgrade) so they
+   * are preserved instead of being conflated with generic needs-context.
+   */
+  deploymentStatus?: DeploymentStatus;
+  /**
+   * Short, human-readable string explaining how `deploymentStatus` was
+   * determined (e.g., "file in pre-loaded scope set", "file exists on disk
+   * outside pre-loaded scope set — likely pre-deployment regression").
+   */
+  deploymentEvidence?: string;
 }
 
 export type EvidenceClass = 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';
@@ -515,6 +701,18 @@ export interface AuditContext {
   deterministic?: {
     callGraph?: unknown;
   };
+  /** Pre-computed relational graph (cross-contract call/storage/trust). */
+  relationalGraph?: RelationalGraph;
+  /** Per-hunter pre-built injection slices keyed by hunter type. */
+  relationalContextByHunter?: Record<string, RelationalContext>;
+  /**
+   * Whether the relational pre-flight produced a usable graph. True only when
+   * the pipeline succeeded AND the resulting graph contained at least one
+   * node. False when the pre-flight threw or returned an empty graph — in
+   * that case the chain-hunter prompt must NOT claim the graph is ground
+   * truth and must fall back to source-reading.
+   */
+  relationalAvailable?: boolean;
   /** Prior findings context from past audits (cross-audit learning). */
   priorFindingsContext?: string;
 }

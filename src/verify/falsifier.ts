@@ -26,16 +26,21 @@ import { jsonrepair } from 'jsonrepair';
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole } from '../engine/sdk-client.js';
 import type { CallGraph } from '../context/deterministic.js';
 import type { Tracer } from '../trace/tracer.js';
-import type { FindingV2, FalsificationResult, FalsificationAttempt, ProofLevel } from '../types/index.js';
+import type { DeploymentStatus, FindingV2, FalsificationResult, FalsificationAttempt, ProofLevel } from '../types/index.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import { buildValidatorContextBlock } from '../context/hunter-preamble.js';
-import { runStaticFindingChecks } from './static-checks.js';
+import {
+  detectDeploymentStatus,
+  runStaticFindingChecks,
+  validateGraphCitations,
+} from './static-checks.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from './execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
 import { classifyProbeFailure, formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
 import { formatLedgerModel, type LedgerModel } from './ledger.js';
 import { analyzeTaintTrace, type TaintTraceResult } from './taint.js';
+import { matchesExcludedAttackClass, type ExcludedAttackClass } from '../context/scope-detector.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -62,6 +67,15 @@ export interface FalsificationContext {
   memoryContext?: string;
   /** Per-finding memory context keyed by finding id for sharper retrieval. */
   memoryContextByFindingId?: Map<string, string>;
+  /**
+   * Categorical out-of-scope attack classes derived from the program's
+   * Immunefi-published customOutOfScopeInformation. Used as a zero-token
+   * pre-filter on candidate findings BEFORE the LLM validator — saves
+   * the cost of validating candidates whose class is explicitly excluded.
+   * Different from notABug (fuzzy phrase match): this is binary class
+   * matching on attack-type keywords.
+   */
+  excludedAttackClasses?: ExcludedAttackClass[];
   /** Deterministic call graph/state-access map used for pre-model evidence gates. */
   callGraph?: CallGraph;
   /** One bounded repo-level execution probe result for this audit. */
@@ -72,6 +86,12 @@ export interface FalsificationContext {
   invariantProbePlans?: InvariantProbePlan[];
   /** Lightweight asset/liability model extracted from loaded implementation files. */
   ledgerModel?: LedgerModel;
+  /**
+   * Pre-computed relational graph (call/storage/trust map). Used by the
+   * chain-hunter citation validator to reject findings that reference graph
+   * node ids not present in the actual graph (invented-graph-citation gate).
+   */
+  relationalGraph?: import('../types/index.js').RelationalGraph;
 }
 
 let validatorPromptPromise: Promise<string> | null = null;
@@ -571,6 +591,67 @@ function canConfirmWithProof(proofLevel: ProofLevel | undefined): boolean {
     proofLevel === 'deterministic';
 }
 
+/**
+ * Tag the falsification result with deployment status. For `local-only`
+ * findings (cited file exists in the local repo but NOT in the pre-loaded
+ * scope set — the F1-class pre-deployment regression case), promote any
+ * surviving non-confirmed status to `pre-deployment-regression` so the
+ * finding has a dedicated bucket in the report instead of being conflated
+ * with generic `needs-context`. Does NOT touch `confirmed` (proof
+ * trumps deployment-status policy) or `disproved`/`failed-validation`
+ * (we don't want to resurrect explicitly rejected findings).
+ */
+function applyDeploymentStatusToResult(
+  parsed: ValidatorLikeResult,
+  deploymentStatus: DeploymentStatus,
+  deploymentEvidence: string,
+): ValidatorLikeResult {
+  if (deploymentStatus !== 'local-only') {
+    return {
+      ...parsed,
+      deploymentStatus,
+      deploymentEvidence,
+    };
+  }
+
+  // local-only: promote surviving non-confirmed statuses to
+  // pre-deployment-regression. We keep `confirmed` (proof is proof — if the
+  // bug is in `main` AND we have executable proof, it's reportable as
+  // pre-deployment regression but the proof level deserves the strong
+  // status). Disproved / failed-validation / validator-* stay as they were.
+  const promotable =
+    parsed.status === 'triage' ||
+    parsed.status === 'needs-context' ||
+    parsed.status === 'needs-poc';
+
+  if (!promotable) {
+    return {
+      ...parsed,
+      deploymentStatus,
+      deploymentEvidence,
+    };
+  }
+
+  return {
+    ...parsed,
+    status: 'pre-deployment-regression',
+    survived: true,
+    deploymentStatus,
+    deploymentEvidence,
+    reportabilityBlocker: parsed.reportabilityBlocker ??
+      'Cited code path is on the `main` branch but not in the pre-loaded scope (treated as pre-deployment surface). Real bug pending the next contract upgrade — preserve and re-evaluate after deployment.',
+    attempts: [
+      ...parsed.attempts,
+      {
+        method: 'invariant_check',
+        description: `Deployment-status promotion: local-only -> pre-deployment-regression (was ${parsed.status})`,
+        result: 'inconclusive',
+        evidence: deploymentEvidence,
+      },
+    ],
+  };
+}
+
 function enforceProofFirstStatus(
   finding: FindingV2,
   parsed: ValidatorLikeResult,
@@ -826,6 +907,34 @@ const DESIGN_ONLY_TERMS = [
   'blocked while',
 ];
 
+/**
+ * Detects rules that cite AUTHORITATIVE PUBLIC DOCUMENTATION as the
+ * rejection ground (protocol docs site, official blog, audit README,
+ * Immunefi exclusion). These rules represent the protocol team's
+ * stated intent and SHOULD override the high-severity carve-out when
+ * tightly matched — a "high-impact" framing does not get to bypass
+ * documented design.
+ */
+function citesAuthoritativeDocumentation(rule: string): boolean {
+  const r = rule.toLowerCase();
+  return (
+    // 1. Any inline URL (docs site, blog post, governance forum, GHSA, CVE).
+    /https?:\/\//.test(rule) ||
+    // 2. Reference to a docs subdomain, design doc, or architecture write-up.
+    /\b(docs?\.[a-z0-9-]+\.[a-z]+|architecture (blog|doc|overview)|design (doc|note|spec)|whitepaper)/.test(r) ||
+    // 3. Reference to a common audit/security/known-issues file (path-agnostic).
+    //    Matches: AUDIT.md, AUDIT_README.md, audit/README.md, doc/AUDIT.md,
+    //    KNOWN_ISSUES.md, known-issues.txt, SECURITY.md, THREAT_MODEL.md,
+    //    etc. — and optional §N / section N / #N suffix.
+    /\b(?:[a-z0-9_\-/]*\/)?(audit(?:_readme|_notes|s)?|known[_\-]issues?|security|threat[_\-]model)\.(?:md|txt|rst|adoc)\b/.test(r) ||
+    /\bper\s+(?:the\s+)?(?:audit|security|threat[\s-]model|known[\s-]issues?|spec(?:ification)?|whitepaper|design\s+doc)\b/.test(r) ||
+    // 4. Immunefi-language markers (program-agnostic).
+    /\b(immunefi\s+(exclusion|known\s+issue|exclude|exclusion\s+list|out[-\s]of[-\s]scope)|pre[-\s]disclosed|ghsa-[a-z0-9-]+|cve-\d{4}-\d+)/.test(r) ||
+    // 5. "By-design" / "intended" / "documented" markers (English, agnostic).
+    /\b(intended\s+(behavior|design|consequence)|documented\s+(design|behavior|as\s+intended|integrator\s+responsibility|trade-?off)|by\s+design|known\s+(design\s+decision|issue|behavior)|design\s+decision)\b/.test(r)
+  );
+}
+
 function containsAny(text: string, terms: string[]): boolean {
   return terms.some((term) => text.includes(term));
 }
@@ -919,25 +1028,48 @@ export async function falsifyFinding(
 ): Promise<FindingV2> {
   const spanId = tracer.startSpan('falsification', `falsify_${finding.id}`, parentSpanId);
 
+  // Detect deployment status FIRST — needed even for the static-failure
+  // branch so the finding carries the tag through to the report. For
+  // categorically out-of-scope paths (tests/, mocks/, build/) this still
+  // ends up as `unknown`, which is correct: we never want to surface them
+  // as `local-only` (they aren't legitimate pre-deployment regressions).
+  const deployment = detectDeploymentStatus(finding, {
+    fileContentMap: ctx.fileContentMap,
+    repoPath: ctx.repoPath,
+  });
+
   const staticFailure = runStaticFindingChecks(
     finding,
     {
       fileContentMap: ctx.fileContentMap,
       callGraph: ctx.callGraph,
+      // Pass repoPath so the gate can accept findings whose cited file
+      // exists on disk but wasn't in the pre-loaded set (hunters follow
+      // transitive imports via the Read tool — the pre-loaded set is a
+      // subset of the audit-relevant surface, not the whole surface).
+      repoPath: ctx.repoPath,
     },
     spanId,
   );
   if (staticFailure) {
+    const staticFailureWithDeployment: FalsificationResult = {
+      ...staticFailure,
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
+    };
     tracer.endSpan(spanId, {
       finding_id: finding.id,
       survived: false,
       status: staticFailure.status,
       method: 'deterministic_static_gate',
       evidence: staticFailure.attempts[0]?.evidence.slice(0, 500),
+      deployment_status: deployment.status,
     });
     return {
       ...finding,
-      falsification: staticFailure,
+      falsification: staticFailureWithDeployment,
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
       reasoning: finding.reasoning
         ? {
             ...finding.reasoning,
@@ -952,12 +1084,149 @@ export async function falsifyFinding(
     };
   }
 
+  // Chain-hunter / path-hunter citation validator. Rejects findings that
+  // cite graph node ids the relational graph doesn't actually contain. Makes
+  // the chain-hunter prompt's "must cite a graph edge" constraint mandatory
+  // instead of advisory.
+  const citationFailure = validateGraphCitations(finding, ctx.relationalGraph, spanId);
+  if (citationFailure) {
+    const failureWithDeployment: FalsificationResult = {
+      ...citationFailure,
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
+    };
+    tracer.endSpan(spanId, {
+      finding_id: finding.id,
+      survived: false,
+      status: citationFailure.status,
+      method: 'invented_graph_citation',
+      evidence: citationFailure.attempts[0]?.evidence.slice(0, 500),
+      deployment_status: deployment.status,
+    });
+    return {
+      ...finding,
+      falsification: failureWithDeployment,
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
+      reasoning: finding.reasoning
+        ? {
+            ...finding.reasoning,
+            evidence_against: [
+              ...finding.reasoning.evidence_against,
+              citationFailure.attempts[0]?.evidence ?? 'invented graph citation',
+            ],
+            resolution: 'rejected_by_falsifier',
+            resolution_reason: 'failed-validation: invented-graph-citation',
+          }
+        : undefined,
+    };
+  }
+
+  // CATEGORICAL pre-filter: program-published out-of-scope attack classes.
+  // Runs BEFORE notABug fuzzy match and BEFORE LLM validator. Zero token
+  // cost. Binary class match on candidate's type + description. The
+  // excluded classes come from the bounty program's own published rules
+  // (Immunefi customOutOfScopeInformation) — not from heuristics or
+  // hardcoded thresholds.
+  const excludedClasses = ctx.excludedAttackClasses ?? [];
+  if (excludedClasses.length > 0) {
+    const candidateText = [
+      finding.type ?? '',
+      finding.description ?? '',
+      finding.brokenAssumption ?? '',
+      Array.isArray(finding.exploitScenario)
+        ? finding.exploitScenario.join(' ')
+        : (typeof finding.exploitScenario === 'string' ? finding.exploitScenario : ''),
+    ].join(' ');
+    const excluded = matchesExcludedAttackClass(candidateText, excludedClasses);
+    if (excluded) {
+      tracer.endSpan(spanId, {
+        finding_id: finding.id,
+        survived: false,
+        method: 'out_of_scope_attack_class_filter',
+        excluded_class: excluded.label,
+      });
+      return {
+        ...finding,
+        falsification: {
+          finding_id: finding.id,
+          trace_id: spanId,
+          survived: false,
+          status: 'disproved',
+          proofLevel: 'static',
+          attempts: [{
+            method: 'invariant_check',
+            description: `Candidate falls under program-published out-of-scope attack class: ${excluded.label}. Source: ${excluded.evidence}. Categorically excluded by Immunefi customOutOfScopeInformation regardless of mechanism or severity.`,
+            result: 'disproved',
+            evidence: `Class: ${excluded.label}. Trigger phrase from program out-of-scope text: ${excluded.evidence}.`,
+          }],
+        },
+        proofStatus: 'disproved',
+        proofLevel: 'static',
+        reportabilityBlocker: `Out-of-scope attack class (${excluded.label}): ${excluded.evidence.slice(0, 200)}`,
+      };
+    }
+  }
+
   // Pre-filter: check notABug rules before burning API tokens
   const notABugRules = ctx.protocolMatch?.entry.notABug ?? [];
   const matchedRule = matchesNotABug(finding, notABugRules);
   if (matchedRule) {
     const materialImpact = containsAny(textForDeploymentChecks(finding), MATERIAL_IMPACT_TERMS);
     const highImpact = finding.severity === 'critical' || finding.severity === 'high';
+
+    // AUTHORITATIVE DOCUMENTED-DESIGN BYPASS: if the matched rule cites
+    // public documentation (protocol docs, audit README, Immunefi exclusion,
+    // architecture blog) AND the match is TIGHT (strong phrase or token
+    // overlap), auto-reject even at high severity. A "high-impact" framing
+    // does not get to override the protocol team's documented intent.
+    if (citesAuthoritativeDocumentation(matchedRule)) {
+      const exploitScenario = Array.isArray(finding.exploitScenario)
+        ? finding.exploitScenario.join(' ')
+        : typeof finding.exploitScenario === 'string'
+          ? finding.exploitScenario
+          : '';
+      const findingText = [
+        finding.type,
+        finding.description,
+        finding.brokenAssumption ?? '',
+        exploitScenario,
+      ].join(' ').toLowerCase();
+      const tightPhraseHits = phraseHits(matchedRule, findingText);
+      const tightOverlap = tokenOverlapScore(matchedRule, findingText);
+      const tightlyMatched = tightPhraseHits >= 2 || tightOverlap.ratio >= 0.6;
+
+      if (tightlyMatched) {
+        tracer.endSpan(spanId, {
+          finding_id: finding.id,
+          survived: false,
+          method: 'not_a_bug_documented_design_auto_reject',
+          matched_rule: matchedRule.slice(0, 200),
+          phrase_hits: tightPhraseHits,
+          overlap_ratio: tightOverlap.ratio,
+        });
+        return {
+          ...finding,
+          falsification: {
+            finding_id: finding.id,
+            trace_id: spanId,
+            survived: false,
+            status: 'disproved',
+            proofLevel: 'static',
+            attempts: [{
+              method: 'invariant_check',
+              description: `Matches protocol not_a_bug rule that cites authoritative documentation (public docs / audit README / Immunefi exclusion). High-impact framing does not bypass documented design: ${matchedRule.slice(0, 300)}`,
+              result: 'disproved',
+              evidence: `Tight match: phraseHits=${tightPhraseHits}, overlap.ratio=${tightOverlap.ratio.toFixed(2)}. Auto-rejected per documented-design rule.`,
+            }],
+          },
+          proofStatus: 'disproved',
+          proofLevel: 'static',
+          reportabilityBlocker: `Documented design (auto-rejected): ${matchedRule.slice(0, 240)}`,
+        };
+      }
+    }
+
     if (materialImpact || highImpact || !canAutoDisproveNotABug(finding, matchedRule)) {
       const result: FalsificationResult = {
         finding_id: finding.id,
@@ -1100,7 +1369,11 @@ export async function falsifyFinding(
       ),
       ctx,
     );
-    const parsed = enforceProofFirstStatus(finding, parsedBeforeProofGate, ctx, taintTrace);
+    const parsedAfterProofGate = enforceProofFirstStatus(finding, parsedBeforeProofGate, ctx, taintTrace);
+    // Apply deployment-status tagging LAST so the final status reflects the
+    // (potentially promoted) pre-deployment-regression bucket for local-only
+    // findings while preserving proof-class semantics for confirmed paths.
+    const parsed = applyDeploymentStatusToResult(parsedAfterProofGate, deployment.status, deployment.evidence);
     const validatedSeverity = mapValidatedSeverity(parsed.validatedSeverity);
 
     tracer.endSpan(spanId, {
@@ -1115,6 +1388,7 @@ export async function falsifyFinding(
       })),
       methods_used: parsed.attempts.map((a) => a.method),
       taint_trace: taintTrace?.summary,
+      deployment_status: parsed.deploymentStatus,
       cost_usd: result.costUsd,
     });
 
@@ -1127,6 +1401,8 @@ export async function falsifyFinding(
       reportabilityBlocker: parsed.reportabilityBlocker,
       proofObligations: parsed.proofObligations,
       coverageWarnings: parsed.coverageWarnings,
+      deploymentStatus: parsed.deploymentStatus,
+      deploymentEvidence: parsed.deploymentEvidence,
       reasoning: finding.reasoning
         ? {
             ...finding.reasoning,
@@ -1228,7 +1504,11 @@ export async function falsifyAll(
 
   const survived = results.filter((f) => {
     const status = f.falsification?.status;
-    return status === 'confirmed' || status === 'triage' || status === 'needs-context' || status === 'needs-poc';
+    return status === 'confirmed' ||
+      status === 'triage' ||
+      status === 'needs-context' ||
+      status === 'needs-poc' ||
+      status === 'pre-deployment-regression';
   });
   const preFiltered = results.filter(
     f => f.falsification?.attempts.some(a =>

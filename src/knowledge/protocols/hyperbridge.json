@@ -1,0 +1,1158 @@
+{
+  "id": "hyperbridge",
+  "displayName": "Hyperbridge ISMP Bridge",
+  "type": "bridge",
+  "fingerprint": {
+    "dirs": [
+      "evm/src",
+      "evm/src/core",
+      "evm/src/apps",
+      "evm/src/apps/intentsv2",
+      "evm/src/consensus",
+      "evm/src/utils",
+      "src",
+      "src/trie",
+      "src/trie/polkadot",
+      "src/trie/ethereum"
+    ],
+    "symbols": [
+      "EvmHost",
+      "HandlerV2",
+      "HostManager",
+      "ConsensusRouter",
+      "EcdsaBeefy",
+      "SP1Beefy",
+      "IntentGatewayV2",
+      "IntentsBase",
+      "IntrinsicIntents",
+      "ExtrinsicIntents",
+      "SolverAccount",
+      "BandwidthManager",
+      "HyperApp",
+      "MerkleMountainRange",
+      "MerkleMultiProof",
+      "PolkadotTrie",
+      "EthereumTrie",
+      "handleConsensus",
+      "handlePostRequests",
+      "handleGetResponses",
+      "handlePostRequestTimeouts",
+      "handleGetRequestTimeouts",
+      "batchCall",
+      "dispatchIncoming",
+      "dispatch",
+      "storeStateMachineCommitment",
+      "deleteStateMachineCommitment",
+      "storeConsensusState",
+      "recordEpoch",
+      "updateHostParams",
+      "fundRequest",
+      "setFrozenState",
+      "onAccept",
+      "verify",
+      "VerifyProof",
+      "CalculateRoot",
+      "placeOrder",
+      "fillOrder",
+      "cancelOrder",
+      "purchase",
+      "challengePeriod",
+      "unStakingPeriod",
+      "overlayRoot",
+      "stateMachineCommitment",
+      "requestReceipts",
+      "responseReceipts",
+      "requestCommitments"
+    ],
+    "symbolGroups": [
+      [
+        "proof-verifier",
+        "MerkleMountainRange",
+        "MerkleMultiProof",
+        "PolkadotTrie",
+        "EthereumTrie",
+        "VerifyProof",
+        "CalculateRoot"
+      ],
+      [
+        "handler",
+        "HandlerV2",
+        "handleConsensus",
+        "handlePostRequests",
+        "handleGetResponses",
+        "handlePostRequestTimeouts",
+        "handleGetRequestTimeouts",
+        "batchCall"
+      ],
+      [
+        "host",
+        "EvmHost",
+        "HostManager",
+        "storeStateMachineCommitment",
+        "deleteStateMachineCommitment",
+        "storeConsensusState",
+        "recordEpoch",
+        "dispatch",
+        "dispatchIncoming",
+        "updateHostParams",
+        "challengePeriod",
+        "unStakingPeriod"
+      ],
+      [
+        "consensus",
+        "ConsensusRouter",
+        "EcdsaBeefy",
+        "SP1Beefy",
+        "verify"
+      ],
+      [
+        "intent-settlement",
+        "IntentGatewayV2",
+        "IntentsBase",
+        "IntrinsicIntents",
+        "ExtrinsicIntents",
+        "SolverAccount",
+        "placeOrder",
+        "fillOrder",
+        "cancelOrder"
+      ],
+      [
+        "cross-chain-governance",
+        "HostManager",
+        "BandwidthManager",
+        "onAccept",
+        "Withdraw",
+        "SetHostParam"
+      ]
+    ],
+    "testKeywords": [
+      "ismp",
+      "beefy",
+      "mmr",
+      "multiproof",
+      "patricia",
+      "trie",
+      "consensus",
+      "overlayRoot",
+      "stateMachine",
+      "authoritySet",
+      "parachain",
+      "dispatch",
+      "hyperbridge",
+      "challenge period",
+      "fisherman",
+      "veto",
+      "relayer"
+    ]
+  },
+  "trustModel": "Hyperbridge is an ISMP cross-chain messaging bridge that delivers messages between EVM chains and the Hyperbridge parachain. The entire trust boundary is cryptographic: every state-changing message must pass MMR multi-proof verification against an overlayRoot that came from a BEEFY-signed consensus update, with a non-zero challengePeriod elapsed since the state commitment was stored. Trusted actors: the Polkadot relay-chain validator supermajority (via BEEFY), the configured handler/consensusClient/hostManager pointers (set at initialize and only mutable via cross-chain governance through HostManager), and the EvmHost admin (freeze/unfreeze only, no spend authority and explicitly cannot rewrite handler or consensus client). Untrusted actors: every relayer, every PostRequest/GetRequest sender, every intent solver and user, every fisherman address, every CallDispatcher caller, every fee-token holder, and the full contents of any request body, response body, leaves array, proof bytes, leafCount, authority index, signature set, and state-machine identifier before proof verification has succeeded. Reportable findings must show an untrusted actor can move user funds, drain protocol-held assets, rewrite trusted pointers, or seize the bridge without assuming malicious governance and without relying on frontrun-only ordering (HackenProof exclusion).",
+  "invariants": [
+    "Proof completeness: every MMR, MultiProof, and Patricia trie verification must consume all supplied proof elements and populate all expected peaks before returning success; partial peak decomposition or unconsumed proof bytes must revert.",
+    "Proof canonicality: every proof verifier must reject non-canonical proof shapes including duplicate leaf indices, unsorted leaves, empty leaf sets, trailing proof bytes in single-leaf shortcuts, and inline-vs-hash child reference misclassification.",
+    "Authority uniqueness: every BEEFY commitment must have strictly-distinct authorityIndex values across its votes array before any supermajority count or merkle membership check is honoured.",
+    "State-commitment freshness: every state-proof-consuming handler must enforce a non-zero challengePeriod and (now - stateCommitmentUpdateTime) >= challengePeriod; zero challengePeriod must not silently disable the dispute window.",
+    "Replay protection: every incoming request commitment must land in requestReceipts at most once and every incoming response commitment must land in responseReceipts at most once across a single transaction, a single batch, and across retries; the receipt check must follow rather than precede the dispatch that sets the receipt, so same-batch duplicate leaves cannot both dispatch.",
+    "Same-batch leaf uniqueness: within a single PostRequestMessage or GetResponseMessage, two leaves cannot reference the same request.hash() / response.hash() and both reach dispatch even when both have a valid MMR position.",
+    "Source-chain authentication: every cross-chain governance onAccept handler must reject any request whose request.source does not byte-equal the configured hyperbridge state-machine id, with the configured id itself only mutable via the same governance channel.",
+    "Authorization separation: the host admin has freeze/unfreeze authority only and cannot rewrite handler, consensusClient, hostManager, hyperbridge id, fee token, or any numeric param; only the configured hostManager (driven by cross-chain governance) can mutate those.",
+    "Per-leg escrow accounting: every intent escrow must release per (commitment, leg-index) or per (commitment, token) consistently with how it was credited; mixed per-token credit and per-leg release must not over-release when the same token appears in multiple legs.",
+    "Balance-delta credits: every escrow credit must be computed from balanceAfter minus balanceBefore on the receiving contract, never from the user-supplied amount, so fee-on-transfer and rebasing tokens cannot over-credit.",
+    "Native-token reconciliation: every entry point that accepts msg.value (placeOrder, fillOrder, dispatch, fundRequest) must refund unspent native at the end of the path; Uniswap-router refunds that target the contract (not the original caller) must be forwarded to the user.",
+    "Param-update sanity: every governance-applied params struct must enforce numeric bounds (basis-point fields <= 10_000, addresses non-zero and have code, challengePeriod >= a configured floor) and ERC165 interface checks; a malformed governance update must not permanently brick the contract or re-enable known exploit preconditions.",
+    "Upgrade storage stability: every new storage variable in an upgradeable contract is appended after all existing storage and never inserted; the storage layout for each contract is the source of truth for upgrade safety.",
+    "Cross-language hash parity: every commitment hashed on the Solidity side (PostRequest.hash, GetRequest.hash, GetResponse.hash) must produce the identical bytes as the corresponding Rust encoder for the same payload; encoding switches (abi.encode vs abi_encode_params) must be applied symmetrically on both sides simultaneously."
+  ],
+  "historicalExploitClasses": [
+    "Solidity proof verifier missing an invariant that the canonical reference implementation enforces (the recurring root cause across S1-11, S4-4, S1-7, S1-16, S3-3, S3-6, S2-5 — all 7 audit findings in the proof-verifier domain trace to a Solidity port lagging behind a stricter reference).",
+    "Empty-leaves / incomplete-peaks MMR forgery: empty leaves array + crafted proof + chosen leafCount lets the verifier reconstruct any chosen root from attacker-supplied peak values (S1-11, the April 13 exploit class).",
+    "Duplicate / unsorted leaf indices in a multi-leaf verifier: same index N times bypasses supermajority counting and inclusion membership (S4-4, Critical, would have enabled bridge takeover from a single validator key).",
+    "Single-leaf shortcut accepting trailing garbage proof bytes (S1-16, a latent dependency risk that becomes exploitable in any caller that treats leaf.hash as authenticated payload).",
+    "Patricia trie verifier disagreeing with canonical client semantics: inline-vs-hash child reference misclassification (S3-3), odd-vs-even nibble parity aliasing (S3-6), empty-trie special case comparing preimage to hash (S2-5), absence-vs-empty-value conflation (S1-7).",
+    "challengePeriod = 0 deployment config making the optimistic dispute window vestigial; combined with any proof-lib regression the exploit re-arms instantly.",
+    "Per-token vs per-leg escrow accounting confusion: order with repeated input tokens credits to a merged bucket but releases per-leg, allowing a single solver fill to drain both legs (S3-2, S2-15 symmetric output-side variant).",
+    "Cross-chain governance Withdraw with no recipient-side sanity bound (the V1 ChangeAssetAdmin exploit class — the structural pattern persists in HostManager.Withdraw and BandwidthManager.Withdraw, mitigated only by the upstream proof verification).",
+    "Same-batch / same-transaction duplicate dispatch via a duplicate-check placed before the dispatch that sets the receipt: two leaves with the same commitment both pass the pre-dispatch check, both dispatch, double-execute the message (the bug fixed post-audit in HandlerV2 by commit e9191ca on 2026-05-19).",
+    "Shared stateless utility contract (CallDispatcher) accumulating orphan balances that the next caller can sweep (S2-13, risk-accepted by the team but a live fund-theft path).",
+    "Fee-on-transfer / rebasing token over-credit in escrow contracts that record requested amount instead of actual received delta (S2-12).",
+    "Native-token overpayment trapped on the contract when Uniswap exact-output swap refunds to the contract not the user, with no explicit final refund clause (S2-14 — same shape recurs in EvmHost.dispatch outside the audit's IntentGatewayV2 scope).",
+    "Governance param update with no validation that permanently bricks the contract or re-enables a known exploit precondition (S1-9 — analogous shape exists in EvmHost.updateHostParamsInternal which was out of audit scope).",
+    "Cross-language ABI encoding divergence breaking commitment-hash parity: any commitment hashed differently on Rust and Solidity sides breaks replay protection and duplicate detection (warned in repo CLAUDE.md after the May 15 abi.encode switch in commit cc22f35)."
+  ],
+  "notABug": [
+    "All 14 SR Labs audit findings against commit 4580218 (hyperbridge) × commit 135f2251 (solidity-merkle-trees) are closed: 12 mitigated, 2 risk-accepted. Reproducing any of them in current code requires a regression-specific filing pinned to the post-audit commit that re-introduced the issue.",
+    "S2-13 (CallDispatcher orphan harvest) and S0-10 (protocol fee rounds down) are explicitly risk-accepted by the team. Do not re-file unless the impact framing materially exceeds the audit's accepted reasoning.",
+    "The April 13 2026 Token Gateway exploit (forged MMR proof + zero challengePeriod + ChangeAssetAdmin governance message) is fully patched: MMR S1-11 fix in commit 12f352f (solidity-merkle-trees) and TokenGateway entirely deleted in commit ca67304 of hyperbridge. The replacement IntentGatewayV2 + HyperFungibleToken protocol has a different attack surface — do not file the historical exploit class against the V2 stack.",
+    "The deleted V1 contracts (HandlerV1, TokenGateway, EthereumHost) are out of scope. Findings against code that no longer exists are invalid regardless of historical accuracy.",
+    "HandlerV2 same-batch duplicate dispatch is fixed by commit e9191ca (2026-05-19): the per-leaf receipt check now sits AFTER the prior iteration's dispatchIncoming has set the receipt, so two leaves with the same request.hash() in handlePostRequests OR same response.request.hash() in handleGetResponses cannot both dispatch. Confirmed sound across all four handlers (post-requests, get-responses, post-timeouts, get-timeouts).",
+    "HandlerV2 timeout handlers (handlePostRequestTimeouts, handleGetRequestTimeouts) are protected by EvmHost.dispatchTimeOut's delete-then-restore-on-revert pattern. The per-iteration `meta.sender == address(0)` check naturally blocks duplicate timeout entries within a batch.",
+    "Same-batch duplicate-leaf MMR forgery via UnsortedLeaves: blocked by solidity-merkle-trees commit 12f352f which added `if (leaves[i].index <= leaves[i - 1].index) revert UnsortedLeaves()` in BOTH MerkleMountainRange.CalculateRoot AND MerkleMultiProof.CalculateRoot. Two leaves at the same MMR index can never reach the dispatch loop together.",
+    "IntentGatewayV2.placeOrder rejects duplicate INPUT tokens via `if (_orders[c][token] != 0) revert InvalidInput()` at line 330 — duplicate-input attack on cross-chain RedeemEscrow body construction is blocked at order placement.",
+    "IntentGatewayV2.placeOrder rejects duplicate OUTPUT tokens via the transient-storage tload/tstore loop at lines 158-182 (audit S2-15 fix).",
+    "Cross-chain RedeemEscrow / RefundEscrow body construction uses `tokens: order.inputs` directly from the calldata Order. An attacker-crafted fake order has a fake commitment; source-side _withdraw reverts UnknownOrder when `_orders[fake_c][token] == 0`. Fake-order injection is structurally blocked.",
+    "IntentsBase._withdraw at line 360 uses `_orders[c][token] = escrowed - amount` — Solidity 0.8.x checked arithmetic reverts on underflow, blocking over-release through inflated body.tokens[i].amount.",
+    "_authenticate in ExtrinsicIntents (line 62-66) enforces `_instance(request.source) == request.from` for RedeemEscrow / RefundEscrow inbound — only registered peer gateways can trigger withdrawals. Adding a peer requires hyperbridge governance via NewDeployment.",
+    "cancelOrder cannot double-act after a fill: `if (_filled[c] != address(0)) revert Filled()` at IntentGatewayV2.sol:466 is checked before routing. The `delete _filled[c]` at IntrinsicIntents.sol:132 fires only on PARTIAL same-chain fills and is intentional.",
+    "Solver-session transient-storage binding (commit 9cb22fa, 2026-05-17) collapsed the two-slot tstore(c, solver) + tstore(c+1, sessionKey) pattern to a single hash tstore(c, keccak256(solver || sessionKey)). The pre-fix two-slot variant was not independently exploitable: cross-slot collision via adjacent commitments still required ECDSA recovery to a specific session-key address.",
+    "SolverAccount (EIP-7702 + ERC-4337) sound: ECDSA.recover return path requires the solver EOA's signature over (userOpHash || commitment || sessionKey). Session-key model places trust on the order maker's choice of session key. Not an attack surface absent EOA compromise.",
+    "BEEFY consensus narrowing in commit e8049b4 (2026-05-13): Commitment.blockNumber uint256→uint32, validatorSetId uint256→uint64, AuthoritySetCommitment.id uint256→uint64, len uint256→uint32, BeefyMmrLeaf.version uint256→uint8, parentNumber uint256→uint32. These narrowings ADD calldata validation (abi.decode reverts on out-of-range values) and preserve identical SCALE encoded bytes. The one silent cast `uint32(para.id)` at EcdsaBeefy.sol:215 is upstream-bounded by the Polkadot u32 parachain-ID spec.",
+    "ConsensusRouter (line 88-103) strictly range-checks the proof-type prefix byte (0x00 ECDSA, 0x01 SP1); InvalidProofType reverts on out-of-range. Immutable verifier addresses prevent runtime swap.",
+    "EvmHost.dispatch fee redesign (commit fd368be, 2026-05-16) REMOVED per-byte fee accounting. The current dispatch path is fee-token swap → commitment storage → event emit. No new attack surface introduced.",
+    "EvmHost is NOT upgradeable through a proxy: the deployment script (DeployIsmp.s.sol:119-122) deploys a fresh EvmHost via CREATE2 with `address admin` as the only constructor arg, then calls `host.initialize(params)` in the same script. There is no V1→V2 storage migration path — V2 contracts are deployed at new CREATE2 addresses with identical constructor init code per chain.",
+    "EvmHost.initialize one-shot guard (`_initialized` at line 167-168) is set true during deployment within the deploy script's `vm.broadcast` context. No post-deploy admin can re-call initialize. The 'V2 upgrade admin reseize' hypothesis is closed.",
+    "TestnetHost (evm/src/core/TestnetHost.sol) is deployed at a DIFFERENT CREATE2 address from mainnet EvmHost (different bytecode → different init code hash). Findings against TestnetHost's admin-override of updateHostParams or _canReinitConsensus are testnet-only and out of scope for mainnet bounty.",
+    "EvmHost.updateHostParamsInternal validates: hostManager/handler/consensusClient are non-zero contracts implementing the correct ERC165 interface; hyperbridge non-empty; stateMachines non-empty; unStakingPeriod >= 1 day; feeToken not changed while balance != 0. ERC165 supportsInterface CAN be trivially satisfied by attacker-deployed contracts — but doing so requires the call to be `restrict(_hostParams.hostManager)`, which is itself governance-gated.",
+    "Updating _hostParams.hyperbridge (the source-chain id used by every onAccept source check) requires going through HostManager.SetHostParam → updateHostParams → updateHostParamsInternal, which is `restrict(_hostParams.hostManager)`. There is no non-governance writer to that storage slot. BandwidthManager.Withdraw 'source-check bypass via hyperbridge id flip' is closed.",
+    "HostManager.setIsmpHost is one-shot (restrict to _params.admin, then `_params.admin = address(0)` at line 92-93). After deployment, no admin can change _params.host.",
+    "BandwidthManager.setHost is one-shot (`if (_host != address(0)) revert UnauthorizedAction()` at line 129-131) plus `renounceOwnership()` in the deploy script (DeployHostUpdates.s.sol:47). After deployment the host pointer is immutable and the owner is burned.",
+    "IntentGatewayV2.init (post-rename in commit 70c8429, 2026-05-21) is one-shot and admin-only; sets `_admin = address(0)` at the end (line 107). All subsequent ParamsUpdate / NewDeployment / SweepDust flow through onAccept with the hyperbridge source-equality check (ExtrinsicIntents.sol:295).",
+    "IntentGatewayV2._updateParams enforces audit S1-9 fixes (IntentsBase._validateParams at line 489-495): host/dispatcher non-zero and have code, surplusShareBps <= 10_000, protocolFeeBps < 10_000, priceOracle if non-zero must have code. Per-destination destinationFeeBps < 10_000 also checked (line 517).",
+    "EvmHost.dispatchIncoming sets `_requestReceipts[commitment] = relayer` BEFORE calling destination.onAccept (line 807). Re-entering the same handler with the same commitment is blocked by the duplicate check. Re-entering with a different commitment requires a fresh MMR proof against a stored overlayRoot — i.e. real Hyperbridge state.",
+    "EvmHost.dispatchIncoming silently early-returns when destination has no code (lines 800-803): documented retry-friendly behaviour. Not a bug.",
+    "EvmHost.dispatchIncoming on call failure deletes the receipt (line 813-816) so the message can be re-delivered. This does NOT enable double-execute because any partial state changes inside the failed onAccept reverted with the tx; the only effect of the retry is paying the relayer again on the next attempt, which is intentional.",
+    "EvmHost.fundRequest on an already-delivered request is a documented donation pattern (comment at line 1027). Not a bug.",
+    "EvmHost.deleteStateMachineCommitment (fishermen veto path) resets `_latestStateMachineHeight[id] = 1` only if the vetoed height was the latest (line 719-721). Subsequent consensus updates are still gated by the BEEFY verifier's `consensusState.latestHeight >= relay.signedCommitment.commitment.blockNumber` check (EcdsaBeefy.sol:107), so stale-proof replay through veto is blocked.",
+    "EvmHost.recordEpoch (line 676) is `restrict(_hostParams.handler)` and idempotent on stale authoritySetId (`if (authoritySetId <= _currentEpoch) return`). The handler computes `epoch = nextAuthoritySetId - 1` only when nextAuthoritySetId > 0 (HandlerV2.sol:169). The very first epoch transition is never recorded — by design.",
+    "EvmHost.batchCall on HandlerV2 (line 129-135) uses delegatecall to self with msg.sender preserved. Each delegated handler does its own gate checks (notFrozen, challengePeriod, MMR verify, destination check). Batching does not bypass any safety gate.",
+    "ConsensusClientExpired is a documented unrecoverable state when no consensus update lands for unStakingPeriod (HandlerV2.sol:146). By design.",
+    "Admin freeze / unfreeze (EvmHost.setFrozenState) is the documented trust assumption. On mainnet admin cannot rewrite handler, consensusClient, hostManager, hyperbridge id, fee token, or any numeric param — those flow only through HostManager governance. The mainnet path of updateHostParams is `restrict(_hostParams.hostManager)`. Findings that assume admin spend authority on mainnet are out of scope.",
+    "MerkleMountainRange.stateMachineCommitment view function marked payable is a gas micro-optimisation, not an attack surface.",
+    "HackenProof scope exclusions: theoretical vulnerabilities without runnable PoC, old compiler version or unlocked compiler version, vulnerabilities in imported contracts (e.g. OpenZeppelin), code style violations, redundant code, gas optimisations, best-practice critiques, vulnerabilities exploitable only via frontrunning. None of these are bounty-valid even if reproducible.",
+    "Severity scope: HackenProof Hyperbridge listing pays all tiers — Critical $30K-$50K, High $5K-$15K, Medium $2K-$5K, Low $200-$1K. Honest severity assessment matters but Medium and Low are still bounty-valid.",
+    "ABI-encoded hash parity bugs in directions where the Rust crate is out of scope for Argus (Argus is Solidity-only) — a finding must be demonstrated by a Solidity-side regression to qualify; do not file pure cross-language analysis without a Solidity PoC.",
+    "EvmHost.sol:383-386 receive() carries the comment 'collects all dust native tokens' — the team has DOCUMENTED that EvmHost is supposed to retain Uniswap-router refunds as protocol revenue. The 'S2-14 pattern in EvmHost' framing (F1 in this profile) is therefore likely rejected as intended behaviour despite being mechanically real. Commit fd368be (EvmHost dispatch fee redesign, 2026-05-14) further touched the dispatch path without adding a user-refund clause — confirming the team's intent.",
+    "HyperFungibleTokenImpl.superApprove public-with-no-modifier (F4 in this profile) IS a real bug in committed code but the contract is deployed ONLY on testnet via the DeployIsmp.s.sol:90 else-branch as USD.h. Mainnet uses external ERC-20s as feeToken; mainnet bridged-token class HyperFungibleToken (in @hyperbridge/core/apps/) does NOT contain superApprove. USD.h is faucet-minted (TokenFaucet.drip is rate-limited but free), so the testnet token has no monetary value. HackenProof Hyperbridge mainnet-scope filings against F4 are out-of-scope; testnet-scope filings would be Informational at best.",
+    "UniV3/V4 wrapper refund-to-deployer (F5 in this profile) is DOCUMENTED in the wrapper itself (UniV3UniswapV2Wrapper.sol:57-60 explicitly says 'The deployer ... also receive[s] all unspent ETH'). Commit 7e06661 (2026-05-18, post-audit) gated the wrapper's receive() to legitimate refund senders only but DELIBERATELY kept the refund-destination as _deployer. Re-filing this against the documented behavior will be rejected.",
+    "CallDispatcher.dispatch publicly callable (F6 in this profile) is the same direct-drain path that SR Labs S2-13 risk-accepted. The audit page 20 explicitly noted 'entry cost is negligible (1 wei of any token or native ETH)' — the 'no protocol fee' framing is not a new impact. File only if the harvest amount can be shown to be a materially larger order of magnitude than the audit's worst-case framing.",
+    "Severity-floor contradiction in this profile vs orchestration doc: this file (line 220) claims HackenProof Hyperbridge pays all tiers; the orchestration doc claims Critical-only. Without HackenProof page confirmation (page returned 403 on fetch), assume Critical-floor and suppress Medium/Low candidates unless they chain to a Critical impact.",
+    "Self-inflicted user loss (e.g. overpayment of msg.value with no malicious actor) is bounty-payable per HackenProof's 'loss of funds' impact class — but SR Labs S2-14 explicitly noted the same pattern is 'not exploitable by an attacker', and the team mitigated only in IntentGatewayV2. The 'in a different unaudited contract' framing requires demonstrating that the new contract has NO equivalent in-line documentation justifying retained ETH; if the contract has a 'dust collector' comment like EvmHost does, the finding is rejected as documented intent."
+  ],
+  "investigatedSoftFindings": [
+    {
+      "id": "F1",
+      "severity_claimed": "medium",
+      "triage_prediction": "rejected-as-documented-intent OR low",
+      "title": "EvmHost native-token overpayment retained as protocol balance",
+      "location": "evm/src/core/EvmHost.sol:921 dispatch(DispatchPost), :974 dispatch(DispatchGet), :1031 fundRequest",
+      "root_cause": "swapETHForExactTokens refunds unused ETH to the swap caller (the host itself) with no forwarding to msg.sender. The audited S2-14 pattern in IntentGatewayV2 was fixed; the identical pattern in EvmHost was never in scope.",
+      "why_likely_rejected": "EvmHost.sol:383-386 receive() carries the comment 'collects all dust native tokens' — documented intentional behaviour. Commit fd368be touched the dispatch path post-audit without adding a user-refund. The S2-14 fix was scoped to IntentGatewayV2; the team did not propagate to EvmHost because they consider host-side retention as protocol revenue.",
+      "poc_status": "runnable-foundry-test-passes",
+      "poc_path": "evm/tests/foundry/EvmHostNativeOverpaymentExploit.t.sol",
+      "documented_at": "manual-run/hyperbridge-findings-2026-05-22.md ▸ F1; manual-run/hyperbridge-validation.md"
+    },
+    {
+      "id": "F2",
+      "severity_claimed": "low",
+      "triage_prediction": "rejected-as-documented-by-design",
+      "title": "EvmHost.updateHostParamsInternal lacks challengePeriod floor",
+      "why_likely_rejected": "Project's own orchestration doc explicitly labels this 'exploit-enabling-but-by-design'. Governance is in trusted set; attacker cannot reach challengePeriod=0 without compromising governance."
+    },
+    {
+      "id": "F3",
+      "severity_claimed": "low",
+      "triage_prediction": "rejected-as-process-bug",
+      "title": "DeployIsmp.s.sol defaults challengePeriod to 0",
+      "why_likely_rejected": "Deployment-script default is not on-chain state reachable by attackers; HackenProof scope excludes operational/process bugs."
+    },
+    {
+      "id": "F4",
+      "severity_claimed": "low-medium",
+      "triage_prediction": "rejected-as-testnet-only",
+      "title": "HyperFungibleTokenImpl.superApprove is public with no access control",
+      "why_likely_rejected": "Contract deployed only on testnet as USD.h; faucet-minted; no monetary value. Mainnet uses real ERC-20s. PoC is runnable (SuperApproveExploit.t.sol, 3/3 PASS) but the impact does not satisfy HackenProof's 'loss of funds' on a production deployment."
+    },
+    {
+      "id": "F5",
+      "severity_claimed": "medium-high",
+      "triage_prediction": "rejected-as-documented-wrapper-behavior",
+      "title": "UniV3/V4 Uniswap wrappers refund native overpayment to deployer (= admin)",
+      "why_likely_rejected": "Wrapper docstring (UniV3UniswapV2Wrapper.sol:57-60) explicitly says the deployer receives all unspent ETH. Commit 7e06661 confirmed the team's intent by gating receive() without touching the refund destination."
+    },
+    {
+      "id": "F6",
+      "severity_claimed": "medium",
+      "triage_prediction": "rejected-as-duplicate-of-S2-13",
+      "title": "CallDispatcher.dispatch has no access control — direct drain",
+      "why_likely_rejected": "Same end-state as SR Labs S2-13 (Risk Accepted). The audit explicitly conceded the 1-wei entry cost; the 'no placeOrder needed' framing is not a new impact."
+    }
+  ],
+  "sessionLearnings_2026-05-22": [
+    "The post-audit hyperbridge codebase appears genuinely hardened against the SR Labs class. Six manual-hunt candidates (F1-F6) all map to either documented-intent, testnet-only, process-bugs, or duplicates of risk-accepted findings. No new Critical was found in the EvmHost / HandlerV2 / IntentGatewayV2 / CallDispatcher / HyperFungibleTokenImpl / UniV3-V4 wrapper surfaces.",
+    "Next sweep must target surfaces NOT covered in this session: EcdsaBeefy.sol, SP1Beefy.sol, ConsensusRouter.sol, consensus/Codec.sol, consensus/Types.sol; HostManager.onAccept abi.decode and discriminant byte handling; BandwidthManager.onAccept; ExtrinsicIntents.onAccept governance actions (NewDeployment, ParamsUpdate, SweepDust); HyperFungibleToken (mainnet class); HyperbridgeLzEndpoint (commit 640d0d8); simplex multi-placeOrder phantom commitment fix (commit cc42b9a); IntentGatewayV2 post-rename init flow (commit 70c8429).",
+    "Triage-survival heuristic: before drafting any submission, locate (a) any docstring in or near the affected function that documents the behaviour as intended, (b) any post-audit commit that touched the affected line and chose NOT to apply the fix, (c) any audit finding ID that this maps onto. If any of those exist, the submission will likely be rejected. Save the triage cycle.",
+    "Working compile environment for live PoCs: `git sparse-checkout add sdk` then `cd evm && npm install` then `forge build`. The sparse checkout omits sdk by default which makes `@hyperbridge/core` unresolvable. With sdk added, foundry tests run against real contracts.",
+    "FALSIFIED in deep sweep (2026-05-22 round 2): EcdsaBeefy.sol:144-148 duplicate-payload MMR root overwrite. Commitment hash at line 152 covers the full payload list via Codec.Encode; supermajority is required against that hash; an attacker cannot inject duplicate `mh` entries without forging 2/3+1 validator signatures.",
+    "FALSIFIED in deep sweep (2026-05-22 round 2): EcdsaBeefy.sol:165-167 unverified `nextAuthoritySet` rotation. The MMR leaf at line 175 (`verifyMmrLeaf`) hashes the leaf via `Codec.Encode(PartialBeefyMmrLeaf)` which INCLUDES `nextAuthoritySet.id/len/root`. The leaf hash is then verified against the MMR root that came from the BEEFY-signed commitment. `nextAuthoritySet` is cryptographically authenticated; rotation is safe.",
+    "FALSIFIED in deep sweep (2026-05-22 round 2): HyperFungibleToken.send() burn-before-dispatch atomicity violation. Lines 264-282 have NO try/catch around dispatch(). If dispatch reverts, the entire transaction reverts, including the burn. The hypothesis violates basic Solidity transaction atomicity. Same falsification applies to the fee-token path in dispatchWithFeeToken — HyperApp.sol's transferFrom/forceApprove/dispatch happens within the same tx and reverts atomically.",
+    "FALSIFIED in deep sweep (2026-05-22 round 2): IntentGatewayV2 init-with-empty-deployments DoS via the commit 70c8429 _instance() revert-instead-of-fallback change. init is admin-only one-shot; missing peers can be added post-init via onAccept(NewDeployment/Deployment) cross-chain governance. Operational misconfiguration recoverable via normal governance, not a brick. Not bounty-worthy.",
+    "FALSIFIED in deep sweep (2026-05-22 round 2): HyperbridgeLzEndpoint srcEid=0 collision — already mitigated by commit 640d0d8 with `if (expectedEid == 0 || expectedEid != srcEid) revert UnknownSource()`. Reverse-mapping cleanup via commit 23a9463 closes the related stale-mapping case.",
+    "Deep-sweep meta-lesson (2026-05-22 round 2): adversarial-audit agents frequently produce CONFIDENT-SOUNDING Critical claims that fall apart on cross-reference with adjacent functions (e.g. `verifyMmrLeaf` validating the leaf rotation) or on Solidity semantics (atomic transaction reverts). Always verify by reading the adjacent code paths and the encoding layer (Codec.sol) before accepting an agent finding as real.",
+    "EMPIRICAL (2026-05-22 round 3): Live CallDispatcher at 0xC71251c8b3e7B02697A84363Eef6DcE8DfBdF333 (same address via CREATE2 on Ethereum, Arbitrum, Optimism, Base, BSC, Gnosis) holds ZERO native ETH and ZERO of DAI/USDC/USDT/WETH (Ethereum + Arbitrum spot-checked). The S2-13 risk-acceptance 'amplification' argument fails empirically — there are no orphan balances to harvest. The audit's 'bounded by what users leave' framing holds because nothing has been left.",
+    "EMPIRICAL (2026-05-22 round 3): EcdsaBeefy.verify adversarial harness (evm/tests/foundry/EcdsaBeefyAdversarial.t.sol, 8 tests) confirms ALL guards are working: empty proof reverts, stale proof no-ops, unknown authority set reverts with UnknownAuthoritySet, below-supermajority reverts with SuperMajorityRequired, missing/empty/wrong-length MMR payload reverts with MmrRootHashMissing, duplicate-MMR-payload reverts downstream on ECDSA recovery. The 'official' BEEFY test (evm/tests/foundry/Beefy.sol) is vm.skip'd with a stale-fixture TODO, leaving the verifier with no positive-path coverage — but the negative-path coverage from this new file is solid.",
+    "EMPIRICAL (2026-05-22 round 3): Rust handlers (modules/ismp/core/src/handlers/request.rs) use dedup_requests (messaging.rs:264) BEFORE the dispatch loop, catching in-batch duplicates with a BTreeSet over keccak256(req.encode()). The double-delete-via-same-hash scenario is structurally blocked.",
+    "EMPIRICAL (2026-05-22 round 3): Rust handlers.rs:113 explicitly accepts `delay_period.as_secs() == 0` as 'delay passed' — the by-design challengePeriod=0 behaviour is consistent across Solidity and Rust runtime. F2 falsification is doubly confirmed.",
+    "EMPIRICAL (2026-05-22 round 3): ScaleCodec.decodeUintCompact(bytes memory) at @polytope-labs/solidity-merkle-trees/src/trie/polkadot/ScaleCodec.sol:74 has inverted require() logic in the mode-3 branch (`require(l > 32, ...)` reverts on valid l<=32 and falls through with value=0 on invalid l>32). The bug is REAL but DEAD CODE — every production caller (PolkadotTrieDb.sol:107/118/156, evm/src/consensus/Codec.sol:74/78/107) passes ByteSlice memory which resolves to the FIRST (correct) overload. Zero callers in production code; not bounty-payable but worth a courtesy disclosure to polytope-labs/solidity-merkle-trees.",
+    "EMPIRICAL (2026-05-22 round 3): HeaderImpl.stateCommitment (evm/src/consensus/Types.sol:205-225) has the same 'loop without break overwrites mmrRoot/childTrieRoot' pattern as the EcdsaBeefy payload loop — but the parachain header bytes are cryptographically authenticated via the BEEFY-signed MMR root, so an attacker cannot inject extra ISMP_CONSENSUS_ID digests without controlling the parachain runtime (which is Hyperbridge itself).",
+    "DEFENSIVE-DEPTH-GAP (2026-05-22 round 4): modules/ismp/clients/ismp-arbitrum/src/lib.rs and modules/ismp/clients/ismp-optimism/src/lib.rs record a `consensus_state.{arbitrum,optimism}_consensus_type` field but the verify_consensus function dispatches PURELY on the relayer-supplied `proof` enum variant — the field is set but NEVER READ (single grep match in either file: only the struct definition). Optimism is structurally mitigated by separate pallet storage (oracle_addresses vs dispute_game_factories) so wrong-type proofs silent-no-op. Arbitrum's two paths SHARE the rollup_core_address — a relayer could submit an `ArbitrumOrbit` (no-challenge-check) proof against a chain whose state has been migrated to BoLD, IF the underlying RollupCore contract retains pre-BoLD `_nodes` slot data. Mitigation: enforce `proof_type == consensus_state.arbitrum_consensus_type` in the match. Bounty-payability bounded by operational state of deployed Arbitrum chains (mainnet has migrated; smaller Orbit chains use legacy path); not directly demonstrable from code alone.",
+    "EMPIRICAL (2026-05-22 round 4): solidity-merkle-trees HEAD has only TWO commits since audit base 135f2251: 12f352f (audit fixes) and 6106407 (readme-only). Current MMR + MultiProof code IS the audit-fixed code. All S1-11/S1-16/S4-4 mitigations verified in source: EmptyLeaves revert at MerkleMountainRange.sol:124, single-leaf shortcut proof-length check at line 134, strictly-increasing index check at line 128 (MMR) and line 112 (MultiProof). One minor depth gap: line 154 in MMR uses `break` where audit recommended `revert` for the `subtreeLeaves.length == 0 && proofIter exhausted` case, but the original S1-11 attack inputs (empty leaves) are blocked upstream at line 124.",
+    "EMPIRICAL (2026-05-22 round 4): SolverAccount.sol audit complete. validateUserOp uses ECDSA from OZ 5.x (rejects low-s malleability). userOpHash binds chain+EntryPoint (ERC-4337 std). solver signature over keccak256(userOpHash||commitment||sessionKey) is bound to specific account, commitment, and the session-key recovered from IntentGatewayV2.select. Cross-account/cross-commitment/cross-sessionKey replay structurally blocked. One inert observation: `op.signature.length < 162` check uses `<` not `==`, so signatures > 162 bytes silently ignore trailing bytes — but those bytes don't reach the called contract, so inert.",
+    "EMPIRICAL (2026-05-22 round 4): Rust handlers/response.rs and handlers/timeout.rs mirror request.rs's safety pattern — dedup_requests before dispatch, store-receipt-then-call-then-delete-on-failure. Receipt-key for GetResponse uses Default::default() for values field (line 63 + line 93), so receipts are keyed only on the Get request (replay-safe regardless of returned values). Post-timeout path correctly conditional on routing (delete receipt only if host_state_machine != post.source). No findings.",
+    "EMPIRICAL (2026-05-22 round 5 — live RPC): Mainnet Arbitrum One Rollup (0x4DCeB440657f21083db8aDd07665f8ddBe1DCfc0) has been upgraded in place to BoLD: latestNodeCreated() reverts (function removed), latestConfirmed() returns a bytes32 assertion hash. Slot 118 reads `0x...01` (a small scalar, NOT a mapping). Pre-BoLD `_nodes` storage layout has been overwritten by BoLD's slot allocation. **The R1 'arbitrum_consensus_type not enforced' bypass — submit an Orbit proof against a BoLD-configured chain — DOES NOT WORK on mainnet Arbitrum:** the Orbit verifier reads slot 118 expecting a `_nodes` mapping; in the BoLD contract that slot is a scalar, so storage-proof verification returns StateHashSlotMissing. R1 remains a defense-in-depth code bug but is not exploitable against currently-bridged chains. None of the chains in evm/config.mainnet.toml are pre-BoLD Arbitrum Orbit L3s — the EVM-side config covers Ethereum/Arbitrum/Optimism/Base/BSC/Gnosis/Soneium/Sei/Inkchain/Unichain, none with Arbitrum Orbit consensus. R1 is dead in practice for the current mainnet bridge.",
+    "EMPIRICAL (2026-05-22 round 5): R2 candidate — ismp-arbitrum and ismp-optimism overwrite `consensus_state.finalized_height` without monotonicity check (lib.rs:158/185 for arbitrum, lib.rs:209/241 for optimism, both `consensus_state.finalized_height = state.height.height;`). However, the Hyperbridge runtime's `update_client` handler (modules/ismp/core/src/handlers/consensus.rs:59) enforces storage-level monotonicity: `if previous_latest_height > commitment_height.height { continue; }` AND duplicate-skip at :64. So even if the L2 client's `finalized_height` field rolls back, the runtime's `latest_commitment_height` for that state machine does not. The field rollback is informational only. Not exploitable.",
+    "EMPIRICAL (2026-05-22 round 5 — wide field-enforcement audit): consensus_state fields across all 8 chain clients audited for read/write asymmetry. (a) BSC `finalized_hash` and `current_epoch` — set but never read in verify_consensus; security depends on BSC validators not equivocating (economic-security model, not parent-hash continuity). (b) Polygon `last_finalized_hash` — set but never read; same model. (c) ismp-arbitrum `finalized_height` and `arbitrum_consensus_type` — set but never read in verify. (d) ismp-optimism `finalized_height`, `optimism_consensus_type`, `game_type_configs` — set but never read (game_type_configs has an explicit comment 'retained as informational metadata'). All of these are defense-in-depth gaps where the field could enforce an additional check, but in each case some OTHER layer (slot-layout migration for Arbitrum, runtime monotonicity for L2 height, structural separation for Optimism, BLS signature gate for BSC) actually closes the attack surface. No bounty-payable bug.",
+    "META (2026-05-22 round 5): After 5 rounds of digging (hand-hunt F1-F6, agent sweep, BEEFY+dispatcher+Rust core, chain-clients+merkle+SolverAccount+Rust handlers, live-query+wide-field-audit), the total tally is: 6 soft Solidity findings (F1-F6, all triage-soft), 2 defense-in-depth Rust findings (R1 + R2, both structurally neutralized by other layers), 1 dead-code bug in the merkle-trees lib (decodeUintCompact(bytes) overload, zero production callers), and a working adversarial test suite for EcdsaBeefy.verify. Zero bounty-payable Criticals. The post-audit Hyperbridge codebase is genuinely hardened across Solidity + Rust + L1 + L2 + consensus + governance + apps.",
+    "EMPIRICAL (2026-05-22 round 6): solidity-merkle-trees trie verifiers (PolkadotTrie.sol, EthereumTrie.sol, PolkadotTrieDb.sol, EthereumTrieDB.sol) audited end-to-end. All audit fixes confirmed: S1-7 keyPresent field on PolkadotTrie StorageValue (PolkadotTrie.sol:50), S2-5 empty trie HASHED_NULL_NODE constant (EthereumTrieDB.sol:30), S3-3 inline-vs-hash child reference via isList check (EthereumTrieDB.sol:151-187), S3-6 odd/even nibble parity correction (EthereumTrieDB.sol:82-88, 103-108). PolkadotTrieDb decodeNodeKind reverts on unallowed encodings (line 70). EthereumTrie StorageValue lacks keyPresent — by design (Ethereum trie semantics, no 'present with empty value' use case). No findings.",
+    "EMPIRICAL (2026-05-22 round 6): GRANDPA consensus client (modules/ismp/clients/grandpa/src/consensus.rs) verify_fraud_proof tightening (commit d543b37) is complete. Pre-fix: two blocks from the same canonical branch could pass the equivocation check. Post-fix at lines 337-341: checks `first_chain.contains(&second_proof.block) || second_chain.contains(&first_proof.block)` to reject same-branch freeze-DoS. AncestryChain construction at lines 314-325 enforces base→target connectivity; first_parent==second_parent check enforces shared ancestor. Justification verification (lines 363-371) uses current_authorities. Sound.",
+    "EMPIRICAL (2026-05-22 round 6): Post-audit tightening commits audited. (a) 399fd33 call decompressor: pre-fix accepted oversized size claims (memory DoS) and trailing bytes (decode_with_depth_limit ignores leftovers); fix replaces with streamed decompression checking `result.len() == claimed` AND decode_all_with_depth_limit. Complete. (b) 7c1a2ac BSC verifier panic: pre-fix could panic on BOHR-fork headers missing the turn byte after validator entries; fix adds explicit length check `required_length = validator_bytes_total + (BOHR ? TURN_LENGTH : 0)`. Complete. (c) f6f22b5 fee refund execution: pre-fix never called on_request_timeout on the success path of timeout handling, so fees weren't refunded on successful timeouts; fix at handlers/timeout.rs:113 and :171 calls it on the ok-branch. Complete. (d) 0036e1b proof values count: pre-fix EVM/Pharos/Tendermint state-machine verify_non_membership could pass with fewer proof values than supplied keys (empty `values.iter().any(is_some)` returns false); fix adds `if values.len() != keys.len() { Err(MismatchedValuesAndKeys) }` in 4 state machines AND fully rewrites Tendermint's verify_non_membership to per-key verify_non_membership via ICS23. Substrate state machine (modules/ismp/state-machines/substrate/src/lib.rs:218-234) was already safe (per-key trie.get + check_absent). Complete.",
+    "EMPIRICAL (2026-05-22 round 6): Pharos consensus client (modules/ismp/clients/pharos/src/lib.rs) audited. verify_consensus at lines 98-148: lacks explicit wrapper-level monotonicity check `if consensus_state.finalized_height >= update.header.number → ExpiredUpdate` that BSC has (bsc/src/lib.rs:87). Depends on pharos-verifier crate (modules/consensus/pharos/verifier/ — not in sparse checkout) to enforce internally. If verify_pharos_block doesn't enforce monotonicity, an attacker submitting an OLDER signed Pharos block can roll the consensus_state back. However: (a) Hyperbridge runtime's update_client (handlers/consensus.rs:59) enforces storage-level monotonicity on intermediate states, so latest_commitment_height doesn't roll back; (b) consensus_state field rollback is transient — next honest update advances it forward. Net impact: at most a transient DoS surface, not a fund-loss surface. Not bounty-payable on its own. Pharos verify_fraud_proof (lines 150-199) is structurally sound: requires same block number (line 172), different header hashes (line 179), both updates verify via verify_pharos_block.",
+    "META (2026-05-22 round 6): After 6 rounds of digging the codebase, the FINAL tally remains zero bounty-payable Criticals. The team's post-audit harden-and-fix cadence is aggressive: BSC fraud-proof (30d473f), GRANDPA fraud-proof (d543b37), polygon/tendermint fraud-proof (58c7dc4), supermajority checks (46651a4), pallet-beefy-consensus-proofs (5153375), L2 consensus client improvements (fae81af), call decompressor (399fd33), proof values count (0036e1b), consensus verifier panics (7c1a2ac), fee refund (f6f22b5), HandlerV2 dup-dispatch (e9191ca), UniV3/V4 wrapper receive() gating (7e06661), and BEEFY type narrowing (e8049b4) all landed within the last ~2 weeks before the bounty review window. Each fix closes a specific class of bug. The remaining surfaces I have not deeply audited live in external crates (beefy-verifier, bsc-verifier, op-verifier, arbitrum-verifier, pharos-verifier) that are not in the polytope-labs/hyperbridge sparse checkout — they live in separate repos and would require additional sparse-checkout or git-clone to audit.",
+    "CONFIRMED HackenProof scope (Wayback snapshot 2026-05-14): EXACTLY TWO in-scope target repos — https://github.com/polytope-labs/hyperbridge (type: Bridge, max severity Critical) and https://github.com/polytope-labs/solidity-merkle-trees (type: Smart Contract, max severity Critical). Rewards: Critical $30K-$50K, High $5K-$15K, Medium $2K-$5K, Low $200-$1K. PoC required. Languages: Rust + Solidity. In-scope vuln classes: stealing/loss of funds, unauthorized transaction, transaction manipulation, logic-vs-description mismatch, reentrancy, reordering, over/underflows. OUT OF SCOPE: theoretical without PoC, compiler version not locked, **vulnerabilities in imported contracts**, code style, gas optimisations, best practice, frontrun-only attacks. Stats: 916 reviews, 37 submissions, $0 total rewards paid to date — triage is strict.",
+    "IMPORTED-CRATES RULING: The bounty's 'vulnerabilities in imported contracts' out-of-scope clause definitively excludes the external polytope-labs verifier crates (beefy-verifier, bsc-verifier, op-verifier, arbitrum-verifier, pharos-verifier, sync-committee-verifier). These live in SEPARATE polytope-labs/* GitHub repos and are pulled in as Cargo dependencies. Findings against the verifier crates' source code (BLS signature aggregation, MMR multi-proof crypto, FaultDisputeGame storage proofs, etc.) are not bounty-payable. The polytope-labs/hyperbridge wrappers that CALL these crates ARE in scope, so bugs in the wrappers (arbitrum/optimism consensus_type enforcement, monotonicity, etc.) remain candidates.",
+    "ALL-TIERS PAY: Confirmed all four severity tiers pay rewards. The orchestration doc's claim 'only Critical pays' was wrong. Medium/Low filings are bounty-valid. The expected-value calculation now favors filing soft findings (F1 Medium ceiling $2-5K, F4 Low ceiling $200-$1K) provided the PoC is runnable and the bug shape isn't documented-intent.",
+    "ROUND 7 — modules/pallets/ audit. Added pallets to sparse checkout, audited the major fund-handling pallets: pallet-ismp (lib.rs 951L + child_trie + dispatcher + fee_handler + host), pallet-relayer (accumulate + withdrawal + lib), pallet-bridge-drop, pallet-hyper-fungible-token (module.rs), pallet-fishermen, pallet-messaging-incentives, pallet-consensus-incentives. Findings cataloged below.",
+    "OBSERVATION (round 7): pallet-relayer `validate_unsigned` (modules/pallets/relayer/src/lib.rs:344-376) calls the FULL state-mutating Self::accumulate / Self::withdraw / process_outbound_consensus_delivery_claim functions inside validate, including the Self::withdraw which dispatches a CROSS-CHAIN ISMP request. pre_dispatch is empty. Same shape in pallet-bridge-drop (validate_unsigned calls execute_claim which writes Claimed[idx]=true). This is the documented Substrate pattern where validate writes are ephemeral (discarded post-validation) and the framework re-runs the call on dispatch with persistent state. Inefficient (double proof verification + double cross-chain dispatch attempt during validation) but functionally correct in modern FRAME. NOT a bug — common Substrate pattern.",
+    "OBSERVATION (round 7): pallet-relayer cross-flow signature collision. accumulate.rs::beneficiary_message(nonce, state_machine, beneficiary) and withdrawal.rs::message(nonce, dest_chain, Some(beneficiary)) produce IDENTICAL keccak256 hashes for identical inputs. Both flows share the same Nonce<T> storage map. A relayer's accumulate-redirect signature can be replayed in withdraw and vice versa. BUT — both signatures are bound to a specific (caller-supplied) beneficiary; attacker cannot substitute. Funds end at the same beneficiary either way. Attacker can FORCE a flow (e.g., trigger withdraw using an accumulate signature) but cannot redirect funds elsewhere. Net: transient DoS / forced-flow surface, NOT theft. Likely Low or rejected at triage.",
+    "OBSERVATION (round 7): pallet-fishermen veto requires NO FRAUD PROOF (modules/pallets/fishermen/src/lib.rs:89-130). Two distinct collators can collude to veto ANY state commitment, deleting it from storage. This is a protocol-wide DoS surface with attack cost = controlling 2 collator nodes. BUT — the docstring at line 89-93 EXPLICITLY says 'They aren't required to provide any proofs for this. Successful veto requires two distinct collators.' Documented as design intent. Trust model places fishermen (=collators) in the trusted set. The PrioritizeVeto transaction extension gives veto calls MAX priority. Documented design — not bounty-payable.",
+    "OBSERVATION (round 7): messaging-incentives + consensus-incentives mint rewards based on `messages.get(0).signer` (consensus-incentives) or per-message `msg.signer` (messaging-incentives). Anyone can copy a message from the mempool, re-sign with their own sr25519 key, and submit before the original relayer. The verify_and_get_sr25519_pubkey check extracts the signer pubkey from the sig itself (sr25519 sigs include the pubkey in the Substrate Signature enum). Anyone with their own keypair can claim the mint. BUT — this is a pure front-running attack on the relayer reward, explicitly OUT OF SCOPE per HackenProof terms ('Vulnerabilities that can be exploited through front-run attacks only').",
+    "OBSERVATION (round 7): pallet-ismp `fund_message` (lib.rs:686-721) on a delivered+claimed (claimed=true) message adds fees that become permanently unclaimable. Same documented-intent issue as F1 (`EvmHost.fundRequest`). Docstring at lines 681-683 explicitly says 'Should not be called on a message that has been completed (delivered or timed-out) as those funds will be lost forever.' Documented user-side foot-gun. The funds stay in RELAYER_FEE_ACCOUNT system account, drawn down by other legitimate claims. Net protocol balance is preserved. Same triage outcome expected as F1.",
+    "OBSERVATION (round 7): pallet-ismp `dispatch_request` for withdraw uses `timeout: 0`. In both Rust router.rs:152-159 `get_timeout` AND Solidity Message.sol:185-191 `timeout()`, `timeout_timestamp == 0` is special-cased to `u64::MAX` / `type(uint64).max` (no timeout). So the withdraw cross-chain message has effectively-infinite lifetime and cannot be prematurely timed-out by an attacker. Verified symmetry across Rust/Solidity. No exploit.",
+    "META (round 7): Even with the pallets/ subtree added, the audit yielded only the patterns above — front-run-excluded reward grabs, documented-intent foot-guns, and design-by-collator-trust mechanisms. No clean Medium emerged. The audit's depth across 7 rounds plus the team's aggressive post-audit hardening cadence appears to genuinely close the gaps."
+  ],
+  "confirmedFindingsLog": [
+    {
+      "id": "F1",
+      "severity": "medium",
+      "title": "EvmHost native-token overpayment retained as protocol balance",
+      "location": "evm/src/core/EvmHost.sol:921 dispatch(DispatchPost), :974 dispatch(DispatchGet), :1031 fundRequest",
+      "root_cause": "swapETHForExactTokens refunds unused ETH to the swap caller (the host itself) with no forwarding to msg.sender. The audited S2-14 pattern in IntentGatewayV2 was fixed; the identical pattern in EvmHost was never in scope.",
+      "documented_at": "manual-run/hyperbridge-findings-2026-05-22.md ▸ F1"
+    },
+    {
+      "id": "F2",
+      "severity": "low",
+      "title": "EvmHost.updateHostParamsInternal lacks challengePeriod floor",
+      "location": "evm/src/core/EvmHost.sol:581-645 updateHostParamsInternal, with downstream gate at HandlerV2.sol:185",
+      "root_cause": "No minimum bound on params.challengePeriod allows governance to set 0, which makes the HandlerV2 gate `if (challengePeriod != 0 && challengePeriod > delay) revert` short-circuit. Same shape as audit S1-9 in IntentGatewayV2.",
+      "documented_at": "manual-run/hyperbridge-findings-2026-05-22.md ▸ F2"
+    },
+    {
+      "id": "F3",
+      "severity": "low",
+      "title": "DeployIsmp.s.sol defaults challengePeriod to 0",
+      "location": "evm/script/DeployIsmp.s.sol:106-117 HostParams literal",
+      "root_cause": "Fresh deployments ship with the exploit-enabling challengePeriod=0 config until governance manually raises it. No script-level safeguard.",
+      "documented_at": "manual-run/hyperbridge-findings-2026-05-22.md ▸ F3"
+    },
+    {
+      "id": "F4",
+      "severity": "low-medium",
+      "title": "HyperFungibleTokenImpl.superApprove is public with no access control",
+      "location": "evm/src/utils/HyperFungibleTokenImpl.sol:115-117 superApprove",
+      "root_cause": "Public function with no modifier lets any caller grant unlimited ERC20 allowance from any owner to any spender. The function is labelled 'helper for tests' but lives in a production contract that is deployed live as the testnet fee token (Hyper USD, USD.h) via DeployIsmp.s.sol:90. Mainnet uses external ERC20s as fee token so mainnet bridge is not affected; the bridged-token contract HyperFungibleToken (in @hyperbridge/core/apps/) is a separate class without this function. Direct theft on any testnet deployment of HFTImpl.",
+      "documented_at": "manual-run/hyperbridge-findings-2026-05-22.md ▸ F4"
+    },
+    {
+      "id": "F5",
+      "severity": "medium-high",
+      "title": "UniV3/V4 Uniswap wrappers refund native overpayment to deployer (= admin), violating documented trust model",
+      "location": "evm/src/utils/uniswapv2/UniV3UniswapV2Wrapper.sol:145-151 swapETHForExactTokens; evm/src/utils/uniswapv2/UniV4UniswapV2Wrapper.sol:84-89 swapETHForExactTokens",
+      "root_cause": "Both wrappers refund unspent native ETH to `_deployer.call{value: ...}` where _deployer is set to the EvmHost admin (DeployIsmp.s.sol:70 passes the same `admin` to both EvmHost and the wrapper constructor). The documented admin trust model (EvmHost.sol:45: 'this only has the rights to freeze, or unfreeze the bridge') is violated: admin silently receives user-overpaid native funds with no governance audit trail, no event, and no disclosure. F1 (EvmHost native overpayment) keeps the funds on EvmHost where HostManager.Withdraw provides cross-chain governance auditability; F5 routes funds directly to admin EOA/multisig with no governance step. Fix: refund to msg.sender (EvmHost) at line 149/87 and let EvmHost own the user-refund path.",
+      "documented_at": "manual-run/hyperbridge-findings-2026-05-22.md ▸ F5"
+    },
+    {
+      "id": "F6",
+      "severity": "medium",
+      "title": "CallDispatcher.dispatch has no access control — direct drain of dispatcher balance (refinement of risk-accepted S2-13)",
+      "location": "evm/src/utils/CallDispatcher.sol:44 dispatch(bytes)",
+      "root_cause": "The dispatcher's `dispatch(bytes encoded)` function is public with no modifier and accepts attacker-controlled `Call[]` (to, value, data). It loops and executes each call from the dispatcher's own address, with the dispatcher's own balance. Combined with the open `receive() external payable {}` at line 39, any address can: (a) directly call dispatch with a single Call{to: attacker_contract, value: dispatcher.balance, data: ''} to drain all ETH; (b) call dispatch with Call{to: TOKEN, value: 0, data: encode(transfer(attacker, balance))} to drain any ERC20 balance of the dispatcher. The audit (SR Labs S2-13, Medium, Risk Accepted) framed the orphan-harvest only via IntentGatewayV2.placeOrder with a predispatch payload, reasoning the attack required setup. The direct-dispatch path bypasses placeOrder entirely — no protocol fee, no commitment, no order state — invalidating the audit's accepted-risk reasoning. Anyone monitoring the dispatcher for non-zero balances can drain in one tx with no setup. Severity ceiling is bounded by what victims leave on the dispatcher, which the audit conceded can be 'an order's primary notional' for predispatch-redemption flows.",
+      "documented_at": "manual-run/hyperbridge-findings-2026-05-22.md ▸ F6 (to be appended)"
+    }
+  ],
+  "falsifiedHypothesesLog": [
+    "HandlerV2 same-batch duplicate-dispatch variants on handleGetResponses, handlePostRequestTimeouts, handleGetRequestTimeouts — receipt-check positioning (commit e9191ca) is correct across all four handlers; commitment-delete-then-restore on timeout paths is sound.",
+    "Cross-handler dispatch chain via batchCall — each handler enforces its own gates (notFrozen, challengePeriod, MMR proof); batching offers no bypass.",
+    "Re-entrancy via destination.onAccept — receipt set before external call; same-commitment re-entry blocked by duplicate check; different-commitment re-entry requires fresh MMR proof against real Hyperbridge state.",
+    "Cross-chain duplicate-input-token escrow drain — placeOrder rejects at `_orders[c][token] != 0` (IntentGatewayV2.sol:330); commitment-token coupling defeats fake-order construction.",
+    "Same-chain partial-fill + cancel double-spend — accounting balances correctly: per-leg proportional release on partial, full remaining release on cancel, total never exceeds initial escrow.",
+    "BandwidthManager.Withdraw source-check bypass via hyperbridge id flip — _hostParams.hyperbridge is only writable through HostManager.SetHostParam → updateHostParams (governance-gated); no recursion bypass exists.",
+    "EvmHost upgrade-time admin reseize via _initialized — EvmHost is deployed fresh via CREATE2 with no proxy; deploy script calls initialize in the same tx; _initialized flips true before any external interaction.",
+    "Solver-session transient-storage collision pre-9cb22fa — adjacent-commitment slot overwrite required ECDSA recovery to a specific session-key address, which adversary cannot produce without the session-key private key.",
+    "BEEFY type narrowing silent-truncation attack (e8049b4) — all narrowed fields are abi.decode'd from calldata (revert on overflow); the one silent uint32(para.id) cast is bounded by upstream u32 spec.",
+    "fundRequest race to capture user's fee — documented donation pattern; race only affects fee-payer, not protocol funds."
+  ],
+  "architectureFactsLearned": [
+    "EvmHost is non-upgradeable: deployed fresh via CREATE2 with a deterministic `address admin` constructor. Same address per chain when same admin and same salt. V1→V2 migration is NOT a proxy upgrade; it deploys new contracts at new CREATE2 addresses.",
+    "TestnetHost is a SEPARATE contract (extends EvmHost) deployed at a DIFFERENT CREATE2 address from EvmHost. Mainnet uses base EvmHost which restricts updateHostParams to hostManager only. TestnetHost adds admin-can-update for testnet operations.",
+    "HostManager + EvmHost have a cyclic-dependency bootstrap: HostManager is deployed with host=0, then HostManager.setIsmpHost is called once to wire it. Both burn their admin after first config (setIsmpHost sets _params.admin = 0).",
+    "BandwidthManager has owner-based bootstrap: deployed with owner; setHost is one-shot; renounceOwnership is called in DeployHostUpdates.s.sol:47 to burn the owner key.",
+    "Deployment scripts: DeployIsmp.s.sol creates EvmHost + HostManager + HandlerV2 + ConsensusRouter (EcdsaBeefy + SP1Beefy) + BandwidthManager + CallDispatcher and wires them. DeployHostUpdates.s.sol does post-deploy contract swaps (new handler / consensus client) via cross-chain governance.",
+    "Solver framework: SolverAccount (ERC-4337 + EIP-7702 + ERC-7821) lets a solver EOA delegate to a smart-contract account; the account validates two-signature flows for intent solver-selection (solverSig over userOpHash||commitment||sessionKey, sessionSig over EIP-712(commitment, solver))."
+  ],
+  "auditorHeuristics": [
+    "Diff every commit after hyperbridge 4580218 and solidity-merkle-trees 135f2251 against the audited base before scrutinising a function; the unaudited code is the highest-leverage hunting ground. Highest-priority post-audit commits: e9191ca (HandlerV2 dup-dispatch fix), 70c8429 (IntentGatewayV2 fixes), 7269d51 (EvmHost CREATE2 refactor), fd368be (EvmHost dispatch fee redesign), cc22f35 (abi.encode switch), cbf9fc9 (BEEFY SCALE encoding fix), e8049b4 (BEEFY type narrowing).",
+    "Treat every contract that was NOT in the audit's reviewed scope as unaudited: EvmHost, HostManager, BandwidthManager, ConsensusRouter, EcdsaBeefy, SP1Beefy, HyperFungibleTokenImpl, and the entire consensus/ subtree. The audit only covered IntentGatewayV2.sol and the four merkle-tree libraries.",
+    "For every proof verifier call site (MMR.VerifyProof, MultiProof.VerifyProof, PolkadotTrie.VerifyProof, EthereumTrie.VerifyProof), enumerate the consumed-input invariant before reasoning about success cases: is the leaves array always non-empty, is it always derived from a trusted batch length, can the caller influence leafCount, are all proof bytes consumed.",
+    "For every state-changing function on EvmHost / HostManager / BandwidthManager / IntentGatewayV2, name the access modifier (restrict, onlyHost, onlyOwner, notFrozen) and confirm the modifier matches the documented trust model from this profile; deviations are reportable.",
+    "For every entry point that accepts msg.value, trace the native-token path to its end; assert a refund clause for any unspent value and assert that Uniswap-style exact-output refunds are forwarded to the user, not silently retained.",
+    "For every onAccept handler, verify (a) it is restricted to the configured host, and (b) it asserts request.source byte-equals IDispatcher(host).hyperbridge() before any state change; missing either is a forged-message landing zone.",
+    "For every governance-applied params struct (HostParams, intent Params, BandwidthManager tiers, Deployment[]), check bounds on every numeric field (bps <= 10_000), code-presence on every address field, and ERC165 interface support on every contract pointer.",
+    "For every per-batch loop in a handler, check whether two batch entries with the same commitment can both reach the dispatch; the receipt check must happen on iteration N after iteration N-1 has set the receipt, not in a separate prior loop.",
+    "For every governance Withdraw / SetHostParam / Withdrawal action, the source-equality check is the entire trust boundary on inbound — assert it is present, that it uses the bytes equality operator on the canonical hyperbridge id, and that the canonical id storage slot is itself only writable via the same governance flow (no recursion bypass).",
+    "Cross-reference every fix in commit 12f352f (audit fixes for solidity-merkle-trees) and 646a4d1 (audit fixes for IntentGatewayV2) against the current code; assert the regression check from this profile's fixRegressionChecks still passes.",
+    "For every claim of severity Critical, the exploit must be constructible into an executable Foundry PoC (HackenProof requirement); reasoning-only chains do not qualify.",
+    "Before drafting a finding, search the source for a docstring near the affected line that documents the behaviour as intended (e.g. EvmHost.sol:383 'collects all dust native tokens', UniV3UniswapV2Wrapper.sol:57 'The deployer ... receive[s] all unspent ETH'). If such a docstring exists, the finding is likely rejected as intended behaviour. Documented-intent comments are a stronger triage signal than the bug pattern itself.",
+    "Before drafting a finding against contract X, run `git log -p -- <X>` and check if any post-audit commit touched the affected line AND chose not to apply the fix that the audit recommended for the analogous case. If yes, the team has effectively risk-accepted the behaviour at X; the finding will be rejected.",
+    "Before claiming a finding is in production scope, locate every script under evm/script/ that deploys the affected contract AND every config under evm/config.*.toml. If the contract is only instantiated in the testnet branch (e.g. DeployIsmp.s.sol's `else { ... }` block), the finding's impact is bounded to testnet — verify whether the bounty pays testnet impact before filing.",
+    "Highest unaudited-surface leverage as of 2026-05-22: consensus client (EcdsaBeefy 247L + SP1Beefy 167L + ConsensusRouter 105L + Codec + Types), governance onAccept decoders (HostManager 110L + BandwidthManager 226L + ExtrinsicIntents 319L's NewDeployment/ParamsUpdate/SweepDust paths), and post-audit changes (IntentGatewayV2 init flow per commit 70c8429, simplex commit cc42b9a, LZ endpoint commit 640d0d8). The EvmHost/HandlerV2/IntentGatewayV2 surface was covered in the 2026-05-22 hunt with no Critical surfacing."
+  ],
+  "entryPoints": [
+    "handleConsensus",
+    "handlePostRequests",
+    "handleGetResponses",
+    "handlePostRequestTimeouts",
+    "handleGetRequestTimeouts",
+    "batchCall",
+    "dispatch",
+    "fundRequest",
+    "initialize",
+    "updateHostParams",
+    "withdraw",
+    "storeStateMachineCommitment",
+    "deleteStateMachineCommitment",
+    "storeConsensusState",
+    "recordEpoch",
+    "setFrozenState",
+    "setConsensusState",
+    "dispatchIncoming",
+    "dispatchTimeOut",
+    "onAccept",
+    "placeOrder",
+    "fillOrder",
+    "cancelOrder",
+    "select",
+    "purchase",
+    "verify",
+    "VerifyProof",
+    "CalculateRoot"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "evm/src/core/EvmHost.sol",
+      "functions": [
+        "updateHostParamsInternal",
+        "dispatch",
+        "dispatchIncoming",
+        "dispatchTimeOut",
+        "deleteStateMachineCommitment",
+        "storeStateMachineCommitment",
+        "fundRequest",
+        "recordEpoch",
+        "setFrozenState",
+        "setConsensusState",
+        "withdraw"
+      ],
+      "vulnerabilities": [
+        "missing challengePeriod floor on governance update",
+        "native overpayment stuck in host via Uniswap refund",
+        "fisherman veto resetting latestStateMachineHeight to 1 enabling stale-height write",
+        "request commitment double-write on retry path",
+        "consensus state replay through frozen-then-unfrozen transitions",
+        "epoch attribution gameable via stale consensus proofs"
+      ],
+      "searchPatterns": [
+        "swapETHForExactTokens",
+        "msg.value",
+        "delete _stateCommitments",
+        "_latestStateMachineHeight",
+        "_requestReceipts[commitment] = relayer",
+        "restrict(_hostParams.handler)",
+        "restrict(_hostParams.hostManager)",
+        "FrozenStatus",
+        "challengePeriod"
+      ],
+      "surface": "host-state-and-governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "evm/src/core/HandlerV2.sol",
+      "functions": [
+        "handlePostRequests",
+        "handleGetResponses",
+        "handlePostRequestTimeouts",
+        "handleGetRequestTimeouts",
+        "handleConsensus",
+        "batchCall"
+      ],
+      "vulnerabilities": [
+        "same-batch duplicate-dispatch regression (post-fix e9191ca)",
+        "challenge period bypass when challengePeriod == 0",
+        "destination check bypass when host.host() varies during batchCall",
+        "epoch attribution wrong relayer credited",
+        "consensus update no-op on identical-state check bypass",
+        "PolkadotTrie non-membership proof acceptance with empty value"
+      ],
+      "searchPatterns": [
+        "requestReceipts(",
+        "responseReceipts(",
+        "DuplicateMessage",
+        "ChallengePeriodNotElapsed",
+        "InvalidMessageDestination",
+        "MerkleMountainRange.VerifyProof",
+        "PolkadotTrie.VerifyProof",
+        "stateMachineCommitment",
+        "delegatecall(calls[i])",
+        "nextAuthoritySetId"
+      ],
+      "surface": "proof-handler",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/MerkleMountainRange.sol|src/MerkleMultiProof.sol|src/PolkadotTrie.sol|src/EthereumTrie.sol",
+      "functions": [
+        "CalculateRoot",
+        "VerifyProof",
+        "_walk",
+        "_subtreeRoot",
+        "_subtreeLeaves",
+        "decodeLeaf",
+        "decodeBranch",
+        "decodeExtension",
+        "decodeNodeKind",
+        "VerifyEthereumProof",
+        "VerifySubstrateProof"
+      ],
+      "vulnerabilities": [
+        "empty-leaves with crafted proof producing arbitrary root (S1-11 regression)",
+        "duplicate or unsorted leaf indices bypassing single-leaf check (S4-4 regression)",
+        "single-leaf shortcut accepting trailing proof bytes (S1-16 regression)",
+        "inline-vs-hash child reference misclassification (S3-3 regression)",
+        "odd-leaf nibble parity aliasing different keys (S3-6 regression)",
+        "empty-trie preimage-vs-hash comparison (S2-5 regression)",
+        "absence-vs-empty-value conflation (S1-7 regression)",
+        "incomplete peak decomposition accepted as success"
+      ],
+      "searchPatterns": [
+        "OutOfBoundsLeaves",
+        "UnsortedLeaves",
+        "EmptyLeaves",
+        "UnconsumedProof",
+        "ProofExhausted",
+        "LeafIndexOutOfBounds",
+        "HASHED_NULL_NODE",
+        "isOdd",
+        "compactNibbles",
+        "peakRoots"
+      ],
+      "surface": "proof-verifier-libraries",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "evm/src/apps/IntentGatewayV2.sol|evm/src/apps/intentsv2/IntentsBase.sol|evm/src/apps/intentsv2/IntrinsicIntents.sol|evm/src/apps/intentsv2/ExtrinsicIntents.sol|evm/src/apps/intentsv2/SolverAccount.sol",
+      "functions": [
+        "placeOrder",
+        "fillOrder",
+        "cancelOrder",
+        "_fillSameChain",
+        "_fillCrossChain",
+        "_cancelSameChain",
+        "_cancelFromSource",
+        "_cancelFromDest",
+        "init",
+        "_updateParams",
+        "_addDeployment",
+        "onAccept",
+        "select",
+        "_select"
+      ],
+      "vulnerabilities": [
+        "per-token vs per-leg escrow accounting regression (S3-2, S2-15)",
+        "fee-on-transfer escrow over-credit regression (S2-12)",
+        "predispatch dispatcher orphan harvest amplification (S2-13 variants)",
+        "native overpayment stuck regression (S2-14)",
+        "param update bricking gateway (S1-9 regression)",
+        "solver-session binding bypass via transient storage race",
+        "deployment cross-chain peer write through forged source",
+        "duplicate output token premature finalization (S2-15)"
+      ],
+      "searchPatterns": [
+        "_orders[commitment]",
+        "_partialFills[commitment]",
+        "_filled[commitment]",
+        "balanceOf(dispatcher)",
+        "safeTransferFrom",
+        "tstore",
+        "tload",
+        "_validateParams",
+        "msgValue",
+        "swapETHForExactTokens",
+        "predispatch.call",
+        "_addDeployment"
+      ],
+      "surface": "intent-settlement",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "evm/src/core/HostManager.sol|evm/src/apps/BandwidthManager.sol",
+      "functions": [
+        "onAccept",
+        "setHost",
+        "setIsmpHost",
+        "purchase",
+        "handleGovernance"
+      ],
+      "vulnerabilities": [
+        "source check bypass via hyperbridge id manipulation (governance recursion)",
+        "Withdraw action drains arbitrary token to attacker beneficiary",
+        "SetHostParam writes attacker handler/consensusClient (ERC165 supportsInterface bypass)",
+        "BandwidthManager Withdraw with native call missing reentrancy guard",
+        "Tier price set with malformed bps overflows scale conversion"
+      ],
+      "searchPatterns": [
+        "source.equals(",
+        "hyperbridge()",
+        "OnAcceptActions",
+        "Withdrawal",
+        "abi.decode(request.body[1:]",
+        "_host",
+        "supportsInterface",
+        "safeTransfer",
+        "call{value:"
+      ],
+      "surface": "cross-chain-governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "evm/src/consensus/EcdsaBeefy.sol|evm/src/consensus/SP1Beefy.sol|evm/src/consensus/ConsensusRouter.sol|evm/src/consensus/Codec.sol|evm/src/consensus/Types.sol",
+      "functions": [
+        "verify",
+        "verifyMmrUpdateProof",
+        "verifyParachainHeaderProof",
+        "checkParticipationThreshold"
+      ],
+      "vulnerabilities": [
+        "BEEFY supermajority faked via duplicate authorityIndex votes (S4-4 regression at the call-site level)",
+        "authority-set rotation accepted before signature verification of the new set",
+        "MMR root extracted from wrong payload id",
+        "parachain header proof accepted against mismatched heads root",
+        "ConsensusRouter proof-type dispatch returning wrong verifier",
+        "SCALE-decoding integer truncation after May 2026 type-width narrowing",
+        "timestamp from digest accepted without freshness check"
+      ],
+      "searchPatterns": [
+        "ECDSA.recover",
+        "authorityIndex",
+        "votes.length",
+        "MMR_ROOT_PAYLOAD_ID",
+        "ProofType",
+        "abi.decode(previousState",
+        "ScaleCodec",
+        "uint8(encodedProof[0])",
+        "headsRoot",
+        "nextAuthoritySet"
+      ],
+      "surface": "consensus-client",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "consensus update and epoch attribution",
+      "path": "HandlerV2.handleConsensus -> ConsensusRouter.verify -> EcdsaBeefy/SP1Beefy.verify -> EvmHost.storeConsensusState -> EvmHost.storeStateMachineCommitment -> EvmHost.recordEpoch",
+      "check": "A consensus update must verify BEEFY supermajority across distinct authorityIndex values, extract the MMR root from the correct payload id, advance latestHeight monotonically, and credit the delivering relayer exactly once for the new epoch.",
+      "surface": "consensus-client"
+    },
+    {
+      "name": "incoming post-request handling",
+      "path": "HandlerV2.handlePostRequests -> MerkleMountainRange.VerifyProof against overlayRoot -> per-leaf duplicate check via host.requestReceipts -> EvmHost.dispatchIncoming -> destination.onAccept",
+      "check": "Each leaf must be uniquely committed, each commitment must clear the duplicate check after the prior iteration has set its receipt, each dispatch must be authorized only via the configured handler, and any onAccept revert must roll the receipt back exactly without re-execution side effects.",
+      "surface": "proof-handler"
+    },
+    {
+      "name": "cross-chain governance through HostManager",
+      "path": "consensus update lands -> handlePostRequests dispatches to HostManager -> HostManager.onAccept verifies source.equals(hyperbridge()) -> Withdraw or SetHostParam -> EvmHost.withdraw or EvmHost.updateHostParams",
+      "check": "Only a request whose source byte-equals the configured hyperbridge id can rewrite host params or withdraw fee balance; the configured hyperbridge id is itself only writable via the same channel; all numeric and address fields in HostParams are bounds-checked; ERC165 supportsInterface checks cannot be satisfied by trivial true returns from attacker code.",
+      "surface": "cross-chain-governance"
+    },
+    {
+      "name": "intent order lifecycle",
+      "path": "IntentGatewayV2.placeOrder (per-leg escrow + protocol fee + optional predispatch) -> select (optional solver binding) -> fillOrder (same-chain or cross-chain dispatch) -> cancelOrder (refund via GET request from source or RefundEscrow message from dest)",
+      "check": "Per-leg escrow accounting must match per-token release, fee-on-transfer tokens must credit by balance delta, native overpayments must refund to user, predispatch sweeps must use delta not absolute balance, solver-session binding must hold across the select->fill atomic window, and the dest->source RefundEscrow message must pass full ISMP proof verification before refunding.",
+      "surface": "intent-settlement"
+    },
+    {
+      "name": "bandwidth purchase and treasury withdrawal",
+      "path": "BandwidthManager.purchase (debit fee token + dispatch outgoing post request) -> hyperbridge pallet credits tier -> hyperbridge governance -> incoming post request -> BandwidthManager.onAccept -> SetTiers or Withdraw",
+      "check": "Outbound purchase debits exactly the scaled tier price with PriceNotRepresentable when decimals mismatch; inbound onAccept reaches only via the configured host, verifies source equals hyperbridge id, and decodes the action discriminant byte safely; Withdraw can transfer arbitrary token but only when the source-equality check held.",
+      "surface": "cross-chain-governance"
+    }
+  ],
+  "specificChecks": [
+    {
+      "check": "For every call site of MerkleMountainRange.VerifyProof or MerkleMultiProof.VerifyProof, prove that the leaves array length is non-zero and derived from a trusted batch length, the proof multi-array is fully consumed, and no caller can degenerate the call into the empty-leaves shortcut path.",
+      "surface": "proof-verifier-libraries",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For HandlerV2.handlePostRequests and handleGetResponses, prove that the per-iteration duplicate check sits AFTER prior dispatchIncoming has set the receipt; assert that two leaves with identical request.hash() / response.hash() within a single batch cannot both reach destination.onAccept.",
+      "surface": "proof-handler",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For EvmHost.updateHostParamsInternal, enumerate every numeric and address field of HostParams and assert each has an enforced bound matching its documented role; specifically prove that challengePeriod has a non-zero lower bound (or document the explicit acceptance that zero is legal and trace every downstream consumer for the zero short-circuit).",
+      "surface": "host-state-and-governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For every onAccept handler on HostManager, BandwidthManager, IntentGatewayV2.intentsv2/* and any HyperApp, prove the request.source byte-equality against IDispatcher(host).hyperbridge(); then prove that the storage backing hyperbridge() is only writable via the same governance flow (no recursion bypass).",
+      "surface": "cross-chain-governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For every state-changing function on EvmHost / HandlerV2 / HostManager / BandwidthManager / IntentGatewayV2, name the access modifier and trace it to the host params it depends on; assert no modifier is satisfied by a contract the attacker can deploy with trivial ERC165 supportsInterface returns.",
+      "surface": "host-state-and-governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For every entry point accepting msg.value (EvmHost.dispatch x2, EvmHost.fundRequest, IntentGatewayV2.placeOrder, IntentGatewayV2.fillOrder), trace the native flow to its end and assert (a) a final refund clause exists for unspent native and (b) any Uniswap-router exact-output refund is forwarded to msg.sender of the entry point, not retained on the contract.",
+      "surface": "host-state-and-governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For every cross-chain message body decoded in onAccept, assert that the action discriminant byte is range-checked and that abi.decode reverts on truncated bodies; specifically prove no Withdraw or SetHostParam path can be reached with an attacker-controlled discriminant.",
+      "surface": "cross-chain-governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For every IntentGatewayV2 escrow read/write, prove the accounting model is uniformly per-leg OR uniformly per-token across placement, fill, and cancel; the audit's S3-2 and S2-15 fixes must continue to hold under any post-audit change to _fillSameChain, _fillCrossChain, or _withdraw.",
+      "surface": "intent-settlement",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For every BEEFY consensus path, prove that vote.authorityIndex values across the votes array are strictly increasing before checkParticipationThreshold is honoured (defence-in-depth on top of the MerkleMultiProof UnsortedLeaves fix).",
+      "surface": "consensus-client",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For every numeric type narrowing introduced in commit e8049b4 in consensus/Types.sol or consensus/Codec.sol, prove the narrowed field's source is verified-trusted (post-signature) and not attacker-supplied proof bytes; flag any cast that truncates an attacker-influenced wider value silently.",
+      "surface": "consensus-client",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "postMortemAttackPlaybook": [
+    {
+      "incident": "April 13 2026 Token Gateway exploit ($2.5M revised loss)",
+      "source": "https://blog.verichains.io/p/how-a-missing-bounds-check-led-to and SR Labs audit S1-11 reclassification",
+      "attackLesson": "A single missing post-computation invariant in a proof verifier (peak decomposition completeness) combined with a single misconfiguration (challengePeriod == 0 disabling the dispute window) is sufficient for total bridge compromise. The Rust reference enforced the invariant; the Solidity port did not. The lesson is to diff every Solidity verifier against its canonical reference and to enforce numeric bounds on every governance-applied param that controls a downstream security gate.",
+      "waysToBreak": [
+        "Search for any proof verifier that returns success on an empty or partial result set; degenerate the call site to that shape.",
+        "Search for any governance-applied numeric param that controls a security gate and prove it can be set to a vestigial value (zero, max-uint, off-by-one).",
+        "Compose: a regressed verifier + a misconfigured gate = critical compromise."
+      ],
+      "entryPoints": [
+        "handlePostRequests",
+        "handleGetResponses",
+        "handleConsensus",
+        "onAccept"
+      ],
+      "validImpactShape": "Forged cross-chain message accepted as authentic, leading to unauthorized state mutation on the destination chain (mint, withdraw, admin change, escrow drain)."
+    },
+    {
+      "incident": "SR Labs S4-4 critical: BEEFY supermajority forgery via duplicate leaf indices",
+      "source": "SRL-Polytope-Solidity-MMR_audit-v1.2.pdf section 3.2",
+      "attackLesson": "An attacker controlling a single Polkadot validator key can fake any multiplicity of votes by submitting duplicate authorityIndex values. The MultiProof library's CalculateRoot accepted duplicate indices and the BEEFY caller's threshold check counted vote-array length without uniqueness. Either layer alone, with the right defence, would have blocked the attack; the lesson is recipient-side validation does not absolve sender-side validation, and uniqueness invariants must be enforced at every layer.",
+      "waysToBreak": [
+        "For any multi-leaf or multi-signature aggregation, search for index / id / authority fields and prove uniqueness is enforced at every layer that counts or thresholds them.",
+        "For any BEEFY-like supermajority check, prove the threshold counter cannot be inflated by duplicate entries before the merkle multi-proof verifies membership.",
+        "Apply the same shape to non-BEEFY consensus paths and to any future multi-vote aggregation."
+      ],
+      "entryPoints": [
+        "handleConsensus",
+        "verify",
+        "verifyMmrUpdateProof"
+      ],
+      "validImpactShape": "Attacker rotates the trusted authority set to one they control, after which the bridge is permanently compromised."
+    },
+    {
+      "incident": "Pre-`e9191ca` HandlerV2 same-batch duplicate-dispatch (post-audit, fixed 2026-05-19)",
+      "source": "git show e9191ca on hyperbridge",
+      "attackLesson": "When a per-batch loop checks for duplicate receipts BEFORE the dispatch loop sets them, two leaves with the same commitment both pass the check and both dispatch — double-execution. The fix moved the check into the dispatch loop so iteration N sees iteration N-1's receipt. The lesson is to colocate the duplicate-check with the receipt-write, never split them across loops; and to verify the same pattern exists in every parallel handler (post, get, timeout, response).",
+      "waysToBreak": [
+        "Audit every batch-processing handler for receipt-check-before-dispatch patterns.",
+        "Construct a batch with two leaves referencing the same commitment and a valid MMR proof for both positions.",
+        "Apply to any future handler added to HandlerV2 or to any handler-like contract that processes proof-verified batches."
+      ],
+      "entryPoints": [
+        "handlePostRequests",
+        "handleGetResponses",
+        "handlePostRequestTimeouts",
+        "handleGetRequestTimeouts"
+      ],
+      "validImpactShape": "Same incoming message dispatched twice in a single transaction, double-executing any value-moving onAccept handler (mint, withdraw, admin change)."
+    },
+    {
+      "incident": "SR Labs S2-13: CallDispatcher orphan-balance harvest (risk-accepted)",
+      "source": "SRL-Polytope-Solidity-MMR_audit-v1.2.pdf section 3.8",
+      "attackLesson": "A shared stateless utility contract that accumulates balances between calls is a fund-theft surface in any system where attackers can monitor and sweep. The audit's accepted-risk framing assumes 'dust' scale, but the dispatcher leftover is bounded only by what victims leave behind. The lesson is to compute sweep deltas (after - before) rather than absolute balances, and to be sceptical of 'dust' framings when the upper bound is real user notional.",
+      "waysToBreak": [
+        "Monitor the shared CallDispatcher balance for non-zero balances of any plausible token.",
+        "Submit a placeOrder with the token as input and empty predispatch.",
+        "Quantify the swept amount and compare to the audit's accepted framing; if materially larger, the risk-acceptance no longer covers it."
+      ],
+      "entryPoints": [
+        "placeOrder",
+        "cancelOrder"
+      ],
+      "validImpactShape": "Direct fund theft of orphaned token balances from the shared CallDispatcher."
+    }
+  ],
+  "researchReferences": [
+    {
+      "title": "SR Labs Hyperbridge MMR audit (V1.2, 2026-05-12)",
+      "source": "https://github.com/srlabs/audit-reports/blob/main/Polkadot/SRL-Polytope-Solidity-MMR_audit-v1.2.pdf",
+      "takeaway": "14 findings (1 critical, 3 high, 5 medium, 4 low, 1 informational). 12 mitigated, 2 risk-accepted. Scoped to commit 4580218 of hyperbridge and 135f2251 of solidity-merkle-trees.",
+      "offensiveUse": "Treat every finding as a closed prior; treat every contract NOT in audit scope (EvmHost, HostManager, BandwidthManager, ConsensusRouter, EcdsaBeefy, SP1Beefy, HyperFungibleTokenImpl) as unaudited and prioritise accordingly."
+    },
+    {
+      "title": "Hyperbridge HackenProof bug bounty",
+      "source": "https://hackenproof.com/programs/hyperbridge-protocol",
+      "takeaway": "Two repos in scope (polytope-labs/hyperbridge, polytope-labs/solidity-merkle-trees). Only Critical-severity impacts pay. PoC required. Out of scope: theoretical, gas, style, imports, frontrun-only.",
+      "offensiveUse": "Severity floor is Critical; bound hunt budget to Critical-bearing chains only. Every candidate must produce a runnable Foundry PoC before filing."
+    },
+    {
+      "title": "Verichains: How a Missing Bounds Check Led to $237K Exploit",
+      "source": "https://blog.verichains.io/p/how-a-missing-bounds-check-led-to",
+      "takeaway": "Third-party analysis of the April 13 incident, complementary to the SR Labs reclassification as S1-11.",
+      "offensiveUse": "Cross-reference with SR Labs for the canonical attack trace; the Verichains framing of the bug shape is useful for spotting analogous patterns elsewhere."
+    },
+    {
+      "title": "Hyperbridge repo CLAUDE.md (ABI parity rules)",
+      "source": "test/vulnerable-repos/hyperbridge/CLAUDE.md",
+      "takeaway": "ISMP commitment hashing uses keccak256(abi.encode(struct)) on both Solidity and Rust sides. abi_encode_params is explicitly forbidden because it omits the outer tuple wrapper. Encoding parity is load-bearing for replay protection.",
+      "offensiveUse": "After commit cc22f35 switched to abi.encode and removed PostResponse, any divergence between Solidity and Rust encoding breaks duplicate detection. Spot-check every commitment-hashing call site for the abi.encode vs abi_encode_params pattern."
+    },
+    {
+      "title": "Polytope Labs solidity-merkle-trees repository",
+      "source": "https://github.com/polytope-labs/solidity-merkle-trees",
+      "takeaway": "The shared verification library. Audit fixes landed in commit 12f352f. Errors now include EmptyLeaves, UnsortedLeaves, UnconsumedProof, OutOfBoundsLeaves, ProofExhausted.",
+      "offensiveUse": "Search every call site of the library for callers that pass empty leaves, leaves derived from caller-supplied length, or proof bytes derived from caller calldata; degenerate to the audit's S1-11 / S1-16 / S4-4 shapes."
+    },
+    {
+      "title": "Polytope Labs hyperbridge repository",
+      "source": "https://github.com/polytope-labs/hyperbridge",
+      "takeaway": "The Solidity EVM stack lives under evm/src. V1 contracts (HandlerV1, TokenGateway, EthereumHost) were deleted in commits ca67304 and cc22f35; current entry points are HandlerV2, IntentGatewayV2, HyperFungibleTokenImpl.",
+      "offensiveUse": "Pin Argus's audit to a specific recent commit and diff every commit since 4580218 (the SR Labs audit base) as unaudited. The post-audit set fits inside ~25 commits."
+    }
+  ],
+  "fixRegressionChecks": [
+    {
+      "issue": "MMR / MultiProof consumed-input and sortedness invariants",
+      "lesson": "The April 13 exploit and the SR Labs Critical both trace to a Solidity verifier missing an invariant the canonical reference enforces. Any future refactor of CalculateRoot or _walk that drops one of the post-audit revert paths re-enables the original attack class.",
+      "attackerObjective": "Produce a proof that the verifier accepts despite incomplete reconstruction or duplicate leaves; chain into a forged ChangeAssetAdmin-style governance message at any call site that consumes the verifier.",
+      "targets": [
+        "CalculateRoot",
+        "_walk",
+        "VerifyProof",
+        "_subtreeRoot",
+        "_subtreeLeaves"
+      ],
+      "probeIdeas": [
+        "Feed VerifyProof(root, [trustedRoot], [], 2^k) and assert revert with EmptyLeaves.",
+        "Feed CalculateRoot with two leaves at the same .index and assert revert with UnsortedLeaves.",
+        "Feed CalculateRoot with leafCount==1, leaves=[{0, root}], proof=[garbage] and assert revert with UnconsumedProof.",
+        "Feed CalculateRoot with leaves.length > popcount(leafCount) and assert OutOfBoundsLeaves or equivalent."
+      ],
+      "falsifiesIf": [
+        "Every audit-introduced revert in MerkleMountainRange.sol and MerkleMultiProof.sol fires on the corresponding degenerate input.",
+        "No call site of the library passes leaves derived from caller-supplied length without an upstream non-empty check."
+      ]
+    },
+    {
+      "issue": "Patricia trie verifier semantics parity with canonical clients",
+      "lesson": "The audit's three trie findings (S3-3, S3-6, S2-5, S1-7) all trace to Solidity decoders that disagree with canonical client semantics on edge cases. Any refactor of the decoders that re-introduces parity or representation drift re-enables the original attack class.",
+      "attackerObjective": "Produce an Ethereum or Substrate state proof that the verifier accepts for a different key (S3-6 aliasing) or rejects/misclassifies (S3-3, S2-5, S1-7).",
+      "targets": [
+        "decodeLeaf",
+        "decodeBranch",
+        "decodeExtension",
+        "decodeNodeKind",
+        "VerifyEthereumProof",
+        "VerifySubstrateProof"
+      ],
+      "probeIdeas": [
+        "Construct an odd-leaf Ethereum proof and an even-leaf proof for two adjacent keys; assert each only verifies for its own key.",
+        "Construct an inline-child branch (encoded child < 32 bytes) and assert the decoder follows it correctly.",
+        "Construct an empty Ethereum trie proof and assert it returns a clean non-membership result, not a revert.",
+        "Construct a Substrate ProcessedMessages[id] = () membership proof and assert the verifier distinguishes presence-with-empty-value from absence."
+      ],
+      "falsifiesIf": [
+        "Each decoder preserves nibble parity and inline/hash child distinctions matching go-ethereum and substrate trie semantics.",
+        "The empty-root special case compares hash-to-hash or preimage-to-preimage consistently."
+      ]
+    },
+    {
+      "issue": "HandlerV2 receipt-check positioning and per-leg escrow accounting",
+      "lesson": "The post-audit HandlerV2 fix (e9191ca) and the audit's S3-2 / S2-15 fixes both turn on placing the duplicate / accounting check at the exact iteration where the prior side effect committed. Any refactor that hoists the check out of the dispatch loop or merges per-token and per-leg buckets re-enables the original attack class.",
+      "attackerObjective": "Either double-dispatch a single incoming message across same-batch duplicate leaves, OR over-release escrow on a partial fill when the same token recurs across legs.",
+      "targets": [
+        "handlePostRequests",
+        "handleGetResponses",
+        "_fillSameChain",
+        "_fillCrossChain",
+        "placeOrder",
+        "_withdraw"
+      ],
+      "probeIdeas": [
+        "Construct a PostRequestMessage with two PostRequestLeaf entries whose request.hash() collides; assert revert with DuplicateMessage in the dispatch loop, not before it.",
+        "Construct a same-chain intent with inputs = [{USDC, 1200}, {USDC, 1000}] and outputs = [{WETH, X}, {DAI, Y}]; fill only the first leg and assert the released USDC equals 1200, not 2200.",
+        "Construct a same-chain intent with outputs = [{DAI, 500}, {DAI, 500}]; fill only one DAI leg and assert isFullyFilled remains false."
+      ],
+      "falsifiesIf": [
+        "The duplicate check is consistently colocated with the receipt write, on every batch-processing handler.",
+        "Escrow accounting is consistently per-leg OR consistently per-token across credit and release, with no mixed-mode paths."
+      ]
+    }
+  ],
+  "criticalBugPatterns": [
+    {
+      "pattern": "Solidity proof verifier missing a canonical-reference invariant",
+      "whyCritical": "A single missing post-computation invariant in a verifier lets attacker-controlled inputs produce a forged success. The downstream consumer (handler, governance) acts as if the proof is authentic and grants whatever authority the message claims. Total bridge compromise from one function-level bug.",
+      "attackerGoal": "Find any proof verifier call site that accepts an input shape the canonical reference would reject; chain into a Withdraw / SetHostParam / mint message.",
+      "mustTrace": [
+        "CalculateRoot peak decomposition completeness",
+        "VerifyProof return path",
+        "leaves array origin (caller-supplied vs trusted-batch-length)",
+        "proof byte consumption count",
+        "downstream consumer of the verifier result"
+      ],
+      "invariantsToBreak": [
+        "Proof completeness",
+        "Proof canonicality",
+        "Source-chain authentication"
+      ],
+      "skepticalChecks": [
+        "Reject any claim that does not produce a runnable Foundry PoC against current HEAD.",
+        "Reject any claim whose impact assumes a deleted V1 contract; only V2 surfaces are in scope.",
+        "Confirm the verifier shape is reachable from a public entry point (not just a library function called from an internal helper)."
+      ]
+    },
+    {
+      "pattern": "Same-batch / same-tx duplicate dispatch via misplaced receipt check",
+      "whyCritical": "The destination's onAccept executes twice in one transaction, atomic with no externally visible failure. Any value-moving onAccept handler (mint, withdraw, admin change) doubles its effect. The pre-`e9191ca` HandlerV2 had this exact shape.",
+      "attackerGoal": "Construct a batch where two leaves reference the same request commitment, proof verifies for both positions, and the duplicate check fires after both have dispatched (or never fires).",
+      "mustTrace": [
+        "first batch loop (leaf construction)",
+        "second batch loop (dispatch)",
+        "receipt-write timing inside dispatchIncoming",
+        "any retry / failure path that deletes the receipt"
+      ],
+      "invariantsToBreak": [
+        "Replay protection",
+        "Same-batch leaf uniqueness"
+      ],
+      "skepticalChecks": [
+        "Reject claims that require the attacker to forge an MMR proof (that surface is closed by the audit fixes); the bug must be reachable with legitimately-verifiable proofs.",
+        "Demonstrate the doubled side effect lands on a concrete value-moving handler, not just an event emission."
+      ]
+    },
+    {
+      "pattern": "Cross-chain governance Withdraw with no recipient-side sanity bound",
+      "whyCritical": "Once a forged or maliciously-routed message reaches a Withdraw or SetHostParam handler, the recipient contract has no per-message bound, no rate limit, and no fisherman dispute window after the challenge period elapses. A single accepted forged message drains the treasury or rewrites the trusted handler pointer.",
+      "attackerGoal": "Find any path that gets a forged or replayed message to HostManager.onAccept(Withdraw) or BandwidthManager.onAccept(Withdraw); or any path that flips the configured hyperbridge id storage.",
+      "mustTrace": [
+        "source.equals(hyperbridge()) check on the recipient",
+        "storage slot backing hyperbridge() and every writer to it",
+        "OnAcceptActions dispatch switch",
+        "abi.decode of the action payload"
+      ],
+      "invariantsToBreak": [
+        "Source-chain authentication",
+        "Authorization separation"
+      ],
+      "skepticalChecks": [
+        "Reject claims that assume governance is malicious; governance is in the trusted set.",
+        "Demonstrate a concrete path from an untrusted actor to the Withdraw landing, not a generic 'if proof verification breaks' claim."
+      ]
+    },
+    {
+      "pattern": "Cross-language ABI encoding divergence breaking commitment hash parity",
+      "whyCritical": "If Rust and Solidity hash the same payload to different bytes, replay protection breaks: the same legitimate message is treated as different commitments, allowing re-execution. If they hash different payloads to the same bytes, commitment collisions allow injection. Both are Critical impacts on a bridge.",
+      "attackerGoal": "Find a commitment-hashing call site where abi.encode vs abi_encode_params was not applied symmetrically between Solidity and Rust, or where a struct field was added on one side only.",
+      "mustTrace": [
+        "Message.hash for PostRequest / GetRequest / GetResponse",
+        "every commit after cc22f35 that touches Message.sol or its Rust counterpart",
+        "the cross-language ABI parity tests under evm/tests/rust/src/tests/abi_encode.rs"
+      ],
+      "invariantsToBreak": [
+        "Cross-language hash parity",
+        "Replay protection"
+      ],
+      "skepticalChecks": [
+        "Argus is Solidity-only; demonstrate the impact via a Solidity-side PoC even if the divergence is observed by reading Rust source.",
+        "Confirm the parity tests actually exercise the call site in question; a missing test is not the same as a failing test."
+      ]
+    }
+  ],
+  "nextSweepTargets_2026-05-22": [
+    {
+      "surface": "consensus-client",
+      "priority": 1,
+      "files": [
+        "evm/src/consensus/EcdsaBeefy.sol",
+        "evm/src/consensus/SP1Beefy.sol",
+        "evm/src/consensus/ConsensusRouter.sol",
+        "evm/src/consensus/Codec.sol",
+        "evm/src/consensus/Types.sol"
+      ],
+      "hypotheses_to_test": [
+        "SCALE decode boundary: any malformed SCALE input (truncated, length-prefix-overflow, nested-compact-out-of-range) that decode() accepts where it should revert",
+        "MMR root extraction from BEEFY payload: is the payload-id matched strictly, or can attacker substitute a different payload that still hashes against the same commitment?",
+        "Authority set rotation: is nextAuthoritySet's signature verified by the CURRENT authority set before its membership is honoured? If the rotation accepts a self-signed next-set, attacker rotates control.",
+        "checkParticipationThreshold: are vote authorityIndex values strictly increasing per the audit defence-in-depth recommendation, OR does the BEEFY verifier rely solely on MultiProof's UnsortedLeaves? If only MultiProof, a regression in MultiProof's check re-enables S4-4.",
+        "Timestamp from digest (commit 4cbbc13): is the digest-extracted timestamp validated for monotonicity, or can attacker submit an old/future timestamp to bypass freshness gates downstream?",
+        "Consensus verifier panic hardening (commit 7c1a2ac, 61bf3c3): what cases did this commit add reverts for? Is any panic path still reachable with attacker-crafted input?"
+      ],
+      "expected_outcome": "Either a real Critical bypass (chain into HostManager.onAccept(Withdraw)) OR a hardening review confirming the panics are closed.",
+      "poc_template": "evm/tests/foundry/Beefy.sol exists — extend it with adversarial SCALE inputs and assertion that verify() reverts."
+    },
+    {
+      "surface": "governance-onaccept-decoder",
+      "priority": 1,
+      "files": [
+        "evm/src/core/HostManager.sol",
+        "evm/src/apps/BandwidthManager.sol",
+        "evm/src/apps/intentsv2/ExtrinsicIntents.sol"
+      ],
+      "hypotheses_to_test": [
+        "OnAcceptActions discriminant byte (request.body[0]): is the range strictly checked? Does an out-of-range discriminant revert, or does it silently fall through to a default case?",
+        "abi.decode of request.body[1:]: if the body is too short, does abi.decode revert or return zero-padded? A short-body Withdraw could decode to amount=0 (no-op) OR to amount=max-uint (drain) depending on encoding mode.",
+        "source.equals(hyperbridge()) check: is it byte-exact? Any prefix-match / suffix-match / length-mismatch variant?",
+        "HostManager.onAccept Withdraw → EvmHost.withdraw: does EvmHost.withdraw validate the beneficiary or amount? If amount > balance, does it revert or send the maximum?",
+        "BandwidthManager Withdraw: same as HostManager but with an additional token field; does the token field's address validation prevent calls to malicious ERC20s that re-enter?",
+        "ExtrinsicIntents.onAccept NewDeployment / ParamsUpdate / SweepDust (commit 70c8429): can a forged NewDeployment write a peer address to _deployments that the source-side will subsequently trust?"
+      ],
+      "expected_outcome": "Either a real Critical (forged-message lands a Withdraw or peer-write) OR confirmation that the source-equality + discriminant + decode trio is airtight."
+    },
+    {
+      "surface": "post-audit-intent-changes",
+      "priority": 2,
+      "files": [
+        "evm/src/apps/IntentGatewayV2.sol",
+        "evm/src/apps/intentsv2/IntentsBase.sol"
+      ],
+      "hypotheses_to_test": [
+        "Commit 70c8429 (2026-05-21) combined setParams+deployments into one init. Is the new init still one-shot? Does it correctly zero _admin? If a second call passes Params with different host/dispatcher, does it revert?",
+        "NewDeployment → Deployment rename: any caller still using the old event name will silently fail to observe deployments. Not a bug in the contract, but a relayer-side concern.",
+        "Cross-chain RefundEscrow path: with the init flow change, does the old request.source==hyperbridge() check still apply, or did the rename move it?"
+      ],
+      "expected_outcome": "Likely no Critical here (intent code is the most-audited surface) but a regression in the post-audit fix would be a clear refile."
+    },
+    {
+      "surface": "external-integrations",
+      "priority": 2,
+      "files": [
+        "sdk/packages/core/contracts/apps/HyperFungibleToken.sol",
+        "sdk/packages/core/contracts/apps/*",
+        "sdk/packages/core/contracts/HyperbridgeLzEndpoint.sol",
+        "evm/src/apps/simplex/* (if present)"
+      ],
+      "hypotheses_to_test": [
+        "HyperFungibleToken (mainnet class): does its mint/burn flow correctly require ISMP-authenticated onAccept? Any path where a non-host caller mints?",
+        "HyperbridgeLzEndpoint commit 640d0d8 (reject srcEid=0): what other srcEid values are possible? Is there a separate srcEid mapping that could collide?",
+        "simplex commit cc42b9a (multi-placeOrder phantom commitment): what was the bug, and is the fix complete?"
+      ],
+      "expected_outcome": "External-integration surfaces frequently have real bugs; LZ integration in particular has a history of misconfigurations."
+    },
+    {
+      "surface": "merkle-libraries-residual",
+      "priority": 3,
+      "files": [
+        "test/vulnerable-repos/solidity-merkle-trees/src/MerkleMountainRange.sol",
+        "test/vulnerable-repos/solidity-merkle-trees/src/MerkleMultiProof.sol",
+        "test/vulnerable-repos/solidity-merkle-trees/src/PolkadotTrie.sol",
+        "test/vulnerable-repos/solidity-merkle-trees/src/EthereumTrie.sol"
+      ],
+      "hypotheses_to_test": [
+        "Beyond the 7 audit-known fixes (S1-7, S1-11, S1-16, S3-3, S3-6, S2-5, S4-4): is there any other invariant the canonical reference enforces that the Solidity port misses?",
+        "Edge-case input shapes: maximum leafCount, max proof length, empty-trie behaviour, single-leaf MMR with 0 < leafCount < trivial.",
+        "Cross-library interaction: does MerkleMountainRange and MerkleMultiProof share any helper whose contract is invoked with different invariant assumptions in the two callers?"
+      ],
+      "expected_outcome": "Audit was thorough on this surface; a finding here would be the most valuable single result."
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "hunter-proof-verifier",
+      "goal": "Find any call site of MerkleMountainRange / MerkleMultiProof / PolkadotTrie / EthereumTrie that degenerates the verifier into a known unsafe shape (empty leaves, duplicate indices, single-leaf shortcut with trailing proof, inline-child misclassification, parity-aliased leaf, empty-trie preimage-vs-hash).",
+      "playbookInputs": [
+        "Solidity proof verifier missing a canonical-reference invariant",
+        "MMR / MultiProof consumed-input and sortedness invariants",
+        "Patricia trie verifier semantics parity with canonical clients"
+      ],
+      "passes": [
+        "proof-verifier-libraries",
+        "proof-handler"
+      ]
+    },
+    {
+      "hunter": "hunter-handler",
+      "goal": "Find regressions of the e9191ca duplicate-dispatch fix, challenge-period bypasses, destination-check inconsistencies under batchCall, and consensus-update no-op corner cases.",
+      "playbookInputs": [
+        "Same-batch / same-tx duplicate dispatch via misplaced receipt check",
+        "HandlerV2 receipt-check positioning and per-leg escrow accounting"
+      ],
+      "passes": [
+        "proof-handler",
+        "host-state-and-governance"
+      ]
+    },
+    {
+      "hunter": "hunter-host",
+      "goal": "Find missing param bounds in updateHostParamsInternal (challengePeriod floor especially), fisherman-veto state-height interactions, native overpayment trapped on EvmHost via Uniswap, and any state-changing function whose access modifier deviates from the documented trust model.",
+      "playbookInputs": [
+        "Cross-chain governance Withdraw with no recipient-side sanity bound"
+      ],
+      "passes": [
+        "host-state-and-governance"
+      ]
+    },
+    {
+      "hunter": "hunter-intent-escrow",
+      "goal": "Find regressions of S3-2, S2-12, S2-13, S2-14, S2-15, S1-9 in IntentGatewayV2 and the intentsv2/* abstractions, plus any new bugs introduced by the post-audit fixes in commit 70c8429.",
+      "playbookInputs": [
+        "HandlerV2 receipt-check positioning and per-leg escrow accounting"
+      ],
+      "passes": [
+        "intent-settlement"
+      ]
+    },
+    {
+      "hunter": "hunter-cross-chain-governance",
+      "goal": "Find any path that bypasses the source.equals(hyperbridge()) check on HostManager.onAccept or BandwidthManager.onAccept; any path that flips the hyperbridge id storage; any unbounded Withdrawal that can drain the host or bandwidth treasury.",
+      "playbookInputs": [
+        "Cross-chain governance Withdraw with no recipient-side sanity bound"
+      ],
+      "passes": [
+        "cross-chain-governance",
+        "host-state-and-governance"
+      ]
+    },
+    {
+      "hunter": "hunter-consensus-client",
+      "goal": "Find bugs in EcdsaBeefy / SP1Beefy / ConsensusRouter introduced by post-audit commits (e8049b4 type narrowing, cbf9fc9 SCALE encoding, 4cbbc13 timestamp from digest); apply the S4-4 lesson at every call site that aggregates multiple votes or authorities.",
+      "playbookInputs": [
+        "Solidity proof verifier missing a canonical-reference invariant"
+      ],
+      "passes": [
+        "consensus-client"
+      ]
+    }
+  ],
+  "memoryInjectionHints": [
+    "Severity floor for HackenProof Hyperbridge is Critical; suppress Medium/Low candidates unless they chain into a Critical impact via this profile's criticalBugPatterns.",
+    "Prioritise post-audit commits (4580218..HEAD on hyperbridge, 12f352f..HEAD on solidity-merkle-trees) over the audited base; unaudited code is the highest-leverage hunting ground.",
+    "Treat EvmHost, HostManager, BandwidthManager, ConsensusRouter, EcdsaBeefy, SP1Beefy, and HyperFungibleTokenImpl as fully unaudited; the SR Labs audit only covered IntentGatewayV2.sol and the four merkle-tree libraries.",
+    "Do not retread the 14 SR Labs findings or the deleted V1 contracts; any candidate matching this profile's notABug list is a guaranteed duplicate rejection.",
+    "Every Critical claim must produce a runnable Foundry PoC; reasoning-only chains do not qualify under HackenProof rules.",
+    "Frontrun-only attack chains are explicitly out of HackenProof scope; suppress them at the candidate stage.",
+    "Cross-language hash parity is load-bearing on a bridge; check every commitment-hashing call site for abi.encode vs abi_encode_params consistency after commit cc22f35, but only file the impact via a Solidity-side PoC since Argus is Solidity-only."
+  ]
+}

@@ -2,11 +2,17 @@
  * Anthropic Provider
  *
  * Wraps @anthropic-ai/claude-agent-sdk with provider interface.
+ * This path uses the Claude Agent SDK which runs Claude Code as a
+ * subprocess and authenticates via the user's Claude Max OAuth session
+ * (NOT ANTHROPIC_API_KEY). Costs flow through the Max subscription, not
+ * per-token API billing. Do NOT migrate this provider to @anthropic-ai/sdk
+ * — that would silently switch billing to per-token API mode.
+ *
  * Supports Claude Agent SDK features such as effort levels, built-in tools,
- * MCP servers, and Agent-SDK session reuse.
+ * MCP servers, session resume, abort control, and structured outputs.
  */
 
-import { query, type Query } from '@anthropic-ai/claude-agent-sdk';
+import { AbortError, query, type Query } from '@anthropic-ai/claude-agent-sdk';
 import type {
   ModelProvider,
   ModelCallOptions,
@@ -15,42 +21,132 @@ import type {
 } from './types.js';
 import type { Tracer } from '../trace/tracer.js';
 
-// ─── Retry Configuration ────────────────────────────────────────────────────
+// ─── Retry / Timeout Configuration ──────────────────────────────────────────
+//
+// Design: streaming-activity (idle) timer, NOT a hard wall-clock from call
+// start. A `maxTurns=40` hunter at `effort=max` can legitimately need >10 min
+// of model+tool-use work while continuously producing messages. Killing it on
+// wall-clock and retrying with full backoff burned 25+ min per failed hunter
+// and stalled audits indefinitely. The streaming SDK yields a message on
+// every assistant chunk, tool_use, tool_result, and final result — so "no
+// message for N seconds" is a real stall, while a stream of messages is
+// healthy work.
+//
+// On idle/hard-ceiling, we now `abortController.abort()` so the SDK tears
+// down the subprocess cleanly. Without this, the subprocess can keep running
+// after we abandon the iterator.
+//
+// We also separate retry policy by error class:
+//   - rate-limit / overloaded (429/529): retry with backoff, these are
+//     transient on the provider side.
+//   - network errors (ECONNRESET/ETIMEDOUT): retry once.
+//   - idle-timeout / hard-ceiling / abort: DO NOT retry. The same inputs
+//     will produce the same stall; let the orchestrator fall back to a
+//     lower effort / a different hunter / abort the round.
+//
+// Backoff: 5s base (was 15s). Claude Max OAuth billing means we don't pay
+// per-token, so there's no prompt-cache TTL to preserve across retries.
+// Faster recovery beats slower.
 
-const MAX_RETRIES = 5;
-const INITIAL_BACKOFF_MS = 30_000; // 30s — Max subscription is rate-limited
-const PER_CALL_TIMEOUT_MS = 600_000; // 10 min hard timeout per attempt (large codebases need more time)
+const IDLE_TIMEOUT_MS = Number(process.env.ARGUS_IDLE_TIMEOUT_MS) || 180_000; // 3 min baseline (low/medium effort)
+const HARD_CEILING_MS = Number(process.env.ARGUS_HARD_CEILING_MS) || 2_700_000; // 45 min absolute
+const MAX_RATE_LIMIT_RETRIES = Number(process.env.ARGUS_RATE_LIMIT_RETRIES) || 3;
+const MAX_NETWORK_RETRIES = Number(process.env.ARGUS_NETWORK_RETRIES) || 1;
+const INITIAL_BACKOFF_MS = Number(process.env.ARGUS_INITIAL_BACKOFF_MS) || 5_000;
 
-function isRetryable(err: unknown): boolean {
-  if (err instanceof Error) {
-    const msg = err.message;
-    return (
-      msg.includes('429') ||
-      msg.includes('rate_limit') ||
-      msg.includes('overloaded') ||
-      msg.includes('529') ||
-      msg.includes('timeout') ||
-      msg.includes('ECONNRESET') ||
-      msg.includes('ETIMEDOUT')
-    );
+/**
+ * Scale the idle-streaming timeout by effort. High/xhigh/max engage deep
+ * thinking that legitimately has multi-minute gaps between streamed
+ * messages — the 3-min baseline kills them mid-think.
+ *
+ * History:
+ *   - Audit `4ca5ef50` (run 3): baseline 180s killed 8/12 hunter calls.
+ *     Introduced 1×/2×/3×/5× scaling.
+ *   - Audit `38734108` (new run, post-fix): still saw 3 timeouts at the
+ *     scaled ceilings (540s on xhigh, 900s on max, 180s on
+ *     precision-boundaries at medium). Bumping multipliers further.
+ *
+ * Current multipliers — tuned to absorb the longest known good run:
+ *   `low`     1×   ( 3 min) — recon-class, single response
+ *   `medium`  2×   ( 6 min) — was 1×; precision-boundaries timed out at 180s
+ *   `high`    3×   ( 9 min) — was 2×
+ *   `xhigh`   6×   (18 min) — was 3×; observed 540s timeout on xhigh
+ *   `max`    10×   (30 min) — was 5×; observed 900s timeout on max
+ *
+ * Hard ceiling (45 min by default) remains the absolute safety net. A
+ * hunter that legitimately needs >30 min of silence between messages is
+ * almost certainly stuck, and the hard ceiling will catch it.
+ */
+function idleTimeoutForEffort(effort: string | undefined): number {
+  switch (effort) {
+    case 'max':
+      return IDLE_TIMEOUT_MS * 10; // 30 min between streamed messages
+    case 'xhigh':
+      return IDLE_TIMEOUT_MS * 6;  // 18 min
+    case 'high':
+      return IDLE_TIMEOUT_MS * 3;  // 9 min
+    case 'medium':
+      return IDLE_TIMEOUT_MS * 2;  // 6 min
+    case 'low':
+    default:
+      return IDLE_TIMEOUT_MS;      // 3 min baseline
   }
-  return false;
 }
 
-async function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+function isRateLimited(err: unknown): boolean {
+  const m = errorMessage(err);
+  return (
+    m.includes('429') ||
+    m.includes('rate_limit') ||
+    m.includes('rate-limit') ||
+    m.includes('overloaded') ||
+    m.includes('overloaded_error') ||
+    m.includes('529')
+  );
+}
+
+function isNetworkError(err: unknown): boolean {
+  const m = errorMessage(err);
+  return (
+    m.includes('ECONNRESET') ||
+    m.includes('ETIMEDOUT') ||
+    m.includes('ENOTFOUND') ||
+    m.includes('EAI_AGAIN') ||
+    m.includes('socket hang up') ||
+    m.includes('fetch failed')
+  );
+}
+
+function isIdleTimeout(err: unknown): boolean {
+  const m = errorMessage(err);
+  return m.startsWith('idle-timeout:') || m.startsWith('hard-ceiling:');
+}
+
+function isAborted(err: unknown): boolean {
+  if (err instanceof AbortError) return true;
+  const m = errorMessage(err);
+  return m.includes('AbortError') || m.includes('aborted') || m.includes('AbortSignal');
+}
+
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`timeout: ${label} exceeded ${ms / 1000}s`)),
-      ms,
-    );
-    promise.then(
-      (val) => { clearTimeout(timer); resolve(val); },
-      (err) => { clearTimeout(timer); reject(err); },
-    );
+    if (signal?.aborted) {
+      reject(new Error('aborted'));
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    if (signal) {
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        reject(new Error('aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
   });
 }
 
@@ -83,19 +179,230 @@ export class AnthropicProvider implements ModelProvider {
       spanId = tracer.startSpan('agent_call', options.callName, parentSpanId);
     }
 
+    // Mutable result collectors — reset at the start of each retry attempt.
     const textParts: string[] = [];
     const toolCalls: ToolCallRecord[] = [];
     let costUsd = 0;
-    let usage = { input_tokens: 0, output_tokens: 0 };
+    let usage: ModelCallResult['usage'] = { input_tokens: 0, output_tokens: 0 };
     let sessionId: string | null = null;
     let stopReason: string | null = null;
     let numTurns = 0;
     let successfulAttempt = 0;
+    let rateLimitRetries = 0;
+    let networkRetries = 0;
 
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    // Bound attempts by retry budget for each class. Idle-timeout and abort
+    // don't get retried at all — see error classification below.
+    const MAX_ATTEMPTS = MAX_RATE_LIMIT_RETRIES + MAX_NETWORK_RETRIES + 1;
+
+    // Hoisted out of the loop: same closure every attempt, just different
+    // AbortController per attempt.
+    const consumeResult = async (abortController: AbortController): Promise<void> => {
+      // Built-in tools to enable when cwd is set
+      const builtInTools = options.cwd ? ['Read', 'Grep', 'Glob'] : [];
+
+      // allowedTools is constructed by sdk-client and passed here.
+      // We add built-in tools since they also need to be in the allowlist.
+      const allAllowedTools = [
+        ...(options.allowedTools ?? []),
+        ...builtInTools,
+      ];
+
+      // MCP servers are passed directly from options.
+      // Type assertion needed because ModelCallOptions.mcpServers is
+      // Record<string, unknown> but SDK expects specific McpServerConfig
+      // types. Callers provide correctly typed configs.
+      const hasMcpServers =
+        options.mcpServers && Object.keys(options.mcpServers).length > 0;
+
+      const effectiveMaxTurns = options.maxTurns ?? 1;
+      if (process.env.ARGUS_DEBUG_TURNS === 'true') {
+        console.error(
+          `[SDK CALL] call=${options.callName} model=${options.model} maxTurns=${effectiveMaxTurns} ` +
+            `cwd=${options.cwd ? 'set' : 'unset'} builtIn=[${builtInTools.join(',')}] ` +
+            `allowed=[${allAllowedTools.join(',')}] mcp=${hasMcpServers ? 'yes' : 'no'} ` +
+            `effort=${options.effort ?? 'default'}`,
+        );
+      }
+
+      // Only force strict JSON-schema output when this is a NON-tool-using
+      // single-response call. Tool-using calls (hunters, falsifier, etc.)
+      // use MCP/built-in tools to act and report; constraining their final
+      // response to a schema fights the tool-use loop and causes timeouts.
+      // The narrow case where this matters is recon-style synthesis calls
+      // that emit one structured JSON. Heuristic: forward outputFormat only
+      // when the call has no MCP servers AND no built-in tools registered.
+      const isToolUsingCall = hasMcpServers || builtInTools.length > 0;
+      const forwardOutputFormat = options.outputSchema && !isToolUsingCall;
+
+      const q: Query = query({
+        prompt: options.prompt,
+        options: {
+          abortController,
+          model: options.model,
+          systemPrompt: options.systemPrompt,
+          tools: builtInTools,
+          mcpServers: hasMcpServers ? (options.mcpServers as any) : undefined,
+          allowedTools: allAllowedTools,
+          maxTurns: effectiveMaxTurns,
+          permissionMode: 'dontAsk',
+          ...(options.cwd ? { cwd: options.cwd } : {}),
+          ...(options.effort ? { effort: options.effort } : {}),
+          ...(options.resume ? { resume: options.resume } : {}),
+          ...(options.maxBudgetUsd ? { maxBudgetUsd: options.maxBudgetUsd } : {}),
+          ...(forwardOutputFormat
+            ? {
+                outputFormat: {
+                  type: 'json_schema' as const,
+                  schema: options.outputSchema as Record<string, unknown>,
+                },
+              }
+            : {}),
+        },
+      });
+
+      // Manual iteration so we can race each next() against an idle timer.
+      // The streaming SDK yields a message on every assistant chunk, tool
+      // call, tool result, and final result — every yield is evidence the
+      // call is making progress, and resets the idle timer.
+      //
+      // On idle / hard-ceiling, we abort the AbortController which signals
+      // the SDK to tear down the subprocess. The iterator then surfaces an
+      // AbortError, which we re-throw as our typed idle/ceiling error so
+      // the retry logic can classify it correctly.
+      const iterator = q[Symbol.asyncIterator]();
+      const callStartMs = Date.now();
+      let timedOutReason: string | null = null;
+
+      try {
+        while (true) {
+          const elapsedMs = Date.now() - callStartMs;
+          const remainingCeilingMs = HARD_CEILING_MS - elapsedMs;
+          if (remainingCeilingMs <= 0) {
+            timedOutReason = `hard-ceiling: ${options.callName} exceeded ${HARD_CEILING_MS / 1000}s total`;
+            abortController.abort();
+            throw new Error(timedOutReason);
+          }
+          // Idle budget for THIS message: shorter of the effort-scaled idle
+          // window or the remaining hard-ceiling budget. The ceiling is
+          // the absolute safety net; the idle window catches real stalls.
+          // Scaling avoids killing deep-thinking xhigh/max hunters whose
+          // legitimate streaming gaps exceed the 3-min baseline.
+          const idleBudgetMs = Math.min(
+            idleTimeoutForEffort(options.effort),
+            remainingCeilingMs,
+          );
+
+          let idleTimer: ReturnType<typeof setTimeout> | undefined;
+          const idle = new Promise<never>((_, reject) => {
+            idleTimer = setTimeout(() => {
+              timedOutReason = `idle-timeout: ${options.callName} no streaming activity for ${idleBudgetMs / 1000}s`;
+              // Abort first so the subprocess actually stops; then reject.
+              abortController.abort();
+              reject(new Error(timedOutReason));
+            }, idleBudgetMs);
+          });
+
+          let step: IteratorResult<unknown>;
+          try {
+            step = (await Promise.race([
+              iterator.next(),
+              idle,
+            ])) as IteratorResult<unknown>;
+          } finally {
+            if (idleTimer) clearTimeout(idleTimer);
+          }
+
+          if (step.done) break;
+          const message = step.value as Record<string, any>;
+
+          switch (message?.type) {
+            case 'assistant': {
+              // Capture session ID for resumable sessions
+              sessionId = message.session_id ?? sessionId;
+              if (message.message?.content) {
+                for (const block of message.message.content) {
+                  if (block.type === 'text' && 'text' in block) {
+                    textParts.push(block.text as string);
+                  }
+                  if (block.type === 'tool_use' && 'name' in block) {
+                    toolCalls.push({
+                      toolName: block.name as string,
+                      input: (block.input as Record<string, unknown>) ?? {},
+                    });
+                  }
+                }
+              }
+              break;
+            }
+
+            case 'result': {
+              costUsd = message.total_cost_usd ?? 0;
+              numTurns = (message.num_turns as number) ?? 0;
+              stopReason = (message.stop_reason as string) ?? null;
+
+              if (message.usage) {
+                // Surface cache tokens if the agent SDK ever populates them.
+                // Today this is usually undefined for OAuth-flow calls but
+                // the field is reserved in the result shape.
+                usage = {
+                  input_tokens: message.usage.input_tokens ?? 0,
+                  output_tokens: message.usage.output_tokens ?? 0,
+                  ...(typeof message.usage.cache_creation_input_tokens === 'number'
+                    ? { cache_creation_input_tokens: message.usage.cache_creation_input_tokens }
+                    : {}),
+                  ...(typeof message.usage.cache_read_input_tokens === 'number'
+                    ? { cache_read_input_tokens: message.usage.cache_read_input_tokens }
+                    : {}),
+                };
+              }
+
+              if (message.subtype === 'success') {
+                if (textParts.length === 0 && message.result) {
+                  textParts.push(message.result);
+                }
+              } else {
+                const errorDetail = message.subtype ?? 'unknown_error';
+                console.error(
+                  `[SDK] Call '${options.callName}' ended with ${errorDetail}` +
+                    (stopReason ? ` (stop_reason: ${stopReason})` : ''),
+                );
+              }
+              break;
+            }
+
+            default:
+              break;
+          }
+        }
+      } catch (innerErr) {
+        // If our idle/hard-ceiling timer fired, surface that explicit reason
+        // even if the iterator later threw AbortError as a cascade.
+        if (timedOutReason && isAborted(innerErr)) {
+          throw new Error(timedOutReason);
+        }
+
+        // Best-effort cleanup: abort + return on iterator. Some SDK paths
+        // hold subprocess resources past Promise rejection; both signals
+        // help ensure teardown.
+        if (!abortController.signal.aborted) {
+          abortController.abort();
+        }
+        try {
+          await iterator.return?.(undefined);
+        } catch {
+          /* ignore cleanup error */
+        }
+        throw innerErr;
+      }
+    };
+
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       if (attempt > 0) {
         const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
-        console.error(`[RETRY] Attempt ${attempt + 1}/${MAX_RETRIES + 1}, waiting ${backoffMs / 1000}s...`);
+        console.error(
+          `[RETRY] ${options.callName} attempt ${attempt + 1}/${MAX_ATTEMPTS}, waiting ${backoffMs / 1000}s...`,
+        );
         await sleep(backoffMs);
         // Reset collectors for retry
         textParts.length = 0;
@@ -107,107 +414,31 @@ export class AnthropicProvider implements ModelProvider {
         numTurns = 0;
       }
 
+      const abortController = new AbortController();
       try {
-        const consumeResult = async (): Promise<void> => {
-          // Built-in tools to enable when cwd is set
-          const builtInTools = options.cwd ? ['Read', 'Grep', 'Glob'] : [];
-
-          // allowedTools is constructed by sdk-client and passed here.
-          // We add built-in tools since they also need to be in the allowlist.
-          const allAllowedTools = [
-            ...(options.allowedTools ?? []),
-            ...builtInTools,
-          ];
-
-          // MCP servers are passed directly from options
-          // Type assertion needed because ModelCallOptions.mcpServers is Record<string, unknown>
-          // but SDK expects specific McpServerConfig types. Callers provide correctly typed configs.
-          const hasMcpServers = options.mcpServers && Object.keys(options.mcpServers).length > 0;
-
-          const q: Query = query({
-            prompt: options.prompt,
-            options: {
-              model: options.model,
-              systemPrompt: options.systemPrompt,
-              tools: builtInTools,
-              mcpServers: hasMcpServers ? (options.mcpServers as any) : undefined,
-              allowedTools: allAllowedTools,
-              maxTurns: options.maxTurns ?? 1,
-              permissionMode: 'dontAsk',
-              ...(options.cwd ? { cwd: options.cwd } : {}),
-              ...(options.effort ? { effort: options.effort } : {}),
-              ...(options.resume ? { resume: options.resume } : {}),
-              ...(options.maxBudgetUsd ? { maxBudgetUsd: options.maxBudgetUsd } : {}),
-            },
-          });
-
-          for await (const message of q) {
-            switch (message.type) {
-              case 'assistant': {
-                // Capture session ID for resumable sessions
-                sessionId = message.session_id ?? sessionId;
-                if (message.message?.content) {
-                  for (const block of message.message.content) {
-                    if (block.type === 'text' && 'text' in block) {
-                      textParts.push(block.text as string);
-                    }
-                    if (block.type === 'tool_use' && 'name' in block) {
-                      toolCalls.push({
-                        toolName: block.name as string,
-                        input: (block.input as Record<string, unknown>) ?? {},
-                      });
-                    }
-                  }
-                }
-                break;
-              }
-
-              case 'result': {
-                costUsd = message.total_cost_usd ?? 0;
-                numTurns = (message.num_turns as number) ?? 0;
-                stopReason = (message.stop_reason as string) ?? null;
-
-                if (message.usage) {
-                  usage = {
-                    input_tokens: message.usage.input_tokens ?? 0,
-                    output_tokens: message.usage.output_tokens ?? 0,
-                  };
-                }
-
-                if (message.subtype === 'success') {
-                  if (textParts.length === 0 && message.result) {
-                    textParts.push(message.result);
-                  }
-                } else {
-                  const errorDetail = message.subtype ?? 'unknown_error';
-                  console.error(
-                    `[SDK] Call '${options.callName}' ended with ${errorDetail}` +
-                    (stopReason ? ` (stop_reason: ${stopReason})` : ''),
-                  );
-                }
-                break;
-              }
-
-              default:
-                break;
-            }
-          }
-        };
-
-        await withTimeout(consumeResult(), PER_CALL_TIMEOUT_MS, options.callName);
+        await consumeResult(abortController);
         successfulAttempt = attempt;
         break;
       } catch (err) {
-        if (!isRetryable(err) || attempt === MAX_RETRIES) {
-          const errorMsg = err instanceof Error ? err.message : String(err);
+        const errorMsg = errorMessage(err);
+        // Idle-timeout, hard-ceiling, and bare abort are NOT retried — the
+        // same inputs will produce the same stall. Surface to the
+        // orchestrator immediately.
+        const isTerminal = isIdleTimeout(err) || isAborted(err);
+        const shouldRetry =
+          !isTerminal &&
+          ((isRateLimited(err) && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) ||
+            (isNetworkError(err) && networkRetries < MAX_NETWORK_RETRIES));
+
+        if (!shouldRetry || attempt === MAX_ATTEMPTS - 1) {
           if (spanId && tracer) {
             tracer.endSpan(spanId, { error: errorMsg, retries: attempt });
           }
           throw err;
         }
-        console.error(
-          `[RETRY] ${err instanceof Error ? err.message : String(err)}`,
-        );
+        if (isRateLimited(err)) rateLimitRetries++;
+        else if (isNetworkError(err)) networkRetries++;
+        console.error(`[RETRY] ${options.callName}: ${errorMsg}`);
       }
     }
 

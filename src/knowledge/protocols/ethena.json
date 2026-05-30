@@ -1,0 +1,1286 @@
+{
+  "id": "ethena",
+  "displayName": "Ethena (USDe / sUSDe / EthenaMinting V2)",
+  "type": "synthetic-dollar-staking",
+  "fingerprint": {
+    "deps": [
+      "@openzeppelin/contracts",
+      "hardhat",
+      "foundry"
+    ],
+    "dirs": [
+      "contracts/contracts",
+      "contracts/contracts/interfaces",
+      "contracts/contracts/lib",
+      "contracts/audit",
+      "contracts/test"
+    ],
+    "symbols": [
+      "USDe",
+      "EthenaMinting",
+      "StakedUSDe",
+      "StakedUSDeV2",
+      "USDeSilo",
+      "SingleAdminAccessControl",
+      "EthenaLPStaking",
+      "StakingRewardsDistributor",
+      "ENA",
+      "MINTER_ROLE",
+      "REDEEMER_ROLE",
+      "GATEKEEPER_ROLE",
+      "COLLATERAL_MANAGER_ROLE",
+      "SOFT_RESTRICTED_STAKER_ROLE",
+      "FULL_RESTRICTED_STAKER_ROLE",
+      "REWARDER_ROLE",
+      "BLACKLIST_MANAGER_ROLE"
+    ],
+    "testKeywords": [
+      "EthenaMinting",
+      "StakedUSDeV2",
+      "USDeSilo",
+      "cooldownAssets",
+      "cooldownShares",
+      "transferInRewards",
+      "EthenaLPStaking",
+      "delegatedSigner",
+      "verifyOrder",
+      "verifyRoute"
+    ]
+  },
+  "trustModel": "Ethena is INTENTIONALLY centralized for mint/redeem orchestration. README §EthenaMinting.sol explicitly states 'By design, Ethena will be the only ones calling mint(), redeem() and other functions in this contract'. MINTER_ROLE, REDEEMER_ROLE, COLLATERAL_MANAGER_ROLE, GATEKEEPER_ROLE, REWARDER_ROLE, BLACKLIST_MANAGER_ROLE, and DEFAULT_ADMIN_ROLE (Ethena 7/10 cold multisig) are separate trust domains. The architecture EXPLICITLY accepts a bounded max loss ~$300k from MINTER hot-key compromise (100k USDe/block cap + ~$200k hot collateral) before independent AWS-hosted GATEKEEPERs disable mint/redeem (README §Security). Critical findings must show: (a) unauthenticated path that lets a non-role-holder mint/redeem/transfer-custody, (b) a signed-order/route/nonce flaw allowing replay, parameter-swap, or per-block-cap bypass, (c) ERC4626 share/asset accounting break in StakedUSDe(V2), (d) silo balance conservation break, (e) USDe.minter or ownership change without authority, or (f) cooldown state-machine bug between cooldownDuration > 0 and == 0 modes. Off-chain custody, hedge venues, exchange oracles, and Bybit-style centralized-exchange incidents are EXPLICITLY out of scope.",
+  "invariants": [
+    "Signed-order authority binding: every EthenaMinting.mint/mintWETH/redeem call must recover a signer that equals order.benefactor OR a delegatedSigner[signer][benefactor] == ACCEPTED for that benefactor; order_type, expiry, nonce, benefactor, beneficiary, collateral_asset, collateral_amount, usde_amount must all be bound in the EIP-712 hash (ORDER_TYPE constant in EthenaMinting.sol L35-37).",
+    "Nonce uniqueness: _deduplicateOrder marks the (benefactor, invalidatorSlot, invalidatorBit) bit so the same nonce cannot be replayed; nonce == 0 must always revert. Note: invalidatorSlot = uint64(nonce) >> 8 truncates to low-64-bits before shifting, so the (slot,bit) tuple is bijective ONLY for nonces in [1, 2^64). Nonces sharing low-64 bits (e.g., 1 vs 2^64+1) collide on the bitmap — acceptable in practice because Ethena's server uses sequential nonces << 2^64. Do not file 'high-nonce collision' as a bug — it is a self-DoS for Ethena, not an attacker exploit.",
+    "Route ratio sum: verifyRoute must return false unless every address is in _custodianAddresses, ratios are all non-zero, address/ratio lengths match, and the sum of ratios == ROUTE_REQUIRED_RATIO (10_000). _transferCollateral must transfer exactly the order.collateral_amount in total (per-step amount*ratio/10000 plus the remainder to addresses[last]).",
+    "Per-block caps: mintedPerBlock[block.number] + order.usde_amount must remain <= maxMintPerBlock and redeemedPerBlock[block.number] + order.usde_amount must remain <= maxRedeemPerBlock for every successful mint/mintWETH/redeem (modifiers belowMaxMintPerBlock and belowMaxRedeemPerBlock).",
+    "Native-ETH vs WETH path separation: mint() uses _transferCollateral and must reject NATIVE_TOKEN as collateral_asset; mintWETH uses _transferEthCollateral and must require collateral_asset == address(WETH) and NOT NATIVE_TOKEN; redeem path may pay out NATIVE_TOKEN via _transferToBeneficiary using address(this).balance.",
+    "Custodian set integrity: _custodianAddresses can only be mutated by DEFAULT_ADMIN_ROLE (addCustodianAddress/removeCustodianAddress); transferToCustody is restricted to COLLATERAL_MANAGER_ROLE and target wallet must be in _custodianAddresses; supported assets cannot include address(usde) or address(0).",
+    "StakedUSDe(V2) ERC4626 share/asset math: totalAssets() = balanceOf(asset) - getUnvestedAmount(); the 8-hour linear vest must monotonically decrease unvested amount; _updateVestingAmount reverts if getUnvestedAmount() > 0 to prevent vest reset gaming; MIN_SHARES (1 ether) check prevents donation attack when totalSupply > 0 and < MIN_SHARES.",
+    "Cooldown state machine: when cooldownDuration > 0, withdraw/redeem revert (ensureCooldownOff) and cooldownAssets/cooldownShares are the only exit; when cooldownDuration == 0, cooldownAssets/cooldownShares revert (ensureCooldownOn) and ERC4626 withdraw/redeem are enabled; unstake must accept either (block.timestamp >= cooldownEnd) OR (cooldownDuration == 0) so locked silo balances remain claimable across mode toggles.",
+    "Silo balance conservation: every cooldownAssets/cooldownShares burns shares and moves exactly `assets` USDe from the staker into USDeSilo (via _withdraw with receiver=address(silo)); unstake must withdraw exactly userCooldown.underlyingAmount and zero it before silo.withdraw to prevent re-entry double-claim; USDeSilo.withdraw is gated by onlyStakingVault.",
+    "Restricted role semantics: SOFT_RESTRICTED_STAKER_ROLE blocks _deposit when caller or receiver is restricted (cannot stake to mint sUSDe) but does NOT block buying sUSDe on the open market — this is documented as design; FULL_RESTRICTED_STAKER_ROLE blocks _withdraw for caller/receiver/_owner and _beforeTokenTransfer for from/to so sUSDe is non-transferable for full-restricted accounts; renounceRole on StakedUSDe always reverts so a restricted account cannot self-clear.",
+    "USDe minter authority: USDe has a single minter address settable only by USDe.owner (Ownable2Step); the minter has unbounded mint power and is always set to the EthenaMinting contract by design (README §USDe.sol). Owner power to redirect the minter is documented as the most powerful role, above EthenaMinting DEFAULT_ADMIN_ROLE.",
+    "EthenaLPStaking balance invariant: balanceOf(this) >= totalStaked + totalCoolingDown for every stake/unstake/withdraw/rescueTokens path; _checkInvariant runs after every state-changing user-facing call so an admin rescueTokens cannot drain below user stakes."
+  ],
+  "historicalExploitClasses": [
+    "EIP-712 signed-order intent malleability and parameter-swap front-running (UniswapX intent bugs 2023-2024) — a signed order missing a parameter in the typed-data hash can be replayed with a swapped field by the operator/MEV.",
+    "ERC4626 first-depositor / share-inflation donation attack (Hundred Finance Apr 2023, Cream Finance Aug 2021): a tiny initial deposit followed by a direct token donation inflates share price, rounding subsequent deposits to zero shares.",
+    "Cross-chain EIP-712 domain-separator replay: if chainId is cached at construction and a chain forks (e.g., hard fork or testnet replay), getDomainSeparator must recompute — Ethena's contract caches `_chainId = block.chainid` and recomputes when block.chainid != _chainId.",
+    "Vesting/cooldown state-machine bugs: C4 2023-10 Ethena findings (#511, #198, #29) clustered on cooldown state when cooldownDuration toggles between 0 and >0 (locked-silo balances must remain claimable; ERC4626 standard breaks when cooldown is on, then re-enables when off).",
+    "Custody-set race: an admin removing a custodian while a route in mempool still references it; verifyRoute is checked at execution so the order may revert harmlessly, but a fresh route covered by stale `addresses` list may still permit unintended transfer ordering.",
+    "Per-block cap bypass via splitting across a block boundary: maxMintPerBlock allows 100k per block — splitting across N blocks linearly multiplies extractable damage, which README accepts as designed (GATEKEEPER stops at ~$300k).",
+    "Stablecoin venue-oracle de-peg disinformation (UST 2022 collapse, USDe 10-Oct-2025 wick to $0.65 on Binance only) — exchange-internal oracles diverging from on-chain price; OUT OF SCOPE because Ethena protocol code does not touch exchange oracles.",
+    "Reentrancy through native ETH transfer in _transferEthCollateral and _transferToBeneficiary (WETH.withdraw then .call); EthenaMinting uses ReentrancyGuard but custodian addresses can be smart contracts that re-enter, so the order matters.",
+    "Delegated-signer pending/accepted race: setDelegatedSigner sets PENDING; the delegated EOA must confirmDelegatedSigner to flip to ACCEPTED; removeDelegatedSigner sets REJECTED — a race where pending is set then immediately used must be impossible because verifyOrder requires ACCEPTED status.",
+    "Native-vs-WETH conflation: a malicious actor convinces mint() to accept WETH as collateral (which is allowed if WETH is in _supportedAssets) but uses _transferCollateral path (ERC20 safeTransferFrom into route), bypassing the WETH.withdraw + native-ETH-call path of mintWETH — semantics must remain consistent."
+  ],
+  "notABug": [
+    "Immunefi explicit exclusion #1 — SOFT_RESTRICTED_STAKER_ROLE bypass via open-market stUSDe trading: a soft-restricted address (e.g., US-based) cannot deposit USDe to mint sUSDe or withdraw sUSDe to USDe, but CAN buy and sell sUSDe on the open market and earn yield. This is documented as design in README §StakedUSDeV2.sol and the bounty page. Do not file 'soft-restricted user obtained sUSDe via Uniswap'.",
+    "Immunefi explicit exclusion #2 — maxRedeemPerBlock does not limit redemption on REDEEMER key compromise: this is BY DESIGN. README §Security accepts a max bounded loss of ~$300k per block from a compromised REDEEMER (full hot inventory ~$200k) before GATEKEEPER disables redeem. Per-block cap is a damage cap, not a key-compromise prevention.",
+    "Immunefi explicit exclusion #3 — sUSDe 8-hour vesting vs weekly rewards mismatch: rewards arrive weekly but vest over 8 hours, creating a theoretical front-run window. Mitigated by StakingRewardsDistributor + off-chain cron that drips rewards in smaller chunks. Do not file 'attacker stakes right before transferInRewards and unstakes after vest'.",
+    "Immunefi explicit exclusion #4 — FULL_RESTRICTED stakers bypass restriction via ERC20 approvals: a fully restricted account that previously called approve() on sUSDe to a third party can still have its sUSDe moved via transferFrom by the approved spender, because _beforeTokenTransfer only checks from/to roles, not msg.sender. This is documented as design.",
+    "Immunefi explicit exclusion #5 — any unfixed finding from prior audits at docs.ethena.fi/resources/audits: the 11 audits (Zellic, Quantstamp, Spearbit, Pashov x4, Code4rena x2, Chaos Labs) form the historical baseline. Any finding already disclosed and either accepted-by-design or fixed is out of scope as a duplicate.",
+    "Off-chain custody, hedge-venue execution, exchange oracle pricing, Bybit-style centralized-exchange custody compromise, frontend/DNS hijacks (2024-09-19 ethena.fi domain incident), and Copper Clearloop custody arrangements are EXPLICITLY out of scope. The Oct 2025 $0.65 USDe wick on Binance was a Binance-internal-oracle issue, not Ethena code; USDe held peg on Curve and Uniswap throughout.",
+    "MINTER_ROLE / REDEEMER_ROLE / COLLATERAL_MANAGER_ROLE compromise bounded ~$300k by design: any candidate that requires the Ethena MINTER hot key, REDEEMER hot key, or COLLATERAL_MANAGER to act maliciously is centralization risk per Immunefi exclusion. Loss is bounded by maxMintPerBlock (100k USDe) + hot inventory (~$200k) per block until GATEKEEPER removes the role.",
+    "DEFAULT_ADMIN_ROLE (7/10 Ethena cold multisig) actions are out of scope: changing maxMintPerBlock, adding/removing custodians, adding/removing supported assets, adding/removing GATEKEEPERs/MINTERs/REDEEMERs, blacklisting addresses, redistributing FULL_RESTRICTED amounts via redistributeLockedAmount, and setting cooldownDuration are documented admin powers (README §Owner of Ethena's smart contracts). Centralization risk only.",
+    "GATEKEEPER role disabling mint/redeem (setMaxMintPerBlock/setMaxRedeemPerBlock to 0 via disableMintRedeem) or revoking MINTER/REDEEMER/COLLATERAL_MANAGER is DESIGN. GATEKEEPER is intentionally given a one-way kill switch to react to compromised hot keys. Do not file 'GATEKEEPER griefs by toggling caps off'.",
+    "USDe.owner can change the minter address to any contract: Ownable2Step owner power over USDe.minter is documented as the most powerful role in the system. README §USDe.sol explicitly notes the minter has 'one of the most powerful non-owner permissions'. Owner misuse is centralization risk.",
+    "USDe stablecoin does NOT have blacklist/freeze (unlike USDC). README §StakedUSDeV2.sol explicitly states 'this restriction only applied to staking contract, there are no restrictions or ability to freeze funds of the USDe stablecoin'. Do not file 'USDe lacks blacklist'.",
+    "BLACKLIST_MANAGER_ROLE actions (addToBlacklist/removeFromBlacklist for SOFT or FULL restricted roles) and DEFAULT_ADMIN_ROLE.redistributeLockedAmount are documented design (README explicitly addresses freeze/repossess powers as a trust requirement). Do not file 'admin can freeze user funds'.",
+    "EthenaLPStaking owner can change stakeLimit, cooldown, epoch via updateStakeParameters; rescueTokens cannot drop balance below totalStaked + totalCoolingDown thanks to _checkInvariant. Owner admin actions within those bounds are design.",
+    "Testing on mainnet or public testnet is forbidden by the Immunefi rules; proof must use a local fork or local harness. Do not submit findings backed by mainnet transactions.",
+    "Repo includes `WETH9.sol`, `TestnetERC20.sol`, `EthenaBalancerRateProvider.sol`, `contracts/mock/**` and `contracts/external/**` for testing scaffolding; these are not in audit scope and findings against them are not eligible."
+  ],
+  "auditorHeuristics": [
+    "For every EthenaMinting hypothesis, first prove whether an UNAUTHENTICATED caller (no MINTER/REDEEMER/COLLATERAL_MANAGER role) can reach the mutation. If the path requires onlyRole(MINTER_ROLE) or similar, the finding collapses to documented centralization risk per Immunefi.",
+    "For every signed-order hypothesis, reconstruct the EIP-712 typed hash byte-by-byte from encodeOrder; confirm that every parameter influencing fund flow (order_type, expiry, nonce, benefactor, beneficiary, collateral_asset, collateral_amount, usde_amount) is in the hash. Anything missing is a binding bug.",
+    "For every route hypothesis, fuzz route.addresses.length vs route.ratios.length mismatches, empty arrays, ratio sums that exactly equal vs miss 10000 by 1, and addresses outside _custodianAddresses; then verify the integer-division remainder dump to addresses[last] cannot route funds to an unintended custodian via a crafted ratio split.",
+    "For every nonce hypothesis, generate nonces around the uint8/uint64 boundaries. Concrete pair test: nonce=255 (slot=0, bit=1<<255) vs nonce=256 (slot=1, bit=1<<0) — distinct (slot,bit) tuples. Concrete collision test: nonce=1 vs nonce=2^64+1 share (slot,bit) due to the uint64 truncation — this is acceptable because Ethena uses sequential << 2^64 nonces. Do NOT file high-nonce collision as a bug.",
+    "For every cooldown hypothesis, simulate setCooldownDuration toggling 0 -> >0 -> 0 while a user has pending cooldown amounts in the silo; prove that unstake remains callable (block.timestamp >= cooldownEnd OR cooldownDuration == 0) and userCooldown.underlyingAmount is correctly zeroed.",
+    "For every ERC4626 hypothesis, run an inflation-attack scenario: first depositor mints 1 wei share, then donates USDe directly to StakedUSDe, then a second depositor tries to deposit; show that MIN_SHARES (1 ether) check blocks the donation by requiring totalSupply >= 1 ether or == 0.",
+    "For every silo hypothesis, confirm that USDeSilo.withdraw is onlyStakingVault and that the silo address is the immutable child contract deployed in StakedUSDeV2 constructor; no other path moves USDe out of the silo.",
+    "For every per-block cap hypothesis, test setMaxMintPerBlock(0) (GATEKEEPER kill switch) and confirm subsequent mint reverts; test that the same block can fit multiple mints summing to exactly maxMintPerBlock; test that two blocks restart the counter independently (mintedPerBlock[block.number]).",
+    "For every native-ETH path, check that the receive() fallback only credits the contract during WETH.withdraw — any other ETH-receive vector (e.g., COINBASE selfdestruct, validator block reward) is irrelevant to redeem accounting because _transferToBeneficiary uses address(this).balance as a balance check, not a tracked variable.",
+    "For every delegated-signer hypothesis, confirm two-step PENDING -> ACCEPTED handshake (confirmDelegatedSigner must be called by the delegated EOA) and that REJECTED status blocks signing; check that a delegated signer with ACCEPTED status cannot mint for an unrelated benefactor (the benefactor must own the delegatedSigner[signer][benefactor] mapping slot).",
+    "Treat README §Security $300k loss budget as the centralization-risk boundary: any hypothesis whose worst-case impact stays within that envelope under MINTER/REDEEMER/COLLATERAL_MANAGER compromise is design, not a bug.",
+    "For every USDeSilo balance hypothesis, walk userCooldown.underlyingAmount across deposit + cooldownShares + setCooldownDuration(0) + unstake; verify uint152 overflow boundary (cooldowns sum up to 2^152 - 1 ≈ 5.7e45) is not reachable in practice but should still match the underlying ERC20 1e18 decimals."
+  ],
+  "entryPoints": [
+    "mint",
+    "mintWETH",
+    "redeem",
+    "setDelegatedSigner",
+    "confirmDelegatedSigner",
+    "removeDelegatedSigner",
+    "transferToCustody",
+    "addSupportedAsset",
+    "removeSupportedAsset",
+    "addCustodianAddress",
+    "removeCustodianAddress",
+    "setMaxMintPerBlock",
+    "setMaxRedeemPerBlock",
+    "disableMintRedeem",
+    "removeMinterRole",
+    "removeRedeemerRole",
+    "removeCollateralManagerRole",
+    "verifyOrder",
+    "verifyRoute",
+    "verifyNonce",
+    "deposit",
+    "mint",
+    "withdraw",
+    "redeem",
+    "cooldownAssets",
+    "cooldownShares",
+    "unstake",
+    "transferInRewards",
+    "addToBlacklist",
+    "removeFromBlacklist",
+    "rescueTokens",
+    "redistributeLockedAmount",
+    "setCooldownDuration",
+    "transferAdmin",
+    "acceptAdmin",
+    "stake",
+    "updateStakeParameters",
+    "setEpoch",
+    "approveToMintContract",
+    "revokeApprovals",
+    "setOperator",
+    "setMintingContract"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "contracts/contracts/EthenaMinting.sol",
+      "functions": [
+        "mint",
+        "mintWETH",
+        "redeem",
+        "verifyOrder",
+        "verifyRoute",
+        "verifyNonce",
+        "_deduplicateOrder",
+        "_transferCollateral",
+        "_transferEthCollateral",
+        "_transferToBeneficiary",
+        "transferToCustody",
+        "setDelegatedSigner",
+        "confirmDelegatedSigner",
+        "encodeOrder",
+        "hashOrder",
+        "getDomainSeparator"
+      ],
+      "vulnerabilities": [
+        "EIP-712 typed-hash field omission",
+        "signature malleability or wrong-domain replay",
+        "nonce bitmap collision near uint8/uint64 boundaries",
+        "route ratio integer-division dust to wrong custodian",
+        "native-ETH vs WETH path confusion",
+        "delegated-signer pending/accepted race",
+        "per-block cap bypass",
+        "reentrancy through custodian native call",
+        "redeem path payout of arbitrary ETH balance"
+      ],
+      "searchPatterns": [
+        "ORDER_TYPE",
+        "ROUTE_TYPE",
+        "ROUTE_REQUIRED_RATIO",
+        "_orderBitmaps",
+        "invalidatorSlot",
+        "invalidatorBit",
+        "ECDSA.recover",
+        "delegatedSigner",
+        "NATIVE_TOKEN",
+        "WETH.withdraw",
+        "address(this).balance",
+        "_supportedAssets",
+        "_custodianAddresses",
+        "mintedPerBlock",
+        "redeemedPerBlock"
+      ],
+      "surface": "minting-eip712",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/contracts/StakedUSDeV2.sol",
+      "functions": [
+        "withdraw",
+        "redeem",
+        "unstake",
+        "cooldownAssets",
+        "cooldownShares",
+        "setCooldownDuration"
+      ],
+      "vulnerabilities": [
+        "cooldown state-machine dual-mode bug",
+        "silo balance left orphaned when cooldownDuration toggles",
+        "uint152 / uint104 truncation in UserCooldown packing",
+        "previewWithdraw vs previewRedeem rounding asymmetry",
+        "ensureCooldownOn/Off boundary"
+      ],
+      "searchPatterns": [
+        "ensureCooldownOff",
+        "ensureCooldownOn",
+        "cooldownDuration",
+        "cooldowns[msg.sender]",
+        "underlyingAmount",
+        "cooldownEnd",
+        "MAX_COOLDOWN_DURATION",
+        "silo",
+        "previewWithdraw",
+        "previewRedeem",
+        "maxWithdraw",
+        "maxRedeem"
+      ],
+      "surface": "staking-cooldown",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/contracts/StakedUSDe.sol",
+      "functions": [
+        "transferInRewards",
+        "_updateVestingAmount",
+        "totalAssets",
+        "getUnvestedAmount",
+        "_deposit",
+        "_withdraw",
+        "_beforeTokenTransfer",
+        "redistributeLockedAmount",
+        "rescueTokens",
+        "addToBlacklist",
+        "removeFromBlacklist",
+        "_checkMinShares",
+        "renounceRole"
+      ],
+      "vulnerabilities": [
+        "ERC4626 inflation/donation attack at first deposit",
+        "vesting reset gaming through rewards staging",
+        "totalAssets miscount during reward inflow",
+        "FULL_RESTRICTED bypass via approval/transferFrom",
+        "MIN_SHARES boundary at 1 ether",
+        "rescueTokens covers shares but not USDe"
+      ],
+      "searchPatterns": [
+        "VESTING_PERIOD",
+        "MIN_SHARES",
+        "vestingAmount",
+        "lastDistributionTimestamp",
+        "getUnvestedAmount",
+        "totalAssets",
+        "SOFT_RESTRICTED_STAKER_ROLE",
+        "FULL_RESTRICTED_STAKER_ROLE",
+        "REWARDER_ROLE",
+        "renounceRole",
+        "redistributeLockedAmount"
+      ],
+      "surface": "staking-erc4626",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/contracts/USDeSilo.sol",
+      "functions": [
+        "withdraw"
+      ],
+      "vulnerabilities": [
+        "non-staking-vault withdrawal",
+        "USDe transfer return-value mishandling",
+        "silo balance vs user accounting drift"
+      ],
+      "searchPatterns": [
+        "onlyStakingVault",
+        "_STAKING_VAULT",
+        "_USDE.transfer",
+        "OnlyStakingVault"
+      ],
+      "surface": "staking-silo",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/contracts/SingleAdminAccessControl.sol",
+      "functions": [
+        "transferAdmin",
+        "acceptAdmin",
+        "grantRole",
+        "revokeRole",
+        "renounceRole",
+        "_grantRole"
+      ],
+      "vulnerabilities": [
+        "admin role granted externally bypassing notAdmin",
+        "two-step admin rotation race",
+        "pending admin overwrite",
+        "renounce admin role",
+        "_grantRole emits AdminTransferred but does not revoke first if same address"
+      ],
+      "searchPatterns": [
+        "DEFAULT_ADMIN_ROLE",
+        "_currentDefaultAdmin",
+        "_pendingDefaultAdmin",
+        "notAdmin",
+        "transferAdmin",
+        "acceptAdmin",
+        "_grantRole",
+        "_revokeRole"
+      ],
+      "surface": "access-control",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/contracts/EthenaLPStaking.sol",
+      "functions": [
+        "stake",
+        "unstake",
+        "withdraw",
+        "updateStakeParameters",
+        "rescueTokens",
+        "_checkInvariant",
+        "setEpoch"
+      ],
+      "vulnerabilities": [
+        "epoch mismatch lets stake into wrong pool",
+        "uint104 amount truncation on stake/unstake",
+        "rescueTokens bypasses _checkInvariant for ETH path",
+        "cooldown timestamp reset on incremental unstake",
+        "totalStaked / totalCoolingDown overflow"
+      ],
+      "searchPatterns": [
+        "currentEpoch",
+        "stakeParametersByToken",
+        "totalStaked",
+        "totalCoolingDown",
+        "_checkInvariant",
+        "cooldownStartTimestamp",
+        "_MAX_COOLDOWN_PERIOD",
+        "stakeLimit",
+        "InvariantBroken"
+      ],
+      "surface": "lp-staking",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/contracts/StakingRewardsDistributor.sol",
+      "functions": [
+        "transferInRewards",
+        "setOperator",
+        "setMintingContract",
+        "approveToMintContract",
+        "revokeApprovals",
+        "rescueTokens"
+      ],
+      "vulnerabilities": [
+        "operator key compromise drains rewards",
+        "setMintingContract leaves stale max-allowance to old mint contract",
+        "approveToMintContract repeatedly stacks allowance increases",
+        "delegated-signer churn around setOperator"
+      ],
+      "searchPatterns": [
+        "operator",
+        "OnlyOperator",
+        "STAKING_VAULT",
+        "mintContract",
+        "safeIncreaseAllowance",
+        "safeApprove",
+        "setDelegatedSigner",
+        "removeDelegatedSigner"
+      ],
+      "surface": "rewards-distribution",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/contracts/USDe.sol",
+      "functions": [
+        "setMinter",
+        "mint",
+        "owner",
+        "transferOwnership"
+      ],
+      "vulnerabilities": [
+        "minter mint() bypass",
+        "owner rotation race in Ownable2Step",
+        "ERC20Permit signature edge"
+      ],
+      "searchPatterns": [
+        "Ownable2Step",
+        "ERC20Burnable",
+        "ERC20Permit",
+        "minter",
+        "setMinter",
+        "onlyMinter"
+      ],
+      "surface": "stablecoin-token",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/audit/AUDIT_MINT.md",
+      "functions": [
+        "Pre-audit questionnaire",
+        "Pre-audit checklist"
+      ],
+      "vulnerabilities": [
+        "spec/code mismatch on signed order flow",
+        "documented concerns vs implementation gap"
+      ],
+      "searchPatterns": [
+        "EIP-712",
+        "slippage",
+        "trustless",
+        "atomic",
+        "custody provider",
+        "ratio"
+      ],
+      "surface": "audit-evidence",
+      "evidenceClass": "docs"
+    },
+    {
+      "file": "README.md",
+      "functions": [
+        "Audit scope",
+        "Security",
+        "Setting delegated signer",
+        "Owner of Ethena's smart contracts"
+      ],
+      "vulnerabilities": [
+        "documented design assumed but not enforced",
+        "trust model boundary mis-stated"
+      ],
+      "searchPatterns": [
+        "By design",
+        "100k USDe per block",
+        "$300k",
+        "GATEKEEPER",
+        "MINTER",
+        "REDEEMER",
+        "delegated signer",
+        "cooldown"
+      ],
+      "surface": "audit-evidence",
+      "evidenceClass": "docs"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "Signed-order mint atomicity (USDe -> collateral routed to custody)",
+      "path": "User EIP-712 sign Order -> Ethena server validate -> MINTER calls EthenaMinting.mint(order, route, signature) -> verifyOrder (ECDSA.recover == benefactor or delegated) -> verifyRoute (custodians in set, ratios sum 10000) -> _deduplicateOrder (nonce bitmap) -> belowMaxMintPerBlock -> _transferCollateral (safeTransferFrom benefactor -> each route address per ratio) -> usde.mint(beneficiary, usde_amount)",
+      "check": "Prove no signature replay (same nonce twice), no parameter swap (change any Order field while keeping signature), no route swap that sends collateral outside _custodianAddresses, no per-block-cap bypass, and no native-ETH path used via mint() (must use mintWETH for WETH-as-ETH).",
+      "surface": "minting-eip712"
+    },
+    {
+      "name": "Signed-order redeem with hot-inventory payout",
+      "path": "User EIP-712 sign REDEEM Order -> REDEEMER calls EthenaMinting.redeem(order, signature) -> verifyOrder -> _deduplicateOrder -> belowMaxRedeemPerBlock -> usde.burnFrom(benefactor, usde_amount) -> _transferToBeneficiary(beneficiary, collateral_asset, collateral_amount) [NATIVE_TOKEN via address(this).balance OR ERC20 safeTransfer]",
+      "check": "Prove burnFrom requires benefactor's approval to EthenaMinting, NATIVE_TOKEN payout uses address(this).balance (not a tracked variable, so any ETH stuck in the contract can be paid out — confirm only redemption flow can extract), and per-block cap is enforced before burn.",
+      "surface": "minting-eip712"
+    },
+    {
+      "name": "Delegated-signer two-step handshake",
+      "path": "Smart-contract benefactor calls setDelegatedSigner(eoa) -> delegatedSigner[eoa][benefactor] = PENDING -> EOA calls confirmDelegatedSigner(benefactor) -> delegatedSigner[eoa][benefactor] = ACCEPTED -> EOA signs Orders for benefactor -> verifyOrder accepts signature",
+      "check": "Prove PENDING status alone cannot sign; REJECTED status blocks signing; removeDelegatedSigner can be called by the benefactor (msg.sender side) at any time and immediately blocks further orders; mapping slot is keyed by (delegate, benefactor) so unrelated benefactor approvals do not bleed across.",
+      "surface": "minting-eip712"
+    },
+    {
+      "name": "Stake -> 14d cooldown -> unstake (cooldownDuration > 0 mode)",
+      "path": "User deposit USDe -> StakedUSDe._deposit (SOFT_RESTRICTED check, MIN_SHARES check) -> sUSDe minted -> user calls cooldownAssets(or Shares) -> cooldowns[user].cooldownEnd = now + cooldownDuration; underlyingAmount += assets -> _withdraw(msg.sender, address(silo), msg.sender, assets, shares) -> USDe held in silo -> after cooldown user calls unstake(receiver) -> silo.withdraw(receiver, assets)",
+      "check": "Prove cooldownEnd is uint104 (won't overflow in plausible timeframe), underlyingAmount uint152 sum across multiple cooldownAssets calls; prove repeated cooldownAssets extends cooldownEnd (resets timer); prove FULL_RESTRICTED blocks _withdraw path so silo is not entered for restricted users.",
+      "surface": "staking-cooldown"
+    },
+    {
+      "name": "Cooldown-duration mode toggle and silo claim safety",
+      "path": "User has pending cooldown (silo holds USDe) -> DEFAULT_ADMIN calls setCooldownDuration(0) -> ensureCooldownOff now passes -> user can call withdraw/redeem normally for NEW shares -> user can ALSO call unstake to claim existing silo balance (block.timestamp >= cooldownEnd OR cooldownDuration == 0 branch)",
+      "check": "Verify the OR-branch in unstake() prevents silo balance from becoming orphaned when admin toggles cooldownDuration to 0 mid-flight. C4 2023-10 found related bugs in this state machine.",
+      "surface": "staking-cooldown"
+    },
+    {
+      "name": "Reward inflow with 8-hour linear vest",
+      "path": "Off-chain cron / StakingRewardsDistributor.operator calls transferInRewards(amount) -> StakedUSDe.transferInRewards(amount) gated by REWARDER_ROLE -> _updateVestingAmount checks getUnvestedAmount() == 0 (no prior overlap) -> vestingAmount = amount; lastDistributionTimestamp = now -> safeTransferFrom(rewarder, this, amount) -> totalAssets() linearly increases over 8h as getUnvestedAmount decays",
+      "check": "Prove revert on overlapping vest (StillVesting); prove an attacker cannot stage a deposit between rewarder approval and transferInRewards because nonReentrant blocks reentry; prove vestingAmount is not directly settable.",
+      "surface": "staking-erc4626"
+    },
+    {
+      "name": "Custodian route validation and collateral fanout",
+      "path": "Route (addresses[], ratios[]) submitted by MINTER -> verifyRoute checks every address in _custodianAddresses, ratios non-zero, length equal, ratio sum == 10000 -> _transferCollateral iterates addresses, transfers (amount * ratio[i]) / 10000 from benefactor to addresses[i] -> remainder dust (amount - totalTransferred) sent to addresses[last]",
+      "check": "Prove the integer-division remainder dump cannot exceed addresses.length wei worth, prove a malicious route with one address but ratio==10000 is valid by design, prove an admin removing a custodian mid-mempool causes verifyRoute to revert (no orphaned funds).",
+      "surface": "minting-eip712"
+    },
+    {
+      "name": "Admin rotation via SingleAdminAccessControl",
+      "path": "Current admin calls transferAdmin(newAdmin) -> _pendingDefaultAdmin = newAdmin -> newAdmin calls acceptAdmin() -> _grantRole(DEFAULT_ADMIN_ROLE, newAdmin) which inside _grantRole revokes from _currentDefaultAdmin first, then sets _currentDefaultAdmin = newAdmin, deletes _pendingDefaultAdmin",
+      "check": "Prove grantRole(DEFAULT_ADMIN_ROLE, x) externally reverts via notAdmin modifier; prove renounceRole(DEFAULT_ADMIN_ROLE) reverts; prove there is only one admin at any time (the override _grantRole revokes the previous before granting the new).",
+      "surface": "access-control"
+    }
+  ],
+  "specificChecks": [
+    {
+      "check": "Diff README §Security $300k loss budget vs maxMintPerBlock and maxRedeemPerBlock initial deployment values; confirm any hypothesis whose worst-case stays within that envelope is centralization-risk-only.",
+      "surface": "audit-evidence",
+      "evidenceClass": "docs"
+    },
+    {
+      "check": "For EthenaMinting.verifyOrder, build a corpus of malformed signatures: high-s malleable ECDSA, v in {27,28,0,1}, signature length 64 vs 65 bytes; confirm ECDSA.recover from OZ handles malleability (rejects high-s) and that the signer equality check accepts only benefactor or ACCEPTED delegate.",
+      "surface": "minting-eip712",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For verifyRoute, enumerate edge cases: addresses.length==1 ratio=10000, addresses.length==2 ratios=[5000,5000], ratios=[9999,1], ratios=[10000,0] (must revert because ratios[i]==0), ratios=[5000,5000,0] (length mismatch), and any address not in _custodianAddresses.",
+      "surface": "minting-eip712",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For verifyNonce, test nonce==0 (revert), nonce==1, nonce==256 (slot=1 bit=0), nonce==257 (slot=1 bit=1), nonce==2^16+1 (slot=256 bit=1), and replay of any previously used nonce (revert).",
+      "surface": "minting-eip712",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For _transferCollateral, test addresses=[A,B,C] ratios=[3333,3333,3334] amount=100, amount=10000, amount=10001; assert totalTransferred + remainder == amount and the remainder lands on addresses[last]. Test amount==1 ratio split rounding boundary.",
+      "surface": "minting-eip712",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For StakedUSDeV2 cooldown state machine, build a fuzzer that toggles cooldownDuration(0,1,7d,90d) while staking, cooldownAssets, unstake, withdraw, redeem operations are interleaved across multiple users; verify silo balance never exceeds sum of userCooldown.underlyingAmount.",
+      "surface": "staking-cooldown",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For StakedUSDe ERC4626 inflation attack, deposit 1 wei then donate 1e18 USDe directly to the contract; assert MIN_SHARES check blocks the second depositor by either reverting MinSharesViolation or forcing a sane share-price ratio.",
+      "surface": "staking-erc4626",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For transferInRewards, attempt back-to-back calls within the 8h vest window; assert StillVesting revert. Attempt a call exactly at timestamp == lastDistributionTimestamp + 8h; assert success.",
+      "surface": "staking-erc4626",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For SingleAdminAccessControl, test grantRole(DEFAULT_ADMIN_ROLE, x) directly (must revert notAdmin), test acceptAdmin from non-pending account (revert NotPendingAdmin), test transferAdmin to self (revert InvalidAdminChange).",
+      "surface": "access-control",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For EthenaLPStaking, test stake when currentEpoch != stakeParameters.epoch (revert), stake exceeding stakeLimit (revert), withdraw before cooldown elapsed (revert), rescueTokens that would drop balance below totalStaked + totalCoolingDown (revert via _checkInvariant).",
+      "surface": "lp-staking",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "For USDeSilo, attempt withdraw from non-StakingVault sender (revert OnlyStakingVault); attempt withdraw of more than silo balance (USDe transfer reverts).",
+      "surface": "staking-silo",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "Cross-reference the 11 prior audits at docs.ethena.fi/resources/audits before reporting; a finding already addressed by Code4rena 2023-11 (#511, #198, #29) or Pashov 2024-05-23 (current V2 audit) is duplicate.",
+      "surface": "known-issue-boundary",
+      "evidenceClass": "audit-history"
+    }
+  ],
+  "postMortemAttackPlaybook": [
+    {
+      "incident": "Code4rena Ethena 2023-11-13 cooldown / silo findings (#511, #198, #29 cluster)",
+      "source": "https://github.com/code4rena/2023-10-ethena",
+      "attackLesson": "The C4 2023 audit found multiple mediums clustered on the cooldown state machine — specifically when cooldownDuration toggles between 0 and >0, locked silo balances must remain claimable, and ERC4626 withdraw/redeem must be gated correctly. Fixes were applied for V2, but the dual state machine remains a plausible site for residual bugs.",
+      "waysToBreak": [
+        "Toggle cooldownDuration 0 -> 7 days -> 0 while a user has pending silo balance; verify unstake remains callable.",
+        "Initiate cooldownAssets with cooldownDuration=7d, then admin sets cooldownDuration=0; confirm unstake's OR-branch (cooldownDuration == 0) lets user claim without waiting.",
+        "Stack multiple cooldownAssets calls and verify userCooldown.cooldownEnd RESETS to latest call (extends the wait); test whether this is the intended semantics vs the audit fix.",
+        "When cooldownDuration > 0, attempt withdraw/redeem directly; verify ensureCooldownOff reverts."
+      ],
+      "entryPoints": [
+        "StakedUSDeV2.cooldownAssets",
+        "StakedUSDeV2.cooldownShares",
+        "StakedUSDeV2.unstake",
+        "StakedUSDeV2.setCooldownDuration",
+        "StakedUSDeV2.withdraw",
+        "StakedUSDeV2.redeem"
+      ],
+      "validImpactShape": "A local test where a user loses access to their silo USDe balance, or where the cooldown wait can be bypassed for fresh shares without going through unstake."
+    },
+    {
+      "incident": "ERC4626 first-depositor share-inflation attack (Hundred Finance Apr 2023, Cream Aug 2021)",
+      "source": "https://mixbytes.io/blog/erc-4626-vault-vulnerabilities and https://rekt.news/cream-rekt-2/",
+      "attackLesson": "An attacker deposits 1 wei as the first depositor, then donates a large amount of asset directly to the vault. The donation inflates totalAssets without minting shares, so the next depositor's shares round to zero. Ethena mitigates with MIN_SHARES (1 ether) — verify mitigation is complete.",
+      "waysToBreak": [
+        "As first depositor, deposit 1 wei USDe to mint 1 share; donate 1e18 USDe to the contract; have a second user deposit 1e18 USDe and check shares minted.",
+        "Verify MIN_SHARES check fires when totalSupply > 0 AND < 1 ether — meaning the FIRST deposit must mint at least 1 ether of shares or revert.",
+        "Test rescueTokens(asset) — README claims rescueTokens cannot rescue USDe because they 'belong to stakers'; confirm asset() check in rescueTokens reverts with InvalidToken.",
+        "Test whether donation via a different code path (e.g., redistributeLockedAmount with to=address(0) which calls _updateVestingAmount) can recreate the inflation."
+      ],
+      "entryPoints": [
+        "StakedUSDe._deposit",
+        "StakedUSDe._checkMinShares",
+        "StakedUSDe.rescueTokens",
+        "StakedUSDe.redistributeLockedAmount",
+        "StakedUSDe.transferInRewards"
+      ],
+      "validImpactShape": "A local proof that an attacker can either mint shares at a discounted ratio after a donation, or force a victim's deposit to round to fewer shares than expected by manipulating totalAssets without going through _deposit."
+    },
+    {
+      "incident": "EIP-712 signed-intent malleability across UniswapX/Permit2 2023-2024",
+      "source": "https://blog.openzeppelin.com/uniswapx-audit and https://github.com/Uniswap/permit2/security/advisories",
+      "attackLesson": "Signed-order DEXes have repeatedly missed binding a parameter (e.g., recipient, deadline, nonce slot) in the EIP-712 hash, allowing the operator/MEV to swap that parameter post-signing. Always reconstruct the typed-data hash and confirm every parameter that influences fund flow is in the hash.",
+      "waysToBreak": [
+        "Reconstruct Ethena's ORDER_TYPE: 'Order(uint8 order_type,uint256 expiry,uint256 nonce,address benefactor,address beneficiary,address collateral_asset,uint256 collateral_amount,uint256 usde_amount)'. The Route is NOT in the hash — confirm whether this is exploitable: the MINTER can pick any route, but the route must consist of custodians in _custodianAddresses (Ethena's set), so the user trusts Ethena to choose the route.",
+        "Try cross-chain replay: domain separator includes block.chainid, and getDomainSeparator recomputes when block.chainid != _chainId, so cross-chain replay should fail.",
+        "Try cross-contract replay: domain includes address(this), so signing for one EthenaMinting deploy cannot be replayed against another.",
+        "Try replay after a contract upgrade: EthenaMinting is not upgradeable, so this is moot — but verify by inspection."
+      ],
+      "entryPoints": [
+        "EthenaMinting.verifyOrder",
+        "EthenaMinting.hashOrder",
+        "EthenaMinting.encodeOrder",
+        "EthenaMinting.getDomainSeparator"
+      ],
+      "validImpactShape": "A local proof that a signed Order can be replayed across nonces, across deploys, across chains, or with a swapped parameter while keeping the signature valid."
+    },
+    {
+      "incident": "Stablecoin venue-oracle de-peg disinformation (Terra/UST May 2022, USDe Binance Oct 2025 wick to $0.65)",
+      "source": "https://rekt.news/luna-rekt/ and https://www.theblock.co/post/usde-binance-oracle-october-2025",
+      "attackLesson": "Synthetic dollars can de-peg on a single venue due to exchange-internal-oracle malfunction even when the protocol's on-chain mechanism is healthy. USDe held peg on Curve/Uniswap throughout Oct 2025 — the wick was a Binance-specific oracle issue. OUT-OF-SCOPE for Ethena bug bounty because Ethena's contracts do not consume exchange oracles; included here only as a falsification reference for hunters who confuse exchange wicks with protocol bugs.",
+      "waysToBreak": [
+        "DO NOT file: 'USDe traded $0.65 on Binance' — that is a Binance-internal-oracle issue, not Ethena code.",
+        "DO file: any on-chain oracle dependency in EthenaMinting/StakedUSDe that is exchange-influenced — there is none in the in-scope code; the only price reference is the EIP-712 signed Order price from Ethena's server, which is documented design.",
+        "Recognize that 'depegging' as a concept is not in scope unless an attacker can use it to drain on-chain funds through a code path."
+      ],
+      "entryPoints": [
+        "EthenaMinting (no oracle dependency)",
+        "StakedUSDe (no oracle dependency)",
+        "USDe (no oracle dependency)"
+      ],
+      "validImpactShape": "N/A — the only impact shape would be Ethena code consuming an exchange oracle, which does not exist."
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "adversarial",
+      "goal": "Search for multi-transaction signed-order attacks: nonce-bitmap collisions, parameter swaps, native-vs-WETH path conflation, route-set-transition races, delegated-signer pending/accepted races. Focus on EthenaMinting first; the LOC density per attack surface is highest there.",
+      "playbookInputs": [
+        "UniswapX/Permit2 intent malleability findings",
+        "Ethena C4 2023-11 medium cluster on cooldown",
+        "OpenZeppelin ECDSA malleability history (high-s rejection)",
+        "Route ratio integer-division dust direction"
+      ],
+      "passes": [
+        "MINTER replays same nonce in two blocks",
+        "Route addresses removed from _custodianAddresses mid-block",
+        "Delegated signer reaches ACCEPTED then immediately REJECTED while a signed order is in flight",
+        "_transferEthCollateral path reached with collateral_asset != address(WETH)"
+      ]
+    },
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Model the full sUSDe/USDeSilo state machine across cooldownDuration toggles, vest periods, and FULL_RESTRICTED redistribution. Confirm balance conservation (silo balance == sum of pending userCooldown.underlyingAmount) and ERC4626 share/asset math.",
+      "playbookInputs": [
+        "ERC4626 inflation attack template",
+        "MIN_SHARES check at 1 ether",
+        "8-hour linear vest curve",
+        "USDeSilo immutable child contract"
+      ],
+      "passes": [
+        "First-depositor donation attack with MIN_SHARES mitigation",
+        "Vest reset gaming via _updateVestingAmount StillVesting check",
+        "Silo balance left orphaned after admin setCooldownDuration(0)",
+        "redistributeLockedAmount to address(0) triggers _updateVestingAmount race"
+      ]
+    },
+    {
+      "hunter": "path-hunter",
+      "goal": "Trace exact call paths through EthenaMinting -> custodian native-ETH calls -> potential re-entry; through StakingRewardsDistributor -> EthenaMinting.setDelegatedSigner; and through SingleAdminAccessControl two-step rotation.",
+      "playbookInputs": [
+        "ReentrancyGuard placement on mint/mintWETH/redeem/transferToCustody",
+        "StakingRewardsDistributor.setOperator delegates signer churn",
+        "_transferEthCollateral .call{value: ...}() to custodians",
+        "USDe.minter == EthenaMinting (Ownable2Step rotation)"
+      ],
+      "passes": [
+        "Custodian is a smart contract that reenters EthenaMinting on receive()",
+        "Operator key rotation race in StakingRewardsDistributor.setOperator",
+        "Admin rotation race in SingleAdminAccessControl",
+        "USDe.owner switches minter mid-block (out of scope but document path)"
+      ]
+    },
+    {
+      "hunter": "centralization-aware skeptic",
+      "goal": "STRICTER than ENSv2 doctrine. Ethena is INTENTIONALLY centralized for mint/redeem orchestration. Reject ANY hypothesis whose impact requires MINTER/REDEEMER/COLLATERAL_MANAGER/GATEKEEPER/DEFAULT_ADMIN/REWARDER/BLACKLIST_MANAGER role-holders to act. Only acceptable shapes are: (a) unauthenticated caller reaches a restricted mutation, (b) signed-order/route/nonce flaw allows replay or swap without the role-holder's intent, (c) cooldown/silo accounting break independent of admin action, (d) ERC4626 share/asset math break.",
+      "playbookInputs": [
+        "README §Security $300k loss budget by design",
+        "5 explicit Immunefi exclusions (verbatim)",
+        "11 prior audits with zero criticals on in-scope code",
+        "Off-chain custody/hedge/oracle out of scope"
+      ],
+      "passes": [
+        "If hypothesis starts 'If MINTER does X' or 'If REDEEMER signs Y' — reject unless unauthenticated path identified.",
+        "If hypothesis requires GATEKEEPER inaction — reject (GATEKEEPER is intentionally an additional safety layer; its absence is centralization risk, not a bug).",
+        "If hypothesis requires admin to whitelist a malicious asset/custodian — reject (admin power is documented).",
+        "If hypothesis requires off-chain custody/hedge/exchange-oracle malfunction — reject (out of scope per Immunefi)."
+      ]
+    },
+    {
+      "hunter": "fresh-audit-regression",
+      "goal": "Filter against the 2024-05-23 Pashov V2 audit (most recent comprehensive review of in-scope code) and the 2023-11 Code4rena Ethena audit cooldown cluster. Any candidate matching a fixed pattern from these audits is regression-falsified.",
+      "playbookInputs": [
+        "Pashov 2024-05-23 V2 audit (most recent on current code)",
+        "Code4rena 2023-11-13 Ethena (cooldown / silo / restricted-role cluster)",
+        "Pashov 2023-12-22 ENA + LP staking",
+        "Pashov 2024-09-02 sENA"
+      ],
+      "passes": [
+        "Grep Code4rena 2023-10-ethena report for keywords matching the candidate (cooldown, silo, ensureCooldownOn, unstake, transferInRewards).",
+        "If a finding with the same root cause already shipped in V2, demote candidate to 'pre-audit-fixed'.",
+        "Cross-check Immunefi 'Previously Discovered Bugs' section before filing."
+      ]
+    },
+    {
+      "hunter": "precision-boundaries",
+      "goal": "Stress integer boundaries in EthenaMinting nonce bitmap (uint8/uint64 split), _transferCollateral integer-division remainder, StakedUSDeV2 UserCooldown packing (uint104 cooldownEnd, uint152 underlyingAmount), EthenaLPStaking uint104 stake amounts, and ERC4626 share rounding.",
+      "playbookInputs": [
+        "Nonce slot uint64(nonce) >> 8 and bit 1 << uint8(nonce)",
+        "Route ratio integer division (amount * ratio) / 10000",
+        "UserCooldown: uint104 cooldownEnd + uint152 underlyingAmount packed",
+        "EthenaLPStaking: uint104 amount, uint248 stakeLimit, uint48 cooldown"
+      ],
+      "passes": [
+        "Nonce collision near uint8 boundary (nonce=255, 256, 257)",
+        "Route ratio dust accumulation when ratios sum is exactly 10000 with three or more addresses",
+        "uint104 cooldownEnd overflow after Y2160-ish boundary (not exploitable but document)",
+        "uint152 underlyingAmount stays within ERC20 1e18 supply space"
+      ]
+    }
+  ],
+  "executableProbes": [
+    {
+      "name": "EthenaMinting signed-order and route validation tests",
+      "command": [
+        "forge",
+        "test",
+        "--match-contract",
+        "EthenaMintingTest"
+      ],
+      "reason": "Exercises mint/mintWETH/redeem flows, signature recovery, route validation, nonce bitmap, per-block cap modifiers, and delegated-signer two-step handshake.",
+      "surfaces": [
+        "minting-eip712"
+      ],
+      "invariantKeywords": [
+        "verifyOrder",
+        "verifyRoute",
+        "verifyNonce",
+        "delegatedSigner",
+        "maxMintPerBlock",
+        "_transferCollateral",
+        "_transferEthCollateral"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "StakedUSDeV2 cooldown state machine tests",
+      "command": [
+        "forge",
+        "test",
+        "--match-contract",
+        "StakedUSDeV2"
+      ],
+      "reason": "Exercises cooldownAssets/Shares, unstake, withdraw/redeem under cooldownDuration toggles, and silo balance conservation.",
+      "surfaces": [
+        "staking-cooldown",
+        "staking-silo"
+      ],
+      "invariantKeywords": [
+        "cooldownDuration",
+        "ensureCooldownOn",
+        "ensureCooldownOff",
+        "cooldownAssets",
+        "cooldownShares",
+        "unstake",
+        "silo",
+        "underlyingAmount"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "StakedUSDe ERC4626 + restricted role tests",
+      "command": [
+        "forge",
+        "test",
+        "--match-contract",
+        "StakedUSDeTest"
+      ],
+      "reason": "Exercises ERC4626 deposit/mint/withdraw/redeem, MIN_SHARES inflation guard, transferInRewards vest accounting, FULL/SOFT_RESTRICTED role gating, redistributeLockedAmount.",
+      "surfaces": [
+        "staking-erc4626"
+      ],
+      "invariantKeywords": [
+        "MIN_SHARES",
+        "VESTING_PERIOD",
+        "transferInRewards",
+        "_updateVestingAmount",
+        "SOFT_RESTRICTED_STAKER_ROLE",
+        "FULL_RESTRICTED_STAKER_ROLE",
+        "redistributeLockedAmount",
+        "renounceRole"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "USDeSilo onlyStakingVault probe",
+      "command": [
+        "forge",
+        "test",
+        "--match-contract",
+        "USDeSilo"
+      ],
+      "reason": "Confirms onlyStakingVault modifier blocks all non-vault callers and verifies USDe.transfer return-value semantics.",
+      "surfaces": [
+        "staking-silo"
+      ],
+      "invariantKeywords": [
+        "onlyStakingVault",
+        "OnlyStakingVault",
+        "_USDE.transfer",
+        "_STAKING_VAULT"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "name": "EthenaLPStaking stake/unstake/withdraw + invariant probe",
+      "command": [
+        "forge",
+        "test",
+        "--match-contract",
+        "EthenaLPStaking"
+      ],
+      "reason": "Exercises epoch gating, stakeLimit, cooldown timing, rescueTokens with _checkInvariant guard.",
+      "surfaces": [
+        "lp-staking"
+      ],
+      "invariantKeywords": [
+        "currentEpoch",
+        "stakeLimit",
+        "totalStaked",
+        "totalCoolingDown",
+        "_checkInvariant",
+        "InvariantBroken"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "name": "SingleAdminAccessControl admin rotation probe",
+      "command": [
+        "forge",
+        "test",
+        "--match-contract",
+        "SingleAdminAccessControl"
+      ],
+      "reason": "Confirms two-step admin rotation, notAdmin modifier blocks external grantRole/revokeRole of DEFAULT_ADMIN_ROLE, renounceRole revert, and only-one-admin invariant.",
+      "surfaces": [
+        "access-control"
+      ],
+      "invariantKeywords": [
+        "transferAdmin",
+        "acceptAdmin",
+        "DEFAULT_ADMIN_ROLE",
+        "notAdmin",
+        "_currentDefaultAdmin",
+        "_pendingDefaultAdmin"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "name": "argus ethena minting nonce-bitmap edge probe",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/argus/EthenaMintingNonceBitmapProbe.t.sol"
+      ],
+      "reason": "Confirms or invalidates the hypothesis that two distinct nonces could collide on (invalidatorSlot, invalidatorBit). Generates nonces around uint8/uint64 boundaries (255, 256, 257, 65535, 65536, 65537) and asserts each consumes a unique bit.",
+      "surfaces": [
+        "minting-eip712"
+      ],
+      "invariantKeywords": [
+        "verifyNonce",
+        "invalidatorSlot",
+        "invalidatorBit",
+        "_orderBitmaps",
+        "_deduplicateOrder"
+      ],
+      "timeoutMs": 60000
+    }
+  ],
+  "memoryInjectionHints": [
+    "Ethena's audit surface is intentionally TINY: ~1,565 LOC across 8 in-scope contracts. EthenaMinting alone is 551 LOC and contains the highest density of novel logic (EIP-712 signed orders, route validation, nonce bitmap, per-block caps, delegated signers). Prioritize it over the staking vault.",
+    "Off-chain custody, hedge venues, exchange oracles, frontend, DNS, and Bybit-style centralized-exchange custody arrangements are EXPLICITLY out of scope. The Oct 2025 USDe $0.65 wick on Binance is an exchange-oracle issue, not Ethena code.",
+    "11 audits have closed on Ethena code (Zellic, Quantstamp, Spearbit, Pashov x4, Code4rena x2, Chaos Labs) and ALL found zero criticals/highs on in-scope contracts. The most recent V2 review is Pashov 2024-05-23. Treat this as a strong falsification prior — surviving bugs must be subtle and unrelated to the historical class mix.",
+    "MINTER/REDEEMER/COLLATERAL_MANAGER compromise is bounded ~$300k by design (100k USDe/block cap + ~$200k hot inventory). README §Security explicitly accepts this loss envelope. Any 'if MINTER does X' hypothesis collapses to centralization risk unless an unauthenticated path is identified.",
+    "The 5 explicit Immunefi exclusions (SOFT_RESTRICTED open-market bypass, maxRedeemPerBlock vs REDEEMER compromise, 8h vest vs weekly rewards, FULL_RESTRICTED ERC20 approval bypass, any unfixed prior-audit finding) are guaranteed rejections. Match them VERBATIM before filing.",
+    "C4 2023-11 medium cluster was on the cooldown state machine when cooldownDuration toggles between 0 and >0; the dual ERC4626/cooldown mode remains the most plausible site for a residual bug despite the V2 fixes.",
+    "Hunters should focus probes on: (rank 1) EthenaMinting signature/route/nonce surface, (rank 2) sUSDe cooldown state machine, (rank 3) StakingRewardsDistributor reward-timing + operator churn, (rank 4) custodian-set transition races. Do not waste rounds on USDe.sol (1 owner-settable variable) or USDeSilo.sol (30 lines, onlyStakingVault)."
+  ],
+  "bountyMeta": {
+    "program": "https://immunefi.com/bug-bounty/ethena/",
+    "informationPage": "https://immunefi.com/bug-bounty/ethena/information/",
+    "severityTiers": {
+      "smartContract": {
+        "critical": {
+          "min": 100000,
+          "max": 3000000,
+          "rule": "10% of funds-at-risk cap; theft or permanent freezing of funds"
+        },
+        "high": {
+          "min": 10000,
+          "max": 75000,
+          "rule": "Primacy of Impact; temporary freeze or theft of unclaimed yield"
+        },
+        "medium": {
+          "flat": 10000
+        },
+        "low": {
+          "flat": 2500
+        }
+      },
+      "websiteApp": {
+        "critical": {
+          "min": 20000,
+          "max": 50000
+        },
+        "high": {
+          "flat": 15000
+        }
+      }
+    },
+    "pocRequirement": "Mandatory for ALL severities. Local fork or local harness only. Mainnet and public-testnet testing is explicitly forbidden.",
+    "payoutCurrency": "USDC. KYC required for payout.",
+    "primacyOfImpact": "Applies to High severity smart-contract findings — impact dominates over root cause provenance.",
+    "totalLOC": 1565,
+    "contractDensityNote": "EthenaMinting.sol is 551 LOC (~35% of total surface) and contains the highest density of novel logic. StakedUSDeV2 + StakedUSDe + USDeSilo together are ~470 LOC (~30%). Remaining surface is small and well-audited."
+  },
+  "immunefiExclusions": [
+    {
+      "id": "exclusion-soft-restricted-openmarket",
+      "title": "SOFT_RESTRICTED_STAKER_ROLE bypass via open-market stUSDe trading",
+      "source": "https://immunefi.com/bug-bounty/ethena/information/ — Previously Discovered Bugs",
+      "matchRule": "Any candidate where a soft-restricted address (e.g., US-based user) earns yield by buying sUSDe on Uniswap/Curve/CEX rather than via deposit. README §StakedUSDeV2.sol documents this as design: 'they can participate in earning yield by buying and selling stUSDe on the open market'. REJECT.",
+      "designIntent": "Soft restriction blocks deposit/withdraw paths only; secondary market is intentionally permissionless."
+    },
+    {
+      "id": "exclusion-maxredeem-vs-redeemer-compromise",
+      "title": "maxRedeemPerBlock does not limit redemption on REDEEMER key compromise",
+      "source": "https://immunefi.com/bug-bounty/ethena/information/ — Previously Discovered Bugs",
+      "matchRule": "Any candidate where a compromised REDEEMER key can drain the contract's hot inventory (~$200k) within the per-block cap. README §Security explicitly accepts this as the $300k design loss budget before GATEKEEPER reacts. REJECT.",
+      "designIntent": "Per-block caps are damage limiters, not key-compromise prevention. GATEKEEPER is the kill-switch."
+    },
+    {
+      "id": "exclusion-vest-vs-weekly-rewards",
+      "title": "sUSDe 8-hour vesting vs weekly rewards mismatch",
+      "source": "https://immunefi.com/bug-bounty/ethena/information/ — Previously Discovered Bugs",
+      "matchRule": "Any candidate where rewards arrive in larger weekly tranches but vest over 8 hours, creating a front-run window for attackers staking right before transferInRewards and unstaking after vest. Mitigated by StakingRewardsDistributor + off-chain cron that drips smaller chunks. REJECT.",
+      "designIntent": "Operational mitigation via off-chain cron is documented as the accepted solution."
+    },
+    {
+      "id": "exclusion-fullrestricted-approval-bypass",
+      "title": "FULL_RESTRICTED stakers bypass restriction via ERC20 approvals",
+      "source": "https://immunefi.com/bug-bounty/ethena/information/ — Previously Discovered Bugs",
+      "matchRule": "Any candidate where a FULL_RESTRICTED account that previously called approve() on sUSDe to a third party has its sUSDe pulled via transferFrom by the approved spender. _beforeTokenTransfer checks from/to roles, not msg.sender; this is documented as design. REJECT.",
+      "designIntent": "Restriction is applied at the staker level after-the-fact; pre-existing approvals are honored. Operationally addressed via redistributeLockedAmount."
+    },
+    {
+      "id": "exclusion-prior-audit-findings",
+      "title": "Any unfixed finding from prior audits at docs.ethena.fi/resources/audits",
+      "source": "https://immunefi.com/bug-bounty/ethena/information/ — Previously Discovered Bugs",
+      "matchRule": "Cross-reference docs.ethena.fi/resources/audits before filing. The 11 prior audits (Zellic 2023, Quantstamp 2023-10, Spearbit 2023-10, Pashov 2023-10/2023-12/2024-05/2024-09, Code4rena 2023-11 and 2024-11, Chaos Labs, Quantstamp/Cyfrin/Pashov 2024-10) form the historical baseline. Any finding already disclosed in those reports is duplicate. REJECT.",
+      "designIntent": "Public audit baseline establishes priors; duplicates are not eligible."
+    }
+  ],
+  "outOfScopeContracts": [
+    {
+      "module": "Aave v3 lending integration (AUDIT_LENDING.md scope)",
+      "location": "contracts/audit/AUDIT_LENDING.md references — Aave integration is NOT in the Immunefi scope",
+      "reason": "AUDIT_LENDING.md documents a separate scope; only USDe core + EthenaMinting + StakedUSDe(V2) + USDeSilo + SingleAdminAccessControl + EthenaLPStaking + StakingRewardsDistributor + ENA are in this Immunefi target.",
+      "consequence": "Reject candidates that require Aave behavior. The integration is out of scope here."
+    },
+    {
+      "module": "USDtb stablecoin (Quantstamp/Cyfrin/Pashov 2024-10 audit + C4 2024-11)",
+      "location": "Separate Ethena product (USDtb) audited in Oct-Nov 2024",
+      "reason": "USDtb is a separate product line and not included in this bounty scope.",
+      "consequence": "Reject USDtb findings."
+    },
+    {
+      "module": "Off-chain custody (Copper Clearloop, Fireblocks, etc.)",
+      "location": "Off-chain CeFi custody arrangements",
+      "reason": "Custody is operational. Bybit Feb 2025 incident affected Ethena ~$30M in derivatives but funds were safe via Copper Clearloop — proving custody arrangement was working as designed.",
+      "consequence": "Reject custody-compromise candidates. Only on-chain code mutations are in scope."
+    },
+    {
+      "module": "Off-chain hedge venues (CEX perps)",
+      "location": "Binance, OKX, Bybit, Deribit, etc.",
+      "reason": "Delta-neutral hedging executes on centralized perp exchanges. README §How we maintain delta neutrality explains hedge mechanics but the venues themselves are external.",
+      "consequence": "Reject venue-execution-failure candidates."
+    },
+    {
+      "module": "Exchange-internal oracles (Binance Oct 2025 wick)",
+      "location": "CEX internal price feeds",
+      "reason": "Oct 2025 USDe $0.65 wick on Binance was a Binance-internal-oracle issue; USDe held peg on Curve/Uniswap. Ethena code does not consume exchange oracles.",
+      "consequence": "Reject exchange-wick / venue-de-peg candidates."
+    },
+    {
+      "module": "Frontend / DNS (ethena.fi, app.ethena.fi, claim.ethena.fi)",
+      "location": "Web2 domains and frontends",
+      "reason": "2024-09-19 ethena.fi domain hijack was a Web2/DNS incident, not a protocol bug. Frontend issues fall under separate Web tier of Immunefi rewards.",
+      "consequence": "Web/frontend candidates pay Web tier ($15k flat High / $20k-$50k Critical), not smart-contract tier. File under the correct severity track."
+    },
+    {
+      "module": "Test scaffolding (WETH9.sol, TestnetERC20.sol, EthenaBalancerRateProvider.sol, contracts/mock/**, contracts/external/**)",
+      "location": "contracts/contracts/WETH9.sol, contracts/contracts/TestnetERC20.sol, contracts/contracts/EthenaBalancerRateProvider.sol, contracts/contracts/mock/**, contracts/contracts/external/**",
+      "reason": "WETH9 is a canonical re-deployment for testing; TestnetERC20 is a test token; EthenaBalancerRateProvider is a peripheral rate provider not in the listed bounty addresses; mocks/external are test helpers.",
+      "consequence": "Use as evidence only; do not file findings against them."
+    },
+    {
+      "module": "ENS-style Rhinestone modules / HCA / Unruggable Gateways",
+      "location": "N/A for Ethena",
+      "reason": "Listed here only to prevent cross-protocol-profile confusion: these were ENSv2 out-of-scope modules and have no relevance to Ethena.",
+      "consequence": "Ignore in Ethena hunting context."
+    }
+  ],
+  "centralizationRiskBoundary": {
+    "doctrine": "STRICTER than ENSv2: Ethena is INTENTIONALLY centralized for mint/redeem orchestration. README §EthenaMinting.sol explicitly states 'By design, Ethena will be the only ones calling mint(), redeem() and other functions in this contract'. Reject ANY 'if MINTER does X' or 'if REDEEMER does Y' hypothesis unless the candidate ALSO identifies (a) an unauthenticated path that lets a non-role-holder trigger the same effect, (b) a signed-order/route/nonce flaw that lets MEV swap a parameter, (c) a code path where the trust-model document explicitly says the role does NOT have that power.",
+    "rejectionSignals": [
+      "Hypothesis text starts with 'If MINTER...', 'If REDEEMER...', 'If COLLATERAL_MANAGER...', 'If GATEKEEPER...', 'If DEFAULT_ADMIN...', 'If REWARDER...', 'If BLACKLIST_MANAGER...'",
+      "Falsification condition reads 'The Ethena multisig is honest / cold / 7-of-10'",
+      "Blocker text reads 'depends on Ethena's off-chain backend / Ethena's server / Ethena's hedge execution'",
+      "Impact requires multi-step privileged setup (add custodian + add asset + sign order) before unprivileged action",
+      "Loss is bounded at or below the $300k design budget (README §Security)",
+      "Candidate matches one of the 5 explicit Immunefi exclusions verbatim"
+    ],
+    "acceptanceSignals": [
+      "The unauthenticated path is explicit: 'attacker calls X with no special role and the contract mints/redeems/transfers'",
+      "The signed-order/route/nonce binding has a missing field that lets an unauthorized party (anyone seeing the signature on-chain) replay or swap",
+      "Silo balance / ERC4626 share math breaks INDEPENDENT of admin action (e.g., a state-machine bug between cooldownDuration toggles that orphans user funds)",
+      "Custodian set transition produces an inconsistent route validation result that lets collateral land outside _custodianAddresses",
+      "USDe.minter address relationship breaks (e.g., a state where two minter addresses are simultaneously valid)",
+      "The role check is correct but a CONSUMER contract (StakingRewardsDistributor, EthenaLPStaking) assumes a stronger guarantee than the role provides"
+    ],
+    "lossBudgetReminder": "$300k = (maxMintPerBlock * USDe price) + hot inventory (~$200k) = ~$100k + ~$200k. Any candidate whose worst-case loss is at or below this number under role-holder action is centralization risk per Immunefi, not a bug. Critical severity requires LOC and funds at risk well above this envelope (the $100k-$3M critical band is sized for protocol-level loss, not single-block extraction)."
+  },
+  "auditCycleStatus": {
+    "currentCycle": {
+      "mostRecentComprehensiveV2": "Pashov 2024-05-23 (V2 — current in-scope code)",
+      "scope": "Ethena V2 (USDe + sUSDe + StakedUSDeV2 + USDeSilo + EthenaMinting V2 + SingleAdminAccessControl)",
+      "publicReport": true,
+      "stateAsOfProfile": "Audit completed. Fixes merged. Cross-reference Pashov 2024-05-23 report before filing any candidate touching cooldown, silo, restricted roles, or mint/redeem flow."
+    },
+    "regressionFilterCommand": "rg -i 'cooldown|silo|restrict|nonce|route|verify|delegated|gatekeep|vesting' /Users/dvrvsimi/projects/argus/test/vulnerable-repos/ethena-bbp/contracts/contracts/",
+    "publishedV2AuditCount": 11,
+    "v1AuditCorpus": [
+      "Zellic 2023 (Ethena v1) — no crit/high",
+      "Quantstamp 2023-10-18 (Ethena v1) — no crit/high",
+      "Spearbit 2023-10-18 (Ethena v1) — no crit/high",
+      "Pashov 2023-10-22 (Ethena v1) — no crit/high",
+      "Code4rena 2023-11-13 (USDe + sUSDe + Minting v1) — 0H/2M/5L; cooldown/silo cluster",
+      "Pashov 2023-12-22 (ENA + LP staking) — n/s",
+      "Pashov 2024-05-23 (Ethena V2 — current in-scope) — n/s [MOST RECENT COMPREHENSIVE V2 REVIEW]",
+      "Chaos Labs (Economic review) — n/d",
+      "Pashov 2024-09-02 (sENA) — no crit/high",
+      "Quantstamp/Cyfrin/Pashov 2024-10 (USDtb — NOT in this scope) — no crit/high",
+      "Code4rena 2024-11-04 (USDtb invitational — NOT in this scope) — 0H/2M/5L"
+    ],
+    "v1AdvisoriesToCheck": [
+      "Code4rena 2023-10-ethena medium #511 / #198 / #29 cluster — cooldown / silo state machine when cooldownDuration toggles between 0 and >0",
+      "Code4rena 2023-10-ethena low cluster — various view/accounting refinements",
+      "Pashov 2024-05-23 V2 audit recommendations — cross-reference before filing any in-scope finding"
+    ],
+    "postMortemTimeline": [
+      "2024-09-19: ethena.fi frontend domain hijack — Web2/DNS incident, NOT a protocol bug",
+      "2025-02-21: Bybit $1.4B hack — Ethena had ~$30M derivatives exposure; funds safe via Copper Clearloop; NOT a protocol bug",
+      "2025-10-10 and 2025-10-12: USDe traded $0.65 on Binance only (Binance internal oracle); USDe held peg on Curve/Uniswap; NOT a protocol bug",
+      "Net: no smart-contract exploit has ever occurred against in-scope Ethena code"
+    ]
+  },
+  "priorityAttackCenters": [
+    {
+      "rank": 1,
+      "center": "EthenaMinting signature, route, and nonce surface (highest LOC density, highest novelty)",
+      "files": [
+        "contracts/contracts/EthenaMinting.sol"
+      ],
+      "rationale": "551 LOC, the largest contract in scope and the densest novel logic. EIP-712 signed-order mint/redeem with delegated-signer two-step handshake, route validation across custodians, nonce bitmap dedup, per-block caps, and native-vs-WETH path divergence. Historical class (UniswapX/Permit2 intent malleability 2023-2024) is the closest precedent.",
+      "specificQuestions": [
+        "Reconstruct the EIP-712 typed-data hash from encodeOrder. Confirm every Order field (order_type, expiry, nonce, benefactor, beneficiary, collateral_asset, collateral_amount, usde_amount) is bound. Route is NOT in the hash — confirm whether the MINTER's freedom to pick any route covered by _custodianAddresses is exploitable for any benefactor.",
+        "Walk verifyNonce around uint8/uint64 boundaries (nonce==0 revert, 1, 255, 256, 257, 65535, 65536, 2^64-1, 2^64). Confirm (invalidatorSlot, invalidatorBit) is bijective across all valid nonces.",
+        "Walk _transferCollateral with addresses.length in {1, 2, 3}, ratios summing exactly to 10000 with rounding remainder; confirm the remainder lands on addresses[last] and never escapes the route.",
+        "Confirm mint() rejects NATIVE_TOKEN as collateral_asset (line 484), and mintWETH requires collateral_asset == address(WETH) AND != NATIVE_TOKEN (line 509). A subtle conflation would allow native-ETH to be routed through ERC20 safeTransferFrom path or vice versa.",
+        "Verify delegated-signer two-step PENDING -> ACCEPTED handshake cannot be skipped. confirmDelegatedSigner must be called by the delegated EOA (msg.sender == _delegatedBy is wrong here — actually msg.sender is the delegate, _delegatedBy is the benefactor). Re-read lines 290-296 carefully.",
+        "Verify removeDelegatedSigner sets REJECTED status from the benefactor's side; check whether REJECTED truly blocks subsequent signing (verifyOrder requires ACCEPTED, line 411)."
+      ]
+    },
+    {
+      "rank": 2,
+      "center": "StakedUSDeV2 cooldown state machine + USDeSilo balance conservation",
+      "files": [
+        "contracts/contracts/StakedUSDeV2.sol",
+        "contracts/contracts/StakedUSDe.sol",
+        "contracts/contracts/USDeSilo.sol"
+      ],
+      "rationale": "Code4rena 2023-11 medium cluster (#511, #198, #29) lived here. Dual state machine (ERC4626 withdraw/redeem when cooldownDuration==0; cooldownAssets/Shares + unstake when >0). C4 fixes shipped but the surface remains plausible for residual bugs because cooldownDuration toggles can interleave with pending silo balances and ongoing vest periods.",
+      "specificQuestions": [
+        "Toggle cooldownDuration from 7d to 0 while a user has pending silo balance with cooldownEnd > now. Confirm unstake's OR-branch (block.timestamp >= cooldownEnd OR cooldownDuration == 0) lets the user claim without waiting.",
+        "Stack multiple cooldownAssets calls and confirm cooldownEnd RESETS to the latest call (extends the wait). Is this intended? Compare to the C4 finding pattern.",
+        "When cooldownDuration > 0, attempt withdraw/redeem directly; confirm ensureCooldownOff reverts. When cooldownDuration == 0, attempt cooldownAssets; confirm ensureCooldownOn reverts.",
+        "Verify _withdraw with receiver=address(silo) (line 104, 117) correctly moves USDe into the silo and that USDeSilo.withdraw(receiver, assets) is callable ONLY by the staking vault.",
+        "Verify FULL_RESTRICTED check in _withdraw (line 231-234) covers caller, receiver, _owner; can a FULL_RESTRICTED user still enter the silo by being the receiver of another user's _withdraw? Trace the redistributeLockedAmount path."
+      ]
+    },
+    {
+      "rank": 3,
+      "center": "StakingRewardsDistributor reward-timing and operator churn",
+      "files": [
+        "contracts/contracts/StakingRewardsDistributor.sol",
+        "contracts/contracts/StakedUSDe.sol"
+      ],
+      "rationale": "Off-chain cron drives transferInRewards; the StakingRewardsDistributor.setOperator path churns the EthenaMinting delegated signer. C4 2023-11 found the 8h-vest-vs-weekly-rewards window as a Medium and Immunefi excludes it explicitly — but the operator-rotation flow and setMintingContract leaving stale allowances may still hide bugs.",
+      "specificQuestions": [
+        "When setOperator(_newOperator) is called, mintContract.removeDelegatedSigner(operator) runs first then mintContract.setDelegatedSigner(_newOperator). Can a race exist where the old operator's signature is still in flight on EthenaMinting.mint?",
+        "approveToMintContract(_assets) calls safeIncreaseAllowance(type(uint256).max). If called multiple times, does the allowance overflow (safeIncreaseAllowance handles by checking current + delta) — confirm OZ's implementation.",
+        "setMintingContract(newMintContract) updates `mintContract` but does NOT call revokeApprovals on the old contract. The old contract retains type(uint256).max allowance on the listed assets. Document this as design (multisig presumably revokes via revokeApprovals after).",
+        "Confirm transferInRewards path: operator -> StakingRewardsDistributor.transferInRewards -> STAKING_VAULT.transferInRewards -> _updateVestingAmount (StillVesting check) -> safeTransferFrom into vault. Vest period boundary at 8h is testable."
+      ]
+    },
+    {
+      "rank": 4,
+      "center": "Custodian-set and supported-asset transitions during mint/redeem",
+      "files": [
+        "contracts/contracts/EthenaMinting.sol"
+      ],
+      "rationale": "addCustodianAddress/removeCustodianAddress and addSupportedAsset/removeSupportedAsset are DEFAULT_ADMIN_ROLE actions, but the in-tx interaction with verifyRoute and _transferCollateral may produce races. A route signed against a custodian set that the admin then mutates pre-execution could still be live in mempool.",
+      "specificQuestions": [
+        "If admin removes a custodian via removeCustodianAddress, does a subsequent mint with that custodian in route.addresses revert cleanly via verifyRoute (which checks _custodianAddresses.contains)?",
+        "Can an admin add a custodian == address(usde)? Line 367 blocks it. Can address(this) be added? No explicit block — investigate whether self-referential routing creates an exploitable path.",
+        "removeSupportedAsset followed by an in-flight mint using that asset — does _transferCollateral revert via _supportedAssets.contains(asset) (line 484)? Confirm yes.",
+        "Can a custodian be a smart contract that re-enters EthenaMinting on receiving ERC20 (via tokenReceived hook on an exotic asset) or native ETH (.call{value:...} in _transferEthCollateral)? ReentrancyGuard is on mint/mintWETH/redeem/transferToCustody so reentry into those should fail; verify no other entry is reachable mid-call."
+      ]
+    },
+    {
+      "rank": 5,
+      "center": "ERC4626 share/asset math under vest + restricted-role gating",
+      "files": [
+        "contracts/contracts/StakedUSDe.sol"
+      ],
+      "rationale": "MIN_SHARES (1 ether) mitigates the donation/inflation attack but the boundary (totalSupply > 0 AND < MIN_SHARES) requires careful reasoning. Vest curve (8h linear) interacts with totalAssets and previewWithdraw/previewRedeem.",
+      "specificQuestions": [
+        "First-depositor donation attack: deposit 1 wei, donate 1e18, second deposit — MIN_SHARES check (totalSupply > 0 && totalSupply < 1 ether) fires when. Confirm the FIRST deposit is forced to mint >= 1 ether of shares (deposit large enough USDe to clear the boundary).",
+        "Vest reset gaming: call transferInRewards twice within 8h — second call must revert StillVesting. Confirm getUnvestedAmount() > 0 check (line 243) is correct.",
+        "redistributeLockedAmount(from, address(0)) triggers _updateVestingAmount(usdeToVest). This is a separate vesting vector that does not go through transferInRewards — can it be chained with a transferInRewards to game vest periods? Investigate.",
+        "totalAssets = balanceOf(asset) - getUnvestedAmount(). If someone donates USDe directly to the contract, balanceOf increases but vestingAmount does not — totalAssets increases instantly, which IS the donation attack. MIN_SHARES is the only mitigation. Verify the boundary."
+      ]
+    },
+    {
+      "rank": 6,
+      "center": "EthenaLPStaking epoch/cooldown/invariant",
+      "files": [
+        "contracts/contracts/EthenaLPStaking.sol"
+      ],
+      "rationale": "Smallest novel surface among in-scope contracts. _checkInvariant runs after every state-changing call. Owner can change epoch, stakeLimit, cooldown mid-flight; investigate whether changes affect already-staked users adversely.",
+      "specificQuestions": [
+        "If owner changes stakeParameters.epoch via updateStakeParameters, existing stakes from the prior epoch — can they still unstake/withdraw? unstake/withdraw do not check epoch (only stake does), so existing positions are preserved by design.",
+        "If owner reduces stakeLimit below totalStaked, existing stakes remain but new stakes revert. Confirm this is design.",
+        "rescueTokens path: contract should never hold ETH (line 95 comment), but _ETH_ADDRESS branch does .call{value: amount}(to) and crucially DOES NOT call _checkInvariant after. For ERC20 path _checkInvariant runs (line 101). Is the ETH path safe because the contract should never hold ETH at all?",
+        "uint104 amount on stake/unstake/withdraw — confirm it can hold realistic LP token amounts (max ~2e31). For 18-decimal LP tokens this caps at ~20 quadrillion units."
+      ]
+    }
+  ],
+  "researchReferences": [
+    "https://immunefi.com/bug-bounty/ethena/ + /information/ (primary scope + exclusions + Previously Discovered Bugs)",
+    "https://docs.ethena.fi/resources/audits (canonical list of 11 audits — historical baseline)",
+    "https://github.com/code4rena/2023-10-ethena (C4 2023-11-13 report — cooldown/silo medium cluster)",
+    "README.md (in-repo — architecture, threat model, MINTER/REDEEMER/GATEKEEPER design, $300k loss budget)",
+    "contracts/audit/AUDIT_MINT.md (in-repo — EIP-712 signed-order flow pre-audit questionnaire)",
+    "contracts/audit/AUDIT_STAKING.md (in-repo — staking pre-audit questionnaire, commit 6d967b1b)",
+    "contracts/audit/AUDIT_LENDING.md (in-repo — Aave v3 integration, NOT in this bounty scope)",
+    "Pashov Group 2024-05-23 Ethena V2 audit (most recent comprehensive review of current in-scope code)",
+    "https://ethena-labs.gitbook.io/ethena-labs (architecture and yield mechanics gitbook)",
+    "Sep 2024 ethena.fi domain hijack post-mortem (Web2/DNS, not protocol)",
+    "Feb 2025 Bybit $1.4B hack — Ethena Copper Clearloop disclosure (custody, not protocol)",
+    "Oct 2025 USDe Binance $0.65 wick post-mortem (exchange-internal-oracle, not protocol — Curve/Uniswap held peg)",
+    "https://blog.openzeppelin.com/uniswapx-audit (EIP-712 intent malleability class reference)",
+    "https://mixbytes.io/blog/erc-4626-vault-vulnerabilities (ERC4626 inflation-attack class reference)",
+    "https://rekt.news/luna-rekt/ (UST 2022 collapse — synthetic-dollar de-peg historical reference, OUT-OF-SCOPE for Ethena code)"
+  ],
+  "_ethena_audit_progress_2026_05_25": {
+    "priority_1_EthenaMinting": {
+      "loc": 551,
+      "audited_by": "Agent A (manual hunt) cross-referenced against C4 2023-10, Pashov Oct, Quantstamp 2024-10, Cyfrin 2024-10, Zellic, Immunefi info page",
+      "surviving_candidates": 0,
+      "questions_resolved": "all 6 priority questions answered with line citations; 13 hypotheses killed by Gate 0 (centralization), Gate 1 (audit-known: C4 #683/#705/#716/#719, bot L-02), or Gate 2 (nonReentrant, _supportedAssets check, MIN_SHARES)",
+      "notable_observations": [
+        "C4 bot L-02 (uint64 nonce truncation) is acknowledged at AllocationHandler L445-446; only collides for same-benefactor signed orders (no cross-user replay)",
+        "redeem with NATIVE_TOKEN bypasses _supportedAssets check (line 466 only checks balance, not membership) — bounded by admin disableMintRedeem / maxRedeemPerBlock=0; no theft because benefactor USDe is burned in exchange",
+        "WETH.withdraw → receive() gas-stipend path empirically confirmed safe at ~1100 gas (harness testFuzzMintWithWETH passes)"
+      ]
+    },
+    "priority_2_StakedUSDe_V2_USDeSilo": {
+      "loc": 429,
+      "audited_by": "Agent B (manual hunt + 18-test Foundry probe suite, all passing)",
+      "surviving_candidates": 0,
+      "questions_resolved": "all 10 priority questions answered; cooldownDuration toggle (C4 #511 fix), cooldown stacking (C4 #198 design), MIN_SHARES + _checkMinShares post-_withdraw, onlyStakingVault, FULL_RESTRICTED triple-check all confirmed",
+      "notable_observations": [
+        "unstake(receiver) does NOT block FULL_RESTRICTED receiver because USDe has no blacklist by design (README §StakedUSDeV2.sol); the restriction governs sUSDe transferability only",
+        "Direct ERC20 donation to vault inflates totalAssets but MIN_SHARES + post-_withdraw _checkMinShares prevents supply ever dropping to (0, 1e18) — donation attack economically infeasible",
+        "redistributeLockedAmount + transferInRewards cannot be chained in the same block (StillVesting reverts either direction)"
+      ],
+      "probe_artifact": "/Users/dvrvsimi/projects/argus/test/vulnerable-repos/ethena-bbp/contracts/test/foundry/staking/StakedUSDeV2.argus_audit.t.sol (18/18 passing)"
+    },
+    "remaining_surface_loc": 535,
+    "remaining_surfaces_to_audit": [
+      "StakingRewardsDistributor (189 LOC) — rank 3 (operator churn, allowance management)",
+      "EthenaLPStaking (180 LOC) — rank 6 (epoch/cooldown/invariant; Eth + Mantle)",
+      "Custodian/supported-asset transitions during in-flight mint/redeem (rank 4, sub-surface of EthenaMinting — but explicitly listed separately)",
+      "SingleAdminAccessControl (81 LOC) — load-bearing auth primitive; small but if broken, everything breaks",
+      "USDe.sol (35 LOC), ENA.sol (55 LOC) — small stablecoin + governance token; cross-pollination check"
+    ],
+    "priority_3_StakingRewardsDistributor_plus_small_surfaces": {
+      "loc": 360,
+      "files": [
+        "StakingRewardsDistributor.sol (189)",
+        "SingleAdminAccessControl.sol (81)",
+        "USDe.sol (35)",
+        "ENA.sol (55)"
+      ],
+      "audited_by": "Agent C — 14 questions, cross-ref against Pashov Feb-2024, May-2024, Aug-2024, Oct-2024, plus C4 2023-10",
+      "surviving_candidates": 0,
+      "notable_observations": [
+        "SRD stale-allowance on setMintingContract = Pashov Feb-2024 L-01, remediated via revokeApprovals function (operational expectation: multisig batches setMintingContract + revokeApprovals)",
+        "setOperator gap is intentional opt-in: new operator must call confirmDelegatedSigner before minting resumes; fail-safe design",
+        "SAC.renounceRole on DEFAULT_ADMIN_ROLE explicitly blocked at L58-60 via notAdmin modifier; brick path does not exist",
+        "ENA does NOT inherit ERC20Votes (only Ownable2Step + ERC20Burnable + ERC20Permit); voting governance is not on-chain in ENA itself"
+      ]
+    },
+    "priority_6_EthenaLPStaking": {
+      "loc": 180,
+      "audited_by": "Agent D — 10 questions cross-ref against Pashov solo+team reviews (Aug/Oct/Dec/Feb/May), C4 2023-10, C4 2024-11",
+      "surviving_candidates": 0,
+      "notable_observations": [
+        "_checkInvariant post-condition combined with absence of pause/emergencyWithdraw/selfdestruct means even a fully-compromised owner key cannot drain user LP deposits — only excess/donated balance. Unusually robust for 180 LOC owner-controlled escrow.",
+        "No signatures, permits, chainId, or nonces in contract → zero cross-chain replay surface for Eth+Mantle deployment",
+        "Cooldown read-time semantics: changing cooldown re-traps in-flight cooldowns up to 90d cap; owner-scoped (Immunefi default exclusion)",
+        "Pashov Dec 2023 covered LP staking explicitly with no critical or high findings"
+      ]
+    },
+    "summary": {
+      "total_loc_audited": 1565,
+      "total_loc_in_scope": 1565,
+      "coverage": "100% of in-scope contracts at first-pass depth",
+      "total_surviving_candidates_across_all_priorities": 0,
+      "prior_audits_cross_referenced": [
+        "Code4rena 2023-10",
+        "Code4rena 2023-11",
+        "Code4rena 2024-11 invitational",
+        "Pashov Oct-2023",
+        "Pashov Dec-2023",
+        "Pashov Feb-2024",
+        "Pashov May-2024",
+        "Pashov Aug-2024",
+        "Pashov Sep-2024",
+        "Pashov Oct-2024",
+        "Quantstamp 2023-10",
+        "Quantstamp 2024-10",
+        "Cyfrin 2024-10",
+        "Spearbit 2023-10",
+        "Zellic 2023",
+        "Chaos Labs"
+      ],
+      "outcome": "Honest ZERO across all 8 in-scope contracts. The Ethena surface is among the most-audited in DeFi. First-pass methodical hunt against all 6 ranked priority surfaces produces no novel candidate that survives all three gates."
+    }
+  }
+}

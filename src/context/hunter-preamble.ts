@@ -242,10 +242,53 @@ ${esc(e.trustModel)}
 ${renderItems(e.invariants, '    ')}
   </invariants>
 
+  <excluded_attack_classes>
+    <!-- HARD CATEGORICAL EXCLUSIONS — these are derived from the bounty
+         program's PUBLISHED out-of-scope list (Immunefi
+         customOutOfScopeInformation). DO NOT REPORT findings whose
+         attack CLASS falls into any category below, REGARDLESS of how
+         novel the specific mechanism feels. The program will not pay,
+         and the falsifier will auto-reject them.
+
+         Common excluded classes (the runtime extractor reads the
+         program's actual text — these are the most common):
+         - FRONTRUN / BACKRUN / SANDWICH (mempool ordering attacks)
+         - CURATION-MECHANISM stakeholder losses (signal-price dilution,
+           bonding-curve dynamics, reward dilution via curation balance,
+           any attack where the impact is "curators get less than they
+           expected because of how curation works")
+         - TOKEN-PRICE-IMPACT attacks (anything operating via GRT or
+           signal-token price discovery / manipulation)
+         - SOCIAL ENGINEERING / MITM / VICTIM-MACHINE-ACCESS
+         - THIRD-PARTY SERVICE misconfigurations
+         - BEST-PRACTICE critiques
+         - INDEXER-PORT misconfigurations (anything about indexer endpoint
+           URLs / geohash being malformed)
+         - TESTNET assets
+         - PURE DENIAL-OF-SERVICE without fund-loss
+
+         Before reporting, ask: would this finding be classified under any
+         of the above? If yes, SUPPRESS — it cannot pay. If you're unsure,
+         err toward suppression and write the killed-hypothesis as a note
+         in your tool reasoning instead. -->
+  </excluded_attack_classes>
+
   <not_a_bug>
-    <!-- Patterns in this list are BY DESIGN for this protocol family.
-         Do not flag them as vulnerabilities. If you find code that matches
-         a not_a_bug entry, treat it as non-finding context. -->
+    <!-- SINGLE SOURCE OF TRUTH: this is the consolidated list of documented
+         design decisions, known issues, intended behavior, prior disclosures,
+         and trivial-workaround claims for this protocol. The entries are
+         grounded in the protocol team's public docs, audit READMEs, and
+         Immunefi exclusions.
+
+         AUTO-REJECT RULE: do NOT report any candidate whose mechanism,
+         broken assumption, or exploit scenario matches an entry below. The
+         rejection is by MECHANISM, not by phrasing — a novel surface or
+         re-worded title does not bypass the rule.
+
+         If you believe a candidate is a TRUE variant (different attacker,
+         different impact, different unprivileged path), state the deviation
+         from the matching not_a_bug entry EXPLICITLY in the finding body.
+         Otherwise, suppress the candidate before it leaves your output. -->
 ${renderItems(notABug, '    ')}
   </not_a_bug>
 
@@ -1148,10 +1191,21 @@ export function buildValidatorContextBlock(match: ProtocolMatch): string {
 ${esc(e.trustModel)}
   </trust_model>
   <not_a_bug>
-    <!-- Patterns here are BY DESIGN. If a hunter finding matches a not_a_bug
-         entry, you MUST return verdict=false-positive AND set
-         libraryExclusionApplied to the matching rule text so the orchestrator
-         can surface it in the "Library Exclusions" section of the report. -->
+    <!-- SINGLE SOURCE OF TRUTH: consolidated documented-design / known-issues
+         / intended-behavior / trivial-workaround claims for this protocol,
+         grounded in the team's public docs and Immunefi exclusions.
+
+         VALIDATOR AUTO-REJECT RULE: if a hunter finding matches any entry
+         here by MECHANISM (not just by phrasing), you MUST return
+         verdict=false-positive AND set libraryExclusionApplied to the
+         matching rule text so the orchestrator can surface it in the
+         "Library Exclusions" section of the report.
+
+         A finding that re-phrases a known-design class with novel wording
+         but the same underlying mechanism still matches. Only let a finding
+         survive if it explicitly identifies the deviation (different
+         attacker, different impact, different unprivileged path) from the
+         closest not_a_bug entry. -->
 ${renderItems(notABug, '    ')}
   </not_a_bug>`;
 

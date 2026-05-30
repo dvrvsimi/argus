@@ -31,16 +31,56 @@ export interface ImmunefiProgramAsset {
 
 export function isLikelyNonCodeImmunefiAsset(asset: Pick<ImmunefiProgramAsset, 'description' | 'url'>): boolean {
   const description = asset.description.trim().toLowerCase();
-  if (description !== 'primacy of impact') return false;
 
-  if (!asset.url) return true;
-
-  try {
-    const parsed = new URL(asset.url);
-    return parsed.hostname === 'immunefi.com' || parsed.hostname.endsWith('.immunefi.com');
-  } catch {
-    return false;
+  // "Primacy of Impact" entries pointing back at immunefi.com are metadata
+  // about scoping rules, not code. Always drop.
+  if (description === 'primacy of impact') {
+    if (!asset.url) return true;
+    try {
+      const parsed = new URL(asset.url);
+      if (parsed.hostname === 'immunefi.com' || parsed.hostname.endsWith('.immunefi.com')) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
   }
+
+  // Catalog-style smart_contract entries: the asset URL points at a
+  // *registry* page (wiki, release index, tags index) rather than a single
+  // verified deployment. Some programs list their assets this way —
+  // descriptions like "Smart Contracts" or "<project> contracts" with
+  // URLs at github.com/<org>/<repo>/wiki/* or .../releases. The Immunefi
+  // mirror's description-to-contract-name normalizer slugifies the
+  // description to a synthetic identifier (e.g. "SmartContracts") that
+  // never matches any real source file, and the remote explorer fetcher
+  // can't follow a wiki page either, so these would hard-abort the audit
+  // even though the program is perfectly auditable from its repo. Filter
+  // them out so the rest of the pipeline (local repo matching, manifest
+  // write, scope detection) runs unblocked.
+  if (asset.url) {
+    try {
+      const parsed = new URL(asset.url);
+      if (parsed.hostname === 'github.com') {
+        const path = parsed.pathname.replace(/\/+$/, '');
+        // org/repo/wiki or org/repo/wiki/<page>
+        if (/^\/[^/]+\/[^/]+\/wiki(?:\/|$)/.test(path)) return true;
+        // org/repo/releases (bare index, NOT /releases/tag/<version>)
+        if (/^\/[^/]+\/[^/]+\/releases$/.test(path)) return true;
+        // org/repo/tags (bare index)
+        if (/^\/[^/]+\/[^/]+\/tags$/.test(path)) return true;
+        // Note: we intentionally do NOT filter bare org/repo URLs. A
+        // program may legitimately point at a repo root while providing a
+        // parseable contract description (e.g., "<ContractName>.sol V2")
+        // that the local-resolution pipeline can match against a real file.
+        // Filtering on repo-root would silently break those.
+      }
+    } catch {
+      /* fall through — unparseable URL is not catalog evidence */
+    }
+  }
+
+  return false;
 }
 
 export interface DetectedScope {
@@ -308,37 +348,542 @@ export async function fetchImmunefiScope(immunefiUrl: string): Promise<string[]>
   return unique(assets.flatMap((asset) => asset.contractNames));
 }
 
-function normalizeImmunefiContractDescription(description: string): string[] {
-  const cleaned = description
-    .trim()
-    .replace(/[`'"]/g, '')
-    .replace(/\s*\([^)]+\)\s*$/g, '')
-    .replace(/\s+/g, ' ');
+// ─── Known Issues / Out-of-Scope Auto-Acquisition ──────────────────────────
+//
+// Pulls the program's published known-issues, custom out-of-scope text, and
+// custom prohibited activities from the same Immunefi mirror used for scope.
+// Protocol-agnostic: works for ANY program-id. The output feeds the
+// protocol-context loader, which augments `notABug` so falsifier auto-reject
+// catches re-discoveries grounded in the program's own published exclusions.
 
+export interface ImmunefiKnownIssue {
+  id?: number;
+  link?: string;
+  description: string;
+  lastUpdatedAt?: string;
+  relatedImpactInScope?: string;
+}
+
+export interface ImmunefiPublicExclusions {
+  programId: string;
+  /** Structured `knownIssues` entries — pre-disclosed bugs / acknowledged limitations. */
+  knownIssues: ImmunefiKnownIssue[];
+  /** Free-text `customOutOfScopeInformation`. */
+  customOutOfScopeInformation: string;
+  /** Free-text `defaultOutOfScopeSmartContract` (Immunefi's standard SC exclusions). */
+  defaultOutOfScopeSmartContract: string;
+  /** Custom prohibited activities (array of strings). */
+  customProhibitedActivities: string[];
+}
+
+/**
+ * Fetch the published "out-of-scope" / "known-issues" surface for an
+ * Immunefi program. Best-effort: returns empty fields if the mirror is
+ * unreachable or the program has no published exclusions.
+ *
+ * Same mirror, same URL pattern, same protocol-agnostic design as
+ * fetchImmunefiAssets — just pulling different fields.
+ */
+export async function fetchImmunefiKnownIssues(immunefiUrl: string): Promise<ImmunefiPublicExclusions> {
+  const match = immunefiUrl.match(/bug-bounty\/([^\/]+)/);
+  if (!match) {
+    throw new Error(`Invalid Immunefi URL: ${immunefiUrl}. Expected format: https://immunefi.com/bug-bounty/{program}/...`);
+  }
+  const programId = match[1];
+  const jsonUrl = `https://cdn.jsdelivr.net/gh/infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial/project/${programId}.json`;
+
+  console.log(`[KNOWN-ISSUES] Fetching Immunefi exclusions for '${programId}'...`);
+
+  let response: Response;
+  try {
+    response = await fetch(jsonUrl);
+  } catch (err) {
+    console.warn(`[KNOWN-ISSUES] Network error for '${programId}': ${(err as Error).message}. Returning empty exclusions.`);
+    return emptyExclusions(programId);
+  }
+  if (!response.ok) {
+    console.warn(`[KNOWN-ISSUES] Mirror returned ${response.status} for '${programId}'. Returning empty exclusions.`);
+    return emptyExclusions(programId);
+  }
+
+  const data = await response.json() as Partial<{
+    knownIssues: unknown;
+    customOutOfScopeInformation: unknown;
+    defaultOutOfScopeSmartContract: unknown;
+    customProhibitedActivities: unknown;
+  }>;
+
+  const knownIssues = Array.isArray(data.knownIssues)
+    ? (data.knownIssues as unknown[])
+        .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+        .filter((item) => typeof item.description === 'string' && (item.description as string).trim().length > 0)
+        .map((item) => ({
+          id: typeof item.id === 'number' ? item.id : undefined,
+          link: typeof item.link === 'string' ? item.link : undefined,
+          description: (item.description as string).trim(),
+          lastUpdatedAt: typeof item.lastUpdatedAt === 'string' ? item.lastUpdatedAt : undefined,
+          relatedImpactInScope: typeof item.relatedImpactInScope === 'string'
+            ? item.relatedImpactInScope
+            : undefined,
+        }))
+    : [];
+
+  const customProhibitedActivities = Array.isArray(data.customProhibitedActivities)
+    ? (data.customProhibitedActivities as unknown[])
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim())
+    : [];
+
+  const exclusions: ImmunefiPublicExclusions = {
+    programId,
+    knownIssues,
+    customOutOfScopeInformation: typeof data.customOutOfScopeInformation === 'string'
+      ? data.customOutOfScopeInformation
+      : '',
+    defaultOutOfScopeSmartContract: typeof data.defaultOutOfScopeSmartContract === 'string'
+      ? data.defaultOutOfScopeSmartContract
+      : '',
+    customProhibitedActivities,
+  };
+
+  console.log(
+    `[KNOWN-ISSUES] '${programId}': ${knownIssues.length} knownIssues, ` +
+    `${customProhibitedActivities.length} prohibited activities, ` +
+    `${exclusions.customOutOfScopeInformation.length}b customOutOfScope, ` +
+    `${exclusions.defaultOutOfScopeSmartContract.length}b defaultOutOfScope`
+  );
+
+  return exclusions;
+}
+
+function emptyExclusions(programId: string): ImmunefiPublicExclusions {
+  return {
+    programId,
+    knownIssues: [],
+    customOutOfScopeInformation: '',
+    defaultOutOfScopeSmartContract: '',
+    customProhibitedActivities: [],
+  };
+}
+
+/**
+ * Render an ImmunefiPublicExclusions object into a list of notABug-shaped
+ * prose strings ready for the falsifier auto-reject pipeline. Each string
+ * embeds enough context for citesAuthoritativeDocumentation() to recognize
+ * it as authoritative (Immunefi-language markers + link URL when available).
+ */
+// ─── Repo-Side Known-Issues Scanner ─────────────────────────────────────────
+//
+// Many repos publish known-issues / threat-model / audit-notes files
+// directly in the source tree. Names and locations vary, so we glob a
+// fixed set of well-known filename patterns from common locations.
+// Protocol-agnostic: this is a generic file-finder over a curated allow-list.
+
+/**
+ * Common filenames that publish documented design / known issues / threat
+ * model. Order matters: shorter / more-canonical names listed first so
+ * de-dup prefers them when multiple files exist.
+ */
+const KNOWN_ISSUES_FILENAME_PATTERNS = [
+  'KNOWN_ISSUES.md',
+  'KNOWN-ISSUES.md',
+  'known-issues.md',
+  'known_issues.md',
+  'known-issues.txt',
+  'known_issues.txt',
+  'AUDIT.md',
+  'AUDIT_README.md',
+  'AUDIT-README.md',
+  'audit.md',
+  'audit_readme.md',
+  'audit-readme.md',
+  'AUDIT_NOTES.md',
+  'audit_notes.md',
+  'audit-notes.md',
+  'SECURITY.md',
+  'security.md',
+  'THREAT_MODEL.md',
+  'THREAT-MODEL.md',
+  'threat_model.md',
+  'threat-model.md',
+  'thread-model.md',
+] as const;
+
+/**
+ * Directories to scan, in priority order. The first hit wins per filename
+ * to avoid pulling stale copies from build/dependency dirs.
+ */
+const KNOWN_ISSUES_SCAN_ROOTS = ['', 'doc', 'docs', 'audit', 'audits', '.audit', 'security', 'spec'];
+
+export interface RepoKnownIssuesFile {
+  /** Absolute path on disk. */
+  path: string;
+  /** Path relative to repo root, for citation in rendered notABug entries. */
+  relativePath: string;
+  /** Raw file contents. */
+  content: string;
+}
+
+/**
+ * Scan the repository for known-issues / audit-notes / threat-model files.
+ * Best-effort; never throws.
+ *
+ * @param repoRoot Absolute path to the repository root.
+ * @param maxFileBytes Skip files larger than this (default 256 KB). Prevents
+ *                     accidental ingestion of giant transcripts.
+ */
+export async function findKnownIssuesInRepo(
+  repoRoot: string,
+  maxFileBytes = 256 * 1024,
+): Promise<RepoKnownIssuesFile[]> {
+  // Many monorepos place the audit/known-issues docs at the repo root and the
+  // contracts in a subdir like `contracts/` or `packages/foo/`. If the caller
+  // points us at a subdir, also try the ancestor directories up to the
+  // nearest .git boundary (capped at 4 levels to avoid runaway scans).
+  const rootsToScan: string[] = [repoRoot];
+  let current = repoRoot;
+  for (let i = 0; i < 4; i++) {
+    const parent = dirname(current);
+    if (parent === current) break; // hit filesystem root
+    rootsToScan.push(parent);
+    if (existsSync(join(parent, '.git'))) break;
+    current = parent;
+  }
+
+  const found = new Map<string, RepoKnownIssuesFile>();
+
+  for (const root of rootsToScan) {
+    for (const dir of KNOWN_ISSUES_SCAN_ROOTS) {
+      for (const pattern of KNOWN_ISSUES_FILENAME_PATTERNS) {
+        const subRelative = dir ? `${dir}/${pattern}` : pattern;
+        const absPath = join(root, subRelative);
+        if (!existsSync(absPath)) continue;
+        try {
+          const stat = await readFile(absPath).then((b) => b.byteLength).catch(() => -1);
+          if (stat < 0 || stat > maxFileBytes) continue;
+          const content = await readFile(absPath, 'utf8');
+          // Dedup by ABSOLUTE path (different roots may resolve to the same
+          // file via symlinks; case-insensitive for filename quirks).
+          const dedupKey = absPath.toLowerCase();
+          if (!found.has(dedupKey)) {
+            // Use the path relative to the SHALLOWEST root that resolves it,
+            // so citations are stable across runs.
+            const relativePath = absPath.startsWith(repoRoot + '/')
+              ? absPath.slice(repoRoot.length + 1)
+              : absPath;
+            found.set(dedupKey, { path: absPath, relativePath, content });
+          }
+        } catch {
+          // unreadable file — skip silently
+        }
+      }
+    }
+  }
+
+  const results = [...found.values()];
+  if (results.length > 0) {
+    console.log(`[KNOWN-ISSUES] Found ${results.length} repo-side documentation file(s): ${results.map((f) => f.relativePath).join(', ')}`);
+  }
+  return results;
+}
+
+/**
+ * Render repo-discovered known-issues / audit-notes files into notABug-
+ * shaped prose strings. Splits each file on H2 headings (or paragraph
+ * boundaries) so the matcher sees individual rules, not one wall of text.
+ */
+export function repoKnownIssuesToNotABug(files: RepoKnownIssuesFile[]): string[] {
+  const out: string[] = [];
+
+  for (const file of files) {
+    // Strip code fences (often contain example exploit code; keeping them
+    // hurts matching). Then split on markdown H2/H3 headings, else on
+    // blank-line paragraph boundaries.
+    const stripped = file.content.replace(/```[\s\S]*?```/g, '');
+    const segments = stripped
+      .split(/\n\s*(?=##\s|###\s)/)
+      .flatMap((section) => section.split(/\n\s*\n/))
+      .map((s) => s.replace(/\s+/g, ' ').trim())
+      .filter((s) => s.length >= 80 && s.length <= 1500);
+
+    for (const segment of segments) {
+      // Skip pure navigational/heading-only fragments.
+      if (/^#+ /.test(segment) && segment.length < 200) continue;
+      out.push(
+        `Per repo doc ${file.relativePath}: ${segment} — auto-reject any candidate whose mechanism is the documented behavior described here unless an unprivileged bypass is proved.`
+      );
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Excluded attack class — derived from the program's published
+ * customOutOfScopeInformation / defaultOutOfScopeSmartContract text.
+ * Each class has:
+ *   - A short label (used in rejection messages)
+ *   - A regex pattern matched against the candidate's type / description
+ *   - The source line that produced it (for evidence)
+ */
+export interface ExcludedAttackClass {
+  label: string;
+  pattern: RegExp;
+  evidence: string;
+}
+
+/**
+ * Extract ATTACK-CLASS-level exclusions from the program's published
+ * out-of-scope text. This is CATEGORICAL — not a fuzzy-match threshold.
+ * The patterns are tightly anchored to the canonical phrases used by
+ * Immunefi programs (`Frontrunning, including back running and sandwich
+ * attacks`, `Natural network activity like curation...`, etc.).
+ *
+ * Different from notABug (which is fuzzy phrase/token overlap) — this is
+ * binary class matching on the candidate's `type` and description
+ * keywords. Designed to be called as the FIRST gate in the falsifier
+ * before any LLM call, so candidates of explicitly-excluded classes are
+ * rejected at zero token cost.
+ *
+ * Protocol-agnostic: the extracted classes come entirely from the
+ * program's own published text. No protocol-specific hardcoding.
+ */
+export function extractExcludedAttackClasses(
+  exclusions: ImmunefiPublicExclusions,
+): ExcludedAttackClass[] {
+  const classes: ExcludedAttackClass[] = [];
+  const fullText = [
+    exclusions.customOutOfScopeInformation,
+    exclusions.defaultOutOfScopeSmartContract,
+  ].join('\n').toLowerCase();
+
+  // Each entry: probe phrase → class definition. We check if the probe
+  // phrase appears in the program text, and if so, register the class.
+  // The class's matching regex is then applied to candidate findings.
+  const knownExclusionClasses: Array<{
+    probe: RegExp;
+    label: string;
+    candidateMatcher: RegExp;
+  }> = [
+    {
+      probe: /\b(front[-\s]?running|sandwich|back[-\s]?running)\b/,
+      label: 'sandwich-or-frontrun',
+      candidateMatcher: /\b(sandwich|front[-\s]?run(ning|ner)?|back[-\s]?run(ning|ner)?|mempool[-\s]?observ|mev[-\s]?extract|atomic[-\s]?bundle)/i,
+    },
+    {
+      probe: /\bcuration.{0,40}(mechanism|natural|unprofitable)/,
+      label: 'curation-mechanism-stakeholder-loss',
+      // Catches: explicit curation-dilution language; curation-as-oracle drift
+      // (e.g., RewardsManager using `balanceOf(curation())` as denominator);
+      // signal-token manipulation; rewards calcs that read curation state.
+      candidateMatcher: new RegExp(
+        '\\b(' +
+        // Direct curation-mechanism vocabulary
+        'curat(or|ion)[\\s-].{0,80}(dilut|sandwich|signal[\\s-]?manipul|bonding[\\s-]?curve|impermanent|oracle[\\s-]?drift|donat|inflat|drift)' +
+        '|signal[\\s-]?token[\\s-].{0,60}(extract|drain|dilut|manipul)' +
+        // Reading curation state as an oracle / denominator
+        '|balanceof[^a-z0-9]{0,5}(address[^a-z0-9]{0,5})?curat' +
+        '|curation[\\s().]{0,5}balanceof' +
+        // Rewards-via-curation impact (the actual class)
+        '|rewards.{0,80}(curation|signal[\\s-]?token)' +
+        '|signalledtokens.{0,60}(donat|inflat|drift|manipul|balanceof)' +
+        ')',
+        'i',
+      ),
+    },
+    {
+      probe: /\b(token[-\s]?price|impact[-\s]?(on|to)[-\s]?(token[-\s]?)?price|price[-\s]?impact)\b/,
+      label: 'token-price-impact',
+      candidateMatcher: /\b((impact|manipul|affect|move|crash|pump|drop)[-\s].{0,30}token[-\s]?price|price[-\s]?(manipul|impact|move|crash|pump)|grt[-\s]?price|token[-\s]?dump)/i,
+    },
+    {
+      probe: /\bsocial[-\s]?engineer/,
+      label: 'social-engineering',
+      candidateMatcher: /\b(social[-\s]?engineer|phish|spear[-\s]?phish|impersonat|trick.{0,20}user)/i,
+    },
+    {
+      probe: /\b(man[-\s]?in[-\s]?the[-\s]?middle|mitm)\b/,
+      label: 'mitm',
+      candidateMatcher: /\b(man[-\s]?in[-\s]?the[-\s]?middle|mitm|tls[-\s]?downgrade|cert[-\s]?spoof)/i,
+    },
+    {
+      probe: /\bvictim['s]?\s+(machine|browser|wallet|device|computer)/,
+      label: 'victim-machine-access',
+      candidateMatcher: /\b(victim['s]?\s+(machine|browser|wallet|device|computer)|requires?\s+access.{0,20}victim|browser[-\s]?extension)/i,
+    },
+    {
+      probe: /\bthird[-\s]?party[-\s]?service/,
+      label: 'third-party-service-misconfiguration',
+      candidateMatcher: /\bthird[-\s]?party[-\s]?(service|provider|misconfig|cloudflare|aws[-\s]?bucket)/i,
+    },
+    {
+      probe: /\bbest[-\s]?practice/,
+      label: 'best-practice-critique',
+      candidateMatcher: /\bbest[-\s]?practice[-\s]?(critique|violat|deviation)/i,
+    },
+    {
+      probe: /\b(indexer[-\s]?port|port[-\s]?configurations?)\b/,
+      label: 'indexer-port-misconfiguration',
+      candidateMatcher: /\bindexer[-\s]?(port|endpoint|url)[-\s]?(misconfig|exposure|leak|malformed)/i,
+    },
+    {
+      probe: /\btestnet[-\s]?asset/,
+      label: 'testnet-assets',
+      candidateMatcher: /\btestnet[-\s]?(asset|deployment|contract|address)/i,
+    },
+    {
+      probe: /\b(denial[-\s]?of[-\s]?service|\bdos\b|ddos)/,
+      label: 'denial-of-service',
+      // VERY tight — DoS is sometimes a Critical class, sometimes excluded. Only
+      // matches candidates that EXPLICITLY frame themselves as DoS-only with no
+      // fund-loss; don't catch "indirect DoS leads to fund loss" findings.
+      candidateMatcher: /\bdos[-\s]?(only|attack)[-\s]?(rate|spam|griefing[-\s]?only)|\bunlimited[-\s]?spam|\bautomated[-\s]?traffic/i,
+    },
+  ];
+
+  for (const cls of knownExclusionClasses) {
+    if (cls.probe.test(fullText)) {
+      // Find the exact line that triggered for evidence
+      const lines = fullText.split('\n');
+      const triggerLine = lines.find((l) => cls.probe.test(l))?.trim().slice(0, 240) ?? '';
+      classes.push({
+        label: cls.label,
+        pattern: cls.candidateMatcher,
+        evidence: triggerLine || `derived from out-of-scope text (probe: ${cls.probe.source})`,
+      });
+    }
+  }
+
+  return classes;
+}
+
+/**
+ * Test whether a candidate finding falls under an explicitly-excluded
+ * attack class. Returns the matching class or null.
+ *
+ * Used by the falsifier as a categorical pre-filter BEFORE the LLM
+ * validator. Saves tokens for candidates whose class is published as
+ * out-of-scope by the program.
+ */
+export function matchesExcludedAttackClass(
+  candidateText: string,
+  excludedClasses: ExcludedAttackClass[],
+): ExcludedAttackClass | null {
+  if (excludedClasses.length === 0) return null;
+  const text = candidateText.toLowerCase();
+  for (const cls of excludedClasses) {
+    if (cls.pattern.test(text)) return cls;
+  }
+  return null;
+}
+
+export function exclusionsToNotABug(exclusions: ImmunefiPublicExclusions): string[] {
+  const out: string[] = [];
+
+  for (const issue of exclusions.knownIssues) {
+    const linkPart = issue.link ? ` (link: ${issue.link})` : '';
+    const datePart = issue.lastUpdatedAt ? ` [Immunefi known issue, listed ${issue.lastUpdatedAt.slice(0, 10)}]` : ' [Immunefi known issue]';
+    out.push(
+      `${issue.description}${datePart}${linkPart}. Pre-disclosed by the protocol team and listed in the Immunefi exclusion list — auto-reject any candidate whose mechanism matches unless the report proves an unprivileged bypass or a distinct ENSv2/v2-equivalent code path not covered by the original disclosure.`
+    );
+  }
+
+  for (const activity of exclusions.customProhibitedActivities) {
+    out.push(
+      `Immunefi exclusion list (custom prohibited activity): ${activity}. Out of scope by program-published rules — auto-reject any candidate that requires this activity to reproduce.`
+    );
+  }
+
+  // Free-text out-of-scope blocks are useful but verbose. Split on blank
+  // lines and turn each non-trivial paragraph into a separate prose entry —
+  // gives the matcher individual rule-shaped strings instead of one wall.
+  for (const blob of [exclusions.customOutOfScopeInformation, exclusions.defaultOutOfScopeSmartContract]) {
+    if (!blob) continue;
+    const paragraphs = blob
+      .split(/\n\s*\n/)
+      .map((p) => p.replace(/\s+/g, ' ').trim())
+      .filter((p) => p.length >= 60 && p.length <= 1500);
+    for (const para of paragraphs) {
+      out.push(
+        `Immunefi out-of-scope (documented): ${para} — auto-reject any candidate that falls under this exclusion.`
+      );
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Extract candidate contract names from an Immunefi asset `description`.
+ *
+ * Real-world Immunefi descriptions are NOT filename-shaped. Observed patterns
+ * (genuinely seen in `ens`, `thegraph`, etc.):
+ *   "RewardsManager (Arbitrum)"
+ *   "GraphToken (GRT) - Ethereum Mainnet"
+ *   "GraphTokenLockWallet (Token Distribution - https://github.com/... ) (Ethereum mainnet)"
+ *   "BillingConnector - Ethereum Mainnet"
+ *   "Foo.sol V2"
+ *
+ * Strategy:
+ *   1. Iteratively strip ALL parenthesized groups (handles mid-string + nested
+ *      noise — the old regex only stripped one TRAILING group).
+ *   2. Pull `.sol` filename mentions anywhere in the original (highest signal).
+ *   3. Pull the LEAD PascalCase identifier (contract name is almost always
+ *      first in Immunefi descriptions — old regex required a `:`/`-`/`—`
+ *      delimiter and rejected anything followed by mid-string parens).
+ *   4. Handle "Foo V2" → FooV2 + Foo variants.
+ *   5. Split on `,` / `/` / `&` / "and" to handle multi-contract descriptions.
+ *
+ * Protocol-agnostic: no project-specific tokens or hard-coded names.
+ */
+function normalizeImmunefiContractDescription(description: string): string[] {
   const candidates = new Set<string>();
+
+  const addCandidate = (value: string): void => {
+    const normalized = value.trim().replace(/\s+/g, '');
+    if (!normalized) return;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(normalized)) return;
+    if (normalized.length < 2) return;
+    candidates.add(normalized);
+  };
+
+  // Pull .sol filename mentions before stripping anything — the dot is the
+  // strongest signal that this token is a filename, not prose.
+  for (const m of description.matchAll(/\b([A-Z][A-Za-z0-9_]*)\.sol\b/g)) {
+    addCandidate(m[1]);
+  }
+
+  // Iteratively strip ALL parenthesized groups, innermost first. Replacing
+  // `\([^()]*\)` once handles flat groups; looping picks up groups that get
+  // exposed after the inner ones are gone.
+  let cleaned = description.trim().replace(/[`'"]/g, '');
+  let prev = '';
+  while (prev !== cleaned) {
+    prev = cleaned;
+    cleaned = cleaned.replace(/\([^()]*\)/g, ' ');
+  }
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+
   const addFromSegment = (segment: string): void => {
     const piece = segment.trim();
     if (!piece) return;
+
+    // Whole segment, if it happens to already be a clean identifier.
     addCandidate(piece);
 
-    const solMatch = piece.match(/([A-Za-z_][A-Za-z0-9_]*)\.sol\b/i);
-    if (solMatch) addCandidate(solMatch[1]);
-
-    const spacedVersionMatch = piece.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+(V\d+)$/i);
+    // Versioned variant: "Foo V2" → FooV2 + Foo. Anchored to start of segment
+    // so we don't pick "Mainnet V2" out of trailing noise.
+    const spacedVersionMatch = piece.match(/^([A-Z][A-Za-z0-9_]+)\s+(V\d+)\b/);
     if (spacedVersionMatch) {
       addCandidate(`${spacedVersionMatch[1]}${spacedVersionMatch[2]}`);
       addCandidate(spacedVersionMatch[1]);
     }
 
-    const leadingIdentifierMatch = piece.match(/^([A-Za-z_][A-Za-z0-9_]*)(?:\s*[:\-–—].*)?$/);
-    if (leadingIdentifierMatch) addCandidate(leadingIdentifierMatch[1]);
-  };
-
-  const addCandidate = (value: string) => {
-    const normalized = value.trim().replace(/\s+/g, '');
-    if (!normalized) return;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(normalized)) return;
-    candidates.add(normalized);
+    // LEAD PascalCase identifier — the most reliable signal in Immunefi
+    // descriptions. Requires uppercase first char to avoid matching prose
+    // tokens like "in", "the", "and". Min 2 chars to avoid single letters.
+    const leadIdentifier = piece.match(/^\s*([A-Z][A-Za-z0-9_]+)/);
+    if (leadIdentifier) addCandidate(leadIdentifier[1]);
   };
 
   addFromSegment(cleaned);
@@ -351,7 +896,18 @@ function normalizeImmunefiContractDescription(description: string): string[] {
 }
 
 
-/** Directories that contain deployment artifacts, scripts, or vendored copies — never auditable source. */
+/**
+ * Directories that contain deployment artifacts, scripts, or vendored copies — never auditable source.
+ *
+ * IMPORTANT: This list also excludes COMPILED-OUTPUT / FLATTENED directories
+ * (build, artifacts, cache, dist, .next, out, typechain*) so the
+ * scope matcher never picks a Hardhat/Foundry/typechain build artifact as
+ * the canonical source path for a contract name. These directories
+ * typically hold flattened or post-processed copies of contracts whose
+ * canonical source lives at contracts/<Name>.sol or src/<Name>.sol.
+ * Surfacing the build copy to hunters/falsifier breaks line-number cites,
+ * pragma checks, and import resolution.
+ */
 const SCOPE_IGNORE = [
   '**/node_modules/**',
   '**/lib/**',
@@ -362,20 +918,83 @@ const SCOPE_IGNORE = [
   '**/deploy/**',
   '**/test/**',
   '**/mocks/**',
+  // Compiled output / flattened artifact / build-cache directories.
+  // These hold copies of source — never the canonical source itself.
+  '**/build/**',
+  '**/artifacts/**',
+  '**/cache/**',
+  '**/cache_forge/**',
+  '**/dist/**',
+  '**/.next/**',
+  '**/out/**',
+  '**/typechain/**',
+  '**/typechain-types/**',
 ];
 
+/** Path-segment matcher: true if any component of the path matches one of the segment names. */
+function pathHasSegment(path: string, segments: string[]): boolean {
+  const normalized = path.replace(/\\/g, '/');
+  const parts = normalized.split('/');
+  return parts.some((part) => segments.includes(part));
+}
+
 /**
- * Given multiple glob matches for the same contract name, prefer the canonical
- * source path (contains /src/) over deployment copies or duplicates.
+ * Compiled-output / generated-artifact path segments. A path containing any
+ * of these is considered NON-canonical source — used by preferSourcePath as
+ * a tiebreaker AND by matchContractNamesToFiles as a secondary filter when
+ * SCOPE_IGNORE didn't catch it (e.g., a build/ directory nested under a
+ * package that the glob ignore syntax didn't reach).
+ */
+const COMPILED_OUTPUT_SEGMENTS = [
+  'build', 'artifacts', 'cache', 'cache_forge', 'dist', '.next', 'out',
+  'typechain', 'typechain-types',
+];
+
+/** True if the path lives under a compiled-output / generated-artifact directory. */
+function isCompiledOutputPath(path: string): boolean {
+  return pathHasSegment(path, COMPILED_OUTPUT_SEGMENTS);
+}
+
+/**
+ * Given multiple glob matches for the same contract name, prefer canonical
+ * source paths over deployment copies, ABI fixtures, or build artifacts.
+ *
+ * Priority order:
+ *   1. Paths under contracts/ (Hardhat/Foundry canonical: contracts/<Name>.sol)
+ *   2. Paths under src/ (Foundry/forge canonical: src/<Name>.sol)
+ *   3. Paths under abis/ (ABI fixtures when source isn't shipped)
+ *   4. Shortest path overall (least nested = most likely canonical)
+ *
+ * At every tier, paths inside compiled-output directories (build/, artifacts/,
+ * cache/, dist/, etc.) are DEPRIORITIZED — they're flattened/post-processed
+ * copies whose line numbers and imports differ from the canonical source.
  */
 function preferSourcePath(paths: string[]): string {
-  // Prefer paths under a src/ directory (canonical source)
-  const srcPaths = paths.filter(p => /\bsrc\//.test(p));
-  if (srcPaths.length > 0) return srcPaths[0];
-  const abiPaths = paths.filter(p => /\babis?\//i.test(p));
-  if (abiPaths.length > 0) return abiPaths[0];
-  // Fallback: shortest path (least nested = more likely canonical)
-  return paths.sort((a, b) => a.length - b.length)[0];
+  // Split candidates into "canonical source candidates" vs "compiled-output copies".
+  // SCOPE_IGNORE filters most compiled-output hits at glob time, but defense in
+  // depth: explicit paths supplied by callers (e.g., Immunefi asset descriptions)
+  // can still surface a build/ copy if it slipped through.
+  const sourceCandidates = paths.filter((p) => !isCompiledOutputPath(p));
+  const ranked = sourceCandidates.length > 0 ? sourceCandidates : paths;
+
+  // 1. contracts/ (Hardhat layout: contracts/<Name>.sol or contracts/libraries/<Name>.sol)
+  const contractsPaths = ranked.filter((p) => /(^|\/)contracts\//.test(p));
+  if (contractsPaths.length > 0) {
+    return contractsPaths.sort((a, b) => a.length - b.length)[0];
+  }
+  // 2. src/ (Foundry/forge canonical layout)
+  const srcPaths = ranked.filter((p) => /(^|\/)src\//.test(p));
+  if (srcPaths.length > 0) {
+    return srcPaths.sort((a, b) => a.length - b.length)[0];
+  }
+  // 3. abis/ (ABI fixtures when source isn't shipped — explicit ABI tier so
+  //    we don't accidentally pick a deployment artifact when an ABI is available)
+  const abiPaths = ranked.filter((p) => /\babis?\//i.test(p));
+  if (abiPaths.length > 0) {
+    return abiPaths.sort((a, b) => a.length - b.length)[0];
+  }
+  // 4. Shortest path overall (least nested = most likely canonical)
+  return ranked.sort((a, b) => a.length - b.length)[0];
 }
 
 /** Common token/chain suffixes used in deployment names but not in source files. Sorted longest-first. */

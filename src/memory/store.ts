@@ -1144,7 +1144,11 @@ export class MemoryStore {
       totalContextAudits >= 4 &&
       safeRatio(totalContextNoisy, totalContextFindings) >= 0.75
     ) {
-      policy.disabledMetaHunters = ['adversarial', 'path-hunter'];
+      // chain-hunter is the V2 graph-driven replacement for path-hunter; the
+      // legacy 'path-hunter' string is still accepted by resolveHunters but
+      // routed to the chain-hunter prompt. Include both so the disable
+      // policy works regardless of which name the caller used.
+      policy.disabledMetaHunters = ['adversarial', 'path-hunter', 'chain-hunter'];
       reasons.push('Disable meta-hunters: non-implementation contexts with similar cross-protocol history have mostly produced noise in memory.');
     }
 

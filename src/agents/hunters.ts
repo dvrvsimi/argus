@@ -77,12 +77,21 @@ function roundEffort(baseEffort: EffortLevel, round: number): EffortLevel {
 /**
  * Build the round configs for a given hunter.
  * Effort escalates per round. Directives are scoped per round.
+ *
+ * Escalation policy (post-2026-05-30 fix): later rounds anchor on the actual
+ * `roundOneEffort` floor, NOT `config.effort`. Previously `config.effort`
+ * defaulted to `'high'` (see DEFAULT_EFFORT.hunter), so pattern hunters that
+ * started at `'low'` in round 1 jumped to `'xhigh'`/`'max'` in rounds 2-3 —
+ * compute escalates while skepticism doesn't, manufacturing false positives.
+ *
+ * The round-2 directive now narrows scope to "refute or build on prior
+ * candidates" so the extra budget pays for falsification, not a fresh sweep.
  */
 export function buildRoundConfigs(config: HunterConfig): RoundConfig[] {
   const roundOneEffort: EffortLevel =
     config.type === 'adversarial'
       ? 'xhigh'
-      : config.type === 'path-hunter' || config.type === 'accounting-invariants' || config.type === 'precision-boundaries'
+      : config.type === 'chain-hunter' || config.type === 'path-hunter' || config.type === 'accounting-invariants' || config.type === 'precision-boundaries'
         ? 'medium'
         : 'low';
 
@@ -94,28 +103,27 @@ export function buildRoundConfigs(config: HunterConfig): RoundConfig[] {
     },
     {
       round: 2,
-      effortOverride: roundEffort(config.effort, 2),
+      effortOverride: roundEffort(roundOneEffort, 2),
       directive: [
         '',
-        '**ROUND 2 — DEEPER ANALYSIS**',
-        '(This directive supplements your system prompt — your system prompt\'s attack methodology and procedures remain your primary framework. This directive narrows your search scope for this round.)',
+        '**ROUND 2 — FALSIFY OR DEEPEN PRIOR CANDIDATES**',
+        '(This directive supplements your system prompt. Round 2 is NOT a fresh sweep — it is a refinement pass on round-1 output.)',
         '',
-        'A prior auditor already scanned this code. Their findings, candidate ledger, and rejected hypotheses are shown in the <prior_audit_context> block above.',
-        'DO NOT re-report anything already found.',
-        'Every new finding in this round must explicitly build on at least ONE prior item from <prior_audit_context>.',
-        'For each candidate, first choose a prior finding, candidate, or rejection as your pivot, then explain which assumption you are extending, bypassing, or breaking.',
-        'If your candidate does not depend on a new state interaction, new call path, or a concrete bypass of prior reasoning, drop it.',
-        'Focus on:',
-        '- Cross-function and cross-contract interactions the first pass likely treated in isolation',
-        '- Second-order effects: state changes from found vulnerabilities that enable NEW attack vectors',
-        '- Assumptions marked "safe" in rejected hypotheses — challenge them with concrete counterexamples',
-        '- Timing and ordering dependencies between transactions',
-        '- Edge cases at boundaries (zero amounts, empty pools, first/last user, max values)',
+        'Round 1 produced the findings, candidates, and rejections in <prior_audit_context>. Your job this round is precision, not breadth.',
+        '',
+        'For EACH candidate in the prior ledger, decide one of:',
+        '  1. KEEP — strengthen the exploit chain with a concrete bypass, missing precondition, or attacker-controlled trigger you can point at by line.',
+        '  2. KILL — disprove it by citing the protocol-side mitigation, scope rule, or design constraint that makes the claim non-exploitable. Emit it as a rejection in your output.',
+        '  3. SPLIT — break it into more-precise sub-candidates ONLY when the original conflated two distinct root causes; otherwise merge.',
+        '',
+        'New candidates in round 2 are only welcome when they DIRECTLY compose a prior item — a new call path, second-order effect, or cross-contract chain that the per-file round-1 scope could not see. Pattern matches that don\'t depend on prior context belong to round 1 and should be dropped.',
+        '',
+        'Prefer killing a weak candidate over generating a new one. Adding noise costs more than missing a marginal pattern — the falsifier later cannot tell them apart.',
       ].join('\n'),
     },
     {
       round: 3,
-      effortOverride: roundEffort(config.effort, 3),
+      effortOverride: roundEffort(roundOneEffort, 3),
       directive: [
         '',
         '**ROUND 3 — EXHAUSTIVE CREATIVE SEARCH**',
@@ -290,13 +298,20 @@ export function formatPriorRoundContext(
   return lines.join('\n');
 }
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+function esc(s: string | undefined | null): string {
+  // Null-safe: malformed candidates (parser dropped a required field) used to
+  // crash the entire meta dispatch with `Cannot read properties of undefined
+  // (reading 'replace')`. Treat missing values as empty so a bad candidate
+  // pollutes only its own line, not the whole hunter run.
+  if (s == null) return '';
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-function truncate(s: string, maxLen: number): string {
-  if (s.length <= maxLen) return s;
-  return s.slice(0, maxLen - 3) + '...';
+function truncate(s: string | undefined | null, maxLen: number): string {
+  if (s == null) return '';
+  const str = String(s);
+  if (str.length <= maxLen) return str;
+  return str.slice(0, maxLen - 3) + '...';
 }
 
 // ─── Hunter Type ────────────────────────────────────────────────────────────
@@ -325,6 +340,12 @@ export type HunterType =
   | 'stellar-unsafe-ops'
   // Chain-agnostic
   | 'adversarial'
+  | 'chain-hunter'
+  // Alias for back-compat with memory blackboards / verdict ledgers / older
+  // CLI configs that emit 'path-hunter'. The prompt file was deleted; the
+  // dispatcher rewrites this type to the chain-hunter prompt at run time.
+  // Chain-hunter is the canonical implementation — it consumes the
+  // pre-computed relational graph instead of re-discovering relations.
   | 'path-hunter';
 
 // ─── Hunter Config ──────────────────────────────────────────────────────────
@@ -355,15 +376,22 @@ const CHAIN_FOLDER: Record<ChainType, string> = {
  */
 const CHAIN_AGNOSTIC_HUNTERS: Set<HunterType> = new Set([
   'adversarial',
+  'chain-hunter',
   'path-hunter',
 ]);
 
 /**
  * Build the prompt path for a hunter type given the chain.
+ *
+ * The legacy `path-hunter` type now resolves to the new `chain-hunter`
+ * prompt — the discovery-driven path-hunter is retired in favor of the
+ * graph-consuming chain-hunter. Callers that still pass `path-hunter`
+ * (memory blackboards, legacy CLI configs) silently get the new behavior.
  */
 function resolvePromptPath(hunterType: HunterType, chain: ChainType): string {
   if (CHAIN_AGNOSTIC_HUNTERS.has(hunterType)) {
-    return `hunters/${hunterType}`;
+    const promptName = hunterType === 'path-hunter' ? 'chain-hunter' : hunterType;
+    return `hunters/${promptName}`;
   }
   return `hunters/${CHAIN_FOLDER[chain]}/${hunterType}`;
 }
@@ -373,11 +401,12 @@ function resolvePromptPath(hunterType: HunterType, chain: ChainType): string {
  */
 function buildConfig(hunterType: HunterType, chain: ChainType): HunterConfig {
   const isAdversarial = hunterType === 'adversarial';
-  // Both adversarial and path-hunter are meta hunters — they run AFTER pattern
-  // hunters complete all rounds and receive cumulative findings as context.
-  // adversarial: reasons backward from profit, needs to know what patterns found
-  // path-hunter: traces cross-function chains, builds on individual findings
-  const isMeta = hunterType === 'path-hunter' || hunterType === 'adversarial';
+  // Meta hunters run AFTER pattern hunters complete all rounds and receive
+  // cumulative findings as context.
+  //   - adversarial: reasons backward from profit, needs to know what patterns found
+  //   - chain-hunter (and legacy path-hunter alias): composes prior findings
+  //     into multi-step attack chains using the pre-computed relational graph
+  const isMeta = hunterType === 'chain-hunter' || hunterType === 'path-hunter' || hunterType === 'adversarial';
 
   return {
     type: hunterType,
@@ -394,16 +423,16 @@ const VALID_HUNTERS_BY_CHAIN: Record<ChainType, Set<HunterType>> = {
   evm: new Set([
     'reentrancy', 'flash-loan', 'access-control', 'proxy-upgrade', 'token-behavior',
     'accounting-invariants', 'precision-boundaries',
-    'adversarial', 'path-hunter',
+    'adversarial', 'chain-hunter', 'path-hunter',
   ]),
   solana: new Set([
     'account-validation', 'account-validation-advanced', 'access-control',
     'oracle-manipulation', 'cpi-security',
-    'adversarial', 'path-hunter',
+    'adversarial', 'chain-hunter', 'path-hunter',
   ]),
   stellar: new Set([
     'stellar-auth', 'stellar-storage', 'stellar-unsafe-ops',
-    'adversarial', 'path-hunter',
+    'adversarial', 'chain-hunter', 'path-hunter',
   ]),
 };
 
@@ -428,8 +457,16 @@ export function resolveHunters(
   chain: ChainType,
   selectionMode: 'default' | 'guided' | 'strict' = 'default',
 ): HunterConfig[] {
-  const valid = VALID_HUNTERS_BY_CHAIN[chain];
-  const defaultRequested = chain === 'evm'
+  // Defensive: recon can return chain=undefined/null when the model's output
+  // misses the chain field (especially on test-only repositories like
+  // `solidity-merkle-trees` which is a generic library, not a chain target).
+  // Default to evm — it's the broadest hunter set and most callers are EVM.
+  const resolvedChain: ChainType = VALID_HUNTERS_BY_CHAIN[chain] ? chain : 'evm';
+  if (resolvedChain !== chain) {
+    console.error(`[HUNTERS] Unknown chain "${chain}" from recon, defaulting to evm`);
+  }
+  const valid = VALID_HUNTERS_BY_CHAIN[resolvedChain];
+  const defaultRequested = resolvedChain === 'evm'
     ? [...valid].filter((hunter) => hunter !== 'accounting-invariants' && hunter !== 'precision-boundaries')
     : [...valid];
 
@@ -437,7 +474,7 @@ export function resolveHunters(
   // see deep in-source triggers. Guided/strict modes are used once scope,
   // surface context, and protocol-specific evidence have already narrowed the
   // hunt to a better-fitting subset.
-  const requested = (chain === 'evm' && selectionMode === 'default') || reconHunters.length === 0
+  const requested = (resolvedChain === 'evm' && selectionMode === 'default') || reconHunters.length === 0
     ? defaultRequested
     : reconHunters;
 
@@ -449,16 +486,31 @@ export function resolveHunters(
     seen.add(h);
 
     if (!valid.has(h as HunterType)) {
-      console.error(`[HUNTERS] Skipping unknown/invalid hunter '${h}' for chain '${chain}'`);
+      console.error(`[HUNTERS] Skipping unknown/invalid hunter '${h}' for chain '${resolvedChain}'`);
       continue;
     }
-    configs.push(buildConfig(h as HunterType, chain));
+    configs.push(buildConfig(h as HunterType, resolvedChain));
   }
 
   // In default mode, always ensure adversarial is included as the creative
   // backstop. In guided/strict modes we respect the routed subset.
   if (selectionMode === 'default' && !seen.has('adversarial') && valid.has('adversarial')) {
-    configs.push(buildConfig('adversarial', chain));
+    configs.push(buildConfig('adversarial', resolvedChain));
+  }
+  // Ensure the graph-driven meta hunter (chain-hunter) is included whenever
+  // the legacy path-hunter would have been. Memory blackboards / older CLIs
+  // still emit 'path-hunter' — chain-hunter is the canonical implementation.
+  const hasPath = seen.has('path-hunter');
+  const hasChain = seen.has('chain-hunter');
+  if (hasPath && !hasChain && valid.has('chain-hunter')) {
+    configs.push(buildConfig('chain-hunter', resolvedChain));
+    seen.add('chain-hunter');
+  }
+  // Drop the duplicate path-hunter entry — they share the prompt, so running
+  // both would double-spend the meta budget.
+  if (seen.has('path-hunter') && seen.has('chain-hunter')) {
+    const idx = configs.findIndex((c) => c.type === 'path-hunter');
+    if (idx >= 0) configs.splice(idx, 1);
   }
 
   return configs;

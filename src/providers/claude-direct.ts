@@ -1,9 +1,35 @@
+/**
+ * Claude Direct Provider
+ *
+ * Talks to the Anthropic Messages API directly via `@anthropic-ai/sdk`,
+ * using the ANTHROPIC_API_KEY environment variable for auth. Billing is
+ * per-token via the Platform Console (NOT the Claude Max subscription —
+ * see `anthropic.ts` for the OAuth subprocess path).
+ *
+ * Active when `ARGUS_USE_DIRECT_CLAUDE=true` or `ARGUS_PROVIDER=claude-direct`,
+ * or when the router falls back to this provider via auto-selection.
+ *
+ * Differences from the agent SDK path:
+ *   - Uses Anthropic's prompt-cache breakpoints (explicit `cache_control`
+ *     on the system prompt) to reuse the ~30K-token profile prefix across
+ *     hunter calls. Caches expire after 5 minutes by default; with this
+ *     wiring, repeat calls within a sweep pay ~0.1× of input cost on the
+ *     cached prefix instead of full price.
+ *   - Adaptive thinking on Opus 4.6/4.7 and Sonnet 4.6 (no `budget_tokens`).
+ *     Older models keep the deprecated budget API.
+ *   - Effort is forwarded via `output_config.effort` for models that
+ *     support it.
+ *   - Typed exception classes (`RateLimitError`, `APIError`) drive retry
+ *     classification — no string-matching against error messages.
+ */
+
 import Anthropic from '@anthropic-ai/sdk';
 import type {
   CacheControlEphemeral,
   MessageParam,
   Messages,
-  ThinkingConfigEnabled,
+  TextBlockParam,
+  ThinkingConfigParam,
   Tool,
   ToolResultBlockParam,
   ToolUseBlock,
@@ -25,6 +51,7 @@ const PER_CALL_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_TOKENS = 16_000;
 const PROMPT_CACHE_CONTROL: CacheControlEphemeral = { type: 'ephemeral' };
 const warnedDirectOptions = new Set<string>();
+const warnedEffortDowngrades = new Set<string>();
 
 function normalizeAllowedToolName(name: string): string {
   if (name.startsWith('mcp__argus__')) {
@@ -33,20 +60,32 @@ function normalizeAllowedToolName(name: string): string {
   return name;
 }
 
+/**
+ * Classify an error for retry purposes using the Anthropic SDK's typed
+ * exception classes. Falls back to string matching only when the error
+ * is not an SDK error (e.g., our own withTimeout wrapper).
+ */
 function isRetryable(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const msg = err.message;
-  return (
-    msg.includes('429') ||
-    msg.includes('rate_limit') ||
-    msg.includes('overloaded') ||
-    msg.includes('529') ||
-    msg.includes('timeout') ||
-    msg.includes('ECONNRESET') ||
-    msg.includes('ETIMEDOUT') ||
-    msg.includes('502') ||
-    msg.includes('503')
-  );
+  if (err instanceof Anthropic.RateLimitError) return true;
+  if (err instanceof Anthropic.InternalServerError) return true;
+  if (err instanceof Anthropic.APIError) {
+    // 529 (overloaded) doesn't have a dedicated typed class; check status.
+    if (err.status === 529) return true;
+    if (err.status === 502 || err.status === 503 || err.status === 504) return true;
+    // All other APIErrors (400, 401, 403, 404, 413) are non-retryable.
+    return false;
+  }
+  // Non-SDK errors: only retry the narrow set we know how to handle.
+  if (err instanceof Error) {
+    const msg = err.message;
+    return (
+      msg.startsWith('timeout:') ||
+      msg.includes('ECONNRESET') ||
+      msg.includes('ETIMEDOUT') ||
+      msg.includes('fetch failed')
+    );
+  }
+  return false;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -84,31 +123,152 @@ function toAnthropicTools(tools: ToolDefinition[]): Tool[] {
   }));
 }
 
-function supportsThinking(model: string): boolean {
+// ─── Model capability matrix ────────────────────────────────────────────────
+//
+// Pulled from platform.claude.com migration guide. The matrix encodes which
+// API knobs are supported per model family. Wrong knob → 400 from the API.
+//
+//   Adaptive thinking:  Opus 4.6+, Sonnet 4.6
+//   budget_tokens:      Opus 4.5 and older, Sonnet 4.5/3.7 (deprecated on 4.6)
+//   effort parameter:   Opus 4.5+, Sonnet 4.6 (errors on Sonnet 4.5/Haiku 4.5)
+//   effort=xhigh:       Opus 4.7 only
+//   effort=max:         Opus-tier only (Opus 4.5+)
+//   thinking at all:    not on Haiku models
+
+function isOpus47(model: string): boolean {
+  return model.startsWith('claude-opus-4-7');
+}
+
+function isOpus46Plus(model: string): boolean {
+  // Opus 4.6 and Opus 4.7 both support adaptive thinking.
+  return model.startsWith('claude-opus-4-6') || isOpus47(model);
+}
+
+function isSonnet46(model: string): boolean {
+  return model.startsWith('claude-sonnet-4-6');
+}
+
+function supportsAdaptiveThinking(model: string): boolean {
+  return isOpus46Plus(model) || isSonnet46(model);
+}
+
+function supportsBudgetThinking(model: string): boolean {
+  // Older Claude 4.x + 3.7 support the legacy budget_tokens API.
   return (
-    model.startsWith('claude-opus-4') ||
-    model.startsWith('claude-sonnet-4') ||
+    model.startsWith('claude-opus-4-5') ||
+    model.startsWith('claude-opus-4-1') ||
+    model.startsWith('claude-opus-4-0') ||
+    model.startsWith('claude-sonnet-4-5') ||
+    model.startsWith('claude-sonnet-4-0') ||
     model.startsWith('claude-3-7-sonnet')
   );
 }
 
-function mapThinkingBudget(
+function supportsEffortParam(model: string): boolean {
+  // effort=low|medium|high works on Opus 4.5+ and Sonnet 4.6.
+  return (
+    model.startsWith('claude-opus-4-5') ||
+    model.startsWith('claude-opus-4-6') ||
+    isOpus47(model) ||
+    isSonnet46(model)
+  );
+}
+
+function isOpusModel(model: string): boolean {
+  return model.startsWith('claude-opus-');
+}
+
+/**
+ * Map our internal effort enum to the model-appropriate API value, with
+ * silent downgrades for unsupported levels. Logs a warning once per
+ * (model, requested) pair so the user knows what was downgraded.
+ */
+function mapEffort(
+  model: string,
   effort: ModelCallOptions['effort'],
-): ThinkingConfigEnabled | undefined {
-  switch (effort) {
-    case 'low':
-      return { type: 'enabled', budget_tokens: 1_024 };
-    case 'medium':
-      return { type: 'enabled', budget_tokens: 2_048 };
-    case 'high':
-      return { type: 'enabled', budget_tokens: 4_096 };
-    case 'xhigh':
-      return { type: 'enabled', budget_tokens: 8_192 };
-    case 'max':
-      return { type: 'enabled', budget_tokens: 16_384 };
-    default:
-      return undefined;
+): 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined {
+  if (!effort) return undefined;
+  if (!supportsEffortParam(model)) {
+    return undefined;
   }
+
+  // xhigh is Opus 4.7-only. Downgrade to high on 4.6/4.5, max on no model.
+  if (effort === 'xhigh' && !isOpus47(model)) {
+    const key = `${model}:xhigh-downgrade`;
+    if (!warnedEffortDowngrades.has(key)) {
+      warnedEffortDowngrades.add(key);
+      console.warn(
+        `[Claude Direct] effort=xhigh requested on ${model}; downgrading to "high" (xhigh is Opus 4.7-only).`,
+      );
+    }
+    return 'high';
+  }
+
+  // max is Opus-tier only. Downgrade to high on Sonnet/Haiku.
+  if (effort === 'max' && !isOpusModel(model)) {
+    const key = `${model}:max-downgrade`;
+    if (!warnedEffortDowngrades.has(key)) {
+      warnedEffortDowngrades.add(key);
+      console.warn(
+        `[Claude Direct] effort=max requested on ${model}; downgrading to "high" (max is Opus-tier only).`,
+      );
+    }
+    return 'high';
+  }
+
+  return effort;
+}
+
+/**
+ * Build the `thinking` parameter. Returns:
+ *   - {type: 'adaptive'} for 4.6+ models (the recommended modern path).
+ *   - {type: 'enabled', budget_tokens: N} for older models that still
+ *     require the deprecated API.
+ *   - undefined if the model doesn't support thinking at all.
+ */
+function mapThinking(
+  model: string,
+  effort: ModelCallOptions['effort'],
+): ThinkingConfigParam | undefined {
+  if (supportsAdaptiveThinking(model)) {
+    // Adaptive thinking pairs with output_config.effort to control depth.
+    // No budget_tokens — Claude decides per request.
+    return { type: 'adaptive' };
+  }
+
+  if (supportsBudgetThinking(model)) {
+    // Legacy budget mapping for older models.
+    switch (effort) {
+      case 'low':
+        return { type: 'enabled', budget_tokens: 1_024 };
+      case 'medium':
+        return { type: 'enabled', budget_tokens: 2_048 };
+      case 'high':
+        return { type: 'enabled', budget_tokens: 4_096 };
+      case 'xhigh':
+        return { type: 'enabled', budget_tokens: 8_192 };
+      case 'max':
+        return { type: 'enabled', budget_tokens: 16_384 };
+      default:
+        return undefined;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * For adaptive thinking we don't pre-allocate a token budget; the model
+ * decides per request and the API enforces max_tokens as the hard ceiling.
+ * For legacy budget_tokens, max_tokens must strictly exceed budget_tokens
+ * (skill: "budget_tokens must be < max_tokens"). The +2048 cushion keeps
+ * the response from being clipped right at the budget boundary.
+ */
+function pickMaxTokens(thinking: ThinkingConfigParam | undefined): number {
+  if (thinking?.type === 'enabled') {
+    return Math.max(DEFAULT_MAX_TOKENS, thinking.budget_tokens + 2_048);
+  }
+  return DEFAULT_MAX_TOKENS;
 }
 
 function estimateCost(model: string, inputTokens: number, outputTokens: number): number {
@@ -129,15 +289,15 @@ function estimateCost(model: string, inputTokens: number, outputTokens: number):
   );
 }
 
-function totalUsageInputTokens(
-  usage: Messages.Usage,
-): number {
+function totalUsageInputTokens(usage: Messages.Usage): number {
   return (
     usage.input_tokens +
-    ('cache_creation_input_tokens' in usage && typeof usage.cache_creation_input_tokens === 'number'
+    ('cache_creation_input_tokens' in usage &&
+    typeof usage.cache_creation_input_tokens === 'number'
       ? usage.cache_creation_input_tokens
       : 0) +
-    ('cache_read_input_tokens' in usage && typeof usage.cache_read_input_tokens === 'number'
+    ('cache_read_input_tokens' in usage &&
+    typeof usage.cache_read_input_tokens === 'number'
       ? usage.cache_read_input_tokens
       : 0)
   );
@@ -148,12 +308,17 @@ export class ClaudeDirectProvider implements ModelProvider {
   private client: Anthropic;
 
   constructor() {
-    const apiKey = process.env.ANTHROPIC_API_KEY;
-    if (!apiKey) {
+    // Anthropic() reads ANTHROPIC_API_KEY from env by default. We assert
+    // here so the failure message is clear at construction time, not deep
+    // inside the first request.
+    if (!process.env.ANTHROPIC_API_KEY) {
       throw new Error('ANTHROPIC_API_KEY required for claude-direct provider');
     }
-
-    this.client = new Anthropic({ apiKey });
+    // Disable SDK-level retries: we run our own retry loop below with
+    // backoff tuned to our use case. With both layers enabled, a single
+    // rate-limit can produce 1 (SDK auto) × 4 (ours) = 4 total attempts
+    // with no coordination on the backoff.
+    this.client = new Anthropic({ maxRetries: 0 });
   }
 
   supportsModel(model: string): boolean {
@@ -189,7 +354,9 @@ export class ClaudeDirectProvider implements ModelProvider {
           token_usage: result.usage,
           cost_usd: result.costUsd,
           stop_reason: result.stopReason,
-          findings_count: result.toolCalls.filter((t) => t.toolName === 'report_finding').length,
+          findings_count: result.toolCalls.filter(
+            (t) => t.toolName === 'report_finding',
+          ).length,
           num_turns: result.numTurns,
           retries: 0,
         });
@@ -209,7 +376,9 @@ export class ClaudeDirectProvider implements ModelProvider {
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       if (attempt > 0) {
         const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
-        console.error(`[Claude Direct RETRY] Attempt ${attempt + 1}/${MAX_RETRIES + 1}, waiting ${backoffMs / 1000}s...`);
+        console.error(
+          `[Claude Direct RETRY] Attempt ${attempt + 1}/${MAX_RETRIES + 1}, waiting ${backoffMs / 1000}s...`,
+        );
         await sleep(backoffMs);
       }
 
@@ -219,7 +388,13 @@ export class ClaudeDirectProvider implements ModelProvider {
         if (!isRetryable(err) || attempt === MAX_RETRIES) {
           throw err;
         }
-        console.error(`[Claude Direct RETRY] ${err instanceof Error ? err.message : String(err)}`);
+        const errLabel =
+          err instanceof Anthropic.APIError
+            ? `${err.constructor.name} (${err.status}, type=${err.type ?? 'unknown'})`
+            : err instanceof Error
+            ? err.message
+            : String(err);
+        console.error(`[Claude Direct RETRY] ${errLabel}`);
       }
     }
 
@@ -273,9 +448,7 @@ export class ClaudeDirectProvider implements ModelProvider {
       toolHandlers.set(tool.name, tool.handler);
     }
 
-    const messages: MessageParam[] = [
-      { role: 'user', content: options.prompt },
-    ];
+    const messages: MessageParam[] = [{ role: 'user', content: options.prompt }];
 
     const anthropicTools = availableTools.length > 0 ? toAnthropicTools(availableTools) : undefined;
     const allToolCalls: ToolCallRecord[] = [];
@@ -299,6 +472,27 @@ export class ClaudeDirectProvider implements ModelProvider {
       }
     }
 
+    // The system prompt is a stable prefix across every turn of a tool
+    // loop AND across repeated calls for the same role. Wrapping it as a
+    // text block with explicit cache_control marks the breakpoint right
+    // after the system text so the cache is reused on every subsequent
+    // turn — `cache_control` at the top-level only caches whatever the
+    // SDK considers "the last cacheable block", which shifts as tool
+    // results accumulate. Explicit placement is more reliable.
+    //
+    // The cacheable minimum is 1024 tokens on Sonnet 4.6 and 4096 on Opus
+    // 4.6/4.7 / Haiku 4.5. If the system prompt is shorter than the model
+    // minimum the breakpoint is silently ignored — no error, just no
+    // savings. Argus's profile system prompts are ~10K–30K tokens so this
+    // is well above the cacheable floor.
+    const systemBlocks: TextBlockParam[] = [
+      {
+        type: 'text',
+        text: options.systemPrompt,
+        cache_control: PROMPT_CACHE_CONTROL,
+      },
+    ];
+
     console.log(
       `[Claude Direct] ${options.callName} start model=${options.model} maxTurns=${maxTurns} tools=${toolNames}`,
     );
@@ -307,25 +501,28 @@ export class ClaudeDirectProvider implements ModelProvider {
       turnCount++;
       const turnStartMs = Date.now();
 
-      const thinking = supportsThinking(options.model)
-        ? mapThinkingBudget(options.effort)
-        : undefined;
+      const thinking = mapThinking(options.model, options.effort);
+      const effortForApi = mapEffort(options.model, options.effort);
+      const maxTokens = pickMaxTokens(thinking);
+
       console.log(
-        `[Claude Direct] ${options.callName} turn ${turn + 1}/${maxTurns} request thinking=${thinking ? thinking.budget_tokens : 'off'}`,
-      );
-      const maxTokens = Math.max(
-        DEFAULT_MAX_TOKENS,
-        thinking ? thinking.budget_tokens + 2_048 : DEFAULT_MAX_TOKENS,
+        `[Claude Direct] ${options.callName} turn ${turn + 1}/${maxTurns} request thinking=${
+          thinking?.type === 'adaptive'
+            ? 'adaptive'
+            : thinking?.type === 'enabled'
+            ? `budget=${thinking.budget_tokens}`
+            : 'off'
+        } effort=${effortForApi ?? 'default'}`,
       );
 
       const request: Messages.MessageCreateParamsNonStreaming = {
         model: options.model,
-        system: options.systemPrompt,
+        system: systemBlocks,
         messages,
         max_tokens: maxTokens,
-        cache_control: PROMPT_CACHE_CONTROL,
         ...(anthropicTools ? { tools: anthropicTools } : {}),
         ...(thinking ? { thinking } : {}),
+        ...(effortForApi ? { output_config: { effort: effortForApi } } : {}),
       };
 
       const response = await withTimeout(
@@ -337,11 +534,13 @@ export class ClaudeDirectProvider implements ModelProvider {
       totalInputTokens += totalUsageInputTokens(response.usage);
       totalOutputTokens += response.usage.output_tokens;
       totalCacheCreationInputTokens +=
-        'cache_creation_input_tokens' in response.usage && typeof response.usage.cache_creation_input_tokens === 'number'
+        'cache_creation_input_tokens' in response.usage &&
+        typeof response.usage.cache_creation_input_tokens === 'number'
           ? response.usage.cache_creation_input_tokens
           : 0;
       totalCacheReadInputTokens +=
-        'cache_read_input_tokens' in response.usage && typeof response.usage.cache_read_input_tokens === 'number'
+        'cache_read_input_tokens' in response.usage &&
+        typeof response.usage.cache_read_input_tokens === 'number'
           ? response.usage.cache_read_input_tokens
           : 0;
       stopReason = response.stop_reason;
@@ -358,7 +557,16 @@ export class ClaudeDirectProvider implements ModelProvider {
       );
 
       console.log(
-        `[Claude Direct] ${options.callName} turn ${turn + 1}/${maxTurns} response stop=${response.stop_reason ?? 'unknown'} tool_uses=${toolUseBlocks.length} in=${totalUsageInputTokens(response.usage)} out=${response.usage.output_tokens} duration_ms=${Date.now() - turnStartMs}`,
+        `[Claude Direct] ${options.callName} turn ${turn + 1}/${maxTurns} response stop=${
+          response.stop_reason ?? 'unknown'
+        } tool_uses=${toolUseBlocks.length} in=${totalUsageInputTokens(response.usage)} out=${
+          response.usage.output_tokens
+        } cache_read=${
+          ('cache_read_input_tokens' in response.usage &&
+          typeof response.usage.cache_read_input_tokens === 'number'
+            ? response.usage.cache_read_input_tokens
+            : 0)
+        } duration_ms=${Date.now() - turnStartMs}`,
       );
 
       if (toolUseBlocks.length === 0) {
@@ -407,7 +615,7 @@ export class ClaudeDirectProvider implements ModelProvider {
     }
 
     console.log(
-      `[Claude Direct] ${options.callName} done turns=${turnCount} stop=${stopReason ?? 'unknown'} total_in=${totalInputTokens} total_out=${totalOutputTokens} duration_ms=${Date.now() - startMs}`,
+      `[Claude Direct] ${options.callName} done turns=${turnCount} stop=${stopReason ?? 'unknown'} total_in=${totalInputTokens} total_out=${totalOutputTokens} cache_read=${totalCacheReadInputTokens} cache_create=${totalCacheCreationInputTokens} duration_ms=${Date.now() - startMs}`,
     );
 
     return {

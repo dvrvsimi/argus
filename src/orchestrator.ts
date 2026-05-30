@@ -10,7 +10,7 @@ import { filterScope } from './scope-filter.js';
 import { normalizePath } from './utils/rust-crate.js';
 import { extractDeterministic } from './context/deterministic.js';
 import { matchProtocol, type ProtocolMatch, type ProtocolEntry } from './context/protocol-context.js';
-import { buildHunterPreamble, buildPathHunterPreamble, buildValidatorContextBlock, buildDeploymentMapBlock, buildBountyContextBlock } from './context/hunter-preamble.js';
+import { buildHunterPreamble, buildValidatorContextBlock, buildDeploymentMapBlock, buildBountyContextBlock } from './context/hunter-preamble.js';
 import type { CallGraph } from './context/deterministic.js';
 import { initSemanticGraph, detectSemantics, generateHypotheses, filterBlockedHypotheses, type VulnerabilityHypothesis } from './context/semantic-detector.js';
 import { expandContext, type StateDependency, type UnresolvedDependency } from './context/context-expander.js';
@@ -1287,160 +1287,6 @@ async function runHunter(
   return { accepted: dedupedFindings, rejected: allRejectedFindings };
 }
 
-// Phase 2b: Path Hunter (meta-hunter, runs after pattern hunters)
-async function runPathHunter(
-  batches: FileContent[][],
-  recon: ReconResult,
-  client: AnthropicLike,
-  protocolMatch: ProtocolMatch,
-  callGraph: CallGraph,
-  priorFindings: HunterFinding[],
-  hypotheses?: VulnerabilityHypothesis[],
-  rejectedFindings?: Array<{ finding: HunterFinding; reason: string }>,
-  stateDependencies?: StateDependency[],
-  unresolvedDependencies?: UnresolvedDependency[],
-): Promise<HunterFinding[]> {
-  log(`\n[HUNTER:path-hunter] Starting cross-function analysis (${HUNTER_RUNS} runs)...`);
-
-  const pathPrompt = await loadPrompt('hunters/path-hunter');
-
-  // Extract value locations from recon's protocolContext
-  const valueLocations = recon.protocolContext?.valueLocations || [];
-
-  // Build prior findings summary for the path hunter
-  const priorFindingSummary = priorFindings.map(f => ({
-    id: f.id,
-    type: f.type,
-    location: { file: f.location.file, function: f.location.function },
-  }));
-
-  // Build the path hunter preamble (includes call graph, value locations, prior findings)
-  const preamble = buildPathHunterPreamble(
-    protocolMatch,
-    callGraph,
-    valueLocations,
-    priorFindingSummary,
-    hypotheses,
-    recon.invariants,
-    recon.chain,
-    stateDependencies,
-    unresolvedDependencies,
-  );
-
-  // Build rejected findings context for path hunter
-  let rejectedContext = '';
-  if (rejectedFindings && rejectedFindings.length > 0) {
-    const rejectedItems = rejectedFindings.slice(0, 10).map(rf =>
-      `  <rejected id="${rf.finding.id}" type="${rf.finding.type}" file="${rf.finding.location?.file || ''}" function="${rf.finding.location?.function || ''}">
-    <reason>${rf.reason.slice(0, 300)}</reason>
-  </rejected>`
-    ).join('\n');
-    rejectedContext = `\n\n<rejected_findings>
-  <!-- These findings were REJECTED by the concreteness validator.
-       The reasons tell you what defenses or blockages exist.
-       Look for paths that BYPASS these defenses, or find different
-       vulnerability classes that are not blocked. -->
-${rejectedItems}
-</rejected_findings>`;
-  }
-
-  const allFindings: HunterFinding[] = [];
-
-  for (let run = 1; run <= HUNTER_RUNS; run++) {
-    log(`  [HUNTER:path-hunter] Run ${run}/${HUNTER_RUNS}...`);
-
-    const runFindings: HunterFinding[] = [];
-
-    for (let i = 0; i < batches.length; i++) {
-      const batch = batches[i];
-      if (batches.length > 1) log(`    [run ${run}] Processing batch ${i + 1}/${batches.length}...`);
-
-      let codeContent = '';
-      for (const file of batch) {
-        codeContent += `\n### ${file.path}\n\`\`\`${recon.language}\n${file.content}\n\`\`\`\n`;
-      }
-
-      const userMessage = `${preamble}
-
-## Context
-
-- Chain: ${recon.chain}
-- Framework: ${recon.framework}
-- Programs: ${recon.programs.map(p => p.name).join(', ')}
-- Entry points: ${recon.programs.flatMap(p => p.entryPoints).join(', ')}
-
-## Code to Audit
-
-${codeContent}
-
-Trace cross-function attack paths using the <call_graph> and <state_dependencies> above.
-For each confirmed multi-step exploit, call the report_finding tool with concrete evidence.
-If no multi-step exploits are constructible, respond with text explaining what paths you checked and why they don't work.${rejectedContext}`;
-
-      const response = await withRetry(
-        () => client.messages.create({
-          model: MODELS.hunter,
-          max_tokens: 8192,
-          system: pathPrompt,
-          messages: [{ role: 'user', content: userMessage }],
-          tools: [REPORT_FINDING_TOOL],
-          tool_choice: { type: 'auto' },
-        }),
-        'HUNTER:path-hunter'
-      );
-
-      // Parse tool-use responses
-      for (const block of response.content) {
-        if (block.type === 'tool_use' && block.name === 'report_finding' && block.input) {
-          try {
-            const raw = block.input as Record<string, any>;
-            const finding: HunterFinding = {
-              id: raw.id || `PATH-${runFindings.length + 1}`,
-              type: raw.type || 'cross-function-path',
-              severity: raw.severity || 'medium',
-              location: raw.location || { file: 'unknown' },
-              evidence: raw.evidence || {},
-              brokenAssumption: raw.brokenAssumption || '',
-            };
-            if (!finding.location.file || finding.location.file === 'unknown') {
-              log(`    [run ${run}] Rejected: ${finding.id} — no file location`);
-            } else {
-              const fileList = batches.flatMap(b => b.map(f => f.path));
-              const concreteCheck = validateFindingConcreteness(finding, { callGraph, fileList });
-              if (concreteCheck.valid) {
-                runFindings.push(finding);
-                if (concreteCheck.warnings) {
-                  for (const w of concreteCheck.warnings) {
-                    log(`    [run ${run}] Warning for ${finding.id}: ${w}`);
-                  }
-                }
-              } else {
-                log(`    [run ${run}] Rejected ${finding.id}: ${concreteCheck.reason}`);
-              }
-            }
-          } catch (e) {
-            log(`    [run ${run}] Tool-use parse error in batch ${i + 1}`);
-          }
-        }
-      }
-
-      if (i < batches.length - 1) await delay();
-    }
-
-    log(`    [run ${run}] Found ${runFindings.length} findings`);
-    allFindings.push(...runFindings);
-
-    if (run < HUNTER_RUNS) await delay();
-  }
-
-  const dedupedFindings = deduplicateFindings(allFindings);
-  log(`[HUNTER:path-hunter] Total: ${allFindings.length} raw → ${dedupedFindings.length} unique`);
-  for (const f of dedupedFindings) {
-    log(`    → ${f.id}: ${f.type} (${f.location?.file || 'unknown'})`);
-  }
-
-  return dedupedFindings;
-}
 
 // Phase 3: Validate (single run)
 async function runValidatorOnce(
@@ -2377,28 +2223,14 @@ export async function audit(
     hunterStats['adversarial'] = 0;
   }
 
-  // Phase 2c: Path Hunter — runs AFTER all pattern + adversarial hunters, uses their findings
-  // plus the call graph to find multi-step attack chains they couldn't see.
-  // Also passes rejected findings so path hunter can look for bypasses.
+  // Phase 2c: Path Hunter (V1) — removed. The graph-driven chain-hunter
+  // lives in V2 only; V1 is no longer the live entry point. Stub left so
+  // the surrounding hunter accounting (hunterStats key) stays populated for
+  // any V1 caller still reading it.
   await delay();
   try {
-    const pathFindings = await runPathHunter(
-      batches,
-      recon,
-      client,
-      protocolMatch,
-      deterministicCtx.callGraph,
-      allFindings.map(f => f.finding),
-      hypotheses,
-      allConcretenessRejected,
-      expansion.stateDependencies,
-      expansion.unresolvedDependencies,
-    );
-    hunterStats['path-hunter'] = pathFindings.length;
-    for (const finding of pathFindings) {
-      allFindings.push({ hunter: 'path-hunter' as HunterType, finding });
-    }
-    log(`\n[HUNTERS] After path hunter: ${allFindings.length} total findings`);
+    hunterStats['path-hunter'] = 0;
+    void allConcretenessRejected; // referenced only by removed path-hunter call
   } catch (e: any) {
     log(`[HUNTER:path-hunter] Error: ${e.message}`);
     hunterStats['path-hunter'] = 0;
@@ -2526,9 +2358,12 @@ export async function audit(
     for (const hunterType of retryHunterTypes) {
       try {
         log(`  [RETRY:${hunterType}] Re-running with validator feedback...`);
-        // path-hunter is chain-agnostic meta-hunter, use generic prompt
+        // path-hunter is the legacy alias for chain-hunter (graph-driven
+        // meta hunter); reuse the canonical chain-hunter prompt. The V1
+        // HunterType union doesn't include 'chain-hunter' (V2-only string),
+        // so we only re-route the legacy 'path-hunter' here.
         const promptName = hunterType === 'path-hunter'
-          ? 'hunters/path-hunter'
+          ? 'hunters/chain-hunter'
           : `hunters/${recon.chain === 'stellar' ? 'soroban' : recon.chain}/${hunterType}`;
         const hunterPrompt = await loadPrompt(promptName);
 

@@ -1,0 +1,84 @@
+{
+  "id": "lombard-finance",
+  "displayName": "Lombard Finance (LBTC)",
+  "type": "bitcoin-lst",
+  "fingerprint": "BTC LST on Babylon; cross-chain via Bascule attestation + Consortium signing; CCIP/LayerZero/IBC adapters",
+  "bountyMeta": {
+    "program": "https://immunefi.com/bug-bounty/lombard-finance/",
+    "informationPage": "https://immunefi.com/bug-bounty/lombard-finance/information/",
+    "scopePage": "https://immunefi.com/bug-bounty/lombard-finance/scope/",
+    "immunefiSlug": "lombard-finance",
+    "triagedByImmunefi": true,
+    "severityTiers": {
+      "smartContract": {
+        "critical": {"min": null, "max": 250000, "rule": "10% of funds-at-risk capped"},
+        "high": {"max": 50000},
+        "medium": {"flat": 2500},
+        "low": {"flat": 1000}
+      },
+      "websitesApps": {
+        "critical": {"min": null, "max": 30000},
+        "high": {"flat": 10000},
+        "medium": {"flat": 2000}
+      }
+    },
+    "pocRequirement": "Mandatory for ALL severities. Local-fork only; mainnet/public-testnet testing forbidden.",
+    "payoutCurrency": "USDC on Ethereum. KYC required.",
+    "submissionFee": "applies",
+    "arbitration": "enabled"
+  },
+  "scope_assets_2026_03_24_addition": {
+    "_doc": "10 assets added 2026-03-24 — the high-EV freshly-in-scope surface",
+    "Consortium": "0xdad58dfa5c1a7a34419afdbe1f0d610efeea95e4 (impl 0x9F8048C81d00DA5e757E20Ad5Fc89f8a32c5478e)",
+    "BasculeV1": "0xc750eCAC7250E0D18ecE2C7a5F130E3A765dc260",
+    "GMPBasculeV1": "0xC3ecFE771564e3f28CFB7a9b203F4d10279338eD",
+    "BridgeV2": "0x451c54981C7DA5d95901b770C540547cF5FE0A2D",
+    "AssetRouter": "0x9eCe5fB1aB62d9075c4ec814b321e24D8EA021ac",
+    "Mailbox": "0x964677F337d6528d659b1892D0045B8B27183fc0",
+    "StakedLBTCOracle": "0x1De9fcfeDF3E51266c188ee422fbA1c7860DA0eF",
+    "BTC.b": "0xB0F70C0bD6FD87dbEb7C10dC692a2a6106817072"
+  },
+  "scope_assets_2024_09_02_addition": {
+    "LBTC": "0x8236a87084f8b84306f72007f36f2618a5634494",
+    "ProxyUpgradeTimelock": "0x055E84e7FE8955E2781010B866f10Ef6E1E77e59"
+  },
+  "auditCorpus": [
+    "ABDK_SAB_202509.pdf — Sept 2025 StakeAndBake V1",
+    "ABDK_SaB_NativeToken_25_11.pdf — Nov 2025 StakeAndBake Native variant",
+    "Halborn_V1.pdf, Halborn_V1_5.pdf, Halborn_V2.pdf",
+    "OpenZeppelin_V2.pdf",
+    "OZ_2025_10.pdf — October 2025",
+    "OZ_YB.pdf — Yield-Bearing audit",
+    "OZ_multipauser_04_26.pdf — April 2026 multipauser bridge",
+    "Sherlock_GMP_Bascule_12_25.pdf — December 2025 GMP+Bascule",
+    "Sherlock_Wrapper_12_25.pdf — December 2025 Wrapper",
+    "Sherlock_YB.pdf — Sherlock Yield-Bearing",
+    "Sherlock_multipauser_bridge_04_26.pdf — April 2026 multipauser bridge",
+    "Veridise_V1.pdf, Veridise_V2.pdf"
+  ],
+  "_audit_process_observation": "Lombard's audit process explicitly closes the audit-fix-regression loop: they merge audit/oz-* and audit/sherlock-* branches with the auditor's findings as titles, request re-review of the fix commits by hash, and publish audit PDFs citing the fix commit hashes as 'confirmed'/'resolved'. This blocks the F1-pattern (Graph PR #1312 audit-fix regression) at Lombard.",
+  "trustModel": "Consortium (multi-sig threshold) is the central trust anchor for minting authority and ratio updates. Bascule provides cross-chain attestation for deposits. DEFAULT_ADMIN_ROLE on individual contracts is multisig-held. Per Immunefi: hypothetical admin misconfigurations are out of scope UNLESS already exist in production. Compromised-Consortium scenarios are categorically out of scope (centralization).",
+  "notABug": [
+    "Audit-fix regressions on LBTC core contracts (BaseLBTC, NativeLBTC, StakedLBTC, AssetRouter) for the April 7-15 2026 commits — each commit is re-reviewed by-hash in Sherlock_multipauser_bridge_04_26.pdf and OZ_multipauser_04_26.pdf with auditor confirmation. AUTO-REJECT.",
+    "All 8 in-scope March 2026 mainnet addresses byte-match repo state — no F1-pattern deployment divergence available.",
+    "Sherlock M-1 V2→V1 chain mismatch (token burned on source with optionalMessage, dest still on V1, message reverts on decodeMsgBody length check) — acknowledged by Lombard as 'will not fix at this time, coordinated upgrade'. AUTO-REJECT as known-design.",
+    "Sherlock L-2 Fee-approval signature reuse across mints — acknowledged: 'user allows us to claim any deposit before approval expires'. AUTO-REJECT.",
+    "OZ L-01 two-layer CLAIMER_ROLE dual check — acknowledged temporary-by-design. AUTO-REJECT.",
+    "OZ L-02 StakedLBTC.deposit burns while mint paused — acknowledged 'we accept this behaviour'. AUTO-REJECT.",
+    "OZ N-05 pause coverage relies on entry-point modifier discipline — acknowledged 'we apply check to _update, not _mint/_burn'. AUTO-REJECT.",
+    "Bascule.validateWithdrawal below-threshold path doesn't mark WITHDRAWN — gated by validateThreshold=0 in production (validates all). Only an admin raising threshold creates the window. Centralization OOS.",
+    "_changeNativeToken revokes but doesn't grant CALLER_ROLE on new value — Sherlock M-2 fix confirmed; design relies on subsequent admin setRoute call. AUTO-REJECT.",
+    "StakedLBTCOracle._setNewRatio chained-update slippage bypass — requires malicious/compromised Consortium signing. Centralization OOS.",
+    "Mailbox._handle deliveredPayload=true persists across try/catch'd handler revert — by-design retry pattern for CCIP integration. AUTO-REJECT.",
+    "ERC4626VaultWrapper donation attack — forced 1:1 conversion override + _checkAssetTotalBalance invariant neutralizes the share-inflation class. AUTO-REJECT.",
+    "StakeAndBake V1↔Native cross-version payload replay — payload's 'token' field binds payload to specific token contract via Actions.depositBtcV1 'token == address(this)' check. AUTO-REJECT.",
+    "StakeAndBake referral feature (April 2026 c579112) — admin-only setter, ERC-7201 namespaced storage safely appended, defaults to legacy 3-arg deposit path. AUTO-REJECT.",
+    "StakeAndBake batchStakeAndBake with one slot reverting — try/catch atomicity preserves remaining slots; single path propagates revert. AUTO-REJECT."
+  ],
+  "_audit_progress_2026_05_26": {
+    "agents_dispatched": 3,
+    "loc_audited": "~6000 (LBTC core 3200 + cross-chain 3400 + StakeAndBake 1329, partially overlapping)",
+    "surviving_candidates": 0,
+    "expected_value_remaining": "LOW. The audit-fix regression class is structurally blocked at Lombard. Remaining EV is in: (a) truly novel attack classes that 7 audit firms haven't considered, (b) BSA/Sepolia deployment (newest, may have post-audit gap), (c) cross-product interactions (BTC.b ↔ LBTC ↔ FBTC PartnerVault, PoR), (d) Optimism deployment specifics."
+  }
+}
