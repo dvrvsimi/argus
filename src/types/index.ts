@@ -713,6 +713,29 @@ export interface AuditContext {
    * truth and must fall back to source-reading.
    */
   relationalAvailable?: boolean;
+  /**
+   * Snapshot of the relational pre-flight's stats — node/edge counts,
+   * per-extractor file breakdown, per-hunter token counts, memory-seed
+   * boost/suppress prefix counts. Surfaced so run-summary writers can
+   * pick the metrics up without re-invoking the pipeline.
+   */
+  relationalStats?: {
+    totalNodes: number;
+    totalEdges: number;
+    solidityFiles: number;
+    cacheReused: number;
+    cacheMissed: number;
+    extractorCounts: Record<string, number>;
+    extractionMs: number;
+    perHunterTokens: Record<string, number>;
+    memorySeeds?: {
+      confirmedRecords: number;
+      suppressedRecords: number;
+      skippedRecords: number;
+      confirmedPrefixes: number;
+      suppressedPrefixes: number;
+    };
+  };
   /** Prior findings context from past audits (cross-audit learning). */
   priorFindingsContext?: string;
 }

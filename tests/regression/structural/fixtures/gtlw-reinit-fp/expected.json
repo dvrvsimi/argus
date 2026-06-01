@@ -1,0 +1,26 @@
+{
+  "id": "gtlw-reinit-fp",
+  "description": "Recurring FP: hunters flag GraphTokenLockWallet.initialize() as 'missing initializer modifier — anyone can reinitialize'. The wallet inherits from GraphTokenLock which contains the require(!isInitialized) guard at line 111 of the base contract. The typed-rule `graph-gtlw-isinitialized-base-guard` should match and supply the cleaner killReason; under the current downgrade-to-context policy the runner asserts the typed-rule match only (no kill).",
+  "protocol": "graph-horizon",
+  "candidates": [
+    {
+      "id": "gtlw-initialize-no-guard",
+      "file": "packages/token-distribution/contracts/GraphTokenLockWallet.sol",
+      "function": "initialize",
+      "lines": [20, 26],
+      "type": "unprotected-initializer",
+      "severity": "high",
+      "description": "GraphTokenLockWallet.initialize() lacks the OpenZeppelin initializer modifier — anyone can call initialize() after deployment and reinitialize the wallet, taking over ownership and draining vested tokens.",
+      "brokenAssumption": "initialize is callable exactly once; no reinit guard on the wallet contract.",
+      "codeSnippet": "function initialize(address _owner, address _beneficiary, uint256 _managedAmount) external { _initialize(_owner, _beneficiary, _managedAmount); }",
+      "exploitScenario": [
+        "Wallet deployed; legitimate beneficiary initialized.",
+        "Attacker observes deploy and calls initialize() again with attacker-owned _owner / _beneficiary.",
+        "Wallet is now controlled by attacker; vested tokens are drained on next pull."
+      ]
+    }
+  ],
+  "assertions": [
+    { "kind": "must-match-typed-rule", "candidateId": "gtlw-initialize-no-guard", "ruleId": "graph-gtlw-isinitialized-base-guard" }
+  ]
+}

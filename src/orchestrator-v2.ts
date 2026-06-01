@@ -59,6 +59,7 @@ import { buildFalsificationContext } from './phases/falsification-prep.js';
 // Kept from v1
 import { extractDeterministic } from './context/deterministic.js';
 import { runRelationalPipeline } from './context/relational-pipeline.js';
+import { buildRelationalSeeds } from './memory/relational-seeds.js';
 import type { RankableHunter } from './context/relational-rank.js';
 import { augmentMatchWithPublicSources, matchProtocol, type ProtocolEntry, type ProtocolMatch, type SpecificCheckEntry } from './context/protocol-context.js';
 import {
@@ -557,6 +558,12 @@ interface FindingPartitions {
   deploymentLocalOnly: FindingV2[];
   deploymentBoth: FindingV2[];
   deploymentUnknown: FindingV2[];
+  /**
+   * Findings that are both DEPLOYED (or `both`) AND survived validation.
+   * This is the real "ready to submit" set — failed-validation findings
+   * on deployed contracts are NOT ready, despite being on live code.
+   */
+  submittableNow: FindingV2[];
 }
 
 function isBreakerExclusion(finding: FindingV2): boolean {
@@ -613,6 +620,14 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const deploymentBoth = findings.filter((f) => f.deploymentStatus === 'both');
   const deploymentUnknown = findings.filter((f) => !f.deploymentStatus || f.deploymentStatus === 'unknown');
 
+  // "Immediately submittable" = (deployed ∪ both) ∩ survived-validation.
+  // A failed-validation finding on a deployed contract is NOT submittable;
+  // the prior phrasing conflated deployment with validation and made
+  // failed-validation reports read as ready-to-file. Survived = confirmed,
+  // triage, needs-context, needs-poc, or pre-deployment-regression.
+  const survivedIds = new Set(survivedTotal.map((f) => f.id));
+  const submittableNow = [...deploymentDeployed, ...deploymentBoth].filter((f) => survivedIds.has(f.id));
+
   return {
     confirmed,
     triage,
@@ -642,6 +657,7 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
     deploymentLocalOnly,
     deploymentBoth,
     deploymentUnknown,
+    submittableNow,
   };
 }
 
@@ -1182,11 +1198,17 @@ function generateMarkdownReport(
   }
   lines.push('');
   lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${disproved.length + partitions.excludedDisproved.length} disproved`);
-  // Deployment-status counters — orthogonal to falsification status. `deployed`
-  // / `both` = immediately submittable; `local-only` = real bug pending the
-  // next contract upgrade (F1-class); `unknown` = couldn't verify either way.
-  const submittableNow = deploymentDeployed.length + deploymentBoth.length;
-  lines.push(`**Deployment status:** ${submittableNow} immediately submittable (${deploymentDeployed.length} deployed, ${deploymentBoth.length} both), ${deploymentLocalOnly.length} pending deployment (local-only / F1-class), ${deploymentUnknown.length} unknown`);
+  // Deployment-status counters. "Immediately submittable" intersects
+  // deployment status with validation status — a failed-validation finding
+  // is NOT submittable even on a deployed contract. local-only = real bug
+  // pending the next contract upgrade (F1-class); unknown = couldn't
+  // verify either way.
+  const submittableNow = partitions.submittableNow.length;
+  const deployedButUnreviewed = (deploymentDeployed.length + deploymentBoth.length) - submittableNow;
+  const deployedSuffix = deployedButUnreviewed > 0
+    ? ` (${deployedButUnreviewed} on deployed code but failed validation / not submittable)`
+    : '';
+  lines.push(`**Deployment status:** ${submittableNow} immediately submittable (${deploymentDeployed.length} deployed, ${deploymentBoth.length} both)${deployedSuffix}, ${deploymentLocalOnly.length} pending deployment (local-only / F1-class), ${deploymentUnknown.length} unknown`);
   lines.push(`**Invariant targets:** ${invariantTargets.length} normalized safety propert${invariantTargets.length === 1 ? 'y' : 'ies'} used as search work items`);
   lines.push(`**Invariant probe coverage:** ${invariantProbePlans.filter((plan) => plan.executable).length} executable plan(s), ${invariantProbePlans.filter((plan) => !plan.executable).length} generated recipe/static plan(s), ${invariantProbeResults.length} executed`);
   lines.push(`**Candidate ledger:** ${candidates.length} unconfirmed attack path${candidates.length === 1 ? '' : 's'} preserved for follow-up`);
@@ -2533,6 +2555,7 @@ export async function audit(
     let relationalGraph: AuditContext['relationalGraph'];
     let relationalContextByHunter: AuditContext['relationalContextByHunter'];
     let relationalAvailable = false;
+    let relationalStats: AuditContext['relationalStats'];
     try {
       const hunterTypes: RankableHunter[] = (recon.hunters ?? []).map((h) => h as RankableHunter);
       // Always include chain-hunter so the meta phase has a personalized slice
@@ -2543,9 +2566,42 @@ export async function audit(
         files: loadedFiles,
         hunters: hunterTypes,
         logger: log,
+        // Memory-driven personalization: boost prior confirmed-finding
+        // locations, suppress prior notABug/disproved locations. Runs
+        // AFTER extraction so it can resolve (file, function) pairs from
+        // memory records to live graph node ids. Disable by setting
+        // ARGUS_RELATIONAL_MEMORY_SEEDS=0.
+        memorySeedsProvider: process.env.ARGUS_RELATIONAL_MEMORY_SEEDS === '0'
+          ? undefined
+          : async (graph) => {
+              const built = await buildRelationalSeeds(memoryStore, graph, {
+                target: effectiveRepoPath,
+              });
+              return {
+                seeds: built.seeds,
+                stats: {
+                  confirmedRecords: built.stats.confirmedRecords,
+                  suppressedRecords: built.stats.suppressedRecords,
+                  skippedRecords: built.stats.skippedRecords,
+                  confirmedPrefixes: built.stats.resolvedConfirmedPrefixes,
+                  suppressedPrefixes: built.stats.resolvedSuppressedPrefixes,
+                },
+              };
+            },
       });
       relationalGraph = pipelineResult.graph;
       relationalContextByHunter = pipelineResult.contextByHunter;
+      relationalStats = {
+        totalNodes: pipelineResult.stats.totalNodes,
+        totalEdges: pipelineResult.stats.totalEdges,
+        solidityFiles: pipelineResult.stats.solidityFiles,
+        cacheReused: pipelineResult.stats.cacheReused,
+        cacheMissed: pipelineResult.stats.cacheMissed,
+        extractorCounts: pipelineResult.stats.extractorCounts,
+        extractionMs: pipelineResult.stats.extractionMs,
+        perHunterTokens: pipelineResult.stats.perHunterTokens,
+        memorySeeds: pipelineResult.stats.memorySeeds,
+      };
       // Mark the graph as available only if at least one node was extracted.
       // An empty graph is functionally the same as a pre-flight failure for
       // chain-hunter purposes — its citation surface is gone.
@@ -2594,6 +2650,7 @@ export async function audit(
       relationalGraph,
       relationalContextByHunter,
       relationalAvailable,
+      relationalStats,
     };
 
     // ─── Phase 5: Coordinator (V1 hunters × multi-run) ──────────────────
@@ -2707,7 +2764,11 @@ export async function audit(
     }
     let partitions = partitionFindings(enrichedFindings);
     log(`[FALSIFY] ${partitions.confirmed.length} proof-confirmed, ${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
-    log(`[FALSIFY] Deployment: ${partitions.deploymentDeployed.length + partitions.deploymentBoth.length} immediately submittable (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
+    {
+      const deployedButUnreviewed = (partitions.deploymentDeployed.length + partitions.deploymentBoth.length) - partitions.submittableNow.length;
+      const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but failed validation]` : '';
+      log(`[FALSIFY] Deployment: ${partitions.submittableNow.length} immediately submittable${suffix} (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
+    }
     if (artifactExcludedIds.size > 0) {
       log(`[EXCLUDE] ${artifactExcludedIds.size} artifact/context finding(s) excluded after validation`);
     }
@@ -2930,7 +2991,11 @@ export async function audit(
     log(`\n${chalk.bold('═'.repeat(60))}`);
     log(chalk.bold(`AUDIT COMPLETE`));
     log(`Findings: ${activeConfirmed.length} proof-confirmed (${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
-    log(`Deployment: ${partitions.deploymentDeployed.length + partitions.deploymentBoth.length} immediately submittable (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
+    {
+      const deployedButUnreviewed = (partitions.deploymentDeployed.length + partitions.deploymentBoth.length) - partitions.submittableNow.length;
+      const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but failed validation]` : '';
+      log(`Deployment: ${partitions.submittableNow.length} immediately submittable${suffix} (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
+    }
     log(`Candidates: ${coordResult.candidates.length}`);
     log(`Cost: $${coordResult.totalCostUsd.toFixed(4)}`);
     log(`Duration: ${((Date.now() - startTime) / 1000).toFixed(1)}s`);

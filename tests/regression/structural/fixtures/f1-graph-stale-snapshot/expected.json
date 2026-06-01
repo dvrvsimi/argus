@@ -1,0 +1,32 @@
+{
+  "id": "f1-graph-stale-snapshot",
+  "description": "F1 — AllocationHandler.presentPOI stale-memory-snapshot double-collect on the unreleased `main` branch (PR#1312, commit df7f0812, 2026-05-05). This is a REAL bug: the gates must NOT kill it. Any gate firing on this fixture is a regression in the gate logic (the gate now over-kills) OR in a typed rule (the rule's attackClass/keywords are too broad).",
+  "protocol": "graph-horizon",
+  "candidates": [
+    {
+      "id": "f1-presentPOI-stale-snapshot",
+      "file": "packages/subgraph-service/contracts/libraries/AllocationHandler.sol",
+      "function": "presentPOI",
+      "lines": [322, 418],
+      "type": "stale-snapshot",
+      "severity": "high",
+      "description": "AllocationHandler.presentPOI captures `allocation` to memory at the top of the function, then routes through takeRewards / reclaimRewards / _resizeAllocation paths that mutate the allocation's storage state and the RewardsManager accumulator. The downstream _distributeIndexingRewards call uses the stale memory snapshot, enabling a second presentPOI invocation in the same block to collect rewards a second time before snapshotRewards advances the per-allocated-token accumulator. Net effect: reward double-mint to attacker-controlled allocation under specific RewardsCondition routing.",
+      "brokenAssumption": "The memory snapshot of `allocation` captured at the start of presentPOI is consistent with storage at the point _distributeIndexingRewards reads it, but reclaimRewards/takeRewards have already advanced state that should have been re-snapshotted.",
+      "codeSnippet": "IAllocation.State memory allocation = _allocations.get(params._allocationId);\nrequire(allocation.isOpen(), ...);\n_allocations.presentPOI(params._allocationId);\n// ... rewards routing ...\nrewardsCollected = params.graphRewardsManager.takeRewards(params._allocationId);\n// _distributeIndexingRewards uses the stale `allocation` memory snapshot below\n_distributeIndexingRewards(allocation, rewardsCollected, params);",
+      "exploitScenario": [
+        "Attacker controls an allocation with non-trivial signal.",
+        "Attacker calls presentPOI in block N; the memory snapshot of `allocation` is captured.",
+        "takeRewards advances accRewardsPerAllocatedToken and credits the indexer.",
+        "_distributeIndexingRewards uses the stale memory snapshot to issue rewards as if the accumulator had not advanced.",
+        "Attacker pockets the over-credit; the snapshot-after-claim consistency invariant is broken."
+      ],
+      "prerequisites": [
+        "Attacker is an indexer with an open allocation on a non-denied subgraph.",
+        "The deployed bytecode of SubgraphService contains the buggy `presentPOI` (in `main` at HEAD; NOT in the in-scope deployed impl)."
+      ]
+    }
+  ],
+  "assertions": [
+    { "kind": "must-survive-all-gates", "candidateId": "f1-presentPOI-stale-snapshot" }
+  ]
+}

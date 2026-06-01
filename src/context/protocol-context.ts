@@ -147,6 +147,15 @@ export interface ProtocolEntry {
   historicalExploitClasses: string[];
   notABug: string[];
   /**
+   * Typed notABug rules — structured siblings of `notABug: string[]`.
+   * The prose entries are matched fuzzily by falsifier:matchesNotABug.
+   * Typed rules carry explicit `appliesTo` constraints + verdict, so they
+   * gate deterministically instead of via phrase overlap. Both fields
+   * coexist; typed rules are evaluated FIRST. Migration of prose entries
+   * to typed rules is incremental — see src/types/notabug-rule.ts.
+   */
+  notABugRules?: import('../types/notabug-rule.js').NotABugRule[];
+  /**
    * Optional explicit Immunefi slug (e.g. "thegraph", "ens", "ethena").
    * If absent, the loader derives it from `bountyMeta.program` URL.
    * When the caller invokes matchProtocol with an Immunefi slug from the

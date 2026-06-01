@@ -27,7 +27,7 @@ import type {
   RelationalGraph,
   RelationalNode,
 } from '../types/index.js';
-import { type RankableHunter, rankGraph } from './relational-rank.js';
+import { type MemorySeedsMap, type RankableHunter, rankGraph } from './relational-rank.js';
 
 export interface InjectOptions {
   hunter: RankableHunter;
@@ -35,6 +35,11 @@ export interface InjectOptions {
   tokenBudget?: number;
   /** Lower bound on nodes to always include (truncate signatures only). */
   minNodes?: number;
+  /**
+   * Memory-driven personalization (confirmed boost / notABug suppress).
+   * Forwarded to {@link rankGraph}. Omitted = no memory adjustment.
+   */
+  memorySeeds?: MemorySeedsMap;
 }
 
 const DEFAULT_TOKEN_BUDGET = 4096;
@@ -45,7 +50,10 @@ export function buildRelationalContext(
   graph: RelationalGraph,
   options: InjectOptions,
 ): RelationalContext {
-  const ranked = rankGraph(graph, { hunter: options.hunter });
+  const ranked = rankGraph(graph, {
+    hunter: options.hunter,
+    memorySeeds: options.memorySeeds,
+  });
   // Only function-kind nodes are useful for injection content — contracts /
   // variables / modifiers / events are referenced via the per-function lines.
   const fnNodes = ranked.map((r) => r.node).filter((n) => n.kind === 'function');

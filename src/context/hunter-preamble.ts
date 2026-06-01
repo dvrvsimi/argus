@@ -50,9 +50,20 @@ export const HUNTER_CLASS_MAP: Record<string, HunterClass> = {
   'path-hunter': 'cross',
 };
 
-/** Escape a string for safe inclusion inside XML tag bodies. */
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/** Escape a string for safe inclusion inside XML tag bodies.
+ *
+ * Null-safe: 50+ call sites in this file pass struct fields from JSON-loaded
+ * knowledge entries, prior-finding metadata, etc. If any source field is
+ * missing/undefined, `undefined.replace(...)` would crash the entire meta
+ * dispatch (observed: chain-hunter rejected all 5 batches with
+ * "Cannot read properties of undefined (reading 'replace')" — the crash
+ * lived here, not in coordinator's esc/escapeXml which were already fixed).
+ * Treat missing values as empty so a single bad field can't take down the
+ * whole hunter run.
+ */
+function esc(s: string | undefined | null): string {
+  if (s == null) return '';
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /** Render a list as <item> children under a parent tag. */

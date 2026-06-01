@@ -13,6 +13,7 @@ import type {
   RelationalContext,
   RelationalGraph,
 } from '../types/index.js';
+import type { MemorySeedsMap } from './relational-rank.js';
 
 import { augmentGraph } from './relational-augment.js';
 import {
@@ -48,6 +49,20 @@ export interface PipelineOptions {
   forceFallback?: boolean;
   /** Reachability BFS depth for augmentation. Defaults to 4. */
   reachabilityDepth?: number;
+  /**
+   * Async provider for memory-driven personalization seeds. Called after
+   * extraction + augmentation so it can resolve memory-record (file, fn)
+   * pairs against live graph node ids. Confirmed-finding locations are
+   * boosted; notABug / disproved locations are suppressed. Omitted = no
+   * seed adjustment (uniform PageRank baseline). Failures are logged and
+   * treated as "no seeds" — never fatal.
+   */
+  memorySeedsProvider?: (
+    graph: RelationalGraph,
+  ) => Promise<{
+    seeds: MemorySeedsMap;
+    stats?: NonNullable<PipelineResult['stats']['memorySeeds']>;
+  } | undefined>;
   /** Logger (defaults to console.error). */
   logger?: (message: string) => void;
 }
@@ -64,6 +79,16 @@ export interface PipelineResult {
     extractionMs: number;
     totalNodes: number;
     totalEdges: number;
+    /** Token estimate of each per-hunter injection slice. */
+    perHunterTokens: Record<string, number>;
+    /** Memory-seed builder stats when a provider was supplied; otherwise undefined. */
+    memorySeeds?: {
+      confirmedRecords: number;
+      suppressedRecords: number;
+      skippedRecords: number;
+      confirmedPrefixes: number;
+      suppressedPrefixes: number;
+    };
   };
 }
 
@@ -152,7 +177,7 @@ export async function runRelationalPipeline(
   });
 
   const extractionMs = Date.now() - start;
-  const stats = {
+  const stats: PipelineResult['stats'] = {
     totalFiles: options.files.length,
     solidityFiles: solFiles.length,
     cacheReused,
@@ -161,6 +186,7 @@ export async function runRelationalPipeline(
     extractionMs,
     totalNodes: merged.nodes.size,
     totalEdges: merged.edges.length,
+    perHunterTokens: {},
   };
 
   log(
@@ -169,20 +195,52 @@ export async function runRelationalPipeline(
   log(`[GRAPH] Cached ${cacheReused}/${solFiles.length} files reused, ${cacheMissed} extracted`);
   log(`[GRAPH] Slither overlay: ${slitherNote}`);
 
+  // ─── Memory seeds (optional) ──────────────────────────────────────────
+  // Builder runs AFTER extraction + augmentation so it can resolve
+  // (file, function) pairs to live graph node ids. Failure is non-fatal —
+  // we fall back to uniform personalization.
+  let memorySeeds: MemorySeedsMap | undefined;
+  let memorySeedsStats: PipelineResult['stats']['memorySeeds'];
+  if (options.memorySeedsProvider) {
+    try {
+      const result = await options.memorySeedsProvider(merged);
+      memorySeeds = result?.seeds;
+      memorySeedsStats = result?.stats;
+      if (memorySeeds) {
+        const boost = memorySeeds.confirmedFindings.size;
+        const suppress = memorySeeds.notABugLocations.size;
+        if (boost > 0 || suppress > 0) {
+          log(`[GRAPH] Memory seeds: ${boost} boost prefix(es), ${suppress} suppress prefix(es)`);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`[GRAPH] Memory-seeds builder failed (continuing without): ${msg}`);
+    }
+  }
+
   // Build per-hunter injection slices.
   const contextByHunter: Record<string, RelationalContext> = {};
   for (const hunter of options.hunters) {
     const ctx = buildRelationalContext(merged, {
       hunter,
       tokenBudget: options.tokenBudget,
+      memorySeeds,
     });
     contextByHunter[hunter] = ctx;
   }
-  const sampleHunter = options.hunters[0];
-  if (sampleHunter && contextByHunter[sampleHunter]) {
-    const tokens = contextByHunter[sampleHunter].tokenEstimate;
-    log(`[GRAPH] Injected ${tokens} tokens per hunter (sample: ${sampleHunter}; budget ${options.tokenBudget ?? 4096})`);
+  // Per-hunter token counts: surface in run-summary observability AND in
+  // logs so operators can see slice-by-slice variance (a hunter whose
+  // slice is much smaller than the budget often means the graph is too
+  // sparse to fill it for that personalization).
+  const perHunterTokens: Record<string, number> = {};
+  for (const hunter of options.hunters) {
+    const tokens = contextByHunter[hunter]?.tokenEstimate ?? 0;
+    perHunterTokens[hunter] = tokens;
+    log(`[GRAPH] Injected ${tokens} tokens for ${hunter} (budget ${options.tokenBudget ?? 4096})`);
   }
+  stats.perHunterTokens = perHunterTokens;
+  stats.memorySeeds = memorySeedsStats;
 
   return { graph: merged, contextByHunter, stats };
 }

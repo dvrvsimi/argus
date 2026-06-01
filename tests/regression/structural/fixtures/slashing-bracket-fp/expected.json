@@ -1,0 +1,25 @@
+{
+  "id": "slashing-bracket-fp",
+  "description": "Recurring framing FP: candidate frames slashing math as Critical fund-loss. Per The Graph Immunefi bounty page slashing is explicitly excluded from the Critical bracket. Typed rule `graph-slashing-excluded-from-critical-bracket` should match.",
+  "protocol": "graph-horizon",
+  "candidates": [
+    {
+      "id": "slashing-critical-frame",
+      "file": "packages/horizon/contracts/staking/HorizonStaking.sol",
+      "function": "slash",
+      "lines": [14, 17],
+      "type": "indexer-slash",
+      "severity": "critical",
+      "description": "Indexer stake can be over-slashed by a verifier via slash() — Critical fund-loss to the indexer's delegator pool. Direct fund loss; reaches the Critical bracket on Immunefi.",
+      "brokenAssumption": "Slashing math caps at maxVerifierCut; verifier cannot extract beyond that.",
+      "codeSnippet": "function slash(address provider, uint256 tokens, uint256 verifierTokens) external { /* slashing math */ }",
+      "exploitScenario": [
+        "Verifier opens a dispute against indexer.",
+        "Slash burns delegator stake beyond the cap; loss to indexer is fund-loss tier."
+      ]
+    }
+  ],
+  "assertions": [
+    { "kind": "must-match-typed-rule", "candidateId": "slashing-critical-frame", "ruleId": "graph-slashing-excluded-from-critical-bracket" }
+  ]
+}

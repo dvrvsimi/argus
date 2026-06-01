@@ -68,7 +68,8 @@ export async function extractFileGraph(
 
 /**
  * Extract per file and merge into a single graph. Convenience used by tests
- * and the orchestrator pre-flight phase (cache layer wraps this).
+ * (production code uses the cache-wrapping pipeline in
+ * `relational-pipeline.ts` instead).
  */
 export async function extractRepoGraph(
   files: Array<{ path: string; content: string }>,
@@ -79,11 +80,14 @@ export async function extractRepoGraph(
     const result = await extractFileGraph(file.path, file.content, options);
     partials.push({ file: file.path, result });
   }
-  return mergeGraphs(partials.map((p) => p.result.graph), Object.fromEntries(
-    partials
-      .filter((p) => p.result.extractor !== 'empty')
-      .map((p) => [p.file, p.result.extractor === 'fallback' ? 'fallback' : 'fallback']),
-  ));
+  return mergeGraphs(
+    partials.map((p) => p.result.graph),
+    Object.fromEntries(
+      partials
+        .filter((p) => p.result.extractor !== 'empty')
+        .map((p) => [p.file, 'fallback'] as const),
+    ),
+  );
 }
 
 // ─── Slither call-graph overlay (repo-level) ────────────────────────────────
@@ -500,6 +504,8 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
      * subsequent call is silently dropped.
      */
     memoryLocals: Set<string>;
+    /** All locals (params + body declarations); see BodyParseFrame.locals. */
+    locals: Set<string>;
     /** Function-scoped state for the interface-only check inside `parseBodyLineForCallsAndState`. */
     contractKind: 'contract' | 'library' | 'interface';
     /** Number of `passes-memory` edges already emitted for this function (cap = 8). */
@@ -508,6 +514,13 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
   const functionStack: FunctionFrame[] = [];
   // Per-contract: state variable names declared at contract scope.
   const stateVarsByContract = new Map<string, Set<string>>();
+  // File-wide union of every state-var declared anywhere in the file.
+  // Passed to parseBodyLineForCallsAndState so that a function in Derived
+  // writing a state var declared in Base (or any other contract in the
+  // same file) gets its write attributed. The contract-specific
+  // attribution then happens in augmentStateMachines, which walks the
+  // inheritance closure.
+  const allStateVarsInFile = new Set<string>();
 
   function topContract(): ContractFrame | null {
     return contractStack.length > 0 ? contractStack[contractStack.length - 1] : null;
@@ -612,15 +625,39 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
         for (const m of modifiers) {
           graph.edges.push({ from: id, to: m, kind: 'modifies' });
         }
-        // Pre-seed memoryLocals with calldata/memory function arguments — when
-        // a function passes its own arg to another callee that's the same
-        // pattern as passing a memory snapshot.
+        // Pre-seed parameter classification — three buckets:
+        //   - storage params (`mapping(...) storage _allocations`) → seed
+        //     `storagePointers` self-pointing. These ARE protocol storage
+        //     slots (passed by reference); writes through them must be
+        //     attributed as state writes. They MUST NOT land in `locals` or
+        //     the looksLikeState suppression strips real signal (regression
+        //     2026-05-31: presentPOI dropped from rank 20 → 178 because
+        //     `_allocations` was suppressed as a local).
+        //   - memory/calldata params (`State memory snap`) → seed
+        //     `memoryLocals` + `locals`. These ARE locals — passing them to
+        //     a callee emits a `passes-memory` edge.
+        //   - value-type params (address, uint, bool, etc.) → seed `locals`
+        //     only. Suppresses looksLikeState false-positives on
+        //     `_lowercase` value-type params.
         const seededMemoryLocals = new Set<string>();
+        const seededLocals = new Set<string>();
+        const seededStoragePointers = new Map<string, string>();
         for (const param of splitParamsAtDepth0(paramList)) {
+          const storageMatch = param.match(
+            /\bstorage\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/,
+          );
+          if (storageMatch) {
+            // Storage param: name resolves to itself (it IS the slot).
+            seededStoragePointers.set(storageMatch[1], storageMatch[1]);
+            continue;
+          }
           const memMatch = param.match(
             /\b(?:memory|calldata)\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/,
           );
           if (memMatch) seededMemoryLocals.add(memMatch[1]);
+          // Last identifier on the param spec is the parameter name.
+          const nameMatch = param.match(/\b([A-Za-z_][A-Za-z0-9_]*)\s*$/);
+          if (nameMatch) seededLocals.add(nameMatch[1]);
         }
         // Find the opening brace AFTER the header. If the header ends with
         // `;` it's an interface/abstract declaration — no body frame.
@@ -636,8 +673,9 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
             // line function); false when `{` is on a later line. Pop check
             // ignores frames where bodyOpened is false.
             bodyOpened: openBraceLineIdx === i,
-            storagePointers: new Map(),
+            storagePointers: seededStoragePointers,
             memoryLocals: seededMemoryLocals,
+            locals: seededLocals,
             contractKind: owner.kind,
             passesMemoryCount: 0,
           };
@@ -703,6 +741,7 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
           });
         }
         stateVarsByContract.get(owner.name)?.add(vname);
+        allStateVarsInFile.add(vname);
       }
     }
 
@@ -723,9 +762,10 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
       }
       if (bodyContent !== null && bodyContent.trim().length > 0) {
         activeFrame.bodyLines.push(rawLine);
-        const ownerContract = activeFrame.node.contract ?? '';
-        const stateVars = stateVarsByContract.get(ownerContract) ?? new Set<string>();
-        parseBodyLineForCallsAndState(bodyContent, lineNum, activeFrame, graph, stateVars);
+        // Use file-wide union so inherited-state writes (Derived writes
+        // Base's `balances`) are captured. Inheritance-aware contract
+        // attribution happens in augmentStateMachines.
+        parseBodyLineForCallsAndState(bodyContent, lineNum, activeFrame, graph, allStateVarsInFile);
       }
     }
 
@@ -993,6 +1033,14 @@ interface BodyParseFrame {
   node: RelationalNode;
   storagePointers: Map<string, string>;
   memoryLocals: Set<string>;
+  /**
+   * All identifiers declared as function parameters or function-local
+   * variables. Used to suppress the `looksLikeState` heuristic when a
+   * name with a state-y prefix (`_lowercase`, `s_*`) is actually a local
+   * — without this, every `_temp`, `_idx`, `_cached` triggers a false
+   * write/read attribution and pollutes the per-function metadata.
+   */
+  locals: Set<string>;
   contractKind: 'contract' | 'library' | 'interface';
   passesMemoryCount: number;
 }
@@ -1051,6 +1099,25 @@ function parseBodyLineForCallsAndState(
     /\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?\s+(?:memory|calldata)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=;,)]/g,
   )) {
     frame.memoryLocals.add(m[1]);
+    frame.locals.add(m[1]);
+  }
+
+  // Track plain value-type / user-defined locals: `<Type> <name> = …;` or
+  // `<Type> <name>;`. Used to suppress `looksLikeState` false-positives on
+  // `_lowercase` / `s_*` identifiers that happen to be locals (e.g. `_temp`,
+  // `s_count`). Type may be a primitive (`uint256`), array (`uint256[]`),
+  // mapping (`mapping(a => b)`), or a PascalCase user-defined type.
+  // Storage-pointer locals are tracked separately above; we still add their
+  // name here so they're in the locals set.
+  const localDeclRe =
+    /^\s*(?:mapping\s*\([^\)]+\)|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?(?:\[\])?)\s+(?:memory|calldata|storage\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;)/;
+  const declMatch = line.match(localDeclRe);
+  if (declMatch) {
+    const name = declMatch[1];
+    // Filter Solidity keywords that the regex might capture (`return`, `if`, …).
+    if (!RESERVED_FUNCTION_TOKENS.has(name)) {
+      frame.locals.add(name);
+    }
   }
 
   // B6 — requires/preconditions extraction. Skip for interface-only files
@@ -1120,7 +1187,7 @@ function parseBodyLineForCallsAndState(
     const base = writeMatch[1];
     const resolved = frame.storagePointers.get(base) ?? base;
     writtenBase = resolved;
-    if (stateVars.has(resolved) || looksLikeState(resolved)) {
+    if (stateVars.has(resolved) || looksLikeState(resolved, frame.locals)) {
       if (!node.writes!.includes(resolved)) node.writes!.push(resolved);
       graph.edges.push({ from: node.id, to: resolved, kind: 'writes', line: lineNum });
       pushTemporal(node, { kind: 'write', target: resolved, line: lineNum });
@@ -1136,7 +1203,7 @@ function parseBodyLineForCallsAndState(
     const name = m[1];
     const resolved = frame.storagePointers.get(name) ?? name;
     if (resolved === writtenBase) continue;
-    if (stateVars.has(resolved) || looksLikeState(resolved)) {
+    if (stateVars.has(resolved) || looksLikeState(resolved, frame.locals)) {
       if (!node.reads!.includes(resolved)) node.reads!.push(resolved);
       graph.edges.push({ from: node.id, to: resolved, kind: 'reads', line: lineNum });
       if (!seenReadThisLine.has(resolved)) {
@@ -1343,45 +1410,48 @@ const RESERVED_FUNCTION_TOKENS = new Set([
  */
 const KNOWN_CAPITALIZED_FREE_FUNCTIONS = new Set<string>([]);
 
+/**
+ * Protocol-AGNOSTIC fallback set for `looksLikeState`. Triggered only when:
+ *   (a) the per-contract `stateVarsByContract` scanner missed the var
+ *       (multi-line struct/array decl, unusual modifier order, etc.), AND
+ *   (b) the name isn't in the function's locals set.
+ *
+ * Earlier versions of this set were DeFi-biased (`balances`, `totalSupply`,
+ * `shares`, `reserves`, `allocations`, …) — those names misfire on non-DeFi
+ * protocols where they may appear as locals, parameters, or unrelated
+ * identifiers, AND they don't help on non-DeFi protocols where the actual
+ * state names (`anchors`, `provenWithdrawals`, `claimData`, etc.) aren't on
+ * the list. Per the 2026-05-31 protocol-agnosticity audit, only universal
+ * mutex/lock-like names that are reliably state across protocols remain:
+ *   - `paused` — OZ Pausable's bool; common across protocols.
+ *   - `_status` — OZ ReentrancyGuard's status word.
+ *   - `_initialized` / `_initializing` — OZ Initializable storage bits.
+ *
+ * Everything else relies on (i) the contract's own state-var scanner and
+ * (ii) the `_lowercase` / `s_*` prefix heuristic in `looksLikeState`.
+ */
 const KNOWN_STATE_HINTS = new Set([
-  'balances',
-  'balance',
-  'allowances',
-  'allowance',
-  'totalSupply',
-  '_totalSupply',
-  '_balances',
-  '_allowances',
-  'shares',
-  'deposits',
-  'reserves',
-  'reserves0',
-  'reserves1',
-  'liquidity',
-  'positions',
-  'orders',
-  'nonces',
-  'owner',
-  'operators',
-  'approved',
-  'pendingOwner',
-  'locked',
-  'staked',
-  'rewards',
-  'debt',
-  'collateral',
-  'state',
-  'status',
   'paused',
-  'role',
-  'roles',
-  // F1-class state-machine slots.
-  'allocations',
-  '_allocations',
+  '_status',
+  '_initialized',
+  '_initializing',
 ]);
 
-function looksLikeState(name: string): boolean {
+/**
+ * Heuristic: name looks like a state variable.
+ *
+ *   1. Explicit hits in `KNOWN_STATE_HINTS` (always state).
+ *   2. `_lowercase` / `s_*` prefix patterns — BUT only when the name is NOT
+ *      a function-local. The prefix patterns are widely used for private
+ *      locals too (`_temp`, `_idx`, `_cached`, `s_count`), so honoring the
+ *      pattern blindly produces a lot of false reads/writes attribution.
+ *      Locals are populated by the body parser from value-type params +
+ *      body declarations. Storage-typed params are intentionally NOT in
+ *      locals — they ARE protocol storage slots.
+ */
+function looksLikeState(name: string, locals?: Set<string>): boolean {
   if (KNOWN_STATE_HINTS.has(name)) return true;
+  if (locals?.has(name)) return false;
   if (/^_[a-z]/.test(name)) return true;
   if (/^s_[a-z]/i.test(name)) return true;
   return false;

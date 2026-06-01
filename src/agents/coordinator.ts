@@ -107,6 +107,67 @@ export function buildChainHunterRelationalSegment(
 }
 
 /**
+ * Build the chain/path-hunter's `<protocol_invariants>` segment. Pulls the
+ * matched protocol's documented invariants and presents them as explicit
+ * targets the meta-hunter must try to violate. Returns '' for non-meta
+ * hunters and when the profile has no invariants.
+ *
+ * Rationale: the chain-hunter prompt previously asked the LLM to compose
+ * chains "in any of the listed attack-pattern shapes" — leaving the choice
+ * of WHAT to attack to LLM intuition. With invariants explicit, the LLM
+ * iterates per-invariant ("for each one, does the graph contain a path
+ * that violates it?") rather than free-form composing. This is the cheap
+ * version of invariant-driven iteration (still one dispatch, but the prompt
+ * carries enumerable targets) — a full per-invariant iteration would be a
+ * future upgrade.
+ */
+function buildProtocolInvariantsSegment(
+  hunterType: string,
+  context: AuditContext,
+): string {
+  const isChainOrPath = hunterType === 'chain-hunter' || hunterType === 'path-hunter';
+  if (!isChainOrPath) return '';
+
+  const profileInvariants = context.protocolMatch?.entry.invariants ?? [];
+  const reconInvariants = (context.invariants ?? [])
+    .filter((inv) => inv && inv.property)
+    .map((inv) => inv.property);
+
+  // Union, dedup (case-insensitive prefix), cap so the slice doesn't blow
+  // out the token budget. Protocol-profile invariants come first (they're
+  // human-curated, denser than recon-extracted ones).
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const inv of [...profileInvariants, ...reconInvariants]) {
+    if (typeof inv !== 'string' || inv.length < 8) continue;
+    const key = inv.slice(0, 80).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(inv);
+    if (merged.length >= 30) break;
+  }
+  if (merged.length === 0) return '';
+
+  const lines: string[] = [];
+  lines.push('<protocol_invariants>');
+  lines.push(
+    '<!-- Documented invariants this protocol MUST uphold. Sourced from the ' +
+    'profile (specs + prior audit findings) and recon. For EACH invariant, ' +
+    'consider whether the relational graph + source contain a code path that ' +
+    'could VIOLATE it. A candidate violation path is one of the strongest ' +
+    'chains you can report — it has a concrete target (this invariant) and ' +
+    'concrete consequence (the protocol claim becomes false). Iterate the ' +
+    'list; do not just free-compose. -->',
+  );
+  for (let i = 0; i < merged.length; i++) {
+    const inv = merged[i];
+    lines.push(`INV-${String(i + 1).padStart(3, '0')}: ${inv}`);
+  }
+  lines.push('</protocol_invariants>');
+  return lines.join('\n');
+}
+
+/**
  * Emit chain-hunter citation telemetry: how many of the graph nodes we
  * injected into the chain-hunter's slice actually got cited back in its
  * findings. Log shape:
@@ -1591,7 +1652,8 @@ export async function runCoordinator(
     let roundCandidatesCount = 0;
     let roundRejectionsCount = 0;
 
-    for (const settled of roundResults) {
+    for (let i = 0; i < roundResults.length; i++) {
+      const settled = roundResults[i];
       if (settled.status === 'fulfilled') {
         const r = settled.value;
         allHunterResults.push({
@@ -1663,13 +1725,21 @@ export async function runCoordinator(
           promotedHunters.add(r.hunterType);
         }
       } else {
+        // Recover the hunter identity from promiseBatchKeys[i] (parallel array
+        // built during dispatch as "${config.type}::${batchIdx}") so the
+        // record isn't attributed to 'unknown' — that makes failed pattern-
+        // hunter batches invisible in per-hunter aggregation and hides which
+        // hunter actually crashed. Include 3 lines of stack so the next
+        // debug pass doesn't have to instrument from scratch.
+        const batchKey = promiseBatchKeys[i] ?? 'unknown::0';
+        const [hunterType, batchIdxStr] = batchKey.split('::');
         const err = settled.reason instanceof Error
-          ? settled.reason.message
+          ? `${settled.reason.message}${settled.reason.stack ? '\n' + settled.reason.stack.split('\n').slice(1, 4).join('\n') : ''}`
           : String(settled.reason);
         allHunterResults.push({
-          hunter: 'unknown',
+          hunter: hunterType || 'unknown',
           round: roundNum,
-          batch: 0,
+          batch: Number(batchIdxStr) || 0,
           model: 'unknown',
           findingsCount: 0,
           candidatesCount: 0,
@@ -1741,10 +1811,52 @@ export async function runCoordinator(
       endedEarlyAfterBarrenRoundOne = true;
       break;
     }
+
+    // Round-1-sufficient early exit. Rounds 2-3 are higher-effort refinement
+    // passes that, in practice, also catch the brunt of SDK idle-timeouts
+    // (longer per-call thinking windows = more chances for a streaming
+    // stall). When round 1 already produced enough candidates to keep the
+    // falsifier busy, the marginal value of grinding rounds 2-3 is low and
+    // the idle-timeout cost is high — observed 66% timeout rate on a recent
+    // Optimism run that lost 12 / 18 follow-on calls to no-progress stalls.
+    //
+    // Threshold tunable via ARGUS_HUNT_ROUND1_SUFFICIENT_CANDIDATES; default 6.
+    // Set to 0 to disable the gate (force all rounds to run).
+    const sufficientThreshold = Number(process.env.ARGUS_HUNT_ROUND1_SUFFICIENT_CANDIDATES ?? 6);
+    if (
+      roundNum === 1 &&
+      sufficientThreshold > 0 &&
+      roundsToRun > 1 &&
+      (roundFindingsCount + roundCandidatesCount) >= sufficientThreshold
+    ) {
+      console.error(
+        `[HUNT] Round 1 produced ${roundFindingsCount} findings + ${roundCandidatesCount} candidates (≥ ${sufficientThreshold}); skipping follow-on pattern rounds (override via ARGUS_HUNT_ROUND1_SUFFICIENT_CANDIDATES=0)`,
+      );
+      break;
+    }
   }
 
-  // 4. Run meta-hunters (path-hunter) with cumulative context from all rounds
-  if (runMetaHunters && metaConfigs.length > 0 && (cumulativeFindings.length > 0 || cumulativeCandidates.length > 0)) {
+  // 4. Run meta-hunters (chain-hunter / path-hunter) with cumulative context.
+  //
+  // Plan #3 (chain-hunter gate inversion, 2026-05-31): meta dispatch USED to
+  // require `cumulativeFindings>0 || cumulativeCandidates>0`. That gate
+  // silently starved chain-hunter whenever pattern hunters produced clean
+  // output — exactly what happens on heavily-gated audits (Optimism with
+  // the source-read gate + typed rules killing the noise floor). Now we
+  // accept THREE valid input sources:
+  //   (a) prior pattern findings
+  //   (b) prior pattern candidates
+  //   (c) the relational graph alone (when available + non-empty)
+  // The graph IS evidence; chain-hunter's prompt already treats it as
+  // ground truth via the injected `<relational_context>` slice.
+  const relationalHasContent =
+    context.relationalAvailable !== false &&
+    (context.relationalGraph?.nodes.size ?? 0) > 0;
+  if (
+    runMetaHunters &&
+    metaConfigs.length > 0 &&
+    (cumulativeFindings.length > 0 || cumulativeCandidates.length > 0 || relationalHasContent)
+  ) {
     const metaSpanId = tracer.startSpan('phase', 'hunt_meta', phaseSpanId);
     console.error(`\n[HUNT] Running ${metaConfigs.length} meta-hunter(s) with ${cumulativeFindings.length} prior findings and ${cumulativeCandidates.length} candidates...`);
 
@@ -1939,7 +2051,7 @@ export async function runCoordinator(
   } else if (runMetaHunters && _meta.length > 0) {
     console.error(metaConfigs.length === 0
       ? '\n[HUNT] Skipping meta-hunters: disabled by memory policy'
-      : '\n[HUNT] Skipping meta-hunters: no prior findings or candidates to synthesize');
+      : '\n[HUNT] Skipping meta-hunters: no prior findings, no candidates, and no relational graph');
   }
 
   // 5. Deduplicate all findings across all rounds + meta
@@ -2046,6 +2158,7 @@ async function runMetaHunterCall(
   // doesn't keep claiming the graph is ground truth.
   const { directive: unavailableDirective, slice: relationalSlice } =
     buildChainHunterRelationalSegment(config.type, context);
+  const invariantsSegment = buildProtocolInvariantsSegment(config.type, context);
 
   const priorContext = [
     buildRootCauseContext(priorFindings, priorRejections),
@@ -2059,14 +2172,22 @@ async function runMetaHunterCall(
     'Only emit a finding if you either:',
     '1. compose multiple prior root causes into a new exploit chain, or',
     '2. discover a materially broader root cause that collapses weaker variants into one stronger attack-centric report.',
-    'If you cannot produce a stronger synthesized attack than the prior root causes/candidates already imply, return {"findings":[],"candidates":[]}.',
+    '3. find a code path that violates one of the explicit `<protocol_invariants>` listed below.',
+    'If you cannot produce a stronger synthesized attack than the prior root causes/candidates already imply, AND no invariant-violation path exists, return {"findings":[],"candidates":[]}.',
     '</meta_hunter_task>',
   ].join('\n');
   const userPrompt = buildHunterPayload(
     priorContext,
     context,
     config.type as HunterType,
-    [synthesisDirective, unavailableDirective, relationalSlice, preamble, codeContent].filter(Boolean).join('\n\n'),
+    [
+      synthesisDirective,
+      unavailableDirective,
+      invariantsSegment,
+      relationalSlice,
+      preamble,
+      codeContent,
+    ].filter(Boolean).join('\n\n'),
   );
 
   try {
@@ -2243,11 +2364,18 @@ async function runSingleHunterCall(
   // prompt knows it must fall back to source-reading.
   const { directive: unavailableDirectiveSingle, slice: relationalSliceSingle } =
     buildChainHunterRelationalSegment(config.type, context);
+  const invariantsSegmentSingle = buildProtocolInvariantsSegment(config.type, context);
   const userPrompt = buildHunterPayload(
     priorContext,
     context,
     config.type as HunterType,
-    [unavailableDirectiveSingle, relationalSliceSingle, preamble, codeContent].filter(Boolean).join('\n\n'),
+    [
+      unavailableDirectiveSingle,
+      invariantsSegmentSingle,
+      relationalSliceSingle,
+      preamble,
+      codeContent,
+    ].filter(Boolean).join('\n\n'),
   );
 
   try {
@@ -2620,7 +2748,7 @@ export function deduplicateFindings(findings: FindingV2[]): FindingV2[] {
   }
 
   // Annotate findings with corroboration count (structured field + reasoning prose)
-  return ensureUniqueFindingIds(Array.from(seen.entries()).map(([rootCauseKey, { finding, sources, ids, types, variants }]) => ({
+  const primaryDeduped = ensureUniqueFindingIds(Array.from(seen.entries()).map(([rootCauseKey, { finding, sources, ids, types, variants }]) => ({
     ...finding,
     rootCauseKey,
     corroborationCount: sources.size,
@@ -2643,6 +2771,134 @@ export function deduplicateFindings(findings: FindingV2[]): FindingV2[] {
         }
       : undefined,
   })));
+
+  // Location-based fallback merge: two findings that share (file, function) and
+  // have overlapping line ranges describe the same bug even when
+  // `classifyMechanismFamily` puts them in different families (e.g., F1 was
+  // emitted twice as `accounting-invariant-break` AND
+  // `logic-error-reward-inflation` — same file, same function, overlapping
+  // lines, different mechanism token → different rootCauseKey → primary dedup
+  // missed them). This second pass closes that hole without weakening the
+  // primary key.
+  return mergeFindingsByLocation(primaryDeduped, severityOrder);
+}
+
+/**
+ * Merge findings that the primary rootCauseKey dedup missed because the
+ * mechanism family classifier produced different keys for the same bug.
+ * Groups by (file, function); within a group, merges findings whose line
+ * ranges overlap or are adjacent (within 4 lines) AND whose asset/actor
+ * variant tokens agree (so we don't accidentally collapse same-location
+ * findings about distinct assets — e.g., USDC and WETH withdraw paths).
+ * The merged finding keeps the higher-evidence version (same tiebreaker
+ * as primary dedup) and accumulates all source ids + perspectives.
+ */
+function findingAssetActorSignature(f: FindingV2): string {
+  const text = [
+    f.description,
+    f.brokenAssumption ?? '',
+    f.exploitScenario?.join(' ') ?? '',
+    f.prerequisites?.join(' ') ?? '',
+    f.hunterExploitPath?.sinkOperation ?? '',
+  ].join(' ').toLowerCase();
+  const actor = extractVariantToken(text, [
+    /\b(actor|attacker|caller|user|owner|admin|keeper|liquidator|borrower|depositor|staker)\s*[:=]\s*([a-z0-9_\-]{2,48})\b/i,
+    /\b(anyone|owner|admin|keeper|liquidator|borrower|depositor|staker|attacker)\b/i,
+  ]);
+  const asset = extractVariantToken(text, [
+    /\b(asset|token|collateral|debt|reward|share|underlying)\s*[:=]\s*([a-z0-9_\-]{2,48})\b/i,
+    /\b(usdc|usdt|dai|weth|eth|wbtc|share|reward|collateral|debt)\b/i,
+  ]);
+  return `${actor}|${asset}`;
+}
+
+function mergeFindingsByLocation(
+  findings: FindingV2[],
+  severityOrder: Record<string, number>,
+): FindingV2[] {
+  if (findings.length <= 1) return findings;
+
+  const byLocation = new Map<string, FindingV2[]>();
+  for (const f of findings) {
+    if (!f.file || !f.function) {
+      byLocation.set(`__nolocation::${f.id}`, [f]);
+      continue;
+    }
+    const key = `${f.file}::${f.function}`;
+    const list = byLocation.get(key) ?? [];
+    list.push(f);
+    byLocation.set(key, list);
+  }
+
+  const overlaps = (a: [number, number] | undefined, b: [number, number] | undefined): boolean => {
+    if (!a || !b) return false;
+    const aStart = Math.min(a[0], a[1]);
+    const aEnd = Math.max(a[0], a[1]);
+    const bStart = Math.min(b[0], b[1]);
+    const bEnd = Math.max(b[0], b[1]);
+    return aStart <= bEnd + 4 && bStart <= aEnd + 4; // overlap or within 4 lines
+  };
+
+  const out: FindingV2[] = [];
+  for (const [, group] of byLocation) {
+    if (group.length === 1) {
+      out.push(group[0]);
+      continue;
+    }
+    // Cluster within the group by line-range overlap.
+    const used = new Set<number>();
+    for (let i = 0; i < group.length; i++) {
+      if (used.has(i)) continue;
+      const cluster: FindingV2[] = [group[i]];
+      used.add(i);
+      const sigI = findingAssetActorSignature(group[i]);
+      for (let j = i + 1; j < group.length; j++) {
+        if (used.has(j)) continue;
+        // Same location AND overlapping lines AND matching asset/actor signature
+        // (so we don't fold a USDC-withdraw finding into a WETH-withdraw one
+        // just because they share file+function).
+        if (
+          overlaps(group[i].lines, group[j].lines) &&
+          findingAssetActorSignature(group[j]) === sigI
+        ) {
+          cluster.push(group[j]);
+          used.add(j);
+        }
+      }
+      if (cluster.length === 1) {
+        out.push(cluster[0]);
+        continue;
+      }
+      // Pick best-evidenced as primary, merge corroboration metadata from rest.
+      cluster.sort((a, b) => {
+        const ea = evidenceScore(a);
+        const eb = evidenceScore(b);
+        if (ea !== eb) return eb - ea;
+        return (severityOrder[b.severity] ?? 0) - (severityOrder[a.severity] ?? 0);
+      });
+      const primary = cluster[0];
+      const allIds = new Set<string>([primary.id, ...(primary.mergedFindingIds ?? [])]);
+      const allPerspectives = new Set<string>([primary.perspective, ...(primary.sourcePerspectives ?? [])]);
+      const allTypes = new Set<string>([primary.type, ...(primary.variantTypes ?? [])]);
+      for (let k = 1; k < cluster.length; k++) {
+        const sec = cluster[k];
+        allIds.add(sec.id);
+        (sec.mergedFindingIds ?? []).forEach((id) => allIds.add(id));
+        allPerspectives.add(sec.perspective);
+        (sec.sourcePerspectives ?? []).forEach((p) => allPerspectives.add(p));
+        allTypes.add(sec.type);
+        (sec.variantTypes ?? []).forEach((t) => allTypes.add(t));
+      }
+      out.push({
+        ...primary,
+        corroborationCount: allPerspectives.size,
+        mergedFindingIds: [...allIds].sort(),
+        sourcePerspectives: [...allPerspectives].sort(),
+        variantTypes: [...allTypes].sort(),
+      });
+    }
+  }
+  return out;
 }
 
 /**

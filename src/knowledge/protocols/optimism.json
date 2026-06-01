@@ -1,0 +1,915 @@
+{
+  "id": "optimism",
+  "displayName": "Optimism (OP Stack L1, Stage 1 with Fault Proof System)",
+  "type": "l2-rollup",
+  "immunefiSlug": "optimism",
+  "bountyMeta": {
+    "program": "https://immunefi.com/bug-bounty/optimism/",
+    "scopePage": "https://immunefi.com/bug-bounty/optimism/scope/",
+    "informationPage": "https://immunefi.com/bug-bounty/optimism/information/",
+    "criticalMaxUsd": 2000042,
+    "criticalFloorUsd": 75000,
+    "criticalFormula": "10% of funds directly affected, capped at $2,000,042",
+    "highFlatUsd": 50000,
+    "mediumFlatUsd": 15000,
+    "primacyOfImpact": true,
+    "inScopeContracts": [
+      { "name": "OptimismPortal", "address": "0xbEb5Fc579115071764c7423A4f12eDde41f106Ed", "chain": "mainnet", "since": "2024-03-11", "kind": "proxy" },
+      { "name": "OptimismPortal2 implementation (May 2024)", "address": "0xe2F826324b2faf99E513D16D266c3F80aE87832B", "chain": "mainnet", "since": "2024-05-29", "kind": "impl" },
+      { "name": "OptimismPortal2 implementation (current Holocene-era)", "address": "0x97cebbf8959e2a5476fbe9b98a21806ec234609b", "chain": "mainnet", "since": "2024-05-29", "kind": "impl" },
+      { "name": "L1CrossDomainMessenger (ResolvedDelegateProxy)", "address": "0x25ace71c97B33Cc4729CF772ae268934F7ab5fA1", "chain": "mainnet", "since": "2024-03-11", "kind": "proxy" },
+      { "name": "L1StandardBridge (L1ChugSplashProxy)", "address": "0x99C9fc46f92E8a1c0deC1b1747d010903E884bE1", "chain": "mainnet", "since": "2024-03-11", "kind": "proxy" },
+      { "name": "L1ERC721Bridge", "address": "0x5a7749f83b81B301cAb5f48EB8516B986DAef23D", "chain": "mainnet", "since": "2024-03-11", "kind": "proxy" },
+      { "name": "L2OutputOracle", "address": "0xdfe97868233d1aa22e815a266982f2cf17685a27", "chain": "mainnet", "since": "2024-03-11", "kind": "proxy" },
+      { "name": "OptimismMintableERC20Factory", "address": "0x75505a97BD334E7BD3C476893285569C4136Fa0F", "chain": "mainnet", "since": "2024-03-11", "kind": "proxy" },
+      { "name": "DisputeGameFactory", "address": "0xe5965Ab5962eDc7477C8520243A95517CD252fA9", "chain": "mainnet", "since": "2024-05-29", "kind": "proxy" },
+      { "name": "FaultDisputeGame", "address": "0x4146DF64D83acB0DcB0c1a4884a16f090165e122", "chain": "mainnet", "since": "2025-10-03", "kind": "impl", "notes": "PERMISSIONLESS variant — added to scope Oct 2025. Highest payout surface alongside MIPS + PreimageOracle." },
+      { "name": "PermissionedDisputeGame", "address": "0xE9daD167EF4DE8812C1abD013Ac9570C616599A0", "chain": "mainnet", "since": "2025-10-03", "kind": "impl" },
+      { "name": "AnchorStateRegistry", "address": "0x18DAc71c228D1C32c99489B7323d441E1175e443", "chain": "mainnet", "since": "2025-10-03", "kind": "proxy" },
+      { "name": "DelayedWETH", "address": "0xE497B094d6DbB3D5E4CaAc9a14696D7572588d14", "chain": "mainnet", "since": "2025-10-03", "kind": "proxy", "notes": "Bond escrow; 7-day delay; owner backdoor is intended" },
+      { "name": "MIPS", "address": "0x0f8EdFbDdD3c0256A80AD8C0F2560B1807873C9c", "chain": "mainnet", "since": "2025-10-03", "kind": "impl", "notes": "On-chain MIPS-32 interpreter — Cannon FPVM step verifier" },
+      { "name": "PreimageOracle", "address": "0xD326E10B8186e90F4E2adc5c13a2d0C137ee8b34", "chain": "mainnet", "since": "2025-10-03", "kind": "impl", "notes": "FPS preimage commitment store" },
+      { "name": "SystemConfig", "address": "0x229047fed2591dbec1eF1118d64F7aF3dB9EB290", "chain": "mainnet", "since": "2024-03-11", "kind": "proxy" },
+      { "name": "AddressManager (Lib_AddressManager)", "address": "0xdE1FCfB0851916CA5101820A69b13a4E276bd81F", "chain": "mainnet", "since": "2024-03-11", "kind": "impl" },
+      { "name": "ProxyAdmin", "address": "0x543bA4AADBAb8f9025686Bd03993043599c6fB04", "chain": "mainnet", "since": "2024-03-11", "kind": "impl" },
+      { "name": "PolicyEngineStaking", "address": "unknown (verify on bounty page)", "chain": "mainnet", "since": "2026-05-21", "kind": "unknown", "notes": "Added 2026-05-21; identity not documented in known specs. Verify before relying on this asset." }
+    ],
+    "outOfScopeOffChain": ["op-geth", "op-node", "op-dispute-mon", "op-batcher (Alt-DA paths)"],
+    "knownIssuesSmartContractsDoc": "https://docs.google.com/document/d/1injxmWl88FFE0IIaXyfviD4vaoO8xTBsKUakAZ_a3M8/ (HTTP 410 as of 2026-05-31 — Immunefi may have moved it)",
+    "knownIssuesDltDoc": "https://docs.google.com/document/d/16Fo6ET4pXK4hNxxg6ImpHk6vnie39Nb1dzUPO_eBYXw/"
+  },
+  "fingerprint": {
+    "deps": [
+      "@eth-optimism/contracts-bedrock",
+      "@eth-optimism/contracts",
+      "@eth-optimism/sdk",
+      "@rari-capital/solmate",
+      "@openzeppelin/contracts",
+      "@openzeppelin/contracts-upgradeable",
+      "solady"
+    ],
+    "dirs": [
+      "packages/contracts-bedrock",
+      "packages/contracts-bedrock/src",
+      "packages/contracts-bedrock/src/L1",
+      "packages/contracts-bedrock/src/L2",
+      "packages/contracts-bedrock/src/dispute",
+      "packages/contracts-bedrock/src/dispute/lib",
+      "packages/contracts-bedrock/src/dispute/interfaces",
+      "packages/contracts-bedrock/src/dispute/weth",
+      "packages/contracts-bedrock/src/cannon",
+      "packages/contracts-bedrock/src/cannon/interfaces",
+      "packages/contracts-bedrock/src/universal",
+      "packages/contracts-bedrock/src/libraries",
+      "packages/contracts-bedrock/src/libraries/rlp",
+      "packages/contracts-bedrock/src/libraries/trie",
+      "packages/contracts-bedrock/src/legacy",
+      "packages/contracts-bedrock/src/vendor",
+      "src/L1",
+      "src/L2",
+      "src/dispute",
+      "src/cannon",
+      "src/universal"
+    ],
+    "symbols": [
+      "OptimismPortal",
+      "OptimismPortal2",
+      "L1CrossDomainMessenger",
+      "L2CrossDomainMessenger",
+      "CrossDomainMessenger",
+      "L1StandardBridge",
+      "L2StandardBridge",
+      "L1ERC721Bridge",
+      "L2OutputOracle",
+      "DisputeGameFactory",
+      "FaultDisputeGame",
+      "PermissionedDisputeGame",
+      "AnchorStateRegistry",
+      "DelayedWETH",
+      "WETH98",
+      "PreimageOracle",
+      "MIPS",
+      "MIPS64",
+      "BigStepper",
+      "IBigStepper",
+      "ProxyAdmin",
+      "OptimismMintableERC20Factory",
+      "OptimismMintableERC20",
+      "ResolvedDelegateProxy",
+      "L1ChugSplashProxy",
+      "Proxy",
+      "SystemConfig",
+      "SuperchainConfig",
+      "ResourceMetering",
+      "ReinitializableBase",
+      "ProxyAdminOwnedBase",
+      "AddressAliasHelper",
+      "AddressManager",
+      "Lib_AddressManager",
+      "Hashing",
+      "Encoding",
+      "Constants",
+      "Predeploys",
+      "Types",
+      "SafeCall",
+      "Bytes",
+      "Storage",
+      "PortalErrors",
+      "Burn",
+      "EOA",
+      "Features",
+      "Arithmetic",
+      "SecureMerkleTrie",
+      "MerkleTrie",
+      "RLPReader",
+      "RLPWriter",
+      "RLPErrors",
+      "LibPosition",
+      "LibUDT",
+      "Position",
+      "Claim",
+      "GameType",
+      "GameStatus",
+      "Duration",
+      "Hash",
+      "Timestamp",
+      "ClaimData",
+      "OutputRoot",
+      "ResolutionCheckpoint",
+      "IDisputeGame",
+      "IDisputeGameFactory",
+      "IFaultDisputeGame",
+      "IAnchorStateRegistry",
+      "IDelayedWETH",
+      "IWETH",
+      "IPreimageOracle",
+      "IInitializable",
+      "IETHLockbox",
+      "IResourceMetering",
+      "ISystemConfig",
+      "ISuperchainConfig",
+      "IOptimismPortal2",
+      "IProxyAdminOwnedBase",
+      "ISemver"
+    ],
+    "testKeywords": [
+      "OptimismPortal",
+      "DisputeGameFactory",
+      "FaultDisputeGame",
+      "PermissionedDisputeGame",
+      "AnchorStateRegistry",
+      "MIPS",
+      "PreimageOracle",
+      "DelayedWETH",
+      "withdrawalTransaction",
+      "proveWithdrawalTransaction",
+      "finalizeWithdrawalTransaction",
+      "depositTransaction",
+      "anchorState",
+      "tryUpdateAnchorState",
+      "setAnchorState",
+      "outputRoot",
+      "rootClaim",
+      "respectedGameType",
+      "respectedGameTypeUpdatedAt",
+      "disputeGameBlacklist",
+      "PROOF_MATURITY_DELAY_SECONDS",
+      "disputeGameFinalityDelaySeconds",
+      "MAX_CLOCK_DURATION",
+      "CLOCK_EXTENSION",
+      "MAX_GAME_DEPTH",
+      "SPLIT_DEPTH",
+      "ABSOLUTE_PRESTATE",
+      "initLPP",
+      "squeezeLPP",
+      "addLeavesLPP",
+      "loadPrecompilePreimagePart",
+      "loadKeccak256PreimagePart",
+      "loadSha256PreimagePart",
+      "loadBlobPreimagePart",
+      "claimCredit",
+      "successfulMessages",
+      "failedMessages",
+      "relayMessage",
+      "sendMessage"
+    ]
+  },
+  "trustModel": "Optimism is a Stage-1 optimistic rollup. The trust model is publicly documented (docs.optimism.io/op-stack/fault-proofs/explainer) as relying on a permissionless Fault Dispute Game backstopped by a Guardian role (the Optimism Security Council) that can pause withdrawals, blacklist games, or fall back to PermissionedDisputeGame in case of FPS failure. The Security Council is trusted; the Sequencer / Proposer is trusted for liveness; ProxyAdmin (multisig) is trusted with upgrade authority over all L1 proxies; DelayedWETH owner is trusted as a bond-recovery backstop; the honest-challenger liveness assumption underpins the entire FDG. Withdrawals from L2 must (1) prove against an output root produced by a DEFENDER_WINS dispute game, (2) wait PROOF_MATURITY_DELAY_SECONDS post-prove, AND (3) wait disputeGameFinalityDelaySeconds (the airgap) post-resolve — both delays are intentional to give Guardian time to intervene. The Fault Proof System uses MIPS-on-chain to step through op-program traces, with PreimageOracle providing 32-byte chunks of L2 state (Keccak/SHA256/blob types). Bond mechanics: at each move depth a bond is required (scaling exponentially with depth); the leftmost-counter to an incorrect subgame root receives the bond on resolution; honest claimants get their bond back; bonds flow through DelayedWETH with a 7-day delay. Critical findings (per Immunefi $2,000,042 critical tier) require unauthorized fund withdrawal, double-spend of L2→L1 withdrawals, bypass of the proof-maturity / airgap delay, unauthenticated state-root publication, FaultDisputeGame state corruption that brings down the entire game type, or MIPS/PreimageOracle divergence that lets attacker forge a fraudulent proof — WITHOUT assuming compromised Sequencer/Proposer/Guardian/ProxyAdmin/DelayedWETH-owner, and WITHOUT relying on Immunefi-listed exclusions (proof of whale, ResolvedDelegateProxy storage collision, cross-chain gas griefing, MAX_RESOURCE_LIMIT deposit DoS, stranded contract-deposited ETH, bridge token footguns, Alt-DA paths). Two OptimismPortal2 implementations are simultaneously in scope (May 2024 version at 0xe2F8...832B + current Holocene-era at 0x97ce...609b) with material code diff; treat as distinct surfaces.",
+  "invariants": [
+    "Withdrawal single-finalization: finalizedWithdrawals[hash] can transition false→true exactly once. Re-prove against a different gameProxy MUST NOT reset this. Source: specs.optimism.io/protocol/withdrawals.html.",
+    "Withdrawal proof maturity gate: finalizeWithdrawalTransaction MUST require block.timestamp ≥ provenWithdrawals[hash][submitter].timestamp + PROOF_MATURITY_DELAY_SECONDS AND the chosen dispute game's resolvedAt + disputeGameFinalityDelaySeconds ≤ block.timestamp. Both delays apply.",
+    "Withdrawal-game state gate: at finalize time, the chosen ProvenWithdrawal.disputeGameProxy.status() MUST equal GameStatus.DEFENDER_WINS AND MUST NOT be in disputeGameBlacklist AND its gameType MUST equal respectedGameType (set when the proof was submitted, not the current value).",
+    "Anchor monotonicity: AnchorStateRegistry.anchors[gameType] advances only when game.l2BlockNumber() > current anchor's l2BlockNumber AND game.status() == DEFENDER_WINS. Stale or rolled-back anchors MUST NOT be accepted.",
+    "Anchor blacklist-awareness: tryUpdateAnchorState MUST consult disputeGameBlacklist before accepting a game's anchor update; a blacklisted game MUST NOT poison the anchor (Sherlock 003-M / 009-M; mitigated in registry refactor).",
+    "Anchor per-game-type isolation: anchors[gameType_A] and anchors[gameType_B] are independent; one game type's resolution MUST NOT advance another type's anchor (game.gameData().gameType is the authoritative key, with strict equality not low-byte equality).",
+    "Per-game uniqueness: DisputeGameFactory.games(gameType, rootClaim, extraData) MUST be unique per (gameType, rootClaim, extraData) tuple; duplicate creation reverts. Reorg edge case: same tuple post-reorg should still be referenceable (Sherlock 013-M).",
+    "Game lifecycle ordering: claim moves (attack/defend/move/step) MUST revert if the game.status is already CHALLENGER_WINS or DEFENDER_WINS; resolveClaim MUST require all child subgames resolved before the parent (Sherlock 003-H, 008-H, 010-H; C4 #97).",
+    "Clock arithmetic: nextDuration check MUST use ≥ MAX_CLOCK_DURATION, not == (C4 #94). The acting party's clock — not the parent's — is what expires for a move; per-side clocks (Sherlock 004-H).",
+    "CLOCK_EXTENSION semantics: the grandchild-clock extension at MAX_GAME_DEPTH-1 MUST be (CHALLENGE_PERIOD + CLOCK_EXTENSION), not the bare CLOCK_EXTENSION (C4 H-02 #29 fix). At SPLIT_DEPTH+1 (initial execution-trace generation boundary) the larger extension applies as well (C4 M-06).",
+    "L2 block number cap in dispute: DISPUTED_L2_BLOCK_NUMBER passed to the VM MUST be min(startingOutputRoot.l2BlockNumber + disputedPos.traceIndex(SPLIT_DEPTH) + 1, l2BlockNumber()) — uncapped value lets fraud-proof keep executing past the claim (C4 H-01 #36 fix).",
+    "PreimageOracle LPP single-init: initLPP MUST revert when proposalMetadata[proposer][uuid] != 0; squeezeLPP MUST require metaData.timestamp() != 0 AND block.timestamp - timestamp > CHALLENGE_PERIOD AND bytesProcessed == claimedSize (C4 H-03 #27, H-05 #13).",
+    "PreimageOracle precompile whitelist: loadPrecompilePreimagePart MUST validate the precompile address against an allowlist (the L2 accelerated-precompiles set) AND validate staticcall returndatasize matches expected output (C4 #78, #25).",
+    "Bond distribution rule: leftmost-counter to an incorrect subgame root receives the bond; the subgame root claimant gets the bond back IFF resolves correctly. Defense moves on the parent are NOT counters and MUST be excluded from leftmost-counter selection (Sherlock 002-H).",
+    "Claimant identity: initial claim records claimant = msg.sender, NOT tx.origin (Sherlock 007-H #194 — Trust's smart-wallet bond theft).",
+    "Parent identification: move(parentIndex, claim) MUST also accept parent claim hash and revert on mismatch — pure-index parent identity loses bond on chain reorg (Sherlock 011-H #201).",
+    "Bond covers counter cost: getRequiredBond MUST produce a bond ≥ the gas cost of a possible counter at every depth.",
+    "Multi-submitter withdrawal proof: provenWithdrawals[hash][submitter] tracks per-submitter proofs (post-Bedrock-FPS-upgrade shape — multiple proofs per hash allowed). proofSubmitters[hash][] is the discovery list at finalize-time. Re-prove against a different game MUST restart the timestamp for that (hash, submitter) pair (Sherlock 008-M #158).",
+    "successfulMessages ∩ failedMessages = ∅: a cross-domain message hash MUST be in exactly one of the messenger's two maps at any time. A hash in successfulMessages MUST NEVER be removed or relayed again (specs.optimism.io/protocol/messengers.html).",
+    "L1→L2 address aliasing: when msg.sender is a contract in OptimismPortal.depositTransaction, the L2-side sender MUST be aliased by adding 0x1111000000000000000000000000000000001111 (AddressAliasHelper). Un-aliased or wrongly-aliased = sender spoof.",
+    "OptimismMintableERC20 symmetry: bridge interactions MUST verify the remote token's REMOTE_TOKEN and BRIDGE pointers match the local pair; cross-chain mint without symmetric burn = inflation.",
+    "Cannon MIPS step determinism: on-chain MIPS.step result for any (state, pc, opcode) MUST equal the off-chain cannon-Go reference for the same instruction. SRAV must mask shift amount with &0x1F; LH/LHU must require address & 0x1 == 0; ADD/ADDI/SUB must trap on signed overflow; readMem/writeMem must require address ≤ MAX_MEMORY_ADDRESS (C4 cluster: #41 SRAV, #82 LH/LHU, #15 ADD/ADDI/SUB, #76 mem bounds, #85 mul).",
+    "Cannon panic ≠ halt: a MIPS panic MUST be distinguishable from a legitimate halted state in the VM output, otherwise SPLIT_DEPTH parity can be set up to make panic-claims uncontestable (C4 M-05 #54).",
+    "step() called only IN_PROGRESS: FaultDisputeGame.step() MUST revert when the root claim or game has already resolved (C4 #97, Sherlock 010-H).",
+    "DelayedWETH per-credit unlock: withdrawals[msg.sender][_guy].timestamp accumulation MUST track per-credit unlock times rather than restart on every credit (Sherlock 006-M #195).",
+    "Game-type cast width: LibUDT.raw() and all GameType comparisons MUST use the full uint32, not low-byte uint8 (Sherlock 024-M #84).",
+    "LibPosition index width: indexAtDepth MUST use uint128 (or larger) — uint64 overflows at depths past 64 (Sherlock 022-M #222).",
+    "Withdrawal external-call atomicity: finalizedWithdrawals[hash] = true MUST happen AFTER the external call succeeds, OR the function MUST revert on call failure outside ESTIMATION mode (Sherlock 005-H #145).",
+    "Atomic guardian rotation: outgoing Guardian MUST NOT retain authority during multi-step replacement; respectedGameTypeUpdatedAt MUST NOT be mutated mid-rotation (Sherlock 020-M #161).",
+    "DisputeGameFactory init bond: implementation MUST NOT be set before its init bond — atomic gate (Sherlock 010-M #87)."
+  ],
+  "historicalExploitClasses": [
+    "[C4 2024-07 H-03 #27 — LPP re-initLPP after challenge period] initLPP read existing metadata instead of starting from zero and didn't reject already-initialized slots; squeezeLPP could mutate finalized commitments. Fix in PreimageOracle requires `revert if metadata != 0` in initLPP + `bytesProcessed == claimedSize` in squeezeLPP. Re-discoveries on the deployed PreimageOracle bytecode are FIXED-AND-OUT-OF-SCOPE. Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/27.",
+    "[C4 2024-07 H-05 #13 — squeezeLPP _finalize=false bypass] squeezeLPP's elapsed-time check used metaData.timestamp() which is only set when addLeavesLPP is called with _finalize=true; with _finalize=false timestamp=0 and the check passed trivially. Fix: squeezeLPP must require timestamp != 0. Re-discoveries are FIXED. Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/13.",
+    "[C4 2024-07 H-02 #29 — CLOCK_EXTENSION < CHALLENGE_PERIOD at MAX_GAME_DEPTH] honest challenger could be out of chess-clock before LPP becomes valid. Fix: at MAX_GAME_DEPTH-1 grant (CHALLENGE_PERIOD + CLOCK_EXTENSION). Re-discoveries on FaultDisputeGame move() at depth boundary are FIXED. Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/29.",
+    "[C4 2024-07 H-01 #36 — DISPUTED_L2_BLOCK_NUMBER uncapped] DISPUTED_L2_BLOCK_NUMBER passed to MIPS VM was not capped at game.l2BlockNumber(); op-program ran past the claim. Fix: min(startingOutputRoot.l2BlockNumber + disputedPos.traceIndex(SPLIT_DEPTH) + 1, l2BlockNumber()). Re-discoveries are FIXED. Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/36.",
+    "[C4 2024-07 H-04 #22 — bn256Pairing not reproducible on L1] L2 invocation of bn256Pairing with large input could exceed L1 gas reproducibility budget. Re-discoveries on accelerated-precompile gas budgets are FIXED via whitelist + headroom. Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/22.",
+    "[C4 2024-07 MIPS instruction conformance cluster — #41 SRAV, #15 ADD/ADDI/SUB, #82 LH/LHU, #76 readMem/writeMem bounds, #85 mul] MIPS opcode handlers diverged from MIPS32 hardware semantics: SRAV missing &0x1F shift mask, ADD/ADDI/SUB no signed-overflow trap, LH/LHU no alignment check, memory ops no upper-bound on 32-bit address, mul silently truncated overflow. ALL FIXED. Re-discoveries against the deployed MIPS bytecode for the same opcodes are FIXED-AND-OUT-OF-SCOPE. Sources: issues/41, /15, /82, /76, /85 in https://github.com/code-423n4/2024-07-optimism-findings.",
+    "[C4 2024-07 M-03 #78 — PreimageOracle precompile pre-pop unwhitelisted] loadPrecompilePreimagePart accepted any address as a precompile. Fix: whitelist the accelerated-precompiles set. Re-discoveries are FIXED. Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/78.",
+    "[C4 2024-07 M-05 #54 — MIPS panic vs halt = unchallengeable claim] panic and halt produced indistinguishable VM output; bisection cannot resolve at panic boundary if SPLIT_DEPTH parity is wrong. Fix: odd SPLIT_DEPTH (and longer-term: distinguish panic vs halt). Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/54.",
+    "[C4 2024-07 #94 — Clock duration check == not ≥] move() reverted only on exact equality with MAX_CLOCK_DURATION, not exceeding. Fix: use ≥. Re-discoveries FIXED. Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/94.",
+    "[C4 2024-07 #97 — step() callable after resolveClaim] step() at MAX_GAME_DEPTH could be invoked after root resolution to flip a counter. Fix: require root unresolved in step(). Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/97.",
+    "[C4 2024-07 #25 — Uncaught precompile revert in PreimageOracle staticcalls] staticcalls returning success=true with empty returndata accepted as valid. Fix: validate returndatasize matches expectation. Source: https://github.com/code-423n4/2024-07-optimism-findings/issues/25.",
+    "[C4 2024-07 M-08 — LPP gas not bond-reimbursable] honest defender's LPP gas costs unrecoverable from bond distribution. Fix: include LPP gas in bond payout path. Source: https://code4rena.com/reports/2024-07-optimism (M-08).",
+    "[C4 2024-07 M-09 — Honest move invalid after chain reorg = bond loss] in-flight honest move can be slashed if L1 reorg invalidates the parent path. Mitigation: parent hash identification (also covered by Sherlock 011-H). Source: https://code4rena.com/reports/2024-07-optimism (M-09).",
+    "[C4 2024-07 M-11 — Continuous game creation prevents anchor update] anchor advancement could be DoS'd by spam game creation. Mitigation: rate-limit or finalized-driven advancement. Source: https://code4rena.com/reports/2024-07-optimism (M-11).",
+    "[Sherlock 2024-02 001-H #90 — Fault game factory DoS via malicious l2BlockNumber] DEFENDER_WINS game with l2BlockNumber = type(uint256).max poisoned the single-anchor storage; every subsequent game reverted. FIX: registry refactor to track validated claims in a mapping. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/90.",
+    "[Sherlock 2024-02 002-H #118 — Defense moves treated as counters in bond payout] resolveClaim's leftmost-uncountered selection counted defense moves as counters, mis-paying bonds. Fix: exclude defense moves. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/118.",
+    "[Sherlock 2024-02 003-H #164 — Leaf bond locked when parent resolves before leaf] resolveClaim let parent resolve while leaf still unresolved; leaf bond becomes unclaimable until DelayedWETH owner rescue. Fix: require all leaves resolved before parent. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/164.",
+    "[Sherlock 2024-02 004-H #144 — Off-by-one clock check premature resolution] expired-clock check summed parent's clock with elapsed-since-parent's-last-move (which belongs to the child). Fix: per-side clocks. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/144.",
+    "[Sherlock 2024-02 005-H #145 — Withdrawal locked when external call fails] finalizedWithdrawals[hash] set BEFORE external call; revert-on-failure only in ESTIMATION mode. Real users with reverting target lost funds. Fix: success-then-mark or revert outside estimation. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/145.",
+    "[Sherlock 2024-02 006-H #8 — Subgame won at last second via late counter] no minimum reaction window before resolution. Fix: enforce window. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/8.",
+    "[Sherlock 2024-02 007-H #194 — tx.origin bond theft for smart wallets] claimData.claimant = tx.origin let smart-wallet bonds be stolen by impersonating tx.origin. Fix: msg.sender from factory. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/194.",
+    "[Sherlock 2024-02 008-H #78 — Counter-claims after resolution, deadlocking game] clock for one side could expire while the other still had time; resolve + subsequent move created OutOfOrderResolution deadlock. Fix: disallow move on RESOLVED claims. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/78.",
+    "[Sherlock 2024-02 009-H #130 — Unvalidated root claim via parity check] _verifyExecBisectionRoot conflated attack moves with same-parity defense moves; invalid VM status byte slipped through. Fix: rewrite parity logic. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/130.",
+    "[Sherlock 2024-02 010-H #168 — move() callable after resolveClaim freezes tree] move on resolved claim creates OutOfOrderResolution upstream. Fix: reject move on resolved claims. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/168.",
+    "[Sherlock 2024-02 011-H #201 — Bond loss on reorg in move()] parentIndex-only identification lost bond on reorg. Fix: include parent claim hash. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/201.",
+    "[Sherlock 2024-02 003-M #68 (zigtur) — Permanent withdrawal DoS via blacklisted game resolution] tryUpdateAnchorState advanced anchor on DEFENDER_WINS and was not unwound when game later blacklisted. Marked Won't-Fix at time of judging; addressed via subsequent registry refactor + blacklist-aware update. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/68.",
+    "[Sherlock 2024-02 009-M #81 — Blacklisted games still update anchor state] tryUpdateAnchorState didn't consult disputeGameBlacklist; blacklisted game could call back and poison anchor. Fix: blacklist check in registry. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/81.",
+    "[Sherlock 2024-02 024-M #84 — GameType uint32→uint8 cast] LibUDT.raw() downcast to uint8 collapsed distinct types sharing low byte. Fix: return uint32. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/84.",
+    "[Sherlock 2024-02 022-M #222 — indexAtDepth uint64 overflow at deep positions] indexAtDepth overflowed at depths past 64. Fix: widen to uint128+. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/222.",
+    "[Sherlock 2024-02 023-M #212 — MAX_GAME_DEPTH=127 infinite game] recursion termination overflowed; leaf condition never met. Fix: depth math correction. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/212.",
+    "[Sherlock 2024-02 005-M #82 — OptimismPortal → OptimismPortal2 layout collision] storage-layout mismatch in proxy upgrade. Fix: layout reconciliation. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/82.",
+    "[Sherlock 2024-02 019-M #83 — ClonesWithImmutableArgs length overwrite] crafted extraData could overwrite trailing init bytes, deploying a proxy with mismatched immutable args. Fix: bound length / safer clone. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/83.",
+    "[Sherlock 2024-02 008-M #158 — Re-prove keeps original timestamp] re-prove against new game inherits old timestamp, sidestepping proof delay. Fix: reset timestamp on re-prove. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/158.",
+    "[Sherlock 2024-02 011-M #193 — DelayedWETH safety mechanism bypass] owner-recovery uses current approval rather than per-withdrawal state. Fix: per-withdrawal tracking. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/193.",
+    "[Sherlock 2024-02 010-M #87 — Unbonded games via setImplementation before setInitBond] non-atomic owner txs allowed zero-bond game creation. Fix: atomic gate. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/87.",
+    "[Sherlock 2024-02 020-M #161 — Outgoing Guardian retains authority during rotation] guardian could mutate respectedGameTypeUpdatedAt mid-handover. Fix: atomic rotation. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/161.",
+    "[Sherlock 2024-02 006-M #195 — DelayedWETH delay reset spam] per-account delay restarted on every credit; attacker could grief victim by spamming micro-credits. Fix: per-credit unlock tracking. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/195.",
+    "[Sherlock 2024-02 015-M #97 — MEV on bonds via mempool front-run] only first counter to a parent gets the bond; searchers front-run honest counters. Mitigation: commit-reveal proposed. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/97.",
+    "[Sherlock 2024-02 012-M #7 — resolveClaim OOG via subgame array growth] no per-resolution gas accounting; spam grew subgame arrays past block gas limit. Fix: chunked resolution. Source: https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/7.",
+    "[OP Mainnet 2022 Infinite ETH Bug] Pre-Bedrock L1CrossDomainMessenger balance-tracking bug. Fixed by OptimismPortal architecture redesign; the post-Bedrock surface does not contain this bug. Re-discoveries against the post-Bedrock portal are not applicable."
+  ],
+  "notABug": [
+    "Stage-1 trust model: Guardian (Optimism Security Council) is trusted to pause withdrawals, blacklist games, mutate respectedGameType, set anchor state, and fall back to PermissionedDisputeGame. Reports requiring 'if Guardian acts maliciously' are centralization, not bug. Source: https://docs.optimism.io/op-stack/fault-proofs/explainer.",
+    "ProxyAdmin (Optimism Foundation multisig) has upgrade authority over all L1 proxies. Reports requiring 'if ProxyAdmin upgrades to malicious impl' are excluded as centralization.",
+    "Sequencer / Proposer is trusted for liveness (they may go offline). Reports based on 'sequencer censors transactions' or 'proposer doesn't propose' are not protocol bugs.",
+    "DelayedWETH owner is trusted to recover bonds via `hold()` and `recover()` paths. 'Owner can rug DelayedWETH' is the documented backstop, not a bug. File only if a non-owner can trigger these paths.",
+    "Honest-challenger liveness assumption: the entire Fault Dispute Game's security rests on at least one rational online honest challenger existing (backstopped by Guardian if not). 'Honest challenger is offline' is the trust assumption, not a bug.",
+    "7-day challenge period + airgap finality delay are intentional. Withdrawals are intentionally slow.",
+    "L2 gas not refunded on failed deposits — L2 gas is pre-paid on L1 and is non-refundable by design.",
+    "Address aliasing: contract callers of OptimismPortal.depositTransaction have their L2-side address transformed by +0x1111...1111. This is intentional to prevent L1 contract addresses from impersonating L2 EOAs.",
+    "OptimismPortal can send arbitrary L1 messages with msg.sender == OptimismPortal. Any L1 contract that trusts msg.sender==OptimismPortal blindly is the consumer contract's responsibility, not a portal bug.",
+    "Cross-domain replay: portal layer has NO replay. Replay exists at messenger layer via successfulMessages/failedMessages. 'Portal-layer failed call can't be re-tried' is by design.",
+    "Cannon MIPS simplifying assumptions (per specs.optimism.io/fault-proof/cannon-fault-proof-vm.html): no compiler verification, no memory-alignment trap for memory ops, no integer-overflow exception for arithmetic that the compiler doesn't rely on, no heap-overrun memory protection. The on-chain MIPS only matches off-chain cannon-Go for the supported subset; unsupported opcodes raise an exception.",
+    "Multiple game types coexist; only respectedGameType finalizes withdrawals. 'I deployed a custom game type and it doesn't finalize' is the documented behavior.",
+    "Bridge token symmetry: arbitrary ERC20 tokens are NOT supported by L1StandardBridge. The bridge requires OptimismMintableERC20 on the remote chain. 'My weird fee-on-transfer / rebasing / non-standard-decimals token broke the bridge' is in the documented Immunefi footgun exclusion.",
+    "Frontrunning, MEV, sandwich attacks on bond claims and dispute game moves are mempool ordering issues. The specs explicitly acknowledge bond MEV; commit-reveal mitigation may land later but mempool-ordering attacks are excluded per Immunefi standard rules.",
+    "Bond curve overcharge at high depths is acknowledged tradeoff (Sherlock 017-M). Economic non-optimality is not a critical bug.",
+    "Two OptimismPortal2 implementations are simultaneously in scope (one current, one historical). Findings against the historical impl that have been fixed in the current impl are still reportable, but the team will likely deprioritize them.",
+    "PolicyEngineStaking (added 2026-05-21) source location and trust model is not documented in the current Optimism specs at the time of profile authoring; treat the contract conservatively until verified — file findings against it only if backed by the deployed bytecode reading.",
+    "Permissionless / permissioned dispute game coexistence: PermissionedDisputeGame is the Stage-1 fallback. Both are in scope. Bugs in PermissionedDisputeGame that require the PROPOSER or CHALLENGER role to act maliciously are centralization; file only if an UNPRIVILEGED actor can trigger the same impact.",
+    "Per Immunefi $0 Medium policy is FALSE — Optimism pays $15,000 flat for Medium and Primacy of Impact applies, so impact-only-reduction-to-Medium DOES pay out. This contradicts some other Immunefi programs."
+  ],
+  "notABugRules": [
+    {
+      "id": "optimism-proof-of-whale-fault-proofs",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/dispute/**/*.sol",
+          "**/FaultDisputeGame*.sol",
+          "**/PermissionedDisputeGame*.sol",
+          "**/DisputeGameFactory*.sol",
+          "**/AnchorStateRegistry*.sol",
+          "**/DelayedWETH*.sol"
+        ],
+        "attackClasses": [
+          "whale", "capital", "bond", "economic", "griefing", "domination",
+          "freeloader", "stake", "inflation", "exhaustion"
+        ],
+        "descriptionKeywords": [
+          "whale", "capital", "bond", "stake", "dominate", "domination",
+          "challenger", "proposer", "outspend", "outbond", "exhaust",
+          "freeloader", "siphon"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per the Optimism Immunefi bounty page (https://immunefi.com/bug-bounty/optimism/scope/), 'proof of whale based attacks on Fault Proofs' is EXPLICITLY listed as a known issue / out-of-scope category. The Stage-1 trust model documented at https://docs.optimism.io/op-stack/fault-proofs/explainer accepts that a sufficiently-capitalized adversary can grief the FPS — security relies on the honest-challenger liveness assumption + Guardian backstop. Documented design (auto-rejected per authoritative documentation citation).",
+      "rationale": "FDG bond economics assume that honest challengers cover freeloader-counter costs. The Optimism Security Council backstops via blacklist/pause/permissioned fallback. Whale-style capital-domination attacks are explicitly accepted as Stage-1 tradeoffs.",
+      "evidenceSource": "https://immunefi.com/bug-bounty/optimism/scope/ + https://specs.optimism.io/fault-proof/stage-one/honest-challenger-fdg.html",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-resolved-delegate-proxy-storage-collision",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/ResolvedDelegateProxy*.sol",
+          "**/legacy/**/*.sol",
+          "**/Lib_ResolvedDelegateProxy*/**/*.sol"
+        ],
+        "attackClasses": [
+          "storage-collision", "proxy-storage", "proxy-collision", "slot-collision",
+          "storage", "proxy", "upgrade", "layout"
+        ],
+        "descriptionKeywords": [
+          "ResolvedDelegateProxy", "storage", "collision", "slot", "layout",
+          "clash", "proxy", "implementation"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per the Optimism Immunefi bounty page (https://immunefi.com/bug-bounty/optimism/scope/): 'A bug in ResolvedDelegateProxy.sol which could result in a storage slot key collision overwriting the address of the implementation' is EXPLICITLY listed as a known issue / out-of-scope. The Optimism team has documented this hash-collision storage overlap as acknowledged and assessed as not affecting the current deployment layout.",
+      "rationale": "ResolvedDelegateProxy is a legacy proxy pattern with known layout overlap concerns. The team accepts these as known. Re-discoveries are out of scope.",
+      "evidenceSource": "https://immunefi.com/bug-bounty/optimism/scope/ — Known-Issues section",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-cross-chain-gas-griefing",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/L1CrossDomainMessenger*.sol",
+          "**/L2CrossDomainMessenger*.sol",
+          "**/CrossDomainMessenger*.sol",
+          "**/OptimismPortal*.sol",
+          "**/SafeCall*.sol"
+        ],
+        "attackClasses": [
+          "griefing", "gas-griefing", "resource-limit", "gas-calculation", "gas-bomb",
+          "out-of-gas", "gas", "denial-of-service", "dos", "calldata-size"
+        ],
+        "descriptionKeywords": [
+          "gas", "griefing", "resource", "limit", "out-of-gas", "OOG",
+          "63/64", "calldata", "cross-chain", "cross-domain", "messenger",
+          "minGasLimit", "data size", "large data"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per the Optimism Immunefi bounty page (https://immunefi.com/bug-bounty/optimism/scope/): 'Sending cross-chain messages with very large amounts of data, or very specific amounts of gas can open up griefing attacks' is EXPLICITLY listed as known/out-of-scope. Gas calculation / 63-of-64 EIP-150 / calldata-sizing griefing on the messenger layer is documented and accepted.",
+      "rationale": "CrossDomainMessenger gas-budget accounting has known griefing surfaces. File only if griefing escalates to direct fund loss independent of resource-limit math.",
+      "evidenceSource": "https://immunefi.com/bug-bounty/optimism/scope/ — Known-Issues section",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-deposit-resource-limit-grief",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/OptimismPortal*.sol",
+          "**/ResourceMetering*.sol"
+        ],
+        "attackClasses": [
+          "griefing", "dos", "denial-of-service", "deposit", "resource-limit",
+          "gas-target", "resource"
+        ],
+        "descriptionKeywords": [
+          "MAX_RESOURCE_LIMIT", "resource", "limit", "fill", "saturate",
+          "deposit", "grief", "burst", "denial"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per the Optimism Immunefi bounty page (https://immunefi.com/bug-bounty/optimism/scope/): 'Deposit transactions can be griefed at a cost to the attacker, by filling up the MAX_RESOURCE_LIMIT' is EXPLICITLY listed as known/out-of-scope.",
+      "rationale": "Deposit-DoS via burst gas / MAX_RESOURCE_LIMIT saturation is documented as a known griefing vector; attacker bears the gas cost themselves.",
+      "evidenceSource": "https://immunefi.com/bug-bounty/optimism/scope/ — Known-Issues section",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-eth-stranded-contract-deposit",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/OptimismPortal*.sol",
+          "**/L1StandardBridge*.sol"
+        ],
+        "attackClasses": [
+          "stranded-funds", "stuck-funds", "fund-loss", "deposit", "alias"
+        ],
+        "descriptionKeywords": [
+          "stranded", "stuck", "irrecoverable", "deposit", "contract",
+          "alias", "aliased", "L1-contract", "non-existent"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per the Optimism Immunefi bounty page (https://immunefi.com/bug-bounty/optimism/scope/): 'There is an edge case in which ETH deposited to the OptimismPortal by a contract can be irrecoverably stranded' is EXPLICITLY listed as a documented known edge case. The L2-side aliased address may not exist as an account, leaving ETH unreachable. Documented as known.",
+      "rationale": "Contract-initiated ETH deposits can land at an aliased L2 address with no code; the team accepts this as a documented edge case. Documented design, not bug.",
+      "evidenceSource": "https://immunefi.com/bug-bounty/optimism/scope/ — Known-Issues section",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-bridge-token-footgun",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/L1StandardBridge*.sol",
+          "**/L2StandardBridge*.sol",
+          "**/L1ERC721Bridge*.sol",
+          "**/L2ERC721Bridge*.sol",
+          "**/OptimismMintableERC20*.sol",
+          "**/OptimismMintableERC20Factory*.sol"
+        ],
+        "attackClasses": [
+          "fee-on-transfer", "rebasing", "non-standard-erc20", "non-canonical-token",
+          "decimals", "weird-erc20", "token-behavior"
+        ],
+        "descriptionKeywords": [
+          "fee-on-transfer", "rebasing", "deflationary", "weird", "non-standard",
+          "decimals", "burn", "fee", "transfer-fee", "footgun"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per the Optimism Immunefi bounty page (https://immunefi.com/bug-bounty/optimism/scope/): 'There are various foot guns in the bridge which may arise from misconfiguration of a token' is EXPLICITLY listed as known/out-of-scope. The standard bridge requires OptimismMintableERC20 on the remote chain; non-standard ERC20s (fee-on-transfer, rebasing, weird decimals) are documented as token-author responsibility.",
+      "rationale": "L1StandardBridge expects symmetric OptimismMintableERC20 on remote chain. 'Weird ERC20 breaks bridge' is a documented token-author footgun, not a bridge bug.",
+      "evidenceSource": "https://immunefi.com/bug-bounty/optimism/scope/ + https://specs.optimism.io/protocol/bridges.html",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-guardian-centralization",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/OptimismPortal*.sol",
+          "**/DisputeGameFactory*.sol",
+          "**/AnchorStateRegistry*.sol",
+          "**/SuperchainConfig*.sol",
+          "**/SystemConfig*.sol",
+          "**/ProxyAdmin*.sol",
+          "**/L1CrossDomainMessenger*.sol"
+        ],
+        "attackClasses": [
+          "centralization", "trusted-role", "guardian", "admin", "owner",
+          "upgrade-authority", "stage-1", "permissioned"
+        ],
+        "descriptionKeywords": [
+          "Guardian", "Security Council", "ProxyAdmin", "owner", "admin",
+          "pause", "blacklist", "Stage 1", "centralized", "centralization",
+          "multisig", "upgrade"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per the Optimism Stage-1 trust model (https://docs.optimism.io/op-stack/fault-proofs/explainer): Guardian (Optimism Security Council), ProxyAdmin, and DelayedWETH owner are all TRUSTED roles. Reports requiring 'if Guardian / ProxyAdmin / owner acts maliciously' are centralization risk, not protocol bug. Documented Stage-1 design — only file if an UNPRIVILEGED path enables the same impact.",
+      "rationale": "Optimism is openly Stage 1; Guardian can pause, blacklist games, mutate respectedGameType, set anchor, fall back to PermissionedDisputeGame. ProxyAdmin upgrades any impl. These are documented design.",
+      "evidenceSource": "https://docs.optimism.io/op-stack/fault-proofs/explainer + https://specs.optimism.io/fault-proof/stage-one/",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-delayedweth-owner-backdoor",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/DelayedWETH*.sol",
+          "**/WETH98*.sol"
+        ],
+        "attackClasses": [
+          "owner-rug", "centralization", "admin", "hold", "recover"
+        ],
+        "descriptionKeywords": [
+          "owner", "hold", "recover", "DelayedWETH", "backdoor", "withdraw",
+          "rug", "centralized"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per the Optimism specs (https://specs.optimism.io/fault-proof/stage-one/bond-incentives.html): 'The owner() address [can] function as a backstop in the case that a Fault Dispute Game would incorrectly distribute bonds.' DelayedWETH's owner-controlled hold() / recover() paths are documented as INTENDED bond-recovery backstops. File only if a NON-OWNER can trigger these paths or bypass the delay.",
+      "rationale": "Owner backdoor in DelayedWETH is documented design — the team accepts this centralization tradeoff because misbehavior is observable and reversible.",
+      "evidenceSource": "https://specs.optimism.io/fault-proof/stage-one/bond-incentives.html",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-l1-l2-address-aliasing",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/OptimismPortal*.sol",
+          "**/AddressAliasHelper*.sol",
+          "**/L1CrossDomainMessenger*.sol",
+          "**/L2CrossDomainMessenger*.sol"
+        ],
+        "attackClasses": [
+          "alias", "aliased", "sender-spoof", "address-transformation"
+        ],
+        "descriptionKeywords": [
+          "alias", "aliased", "0x1111", "AddressAliasHelper", "L1 contract",
+          "sender", "msg.sender on L2"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "L1→L2 address aliasing (msg.sender on L2 = L1.sender + 0x1111...1111 when L1 caller is a contract) is INTENDED design per https://specs.optimism.io/protocol/deposits.html. Reports framing aliasing itself as a bug are out of scope. File only if a path FAILS to alias (sender spoofing) or wrongly un-aliases.",
+      "rationale": "Aliasing prevents L1 contract addresses from impersonating L2 EOAs. Documented design.",
+      "evidenceSource": "https://specs.optimism.io/protocol/deposits.html",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-deposit-l2-gas-not-refunded",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/OptimismPortal*.sol",
+          "**/L1StandardBridge*.sol",
+          "**/L1CrossDomainMessenger*.sol"
+        ],
+        "attackClasses": [
+          "gas-refund", "fund-loss", "deposit", "overpaid-gas"
+        ],
+        "descriptionKeywords": [
+          "gas refund", "refund", "L2 gas", "overpaid", "lost gas",
+          "deposit", "non-refundable"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per https://specs.optimism.io/protocol/deposits.html: 'No gas is refunded as ETH.' L2 gas is pre-paid on L1 and is intentionally non-refundable on failed deposits. Documented design — file only if the deposit can be silently DROPPED (excluded from L2 derivation), which would be a critical censorship bug.",
+      "rationale": "L2 gas pre-paid on L1; no refund. Censorship resistance ensures the deposit IS executed (even if it reverts on L2).",
+      "evidenceSource": "https://specs.optimism.io/protocol/deposits.html",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-portal-arbitrary-l1-messages",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/OptimismPortal*.sol",
+          "**/L1CrossDomainMessenger*.sol"
+        ],
+        "attackClasses": [
+          "message-impersonation", "msg-sender", "spoof", "phishing"
+        ],
+        "descriptionKeywords": [
+          "msg.sender == OptimismPortal", "arbitrary message", "phishing",
+          "consumer contract", "trust portal"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per https://specs.optimism.io/protocol/withdrawals.html: 'by design, the OptimismPortal contract can be used to send arbitrary transactions on the L1, with the OptimismPortal as the msg.sender.' Any L1 contract that blindly trusts msg.sender == OptimismPortal is responsible for its own authorization. Not a portal bug.",
+      "rationale": "Portal is a generic message-passing primitive. Consumer-contract trust is documented as the consumer's responsibility.",
+      "evidenceSource": "https://specs.optimism.io/protocol/withdrawals.html",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-cannon-mips-simplifying-assumptions",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/MIPS*.sol",
+          "**/cannon/**/*.sol"
+        ],
+        "attackClasses": [
+          "mips-divergence", "alignment", "overflow-trap", "compiler",
+          "exception-state"
+        ],
+        "descriptionKeywords": [
+          "unaligned", "alignment", "exception", "exceptions", "compiler",
+          "trap", "traps", "MIPS exception", "memory protection", "heap overrun"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per https://specs.optimism.io/fault-proof/cannon-fault-proof-vm.html: 'MTCannon makes the simplifying assumption that users are utilizing compilers that do not rely on MIPS exception states for standard program behavior. Memory instructions do not trigger an exception when addresses are not naturally aligned. There are no memory protections against heap overruns against other memory segments.' These are documented Cannon simplifying assumptions. File only if on-chain MIPS step diverges from off-chain cannon-Go reference for a SUPPORTED opcode.",
+      "rationale": "Cannon doesn't perfectly emulate MIPS — it emulates the subset op-program uses under the trusted-compiler assumption. Differences from raw MIPS hardware are documented.",
+      "evidenceSource": "https://specs.optimism.io/fault-proof/cannon-fault-proof-vm.html",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-honest-challenger-offline",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/FaultDisputeGame*.sol",
+          "**/DisputeGameFactory*.sol",
+          "**/AnchorStateRegistry*.sol"
+        ],
+        "attackClasses": [
+          "liveness", "offline", "honest-challenger", "no-counter"
+        ],
+        "descriptionKeywords": [
+          "honest challenger", "offline", "op-challenger", "no counter",
+          "liveness", "censorship"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per https://specs.optimism.io/fault-proof/stage-one/honest-challenger-fdg.html: the entire FDG security rests on at least one rational online honest challenger. 'Honest challenger is offline' is the trust assumption, backstopped by the Guardian. Stage-1 documented design — file only if the FDG state corrupts in a way the honest challenger CANNOT respond to even when online.",
+      "rationale": "Honest-challenger liveness is the foundational assumption of the FDG. Guardian role backstops if the assumption fails.",
+      "evidenceSource": "https://specs.optimism.io/fault-proof/stage-one/honest-challenger-fdg.html",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-preimage-oracle-lpp-reinit-fixed-c4-h03",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/PreimageOracle*.sol",
+          "**/cannon/**/*.sol"
+        ],
+        "attackClasses": [
+          "lpp", "preimage", "re-init", "reinit", "initialization",
+          "spoof", "commitment"
+        ],
+        "descriptionKeywords": [
+          "initLPP", "squeezeLPP", "LPP", "Large Preimage Proposal",
+          "metadata", "re-init", "claimedSize", "partOffset"
+        ],
+        "minKeywordHits": 3
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Code4rena 2024-07 H-03 #27 (https://github.com/code-423n4/2024-07-optimism-findings/issues/27): PreimageOracle's initLPP was re-callable post-finalization with mutated claimedSize/partOffset. FIXED by requiring metadata == 0 at init and bytesProcessed == claimedSize at squeeze. Re-discoveries of LPP re-init bypass on the deployed PreimageOracle are FIXED-AND-OUT-OF-SCOPE.",
+      "rationale": "C4 H-03 was a critical PreimageOracle bug. Optimism fixed it. Argus should not re-file the same shape.",
+      "evidenceSource": "https://github.com/code-423n4/2024-07-optimism-findings/issues/27",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-preimage-oracle-squeeze-timestamp-fixed-c4-h05",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/PreimageOracle*.sol"
+        ],
+        "attackClasses": [
+          "lpp", "preimage", "squeeze", "timestamp", "challenge-period",
+          "finalize"
+        ],
+        "descriptionKeywords": [
+          "squeezeLPP", "addLeavesLPP", "_finalize", "timestamp",
+          "challenge period", "metaData.timestamp"
+        ],
+        "minKeywordHits": 3
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Code4rena 2024-07 H-05 #13 (https://github.com/code-423n4/2024-07-optimism-findings/issues/13): squeezeLPP's elapsed-time check trivially passed when addLeavesLPP was called with _finalize=false leaving timestamp=0. FIXED by requiring metaData.timestamp() != 0 in squeezeLPP. Re-discoveries are FIXED-AND-OUT-OF-SCOPE.",
+      "rationale": "C4 H-05 was a critical bypass. Fixed.",
+      "evidenceSource": "https://github.com/code-423n4/2024-07-optimism-findings/issues/13",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-mips-instruction-conformance-fixed-c4-cluster",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/MIPS*.sol"
+        ],
+        "attackClasses": [
+          "mips", "opcode", "instruction", "trap", "overflow",
+          "alignment", "shift", "srav"
+        ],
+        "descriptionKeywords": [
+          "SRAV", "shift amount", "ADD", "ADDI", "SUB", "overflow",
+          "LH", "LHU", "alignment", "readMem", "writeMem", "MIPS32",
+          "MAX_MEMORY_ADDRESS"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Code4rena 2024-07 medium cluster (#41 SRAV, #15 ADD/ADDI/SUB, #82 LH/LHU, #76 readMem/writeMem, #85 mul — https://github.com/code-423n4/2024-07-optimism-findings/): the on-chain MIPS interpreter had multiple instruction-conformance bugs (missing shift mask, no overflow trap, no alignment check, no memory upper bound, silent mul truncation). ALL FIXED. Re-discoveries against the deployed MIPS bytecode for these specific opcodes are FIXED-AND-OUT-OF-SCOPE. File only if a NEW opcode diverges from cannon-Go reference.",
+      "rationale": "C4 medium cluster on MIPS opcodes was comprehensively fixed. Same-shape rediscoveries auto-rejected.",
+      "evidenceSource": "https://github.com/code-423n4/2024-07-optimism-findings/issues/41 + /15 + /82 + /76 + /85",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-tx-origin-bond-fixed-sherlock-007h",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/FaultDisputeGame*.sol",
+          "**/DisputeGameFactory*.sol"
+        ],
+        "attackClasses": [
+          "tx.origin", "claimant", "smart-wallet", "bond-theft",
+          "impersonation"
+        ],
+        "descriptionKeywords": [
+          "tx.origin", "claimant", "smart wallet", "Safe", "msg.sender",
+          "claimData", "first claim", "initial bond"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Sherlock 2024-02 007-H #194 (https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/194 — finder: Trust): the initial claimData recorded claimant = tx.origin, letting smart-wallet proposers (Safe etc.) have bonds stolen by impersonating tx.origin. FIXED — claimant is now msg.sender passed from the factory. Re-discoveries are FIXED-AND-OUT-OF-SCOPE.",
+      "rationale": "Trust's smart-wallet bond theft was fixed pre-Granite. Same-shape rediscoveries are out of scope.",
+      "evidenceSource": "https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/194",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-move-step-after-resolve-fixed",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/FaultDisputeGame*.sol",
+          "**/PermissionedDisputeGame*.sol"
+        ],
+        "attackClasses": [
+          "lifecycle", "resolve", "post-resolution", "out-of-order",
+          "freeze", "deadlock"
+        ],
+        "descriptionKeywords": [
+          "step", "move", "attack", "defend", "resolve", "resolveClaim",
+          "RESOLVED", "OutOfOrderResolution", "after resolve",
+          "post-resolution"
+        ],
+        "minKeywordHits": 3
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Code4rena 2024-07 #97 (step after resolveClaim) and Sherlock 2024-02 008-H #78 + 010-H #168 (move/counter after resolve): the FaultDisputeGame allowed moves/step calls against already-resolved claims, creating OutOfOrderResolution deadlocks and bond shifts. FIXED — move/step now revert when target is RESOLVED. Re-discoveries are FIXED-AND-OUT-OF-SCOPE.",
+      "rationale": "Multiple findings on the same surface (move/step on resolved claims). Comprehensively fixed in subsequent PRs.",
+      "evidenceSource": "https://github.com/code-423n4/2024-07-optimism-findings/issues/97 + https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/78 + /168",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-anchor-state-blacklist-aware-fixed-sherlock",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/AnchorStateRegistry*.sol"
+        ],
+        "attackClasses": [
+          "anchor", "anchor-state", "dos", "blacklist", "poison"
+        ],
+        "descriptionKeywords": [
+          "tryUpdateAnchorState", "AnchorStateRegistry", "blacklist",
+          "disputeGameBlacklist", "anchor poison", "l2BlockNumber",
+          "type(uint256).max"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Sherlock 2024-02 001-H #90 + 003-M #68 + 009-M #81: tryUpdateAnchorState advanced anchor on DEFENDER_WINS without consulting disputeGameBlacklist, and a malicious game with l2BlockNumber = type(uint256).max could poison the single-anchor storage. FIXED via registry refactor with blacklist-aware updates. Re-discoveries of these specific paths are FIXED.",
+      "rationale": "The anchor-poisoning class was fixed via the post-2024 registry refactor. New angle of anchor manipulation is still in-scope; THIS specific shape is not.",
+      "evidenceSource": "https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/90 + /68 + /81",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-game-type-uint8-cast-fixed-sherlock-024m",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/OptimismPortal*.sol",
+          "**/LibUDT*.sol",
+          "**/dispute/lib/**/*.sol"
+        ],
+        "attackClasses": [
+          "type-confusion", "cast", "downcast", "game-type", "uint8"
+        ],
+        "descriptionKeywords": [
+          "GameType", "uint8", "uint32", "downcast", "LibUDT", "raw",
+          "respectedGameType", "type confusion"
+        ],
+        "minKeywordHits": 3
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Sherlock 2024-02 024-M #84 (https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/84): LibUDT.raw() downcast GameType from uint32 to uint8, collapsing distinct types sharing the low byte. FIXED — raw() now returns uint32. Re-discoveries are FIXED.",
+      "rationale": "Type-cast width bug fixed. Same shape rediscovery out of scope.",
+      "evidenceSource": "https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/84",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-withdrawal-locked-on-failed-call-fixed-sherlock-005h",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/OptimismPortal*.sol"
+        ],
+        "attackClasses": [
+          "withdrawal-locked", "finalize-before-call", "atomicity",
+          "stuck-funds"
+        ],
+        "descriptionKeywords": [
+          "finalizedWithdrawals", "finalizeWithdrawalTransaction",
+          "external call", "ESTIMATION_ADDRESS", "locked", "stuck",
+          "failed call"
+        ],
+        "minKeywordHits": 3
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Sherlock 2024-02 005-H #145 (https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/145): finalizeWithdrawalTransaction set finalizedWithdrawals[hash]=true BEFORE the external call and only reverted on failure in ESTIMATION mode, locking real-user withdrawals on call failure. FIXED — mark-after-success or revert outside estimation. Re-discoveries are FIXED.",
+      "rationale": "Withdrawal-lock-on-failed-call was a critical Sherlock finding. Fixed in the Granite portal update.",
+      "evidenceSource": "https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/145",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-reorg-bond-loss-fixed-sherlock-011h",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/FaultDisputeGame*.sol"
+        ],
+        "attackClasses": [
+          "reorg", "reorganization", "parent-index", "bond-loss",
+          "claim-identifier"
+        ],
+        "descriptionKeywords": [
+          "reorg", "reorganization", "parentIndex", "move(parent",
+          "claim hash", "wrong parent", "bond loss"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Sherlock 2024-02 011-H #201 (https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/201 — finder: Trust) + C4 2024-07 M-09: FaultDisputeGame.move identified parent only by array index; L1 reorg could shuffle array so the index points to a different claim, slashing honest defender's bond. FIXED — move now accepts parent claim hash and reverts on mismatch.",
+      "rationale": "Trust's reorg-bond-loss class was fixed in subsequent PRs.",
+      "evidenceSource": "https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/201",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "optimism-portal-storage-layout-upgrade-fixed-sherlock-005m",
+      "appliesTo": {
+        "protocols": ["optimism"],
+        "filePatterns": [
+          "**/OptimismPortal*.sol"
+        ],
+        "attackClasses": [
+          "storage-collision", "layout", "upgrade", "proxy", "spacer"
+        ],
+        "descriptionKeywords": [
+          "storage layout", "spacer", "OptimismPortal upgrade",
+          "OptimismPortal2", "slot", "layout mismatch"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per Sherlock 2024-02 005-M #82 (https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/82): storage-layout mismatch between OptimismPortal and OptimismPortal2 was identified during the proxy upgrade audit. FIXED via heavy spacer-block in OptimismPortal2 (visible in the deployed bytecode). Re-discoveries of layout-collision in this specific upgrade are FIXED.",
+      "rationale": "The two in-scope OptimismPortal2 implementations carry an extensive spacer block (lines 65-118 of OptimismPortal2.sol) specifically to preserve the legacy layout. Re-discovery of layout collision at the documented spacer locations is out of scope.",
+      "evidenceSource": "https://github.com/sherlock-audit/2024-02-optimism-2024-judging/issues/82",
+      "addedAt": "2026-05-31"
+    }
+  ],
+  "auditorHeuristics": [
+    "For every withdrawal-finalization candidate: trace OptimismPortal2.finalizeWithdrawalTransaction → check finalizedWithdrawals[hash] not set → check provenWithdrawals[hash][submitter].disputeGameProxy.status() == DEFENDER_WINS → check NOT in disputeGameBlacklist → check gameType == respectedGameTypeAtProveTime → check provenAt + PROOF_MATURITY_DELAY_SECONDS elapsed → check disputeGameProxy.resolvedAt + disputeGameFinalityDelaySeconds elapsed → execute SafeCall.callWithMinGas → set finalizedWithdrawals[hash] = true AFTER success. Any deviation from this sequence is filable.",
+    "For every AnchorStateRegistry candidate: identify whether the path consults disputeGameBlacklist before accepting an anchor update. tryUpdateAnchorState MUST: (1) confirm msg.sender resolves via DisputeGameFactory.games(gameType, rootClaim, extraData) to itself, (2) confirm game.status() == DEFENDER_WINS, (3) confirm game NOT in OptimismPortal2.disputeGameBlacklist, (4) confirm game.l2BlockNumber() > current anchor's l2BlockNumber. Any path missing one of these is filable.",
+    "For every FaultDisputeGame state-transition candidate: every external entry (attack, defend, move, step, addLocalData, challengeRootL2Block, resolveClaim, resolve, claimCredit) MUST revert when game.status != IN_PROGRESS. step() additionally MUST revert when the root claim is resolved.",
+    "For every bond-distribution candidate: leftmost-counter to an incorrect subgame root receives the bond; correct subgame root claimant receives bond back. Defense moves on the parent are SAME-SIDE and MUST NOT be counted as counters in the leftmost-counter selection. File any path where this rule is violated.",
+    "For every clock-arithmetic candidate: separate clocks per side; the ACTING party's clock is what expires (not the parent's accumulated time); CLOCK_EXTENSION at MAX_GAME_DEPTH-1 must be CHALLENGE_PERIOD + CLOCK_EXTENSION (not bare CLOCK_EXTENSION); duration check must use ≥ MAX_CLOCK_DURATION, not ==.",
+    "For every PreimageOracle LPP candidate: initLPP must revert when proposalMetadata[proposer][uuid] != 0; squeezeLPP must require timestamp != 0 AND elapsed > CHALLENGE_PERIOD AND bytesProcessed == claimedSize. Any short-circuit of these gates = critical.",
+    "For every PreimageOracle precompile-preimage candidate: loadPrecompilePreimagePart MUST whitelist the precompile address (the accelerated-precompiles set). Any path that accepts arbitrary addresses or fails to validate staticcall returndatasize = filable.",
+    "For every MIPS instruction candidate: identify which opcode the candidate targets and compare on-chain MIPS step against off-chain cannon-Go reference for that opcode. Argus's gates should AUTO-REJECT re-discoveries of the C4 medium cluster (SRAV mask, ADD/ADDI/SUB trap, LH/LHU alignment, readMem/writeMem bounds, mul overflow). File NEW divergences only.",
+    "For every CrossDomainMessenger candidate: locate the successfulMessages[hash] and failedMessages[hash] writes. Replay-protection bugs require bypassing successfulMessages; griefing-on-relay is documented out-of-scope (gas/data-size). Filable: any path that moves a hash from successfulMessages to failedMessages, or relays a hash already in successfulMessages.",
+    "For every address-aliasing candidate: confirm the path applies AddressAliasHelper to L1 contract callers when depositing or sending messages. Filable: any path that fails to alias OR un-aliases incorrectly (sender spoofing).",
+    "For every bridge mint/lock candidate: identify the L1 lock-and-emit side (L1StandardBridge.depositERC20) AND the L2 mint side (OptimismMintableERC20.mint). Net imbalance candidates require a concrete asymmetry. Footgun on non-OptimismMintableERC20 tokens is out-of-scope per Immunefi.",
+    "For every game-type candidate: GameType comparisons must use the full uint32 (not low-byte uint8 — fixed via Sherlock 024-M); respectedGameType changes must invalidate in-flight proofs via respectedGameTypeUpdatedAt; pre-deployment game timestamps must be enforced.",
+    "For every DelayedWETH candidate: bonds flow through DelayedWETH.unlock(claimant, amount) then DelayedWETH.withdraw(claimant, amount) after DELAY_SECONDS. Per-credit unlock tracking is the fix (Sherlock 006-M); the contract's owner backdoor is documented design. Filable: non-owner triggers hold()/recover() OR a path bypasses the delay.",
+    "ProxyAdmin / Guardian / SuperchainConfig.guardian / DelayedWETH.owner: any candidate whose impact requires one of these privileged roles is centralization, NOT a bug. File only if an UNPRIVILEGED caller can trigger the same path.",
+    "Two OptimismPortal2 implementations are in scope simultaneously (0xe2F8...832B from May 2024 + 0x97ce...609b current). Treat them as DISTINCT files when authoring findings — the 97ce version has ReinitializableBase, IETHLockbox, IProxyAdminOwnedBase, and Features which are NOT in the e2f8 version.",
+    "PolicyEngineStaking (added 2026-05-21) is not in this profile's symbol/dir fingerprint. If a candidate cites this contract, verify the deployed bytecode + the contract's actual repo location before promoting.",
+    "Any finding whose path requires 'whale' / 'capital domination' / 'outspend honest challenger' is auto-rejected (Immunefi exclusion: proof-of-whale).",
+    "ResolvedDelegateProxy storage-slot collision is Immunefi-excluded. File only if a DIFFERENT proxy is shown affected.",
+    "Cross-chain gas-griefing, large-data-griefing, and MAX_RESOURCE_LIMIT deposit DoS are Immunefi-excluded. File only if the griefing escalates to direct fund loss independent of resource-limit math.",
+    "Cannon MIPS simplifying assumptions (no compiler verification, no alignment trap, no overflow trap, no heap-overrun protection) are documented design. File only if on-chain MIPS step diverges from off-chain cannon-Go for a SUPPORTED opcode."
+  ],
+  "memoryInjectionHints": [
+    "Optimism is a STAGE-1 OPTIMISTIC ROLLUP. The Fault Dispute Game is permissionless (FaultDisputeGame) but backstopped by the Optimism Security Council (Guardian role + PermissionedDisputeGame fallback). The entire FDG rests on honest-challenger liveness assumption.",
+    "The Fault Proof System trio (DisputeGameFactory + FaultDisputeGame + MIPS + PreimageOracle + AnchorStateRegistry + DelayedWETH) is the highest-payout surface ($2M critical cap). Heavily audited: Code4rena July 2024 (5 H + 11 M), Sherlock Feb 2024 (11 H + 24 M), plus internal cycles. Comprehensive audit-fix list in historicalExploitClasses — DO NOT REDISCOVER.",
+    "Two OptimismPortal2 implementations are in scope simultaneously. Treat the May 2024 (e2f8) and current Holocene-era (97ce) versions as DISTINCT surfaces.",
+    "Cross-contract bugs root in chains: withdrawal proves through OptimismPortal2 → AnchorStateRegistry → DisputeGameFactory → FaultDisputeGame → MIPS → PreimageOracle. Argus's chain-hunter consumption of the relational map should excel here.",
+    "Cross-chain bugs that need L2-side state (op-node, op-geth) are off-limits to Argus (Solidity-only). Flag any candidate whose exploit path requires a specific L2 transaction sequence — those are op-node/op-geth scope, not L1 smart contract.",
+    "Bond economics + clock semantics are tightly coupled. Almost every Sherlock H finding involved a clock or bond interaction. Argus hunters should pay special attention to the (clock, bond, resolution) cross-product.",
+    "PolicyEngineStaking added 2026-05-21 — source location not yet documented; verify before relying on it."
+  ]
+}

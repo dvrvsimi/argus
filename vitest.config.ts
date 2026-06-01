@@ -7,6 +7,7 @@ export default defineConfig({
       'test/unit/**/*.test.ts',
       'tests/unit/**/*.test.ts',
       'tests/integration/**/*.test.ts',
+      'tests/regression/structural/**/*.test.ts',
     ],
     exclude: [
       'dist/**',

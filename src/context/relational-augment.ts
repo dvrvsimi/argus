@@ -213,25 +213,8 @@ function augmentReachability(graph: RelationalGraph, depth: number, maxPerSource
     fnByContract.set(node.contract, cMap);
   }
 
-  // Inheritance closure: contractName → set of all ancestor contract names.
-  const inheritsClosure = new Map<string, Set<string>>();
-  function ancestorsOf(contract: string, visited = new Set<string>()): Set<string> {
-    const cached = inheritsClosure.get(contract);
-    if (cached) return cached;
-    const out = new Set<string>();
-    out.add(contract);
-    if (visited.has(contract)) return out;
-    visited.add(contract);
-    for (const node of graph.nodes.values()) {
-      if (node.kind === 'contract' && node.contract === contract) {
-        for (const base of node.inherits ?? []) {
-          for (const a of ancestorsOf(base, visited)) out.add(a);
-        }
-      }
-    }
-    inheritsClosure.set(contract, out);
-    return out;
-  }
+  // Inheritance closure: shared with augmentStateMachines via buildAncestors.
+  const ancestorsOf = buildAncestors(graph);
 
   const sourceContractOf = new Map<string, string | undefined>();
   for (const node of graph.nodes.values()) {

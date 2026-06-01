@@ -35,6 +35,18 @@ import {
   runStaticFindingChecks,
   validateGraphCitations,
 } from './static-checks.js';
+import { runSourceReadGate } from './source-read-gate.js';
+import {
+  canAutoDisproveNotABug as canAutoDisproveNotABugCore,
+  citesAuthoritativeDocumentation,
+  containsAny,
+  matchNotABugRules,
+  matchesNotABug,
+  MATERIAL_IMPACT_TERMS,
+  phraseHits,
+  pickActiveMatch,
+  tokenOverlapScore,
+} from './notabug-matcher.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from './execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
 import { classifyProbeFailure, formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
@@ -757,261 +769,21 @@ function appendTaintTraceAttempt(
   };
 }
 
-// ─── notABug Pre-Filter ─────────────────────────────────────────────────────
+// ─── notABug helpers re-exported for backwards compatibility ────────────────
+// The matcher logic moved to ./notabug-matcher.ts. These re-exports preserve
+// the historical (finding, rule) signature for callers/tests that import
+// from this module.
+
+export { matchesNotABug } from './notabug-matcher.js';
 
 /**
- * Check if a finding matches a notABug rule from the protocol library.
- * Returns the matching rule text, or null if no match.
- *
- * This is a zero-cost pre-filter — skip the API call entirely for
- * findings that match curated "by design" patterns.
+ * Backwards-compatible wrapper around the new notabug-matcher
+ * `canAutoDisproveNotABug(severity, text, rule)` signature. Computes the
+ * deployment-check text from the finding before delegating, so existing
+ * callers keep their `(finding, rule)` shape.
  */
-const NOT_A_BUG_STOPWORDS = new Set([
-  'about',
-  'accepted',
-  'affect',
-  'after',
-  'already',
-  'also',
-  'and',
-  'are',
-  'because',
-  'before',
-  'being',
-  'beyond',
-  'but',
-  'can',
-  'cannot',
-  'claim',
-  'claims',
-  'concrete',
-  'current',
-  'design',
-  'does',
-  'each',
-  'from',
-  'have',
-  'into',
-  'issue',
-  'lists',
-  'must',
-  'need',
-  'not',
-  'only',
-  'path',
-  'prove',
-  'report',
-  'reports',
-  'requires',
-  'risk',
-  'rule',
-  'same',
-  'should',
-  'standalone',
-  'that',
-  'the',
-  'their',
-  'them',
-  'this',
-  'through',
-  'unless',
-  'with',
-  'without',
-]);
-
-function tokenizeForNotABug(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/0x[a-f0-9]{8,}/g, ' address ')
-    .split(/[^a-z0-9_]+/u)
-    .map((token) => token.trim())
-    .filter((token) => token.length >= 3 && !NOT_A_BUG_STOPWORDS.has(token));
-}
-
-function phraseHits(rule: string, findingText: string): number {
-  return rule
-    .toLowerCase()
-    .split(/[,;.:\-—()]/u)
-    .map((part) => part.trim())
-    .filter((part) => part.length >= 12)
-    .filter((part) => findingText.includes(part))
-    .length;
-}
-
-function tokenOverlapScore(rule: string, findingText: string): {
-  overlap: number;
-  required: number;
-  ratio: number;
-} {
-  const ruleTokens = [...new Set(tokenizeForNotABug(rule))];
-  const findingTokens = new Set(tokenizeForNotABug(findingText));
-  const overlap = ruleTokens.filter((token) => findingTokens.has(token)).length;
-
-  // Long rules often include rationale text the hunter will not repeat. Cap the
-  // denominator so the matcher keys on the behavioral fingerprint, not every
-  // explanatory clause.
-  const required = Math.min(12, Math.max(3, ruleTokens.length));
-  return {
-    overlap,
-    required,
-    ratio: required > 0 ? overlap / required : 0,
-  };
-}
-
-const MATERIAL_IMPACT_TERMS = [
-  'drain',
-  'steal',
-  'theft',
-  'loss',
-  'lost funds',
-  'extract',
-  'extracted',
-  'externalize',
-  'withdraw',
-  'claim',
-  'redeem',
-  'under-backed',
-  'under backed',
-  'undercollateralized',
-  'under-collateralized',
-  'insolvent',
-  'insolvency',
-  'deficit',
-  'protocol-accounting violation',
-  'accounting violation',
-  'double-settlement',
-  'double settlement',
-  'double-spend',
-  'double spend',
-  'undercollection',
-  'undercharge',
-  'over-credit',
-  'over credit',
-  'bypass',
-  'unauthorized',
-  'quorum bypass',
-  'replay',
-  'duplicate',
-];
-
-const DESIGN_ONLY_TERMS = [
-  'intentionally',
-  'accepted',
-  'documented',
-  'by design',
-  'tradeoff',
-  'not a standalone bug',
-  'not rewardable',
-  'not itself',
-  'remain allowed',
-  'blocked while',
-];
-
-/**
- * Detects rules that cite AUTHORITATIVE PUBLIC DOCUMENTATION as the
- * rejection ground (protocol docs site, official blog, audit README,
- * Immunefi exclusion). These rules represent the protocol team's
- * stated intent and SHOULD override the high-severity carve-out when
- * tightly matched — a "high-impact" framing does not get to bypass
- * documented design.
- */
-function citesAuthoritativeDocumentation(rule: string): boolean {
-  const r = rule.toLowerCase();
-  return (
-    // 1. Any inline URL (docs site, blog post, governance forum, GHSA, CVE).
-    /https?:\/\//.test(rule) ||
-    // 2. Reference to a docs subdomain, design doc, or architecture write-up.
-    /\b(docs?\.[a-z0-9-]+\.[a-z]+|architecture (blog|doc|overview)|design (doc|note|spec)|whitepaper)/.test(r) ||
-    // 3. Reference to a common audit/security/known-issues file (path-agnostic).
-    //    Matches: AUDIT.md, AUDIT_README.md, audit/README.md, doc/AUDIT.md,
-    //    KNOWN_ISSUES.md, known-issues.txt, SECURITY.md, THREAT_MODEL.md,
-    //    etc. — and optional §N / section N / #N suffix.
-    /\b(?:[a-z0-9_\-/]*\/)?(audit(?:_readme|_notes|s)?|known[_\-]issues?|security|threat[_\-]model)\.(?:md|txt|rst|adoc)\b/.test(r) ||
-    /\bper\s+(?:the\s+)?(?:audit|security|threat[\s-]model|known[\s-]issues?|spec(?:ification)?|whitepaper|design\s+doc)\b/.test(r) ||
-    // 4. Immunefi-language markers (program-agnostic).
-    /\b(immunefi\s+(exclusion|known\s+issue|exclude|exclusion\s+list|out[-\s]of[-\s]scope)|pre[-\s]disclosed|ghsa-[a-z0-9-]+|cve-\d{4}-\d+)/.test(r) ||
-    // 5. "By-design" / "intended" / "documented" markers (English, agnostic).
-    /\b(intended\s+(behavior|design|consequence)|documented\s+(design|behavior|as\s+intended|integrator\s+responsibility|trade-?off)|by\s+design|known\s+(design\s+decision|issue|behavior)|design\s+decision)\b/.test(r)
-  );
-}
-
-function containsAny(text: string, terms: string[]): boolean {
-  return terms.some((term) => text.includes(term));
-}
-
-function hasRuleExceptionClause(rule: string): boolean {
-  return /\b(unless|without|requires|reportability requires|report only if|need(?:s)?(?: to)? prove|must prove)\b/i.test(rule);
-}
-
-function describesAllowedTransitionOnly(rule: string): boolean {
-  const normalized = rule.toLowerCase();
-  return (
-    /\b(allowed|blocked|restricted|enabled|disabled|remain allowed|remain blocked)\b/.test(normalized) &&
-    !containsAny(normalized, MATERIAL_IMPACT_TERMS)
-  );
-}
-
-function requiresModelReviewDespiteNotABug(rule: string, findingText: string): boolean {
-  const normalizedRule = rule.toLowerCase();
-  const findingClaimsMaterialImpact = containsAny(findingText, MATERIAL_IMPACT_TERMS);
-  if (!findingClaimsMaterialImpact) return false;
-
-  // Rules that only describe which transitions are intentionally allowed cannot
-  // by themselves disprove a finding claiming value extraction, stale-state
-  // accounting drift, under-backing, or another material impact in that transition.
-  if (describesAllowedTransitionOnly(normalizedRule)) return true;
-
-  // If the rule has an explicit exception/reportability clause and the finding
-  // appears to claim that exception, preserve it for model/runtime falsification.
-  if (hasRuleExceptionClause(normalizedRule) && containsAny(normalizedRule, DESIGN_ONLY_TERMS)) {
-    return true;
-  }
-
-  return false;
-}
-
-export function matchesNotABug(
-  finding: FindingV2,
-  notABugRules: string[],
-): string | null {
-  if (notABugRules.length === 0) return null;
-  const exploitScenario = Array.isArray(finding.exploitScenario)
-    ? finding.exploitScenario.join(' ')
-    : typeof finding.exploitScenario === 'string'
-      ? finding.exploitScenario
-      : '';
-
-  const findingText = [
-    finding.type,
-    finding.description,
-    finding.brokenAssumption ?? '',
-    exploitScenario,
-  ].join(' ').toLowerCase();
-
-  for (const rule of notABugRules) {
-    if (requiresModelReviewDespiteNotABug(rule, findingText)) {
-      continue;
-    }
-
-    const directPhraseHits = phraseHits(rule, findingText);
-    if (directPhraseHits >= 1) {
-      return rule;
-    }
-
-    const overlap = tokenOverlapScore(rule, findingText);
-    if (overlap.overlap >= 4 && overlap.ratio >= 0.45) {
-      return rule;
-    }
-  }
-
-  return null;
-}
-
 export function canAutoDisproveNotABug(finding: FindingV2, matchedRule: string): boolean {
-  if (finding.severity !== 'low' && finding.severity !== 'info') return false;
-  const text = normalizeText(textForDeploymentChecks(finding));
-  const rule = normalizeText(matchedRule);
-  return rule.length > 0 && text.includes(rule) && !containsAny(text, MATERIAL_IMPACT_TERMS);
+  return canAutoDisproveNotABugCore(finding.severity, textForDeploymentChecks(finding), matchedRule);
 }
 
 // ─── Falsification Runner ────────────────────────────────────────────────────
@@ -1122,6 +894,51 @@ export async function falsifyFinding(
     };
   }
 
+  // Source-read deterministic gate. Reads the candidate's own cited file
+  // and greps for guards the candidate claims are missing. A positive match
+  // is a structural refutation: the claim is false on its own cited source.
+  // Runs BEFORE excluded-attack-class because a structural refutation is
+  // stronger evidence than a categorical exclusion, AND because the
+  // self-acknowledgment classifier kills candidates that openly admit
+  // their source was not read — those should never reach later gates.
+  const sourceReadFailure = runSourceReadGate(
+    finding,
+    { fileContentMap: ctx.fileContentMap },
+    spanId,
+  );
+  if (sourceReadFailure) {
+    const failureWithDeployment: FalsificationResult = {
+      ...sourceReadFailure,
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
+    };
+    tracer.endSpan(spanId, {
+      finding_id: finding.id,
+      survived: false,
+      status: sourceReadFailure.status,
+      method: 'source_read_gate',
+      evidence: sourceReadFailure.attempts[0]?.evidence.slice(0, 500),
+      deployment_status: deployment.status,
+    });
+    return {
+      ...finding,
+      falsification: failureWithDeployment,
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
+      reasoning: finding.reasoning
+        ? {
+            ...finding.reasoning,
+            evidence_against: [
+              ...finding.reasoning.evidence_against,
+              sourceReadFailure.attempts[0]?.evidence ?? 'source-read gate refuted claim against cited file',
+            ],
+            resolution: 'rejected_by_falsifier',
+            resolution_reason: sourceReadFailure.attempts[0]?.description ?? 'source-read gate',
+          }
+        : undefined,
+    };
+  }
+
   // CATEGORICAL pre-filter: program-published out-of-scope attack classes.
   // Runs BEFORE notABug fuzzy match and BEFORE LLM validator. Zero token
   // cost. Binary class match on candidate's type + description. The
@@ -1168,9 +985,27 @@ export async function falsifyFinding(
     }
   }
 
-  // Pre-filter: check notABug rules before burning API tokens
-  const notABugRules = ctx.protocolMatch?.entry.notABug ?? [];
-  const matchedRule = matchesNotABug(finding, notABugRules);
+  // Pre-filter: check typed notABug rules FIRST (structural match), then
+  // fall through to the prose matcher. If a typed rule matches with
+  // confidence>=medium and score>=0.6 we use its killReason as the
+  // matched-rule text. Severity-aware downgrade semantics from the
+  // existing logic are preserved — typed rules do NOT auto-kill
+  // high/critical findings; they supply cleaner provenance only.
+  const protocolEntry = ctx.protocolMatch?.entry;
+  const typedRules = protocolEntry?.notABugRules ?? [];
+  const typedMatches = typedRules.length > 0
+    ? matchNotABugRules(finding, typedRules, { protocolId: protocolEntry?.id ?? 'unknown' })
+    : [];
+  const activeTypedMatch = pickActiveMatch(typedMatches.filter((m) => m.score >= 0.6), 'medium');
+
+  const proseRules = protocolEntry?.notABug ?? [];
+  const matchedProseRule = matchesNotABug(finding, proseRules);
+
+  // The matched-rule text fed into the severity-aware downgrade logic
+  // below. Prefer typed-rule killReason (precise) over prose (fuzzy).
+  const matchedRule = activeTypedMatch
+    ? `[typed-rule:${activeTypedMatch.rule.id}] ${activeTypedMatch.rule.killReason}`
+    : matchedProseRule;
   if (matchedRule) {
     const materialImpact = containsAny(textForDeploymentChecks(finding), MATERIAL_IMPACT_TERMS);
     const highImpact = finding.severity === 'critical' || finding.severity === 'high';
@@ -1227,7 +1062,7 @@ export async function falsifyFinding(
       }
     }
 
-    if (materialImpact || highImpact || !canAutoDisproveNotABug(finding, matchedRule)) {
+    if (materialImpact || highImpact || !canAutoDisproveNotABugCore(finding.severity, textForDeploymentChecks(finding), matchedRule)) {
       const result: FalsificationResult = {
         finding_id: finding.id,
         trace_id: spanId,

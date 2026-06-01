@@ -24,6 +24,27 @@ import { graphFromJSON, graphToJSON } from './relational-extract.js';
 
 // ─── Public types ────────────────────────────────────────────────────────────
 
+/**
+ * Bump when the extractor's output shape or attribution logic changes in a
+ * way that would silently re-use stale per-file graphs. Examples:
+ *   - new edge kind added (consumers expect it)
+ *   - looksLikeState/locals-suppression changes that shift read/write attribution
+ *   - storage-pointer resolution rules change
+ *
+ * The cache key includes this number; bumping it forces every per-file
+ * graph to be re-extracted on the next audit.
+ *
+ * Version history:
+ *   1 — initial release
+ *   2 — 2026-05-31: locals-suppression in looksLikeState; storage-typed
+ *       params seeded into storagePointers (was new Map()).
+ *   3 — 2026-05-31: KNOWN_STATE_HINTS reduced from DeFi-biased ~30-entry
+ *       set to 4 universal entries (paused, _status, _initialized,
+ *       _initializing); reduces fallback false-positives for non-DeFi
+ *       protocols whose state names aren't in any hint list.
+ */
+export const EXTRACTOR_SCHEMA_VERSION = 3;
+
 export interface CacheKey {
   repoHashPrefix: string;
   filePath: string;
@@ -40,6 +61,8 @@ export interface CacheKey {
    * per file.
    */
   extractor: string;
+  /** Extractor logic version — see EXTRACTOR_SCHEMA_VERSION. */
+  schemaVersion: number;
 }
 
 export interface CachedEntry {
@@ -85,6 +108,7 @@ export function computeFileKey(
     size: content.length,
     sha256: createHash('sha256').update(content).digest('hex'),
     extractor,
+    schemaVersion: EXTRACTOR_SCHEMA_VERSION,
   };
 }
 
@@ -154,45 +178,13 @@ function keysMatch(a: CacheKey, b: CacheKey): boolean {
     a.filePath === b.filePath &&
     a.size === b.size &&
     a.sha256 === b.sha256 &&
-    a.extractor === b.extractor
-    // mtime omitted from match — content hash + size + extractor are sufficient.
+    a.extractor === b.extractor &&
+    // Schema-version mismatch = extractor logic upgraded since last cache write.
+    // Treat as miss so the new logic re-extracts (avoids silent stale graphs).
+    (a.schemaVersion ?? 0) === (b.schemaVersion ?? 0)
+    // mtime omitted from match — content hash + size + extractor + schema are sufficient.
     // mtime is stored for debug only.
   );
-}
-
-// ─── Merge helper ────────────────────────────────────────────────────────────
-
-export interface MergeRecord {
-  /** Files reused from cache. */
-  reused: string[];
-  /** Files that missed cache (extracted fresh). */
-  missed: string[];
-}
-
-/**
- * Helper used by the orchestrator: given a list of files, return their merged
- * graphs preferring cache and producing a list of misses for the caller to
- * extract + store.
- */
-export async function loadFromCache(
-  repoHashPrefix: string,
-  files: Array<{ path: string; content: string; mtimeMs: number }>,
-  options?: CacheOptions,
-  extractor: string = 'fallback',
-): Promise<{ graphs: Map<string, RelationalGraph>; missed: string[] }> {
-  // Best-effort cache pruning on startup — bounds disk usage across repeated
-  // audits. Runs once per loadFromCache call but is debounced via mtime check.
-  pruneCacheOnStartup(options).catch(() => {});
-
-  const graphs = new Map<string, RelationalGraph>();
-  const missed: string[] = [];
-  for (const f of files) {
-    const key = computeFileKey(repoHashPrefix, f.path, f.content, f.mtimeMs, extractor);
-    const cached = await getCachedGraph(key, options);
-    if (cached) graphs.set(f.path, cached);
-    else missed.push(f.path);
-  }
-  return { graphs, missed };
 }
 
 /**

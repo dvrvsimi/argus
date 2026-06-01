@@ -403,8 +403,27 @@ function buildPersonalization(
         if (node.kind === 'function' && (node.roles?.length ?? 0) > 0) {
           out.set(node.id, 1);
         }
-        if (node.kind === 'modifier' && /role|auth|owner|admin|manager/i.test(node.name)) {
-          out.set(node.id, 0.8);
+        // Gating-modifier match: domain-agnostic. Covers `onlyRole`/`hasRole`
+        // (OZ AccessControl), `onlyOwner` (OZ Ownable), and the broader set
+        // of project-specific gates seen across protocols: Guardian/Council
+        // (Optimism), Challenger/Proposer/Verifier (FPS / oracle protocols),
+        // Operator/Strategist/Manager (vault patterns), Pauser/Minter/Burner
+        // (token patterns), Impl/Controller/Governor (proxy/governance). The
+        // `^only|^require[A-Z]|Restricted$|Authorized$|hasRole|^check` head
+        // anchors keep generic words like `transfer` from matching by
+        // accident. Falls back to `auth` substring for catch-all auth-prefix
+        // modifiers.
+        if (node.kind === 'modifier') {
+          const m = node.name;
+          const isGated =
+            /^only[A-Z]/.test(m) ||
+            /^require[A-Z]/.test(m) ||
+            /^check[A-Z]/.test(m) ||
+            /^assert[A-Z]/.test(m) ||
+            /(?:Authorized|Restricted|Permissioned|Whitelisted)$/.test(m) ||
+            /hasRole|grantRole|revokeRole/.test(m) ||
+            /\bauth(?:orized|orize|enticated)?\b/i.test(m);
+          if (isGated) out.set(node.id, 0.8);
         }
       }
       break;

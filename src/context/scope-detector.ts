@@ -797,6 +797,14 @@ export function exclusionsToNotABug(exclusions: ImmunefiPublicExclusions): strin
   // Free-text out-of-scope blocks are useful but verbose. Split on blank
   // lines and turn each non-trivial paragraph into a separate prose entry —
   // gives the matcher individual rule-shaped strings instead of one wall.
+  //
+  // Skip paragraphs that are basically URL lists (e.g., the "subdomains out
+  // of scope" block: `- explorer.optimism.io - vote.optimism.io - ...`).
+  // Those describe HOSTNAMES that are out of scope, not contract bug
+  // patterns — feeding them into the matcher as keyword soup means any
+  // candidate with common stop-words gets a fuzzy hit against an unrelated
+  // rule (observed false positive on Optimism PreimageOracle.initLPP).
+  // Hunters still see the full free-text via the protocol-context prompt.
   for (const blob of [exclusions.customOutOfScopeInformation, exclusions.defaultOutOfScopeSmartContract]) {
     if (!blob) continue;
     const paragraphs = blob
@@ -804,6 +812,7 @@ export function exclusionsToNotABug(exclusions: ImmunefiPublicExclusions): strin
       .map((p) => p.replace(/\s+/g, ' ').trim())
       .filter((p) => p.length >= 60 && p.length <= 1500);
     for (const para of paragraphs) {
+      if (isUrlListParagraph(para)) continue;
       out.push(
         `Immunefi out-of-scope (documented): ${para} — auto-reject any candidate that falls under this exclusion.`
       );
@@ -811,6 +820,21 @@ export function exclusionsToNotABug(exclusions: ImmunefiPublicExclusions): strin
   }
 
   return out;
+}
+
+/**
+ * Heuristic: a paragraph is a "URL list" when it contains ≥3 URL-like tokens
+ * (bare hostnames or http(s) URLs) AND those tokens dominate the prose
+ * (URL bytes account for ≥40% of the trimmed paragraph length). Such blocks
+ * describe out-of-scope hostnames/subdomains, not contract bug patterns,
+ * and feeding them to the notABug fuzzy matcher produces spurious hits.
+ */
+function isUrlListParagraph(paragraph: string): boolean {
+  // Match http(s) URLs OR bare host.tld[.tld] tokens (one or more TLDs).
+  const urlLike = paragraph.match(/\bhttps?:\/\/\S+|\b[a-z0-9-]+(?:\.[a-z0-9-]+){1,}\.[a-z]{2,}\b/gi) ?? [];
+  if (urlLike.length < 3) return false;
+  const urlBytes = urlLike.reduce((sum, u) => sum + u.length, 0);
+  return urlBytes >= 0.4 * paragraph.length;
 }
 
 /**

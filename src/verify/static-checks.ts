@@ -243,8 +243,13 @@ export function runStaticFindingChecks(
     description: finding.description,
     brokenAssumption: finding.brokenAssumption,
     exploitScenario: finding.exploitScenario,
-    prerequisites: finding.prerequisites,
-    codeSnippet: finding.codeSnippet,
+    // NOTE: `codeSnippet` and `prerequisites` are intentionally OMITTED.
+    // codeSnippet is verbatim Solidity (NatSpec docstrings legitimately use
+    // phrases like "the unlock function can be called by any address" — that
+    // is protocol documentation, not hunter hedging). prerequisites describe
+    // attacker capabilities, where "any caller" / "any address" is a
+    // concrete precondition, not vague hand-waving. Including either field
+    // produced false rejections on permissionless-by-design entrypoints.
     hunterExploitPath: finding.hunterExploitPath,
   }, strings);
 

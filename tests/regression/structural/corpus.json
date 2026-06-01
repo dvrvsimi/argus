@@ -1,0 +1,8 @@
+{
+  "fixtures": [
+    { "id": "f1-graph-stale-snapshot", "path": "fixtures/f1-graph-stale-snapshot" },
+    { "id": "gtlw-reinit-fp", "path": "fixtures/gtlw-reinit-fp" },
+    { "id": "serviceregistry-onlyimpl-fp", "path": "fixtures/serviceregistry-onlyimpl-fp" },
+    { "id": "slashing-bracket-fp", "path": "fixtures/slashing-bracket-fp" }
+  ]
+}

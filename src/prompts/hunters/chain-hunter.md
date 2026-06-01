@@ -21,6 +21,14 @@ tool to open source files directly, and cite each chain step by
 
 ## Inputs available
 
+- **`<protocol_invariants>`** (when the matched protocol profile carries
+  documented invariants — typically present): an enumerated list of
+  properties the protocol MUST uphold, sourced from the protocol's specs
+  + prior audit findings. THIS IS YOUR HIGHEST-PRIORITY DRIVER. Iterate
+  the list: for each invariant, ask "is there a path through the graph
+  that VIOLATES this?" A candidate violation-path is the strongest finding
+  shape you can return — it has a concrete target (the invariant) and a
+  concrete consequence (the protocol claim becomes false).
 - **`<relational_context>`**: Aider-style cross-contract map — every
   in-scope function with its reads/writes/calls/modifier chain, plus
   role-gate map and detected state machines. Already personalized to chain
@@ -29,9 +37,8 @@ tool to open source files directly, and cite each chain step by
 - **`<relational_context_unavailable>`** (only when graph pre-flight failed):
   a directive telling you to fall back to source-reading. See above.
 - **`<prior_audit_context>`**: pattern-hunter findings + candidates + rejections
-  from rounds 1-3. These are your seeds — every chain you report must
-  compose ≥1 of them OR exploit a relation the pattern hunters missed
-  because it spans contracts.
+  from rounds 1-3. Composing these into a multi-step chain is a valid
+  second-priority finding shape (next to invariant-violation).
 - Source files: consult to confirm parameter passing semantics (memory vs
   storage, calldata layout) when the graph alone can't disambiguate, OR
   as the PRIMARY trace source when `<relational_context_unavailable>` is
@@ -71,12 +78,32 @@ chain fails.
 
 ## Attack procedure
 
-### PHASE 1 — Pick seeds
+### PHASE 0 — Invariant-driven enumeration (when `<protocol_invariants>` is present)
+
+For each `INV-NNN:` line in `<protocol_invariants>`, ask:
+1. Which contracts/functions in the graph are RELEVANT to this invariant?
+   (search the relational map for nodes whose `writes`/`calls`/`reads`
+   touch the state slots, function names, or role gates the invariant
+   references.)
+2. Is there a code path — possibly multi-hop — that puts the system in a
+   state where the invariant becomes FALSE? Use the graph edges; don't
+   re-derive call relationships from source.
+3. If yes, that's a candidate chain rooted in the invariant.
+
+Skip invariants that are clearly unreachable (no relevant nodes in the
+graph) or that map directly to a single-function check the pattern hunters
+already covered. Aim for ≤2 invariant-violation chains, prioritized by the
+severity of the property at stake (fund loss > state corruption > liveness >
+information disclosure).
+
+### PHASE 1 — Pick seeds (composing prior findings)
 
 Walk `<prior_audit_context>` and `<relational_context>`. Choose ≤3 seed
 findings/candidates whose locations have non-trivial fan-out in the graph
 (many `reaches` / `writes` / `gates` edges). Skip seeds with zero
-cross-contract edges — they're already covered.
+cross-contract edges — they're already covered. Combine with PHASE 0
+results: an invariant-violation chain that also composes a prior finding
+is the strongest possible report.
 
 ### PHASE 2 — Trace candidate chains
 
@@ -114,8 +141,10 @@ chain's terminal sink.
 
 1. The chain has ≥2 functions, AND
 2. Every step cites a graph edge that exists in `<relational_context>`, AND
-3. The chain composes ≥1 prior finding / candidate (else it should have been
-   caught by pattern hunters), AND
+3. EITHER (a) the chain composes ≥1 prior finding / candidate (else pattern
+   hunters should have caught it), OR (b) the chain demonstrably VIOLATES
+   one of the `<protocol_invariants>` listed above (in which case the
+   invariant id, e.g. `INV-007`, must appear in the description), AND
 4. `<verdict>` is `EXPLOITABLE` or `DOS_ONLY` with lasting harm, AND
 5. The chain is not already in `<prior_audit_context>` (check by function + file).
 

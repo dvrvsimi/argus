@@ -260,6 +260,325 @@
     "[GraphProxyAdmin interface/impl drift verdict 2026-05-29] The IGraphProxyAdmin interface declares orphaned `upgradeTo(address,address)` and `upgradeToAndCall(address,address,bytes)` selectors that do NOT exist on the deployed impl (Ethereum 0xF3B000a6749259539aF4E49f24EEc74Ea0e71430, Arbitrum 0x2983936aC20202a6555993448E0d5654AC8Ca5fd, which exposes `upgrade(address,address)` instead). HOWEVER: (a) the project has explicitly documented this at `docs/IGraphProxyAdminInterfaceFix.md` and fixed the `acceptProxy` signatures in commit 2252c190 (Feb 2026), (b) NO Solidity on-chain caller invokes the orphaned selectors — the only Solidity file referencing IGraphProxyAdmin is `GraphDirectory.sol` which stores it as immutable type but calls no methods on it (explicitly accepted in 2025-05 OZ Horizon audit), (c) all in-tree off-chain tooling uses the correct `.upgrade(...)` selector, (d) the interface NatSpec line 12 explicitly states 'this interface is not used by the contract implementation, just used for types and abi generation'. Additionally, the hunter's claim that `acceptProxy(GraphUpgradeable, IGraphProxy)` has a different selector than `acceptProxy(address, IGraphProxy)` is FACTUALLY WRONG — Solidity ABI selector encoding flattens contract types to address, so both produce 0xeb451a02. Even if accepted as a finding, severity caps at Informational (revert on stale selector, no fund loss; Graph program has no Info/Low/Medium tier so $0 payout). AUTO-REJECT all GraphProxyAdmin interface-impl-mismatch variants.",
     "[RewardsManager `_reclaimRewards` mechanism not deployed 2026-05-29] The `_reclaimRewards` function, `reclaimAddresses` mapping, `setReclaimAddress` / `defaultReclaimAddress` setters, RewardsCondition constants (SUBGRAPH_DENIED / NO_ALLOCATED_TOKENS / BELOW_MINIMUM_SIGNAL), and the `_getSubgraphRewardsState` routing function all DO NOT EXIST in the deployed RewardsManager bytecode on either Arbitrum (impl 0xBcD7a231eAB1f4667AAbFdb482026f244bfBf101) or Ethereum (impl 0xD92944C84826Be7d1D168B239D30AF4583E085e5). These are all part of an unreleased Indexing-Payments / Provider-Eligibility refactor on the `main` branch (commits 80300d7c, bc7a67fe, 025410f3 — same series as F1's PR #1312). The deployed hooks `onSubgraphAllocationUpdate(bytes32)` and `onSubgraphSignalUpdate(bytes32)` only do state-snapshot updates; they make ZERO `graphToken().mint(...)` calls. Any candidate whose exploit path depends on `_reclaimRewards`, reclaim conditions, or the reclaim-to-sink mint mechanism is unactionable for bounty under the F1 deployment-gap precedent (Immunefi closed F1 with: 'The vulnerable code path exists only on the undeployed main branch... the currently live implementation behind the in-scope proxy uses a different code path'). Additionally, even hypothetically deployed, BELOW_MINIMUM_SIGNAL harm = curation-mechanism stakeholder loss (Immunefi categorical exclusion); SUBGRAPH_DENIED / NO_ALLOCATED_TOKENS only accelerate a state transition to the governor's chosen reclaim sink (no theft to attacker-controlled address, no 'User funds lost or stolen' under tier definitions). AUTO-REJECT all reclaim-via-public-hooks variants."
   ],
+  "notABugRules": [
+    {
+      "id": "graph-gtlw-isinitialized-base-guard",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "filePatterns": [
+          "**/GraphTokenLock*.sol",
+          "**/GraphTokenLockWallet*.sol",
+          "**/GraphTokenLockManager*.sol"
+        ],
+        "attackClasses": [
+          "initiali",
+          "uninitialized",
+          "reinit",
+          "access-control",
+          "front-run"
+        ],
+        "descriptionKeywords": [
+          "initializer",
+          "initialized",
+          "isInitialized",
+          "reinit",
+          "initialize"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "GraphTokenLock._initialize at line 111 contains `require(!isInitialized)` — reinitialization is structurally prevented at the base contract. Candidates flagging GTLW wallet as missing an OZ-style `initializer` modifier are looking at the wrong layer; the guard lives in the base GraphTokenLock that the wallet inherits.",
+      "rationale": "Recurrence-3 FP on 2026-05-29 cross-verification of Graph audit. The hunter pattern is: 'GraphTokenLockWallet.initialize() lacks initializer modifier — anyone can reinitialize'. The base contract guard makes this structurally false on Argus's own loaded sources.",
+      "evidenceSource": "packages/token-distribution/contracts/GraphTokenLock.sol:111 (require(!isInitialized))",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "graph-managed-onlyimpl-reinit-equivalent",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "filePatterns": [
+          "packages/contracts/contracts/**/*.sol"
+        ],
+        "attackClasses": [
+          "initiali",
+          "uninitialized",
+          "reinit",
+          "access-control"
+        ],
+        "descriptionKeywords": [
+          "initializer modifier",
+          "OZ initializer",
+          "OpenZeppelin initializer",
+          "initialize",
+          "Initializable"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "GraphProtocol Managed contracts use the `onlyImpl` modifier (GraphUpgradeable.sol: `require(msg.sender == _implementation())`) as the re-init guard, equivalent to OZ `initializer`. A claim that the contract is 'missing the OZ initializer modifier' is correct in letter but irrelevant in effect — the re-init is gated by the proxy/impl identity check, not by an Initializable storage slot.",
+      "rationale": "FP #10 from 2026-05-29: ServiceRegistry.initialize flagged for missing OZ initializer. The contract inherits from Managed which inherits from GraphUpgradeable; `onlyImpl` is the project's standard re-init guard pattern.",
+      "evidenceSource": "packages/contracts/contracts/upgrades/GraphUpgradeable.sol (onlyImpl modifier definition); packages/contracts/contracts/governance/Managed.sol",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "graph-payments-callhook-nonreentrant-and-trycatch-present",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "filePatterns": [
+          "packages/horizon/contracts/payments/**/*.sol",
+          "packages/contracts/contracts/gateway/L2GraphTokenGateway.sol",
+          "packages/contracts/contracts/gateway/L1GraphTokenGateway.sol"
+        ],
+        "attackClasses": [
+          "reentran",
+          "callhook",
+          "callback",
+          "cross-contract"
+        ],
+        "descriptionKeywords": [
+          "callhook",
+          "callback",
+          "reentrancy",
+          "downstream",
+          "mint",
+          "HorizonStaking",
+          "speculative"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "medium",
+      "killReason": "The callhook surface in question is wrapped in nonReentrant AND uses bounded-gas try/catch with returndata clamp (TRST-H-1/M-4 post-fix). Speculative claims that 'a downstream invariant in HorizonStaking could be broken' require a concrete invariant break, not a hand-wave about callhook composition. Without that concrete invariant, the candidate is a fishing expedition.",
+      "rationale": "FPs #3, #5, #8 from 2026-05-29 — three independent candidates speculating about cross-contract reentrancy through the L2 gateway callhook into HorizonStaking, none with a concrete invariant claim. Memory-as-gate stops the speculation pattern.",
+      "evidenceSource": "packages/horizon/contracts/payments/collectors/RecurringCollector.sol (TRST-H-1/M-4 fixes); packages/contracts/contracts/gateway/L2GraphTokenGateway.sol",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "graph-rewards-reason-and-reclaim-address-internal-only",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "filePatterns": [
+          "**/RewardsManager.sol",
+          "**/RewardsManagerStorage*.sol"
+        ],
+        "attackClasses": [
+          "access-control",
+          "authority-boundary",
+          "parameter",
+          "address",
+          "input-validation"
+        ],
+        "descriptionKeywords": [
+          "reason",
+          "reclaimAddress",
+          "reclaimRewards",
+          "attacker-controlled",
+          "RewardsCondition"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "RewardsManager.reclaimRewards takes `reason` from the internal RewardsCondition enum (SUBGRAPH_DENIED / NO_ALLOCATED_TOKENS / BELOW_MINIMUM_SIGNAL etc.) — values are supplied by the contract itself, not by external callers. `reclaimAddress` resolves through reclaimAddresses[subgraph] or defaultReclaimAddress, both set by Governor. Neither is attacker-controllable.",
+      "rationale": "FP #4 from 2026-05-29: 'attacker controls reclaim address by passing a reason'. The hunter mis-read the function signature — the args are not user inputs in any deployed path.",
+      "evidenceSource": "packages/contracts/contracts/rewards/RewardsManager.sol (internal RewardsCondition enum; Governor-set reclaimAddresses)",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "graph-rewards-take-reclaim-mutual-exclusion",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "filePatterns": [
+          "**/RewardsManager.sol",
+          "**/AllocationHandler.sol"
+        ],
+        "attackClasses": [
+          "accounting",
+          "double",
+          "reward",
+          "mint",
+          "snapshot"
+        ],
+        "descriptionKeywords": [
+          "takeRewards",
+          "reclaimRewards",
+          "double",
+          "reclaim",
+          "snapshot"
+        ],
+        "minKeywordHits": 3
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "medium",
+      "killReason": "takeRewards and reclaimRewards are mutually exclusive paths gated by allocation state at the call site. The single F1-class manifestation in `main` is a snapshot-staleness bug at AllocationHandler.presentPOI (already disclosed) — NOT a takeRewards+reclaimRewards composition. Claims of 'reclaim-then-take double-mint' need to show how the mutual-exclusion gate is bypassed in the deployed bytecode, not just that both functions exist on the contract.",
+      "rationale": "FP #7 from 2026-05-29: 'attacker can call reclaimRewards then takeRewards to double-mint'. Source review shows the two paths are alternatives, not composable.",
+      "evidenceSource": "packages/contracts/contracts/rewards/RewardsManager.sol (_updateSubgraphRewards mutex by RewardsCondition routing)",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "graph-horizon-min-delegation-share-inflation-refuted",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "filePatterns": [
+          "packages/horizon/contracts/staking/HorizonStaking.sol",
+          "packages/horizon/contracts/staking/HorizonStakingBase.sol"
+        ],
+        "attackClasses": [
+          "inflation",
+          "donation",
+          "first-depositor",
+          "share",
+          "delegation"
+        ],
+        "descriptionKeywords": [
+          "MIN_DELEGATION",
+          "share inflation",
+          "donation",
+          "1 wei",
+          "first depositor",
+          "delegate",
+          "empty pool"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "HorizonStaking._delegate requires `_tokens >= MIN_DELEGATION` where MIN_DELEGATION = 1e18 (1 GRT, hardcoded constant). Sub-wei share-inflation / donation attacks revert at function entry — the empty-pool first-depositor attack vector does not apply.",
+      "rationale": "FP #11 from 2026-05-29: two independent share-inflation candidates against HorizonStaking. Both refuted by the same MIN_DELEGATION constant.",
+      "evidenceSource": "packages/horizon/contracts/staking/HorizonStaking.sol (_delegate; MIN_DELEGATION constant = 1e18)",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "graph-selector-collision-natspec-documented",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "filePatterns": [
+          "packages/horizon/contracts/staking/HorizonStaking.sol",
+          "**/HorizonStakingBase.sol",
+          "**/HorizonStakingExtension.sol"
+        ],
+        "attackClasses": [
+          "selector",
+          "function-clash",
+          "proxy-function",
+          "function-collision"
+        ],
+        "descriptionKeywords": [
+          "selector",
+          "collision",
+          "clash",
+          "clashing",
+          "routing"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Selector collision avoidance between Horizon and legacy staking is explicitly documented in NatSpec at the top of HorizonStaking.sol. The project owns the collision constraint — it is design, not bug.",
+      "rationale": "FP #9 from 2026-05-29: candidate flags a selector collision the team itself documents in NatSpec at line 29.",
+      "evidenceSource": "packages/horizon/contracts/staking/HorizonStaking.sol (NatSpec L~29 documenting selector layout)",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "graph-issuance-residual-burned-not-overdistributed",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "filePatterns": [
+          "packages/issuance/contracts/allocate/IssuanceAllocator.sol"
+        ],
+        "attackClasses": [
+          "rounding",
+          "residual",
+          "over-distribution",
+          "accounting",
+          "issuance"
+        ],
+        "descriptionKeywords": [
+          "residual",
+          "rounding",
+          "_distributePendingProportionally",
+          "over-distribute",
+          "leftover",
+          "rounding loss"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "IssuanceAllocator._distributePendingProportionally explicitly comments that the rounding residual can ONLY lose tokens, never over-distribute — burn-rather-than-mint semantics. Claims that an attacker captures the residual contradict the in-source comment and the actual code path (residual is left in the contract, not credited to anyone).",
+      "rationale": "FP #13 from 2026-05-29: candidate claims rounding residual is exploitable. Source comment refutes directly.",
+      "evidenceSource": "packages/issuance/contracts/allocate/IssuanceAllocator.sol::_distributePendingProportionally (in-source comment + code shape)",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "graph-legacy-withdraw-disjoint-storage",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "filePatterns": [
+          "packages/horizon/contracts/staking/HorizonStaking.sol",
+          "**/HorizonStakingExtension.sol"
+        ],
+        "attackClasses": [
+          "replay",
+          "storage-collision",
+          "cross-storage",
+          "storage",
+          "nonce",
+          "legacy"
+        ],
+        "descriptionKeywords": [
+          "legacy",
+          "withdrawDelegated",
+          "thawingNonce",
+          "_DEPRECATED_tokensLocked",
+          "thaw request",
+          "nonce"
+        ],
+        "minKeywordHits": 3
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "medium",
+      "killReason": "Legacy withdrawal path uses __DEPRECATED_tokensLocked / tokensLockedUntil storage; the new path uses _thawRequestLists keyed by ThawRequestType. The two storage families are disjoint — legacy nonces cannot replay against new accounting. Cross-tranche claims must demonstrate a write that touches BOTH storage families, which the deployed code does not.",
+      "rationale": "FP #14 from 2026-05-29: candidate claims a slash-then-legacy-withdraw nonce-replay. Storage layout review shows the two paths can't interact.",
+      "evidenceSource": "packages/horizon/contracts/staking/HorizonStaking.sol (_withdrawDelegatedLegacy uses tokensLocked; new path uses _thawRequestLists per TRST-H-2 fix)",
+      "addedAt": "2026-05-31"
+    },
+    {
+      "id": "graph-slashing-excluded-from-critical-bracket",
+      "appliesTo": {
+        "protocols": ["graph-horizon"],
+        "attackClasses": [
+          "slash",
+          "indexer",
+          "delegator",
+          "stake-loss",
+          "fund-loss"
+        ],
+        "descriptionKeywords": [
+          "slashing",
+          "slash",
+          "slashed",
+          "arbitrator",
+          "DisputeManager",
+          "indexer",
+          "delegator",
+          "stake",
+          "bracket",
+          "Immunefi",
+          "fund-loss"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Per The Graph Immunefi bounty page (https://immunefi.com/bug-bounty/thegraph/), slashing of indexer or delegator stake is explicitly excluded from the Critical fund-loss bracket. Even with a working PoC the candidate cannot earn the Critical tier on slashing alone — submit as High or expect downgrade.",
+      "rationale": "Recurring across Graph audits: candidates frame slashing irregularities as Critical fund-loss. Immunefi bracket reading caps them at High at best.",
+      "evidenceSource": "https://immunefi.com/bug-bounty/thegraph/ (program-published bracket rules)",
+      "addedAt": "2026-05-31"
+    }
+  ],
   "auditorHeuristics": [
     "Open every payments candidate with a per-tuple ledger trace: escrowAccounts[payer][collector][receiver].balance, tokensThawing, thawEndTimestamp BEFORE and AFTER each external call; demand that two-layer capping (data service amount AND collector cap) was applied at the point of escrow debit.",
     "For every RecurringCollector candidate, reconstruct the agreement hash preimage (hashRCA / hashRCAU) and prove EVERY parameter that affects payout (maxOngoingTokensPerSecond, maxSecondsPerCollection, maxInitialTokens, minSecondsPerCollection, endsAt, receiver, dataService, paymentsDestination, agreementId, deadline) is bound; any parameter not in the preimage is a forge vector.",
