@@ -2090,14 +2090,28 @@ export async function audit(
 
     if (detectedScope?.explicit && detectedScope.inScope.length > 0) {
       // Explicit scope: use ONLY these files. Validate they exist on disk.
+      // Two-stage check: the in-memory allRepoFileSet (built once at the top
+      // of this phase) can lag behind a corpus that was materialized late
+      // OR can miss files that the enumerator skipped (e.g. permissions,
+      // glob ordering races). Fall back to a direct fs.existsSync probe
+      // before declaring a scoped path stale — the Polygon run reported 18
+      // "missing" paths that all existed on disk, polluting the log with a
+      // false positive on every materialized-corpus audit.
       const validScope: string[] = [];
       const missingScope: string[] = [];
+      const recoveredFromDisk: string[] = [];
       for (const p of detectedScope.inScope) {
         if (allRepoFileSet.has(p)) {
           validScope.push(p);
+        } else if (existsSync(join(effectiveRepoPath, p))) {
+          validScope.push(p);
+          recoveredFromDisk.push(p);
         } else {
           missingScope.push(p);
         }
+      }
+      if (recoveredFromDisk.length > 0) {
+        log(`[SCOPE] Recovered ${recoveredFromDisk.length} scope path(s) from disk that the in-memory enumeration missed (likely race vs late corpus materialization)`);
       }
       if (missingScope.length > 0) {
         log(`[SCOPE] ${missingScope.length} scoped paths not found on disk (stale scope?):`);
@@ -2180,7 +2194,11 @@ export async function audit(
     // ─── Step 6: Scope Filter (deterministic, needs recon.chain) ─────────
     // Remove non-auditable files: tests, benchmarks, proc-macro crates, etc.
     if (loadedFiles.length > 0) {
-      const scopeResult = await filterScope(loadedFiles, effectiveRepoPath, recon.chain as 'solana' | 'evm' | 'stellar');
+      const scopeResult = await filterScope(loadedFiles, effectiveRepoPath, recon.chain as 'solana' | 'evm' | 'stellar', {
+        // Curated scope is authoritative — don't let the path-based test/bench
+        // heuristics drop files the human explicitly scoped in.
+        trustExplicitScope: detectedScope?.explicit === true,
+      });
       if (scopeResult.excluded.length > 0) {
         log(`[SCOPE FILTER] Excluded ${scopeResult.excluded.length} non-auditable files:`);
         for (const ex of scopeResult.excluded) log(`  ✗ ${ex.path} — ${ex.reason}`);
@@ -2204,7 +2222,44 @@ export async function audit(
 
     if (reconHallucinated.length > 0) {
       log(`\n[RECON] Warning: ${reconHallucinated.length} non-existent paths (LLM hallucination, ignored):`);
-      for (const p of reconHallucinated.slice(0, 5)) log(`  ✗ ${p}`);
+      // "Did you mean?" suggestions reduce future hallucination rounds by
+      // letting the operator (or a re-run) feed back the correct path.
+      // Filename-basis fuzzy match against the real repo file index:
+      // common LLM mistakes are wrong directory (src/periphery/X vs
+      // src/ratifiers/X) or wrong subpath casing. The match is cheap —
+      // 26-file Midnight took <1ms across all hallucinations.
+      const allRepoFileBasenames = new Map<string, string[]>();
+      for (const p of allRepoFiles) {
+        const base = p.split('/').pop()?.toLowerCase() ?? '';
+        if (!base) continue;
+        const existing = allRepoFileBasenames.get(base) ?? [];
+        existing.push(p);
+        allRepoFileBasenames.set(base, existing);
+      }
+      const findSuggestions = (badPath: string): string[] => {
+        const base = badPath.split('/').pop()?.toLowerCase() ?? '';
+        const exact = allRepoFileBasenames.get(base);
+        if (exact && exact.length > 0) return exact.slice(0, 3);
+        // Fallback: substring match on basename (drop extension).
+        const stem = base.replace(/\.\w+$/, '');
+        if (stem.length < 4) return [];
+        const partial: string[] = [];
+        for (const [b, paths] of allRepoFileBasenames) {
+          if (b.includes(stem) || stem.includes(b.replace(/\.\w+$/, ''))) {
+            partial.push(...paths);
+            if (partial.length >= 3) break;
+          }
+        }
+        return partial.slice(0, 3);
+      };
+      for (const p of reconHallucinated.slice(0, 5)) {
+        const sug = findSuggestions(p);
+        if (sug.length > 0) {
+          log(`  ✗ ${p}  → did you mean: ${sug.join(' OR ')}?`);
+        } else {
+          log(`  ✗ ${p}`);
+        }
+      }
       if (reconHallucinated.length > 5) log(`  ... and ${reconHallucinated.length - 5} more`);
     }
 
@@ -2296,7 +2351,22 @@ export async function audit(
     log(`[CONTEXT] Protocol match: ${protocolMatch.entry.id} (confidence=${protocolMatch.confidence.toFixed(2)})`);
     log(`[CONTEXT]   reason: ${protocolMatch.matchReason}`);
     log(`[CONTEXT]   not_a_bug rules: ${protocolMatch.entry.notABug.length} (curated: ${notABugBeforeAugment}, auto-fetched: ${notABugAdded})`);
-    log(`[CONTEXT]   historical exploits loaded: ${protocolMatch.relevantExploits.length}`);
+    // Two distinct historical-exploit sources flow into the audit:
+    //   - relevantExploits: ExploitEntry[] pulled from the cross-protocol
+    //     exploit CATALOG keyed by protocol type (e.g. 'lending') +
+    //     '_generic'. Loaded into hunter context.
+    //   - entry.historicalExploitClasses: string[] curated on the
+    //     protocol-specific profile. Drives the audit-rediscovery gate
+    //     (coordinator + falsifier) so already-disclosed bugs are never
+    //     promoted to confirmed findings.
+    // Logging both prevents the "loaded: 2" confusion where users assume
+    // the curated profile classes were silently truncated.
+    const profileHistoricalCount = protocolMatch.entry.historicalExploitClasses?.length ?? 0;
+    log(
+      `[CONTEXT]   historical exploits loaded: ${protocolMatch.relevantExploits.length} from cross-protocol catalog ` +
+      `+ ${profileHistoricalCount} class(es) on profile '${protocolMatch.entry.id}' ` +
+      `(audit-rediscovery gate reads the profile set; catalog feeds hunter context)`
+    );
     if ((protocolMatch.runtimeSignals?.length ?? 0) > 0) {
       log(`[CONTEXT]   runtime signals: ${protocolMatch.runtimeSignals!.length}`);
     }
@@ -2450,7 +2520,7 @@ export async function audit(
         : reconSurfaceHint?.scopeSufficiency === 'mixed' || inferredSurfaceContext.scopeSufficiency === 'mixed'
           ? 'mixed'
           : 'implementation-bearing';
-    const surfaceContext = {
+    const surfaceContext: SurfaceContext = {
       surfaceFamilies: [...new Set([
         ...(reconSurfaceHint?.surfaceFamilies ?? []),
         ...inferredSurfaceContext.surfaceFamilies,
@@ -2464,6 +2534,7 @@ export async function audit(
         ...(reconSurfaceHint?.notes ?? []),
         ...inferredSurfaceContext.notes,
       ])],
+      explicitScope: hasExplicitScope,
     };
     log(`[CONTEXT]   surface families: ${surfaceContext.surfaceFamilies.join(', ') || 'unknown'}`);
     log(`[CONTEXT]   evidence classes: ${surfaceContext.evidenceClassesPresent.join(', ') || 'unknown'}`);
@@ -2546,6 +2617,16 @@ export async function audit(
       log(`[MEMORY] Suppressed hunters: ${memoryPolicyAdjustment.policy.suppressedHunters.join(', ')}`);
     }
 
+    // Slot-graph hunter is on by default. Disable via ARGUS_SLOT_GRAPH_OFF=1.
+    // resolveHunters() includes it in the default EVM hunter set; this
+    // block just guarantees the override-driven recon.hunters list also
+    // contains it when slot-graph isn't explicitly disabled.
+    const slotGraphOff =
+      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true';
+    if (!slotGraphOff && !(recon.hunters ?? []).includes('slot-graph')) {
+      recon.hunters = [...(recon.hunters ?? []), 'slot-graph'];
+    }
+
     // ─── Relational graph pre-compute (cache → extract → augment → rank) ─
     // One-shot per audit. Produces a repo-wide graph + per-hunter injection
     // slices that the coordinator splices into each hunter prompt. Slither
@@ -2561,11 +2642,27 @@ export async function audit(
       // Always include chain-hunter so the meta phase has a personalized slice
       // even if recon didn't request it explicitly.
       if (!hunterTypes.includes('chain-hunter')) hunterTypes.push('chain-hunter');
+      // Chain-hunter / path-hunter graph injection budget. Default is 4096
+      // tokens per hunter slice. For codebases with many nodes/edges (e.g.
+      // 90+ file Polygon-class corpora, or any deep call graph), the slice
+      // truncates and chain-hunter loses citation surface. Scale via
+      // ARGUS_GRAPH_TOKEN_BUDGET. Auto-scale heuristic: floor of 4096,
+      // grow by 1024 per 50 additional impl files beyond 30, capped at
+      // 16384 (Anthropic prompt budget guardrail).
+      const baseGraphBudget = 4096;
+      const explicitGraphBudget = Number(process.env.ARGUS_GRAPH_TOKEN_BUDGET ?? '') || 0;
+      const fileCount = loadedFiles.length;
+      const autoBudget = baseGraphBudget + Math.floor(Math.max(0, fileCount - 30) / 50) * 1024;
+      const graphTokenBudget = Math.min(
+        16384,
+        Math.max(baseGraphBudget, explicitGraphBudget || autoBudget),
+      );
       const pipelineResult = await runRelationalPipeline({
         repoRoot: effectiveRepoPath,
         files: loadedFiles,
         hunters: hunterTypes,
         logger: log,
+        tokenBudget: graphTokenBudget,
         // Memory-driven personalization: boost prior confirmed-finding
         // locations, suppress prior notABug/disproved locations. Runs
         // AFTER extraction so it can resolve (file, function) pairs from
@@ -2575,7 +2672,13 @@ export async function audit(
           ? undefined
           : async (graph) => {
               const built = await buildRelationalSeeds(memoryStore, graph, {
-                target: effectiveRepoPath,
+                // Memory records persist `target: repoPath` (see JSON report
+                // output below), NOT effectiveRepoPath. On Immunefi/acquired-code
+                // audits effectiveRepoPath is reassigned to `<acquired>/corpus`,
+                // so keying seeds on it returns ZERO records and silently no-ops
+                // the entire memory→PageRank personalization. Key on repoPath to
+                // match the persisted target (matches retrieveForHunt above).
+                target: repoPath,
               });
               return {
                 seeds: built.seeds,
@@ -2615,6 +2718,83 @@ export async function audit(
       relationalAvailable = false;
     }
 
+    // ─── Phase 4.5: Slot-graph pre-compute (on by default) ────────────────
+    // Tier 2 static-analysis pipeline: slither extracts (W, R) pairs on every
+    // storage/transient slot, the ranker scores them, the slot-graph hunter
+    // judges each as REAL/REFUTED. This is a core capability — always run
+    // when slither is reachable. Slither-missing is handled gracefully:
+    // the loader returns a structured failure, the hunter receives the
+    // <slot_graph_unavailable> directive, and the rest of the pipeline
+    // continues. Disable explicitly with ARGUS_SLOT_GRAPH_OFF=1.
+    let slotGraphContext: AuditContext['slotGraphContext'];
+    let slotGraphAvailable = false;
+    const slotGraphDisabled =
+      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true';
+    if (!slotGraphDisabled) {
+      try {
+        const { loadSlotGraph } = await import('./static-analysis/slot-graph-loader.js');
+        const { rankPairs } = await import('./static-analysis/slot-graph-ranker.js');
+        const sgT0 = Date.now();
+        // Pass the EXACT loaded-file set as the slither scope. This
+        // mirrors what the pattern hunters see — no glob mismatch, no
+        // out-of-scope contracts polluting the slot graph. The loader
+        // writes the list to a sidecar JSON and points slither at it
+        // via --scope-file (no argv-length issues).
+        const scopeFiles = loadedFiles
+          .map((f) => f.path)
+          .filter((p) => p.endsWith('.sol'));
+        const outcome = await loadSlotGraph({
+          repoPath: effectiveRepoPath,
+          scopeFiles,
+          // Fallback globs apply only when scopeFiles is empty (e.g. a
+          // non-Solidity audit where the orchestrator didn't load .sol).
+          scopeGlobs: scopeFiles.length === 0 ? ['src/**/*.sol', '**/*.sol'] : undefined,
+          forceRefresh: process.env.ARGUS_SLOT_GRAPH_REFRESH === '1',
+        });
+        if (outcome.ok) {
+          // Default cap aligns with the slot-graph hunter's "5-15
+          // hypotheses per session" budget rule in the prompt. Run9
+          // exceeded the model's output budget on a single hypothesis
+          // when 25+ were injected; the per-candidate verdict format
+          // is tight but cumulative output still scales linearly with
+          // the count. 15 keeps the prompt focused on the top-leverage
+          // pairs the ranker already surfaced.
+          const maxHypotheses = Number(process.env.ARGUS_SLOT_GRAPH_MAX_HYPOTHESES ?? '') || 15;
+          // Thread the matched protocol's composite-attack profile into the
+          // ranker. When a profile defines compositeAttackProfile the ranker
+          // applies its value-bearing/dispatcher/snapshot/false-positive slot
+          // knowledge; absent (all current profiles) it falls back to generic
+          // name-regex rules. Previously rankPairs was always called WITHOUT a
+          // profile, so the entire profile-driven branch was dead code.
+          const ranked = rankPairs(outcome.result.artifact.pairs, {
+            maxHypotheses,
+            profile: protocolMatch?.entry?.compositeAttackProfile,
+          });
+          slotGraphContext = {
+            artifact: outcome.result.artifact,
+            hypotheses: ranked,
+            stats: {
+              totalSlots: outcome.result.artifact.slots.length,
+              totalWrites: outcome.result.artifact.writes.length,
+              totalReads: outcome.result.artifact.reads.length,
+              totalPairs: outcome.result.artifact.pairs.length,
+              reentrantPairs: outcome.result.artifact.pairs.filter((p) => p.reentrant).length,
+              rankedHypotheses: ranked.length,
+              cacheHit: outcome.result.cacheHit,
+              extractionMs: outcome.result.extractionMs,
+            },
+          };
+          slotGraphAvailable = ranked.length > 0;
+          log(`[SLOT-GRAPH] ${slotGraphContext.stats.totalPairs} pairs (${slotGraphContext.stats.reentrantPairs} reentrant) → ${ranked.length} ranked hypotheses in ${Date.now() - sgT0}ms${outcome.result.cacheHit ? ' (cache hit)' : ''}`);
+        } else {
+          log(`[SLOT-GRAPH] Pre-compute failed (${outcome.failure.reason}): ${outcome.failure.detail}`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`[SLOT-GRAPH] Pre-compute crashed (continuing without): ${msg}`);
+      }
+    }
+
     const context: AuditContext = {
       auditId,
       targetDir: effectiveRepoPath,
@@ -2651,6 +2831,8 @@ export async function audit(
       relationalContextByHunter,
       relationalAvailable,
       relationalStats,
+      slotGraphContext,
+      slotGraphAvailable,
     };
 
     // ─── Phase 5: Coordinator (V1 hunters × multi-run) ──────────────────
@@ -2671,22 +2853,54 @@ export async function audit(
       log(`[HUNT] Promoted ${promotedCandidateFindings.length} high-evidence candidate(s) into falsification`);
     }
 
-    // Aggregate per-hunter stats for logging
-    const hunterStats = new Map<string, { count: number; candidates: number; cost: number; errors: number }>();
+    // Aggregate per-hunter stats for logging. Also keep first error
+    // message per hunter so the summary surfaces WHY the hunter errored —
+    // the previous behavior emitted only `1 errors` which sent operators
+    // hunting through trace JSON to diagnose. See midnight-run3 where 5
+    // hunters errored with no visible message in the live log.
+    const hunterStats = new Map<string, {
+      count: number; candidates: number; cost: number;
+      errors: number; firstError?: string;
+    }>();
     for (const hr of coordResult.hunterResults) {
       const key = hr.hunter;
       const s = hunterStats.get(key) ?? { count: 0, candidates: 0, cost: 0, errors: 0 };
       s.count += hr.findingsCount;
       s.candidates += hr.candidatesCount;
       s.cost += hr.costUsd;
-      if (hr.error) s.errors++;
+      if (hr.error) {
+        s.errors++;
+        if (!s.firstError) s.firstError = hr.error;
+      }
       hunterStats.set(key, s);
     }
+    const ZERO_OUTPUT_COST_WARN_USD = Number(process.env.ARGUS_HUNTER_ZERO_OUTPUT_COST_WARN_USD ?? 1.5);
     for (const [hunter, s] of hunterStats) {
       const status = s.errors > 0
         ? chalk.red(`${s.count} findings, ${s.candidates} candidates, ${s.errors} errors`)
         : chalk.green(`${s.count} findings, ${s.candidates} candidates`);
       log(`  [${hunter}] ${status} ($${s.cost.toFixed(4)})`);
+      if (s.errors > 0 && s.firstError) {
+        // First error in full; gate downstream truncation behind the
+        // ARGUS_TRACE_TRUNCATE_CHARS env (default = unlimited). Indent so
+        // it's clearly attached to the hunter line above.
+        const lines = s.firstError.split('\n').slice(0, 6);
+        for (const line of lines) log(chalk.red(`     ⮑ ${line}`));
+      }
+      // Protocol-agnostic burn detector: any hunter that spent above the
+      // threshold without producing a single finding OR candidate is almost
+      // certainly truncating its output budget (or hitting a prompt issue).
+      // Surfacing this in-band lets future runs catch silent token bleeds
+      // — the Polygon run had the adversarial hunter burn $4.20 for 0
+      // outputs and the symptom was buried in the per-hunter line.
+      if (s.count === 0 && s.candidates === 0 && s.cost >= ZERO_OUTPUT_COST_WARN_USD) {
+        log(chalk.yellow(
+          `  [WARN] ${hunter} spent $${s.cost.toFixed(4)} with zero findings AND zero candidates ` +
+          `(threshold: $${ZERO_OUTPUT_COST_WARN_USD}). Likely truncated output, prompt failure, ` +
+          `or scope mismatch. Investigate the hunter prompt or lower its effort/maxTurns. ` +
+          `Tune threshold via ARGUS_HUNTER_ZERO_OUTPUT_COST_WARN_USD.`
+        ));
+      }
     }
 
     log(`\n[HUNT] Total: ${coordResult.findings.length} unique findings (${coordResult.totalFindingsRaw} raw), ${coordResult.candidates.length} candidates from ${hunterStats.size} hunters`);

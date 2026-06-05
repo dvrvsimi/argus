@@ -1,0 +1,3 @@
+[submodule "test/vulnerable-repos/Morpho Midnight/lib/forge-std"]
+	path = test/vulnerable-repos/Morpho Midnight/lib/forge-std
+	url = https://github.com/foundry-rs/forge-std

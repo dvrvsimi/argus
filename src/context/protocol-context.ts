@@ -206,6 +206,16 @@ export interface ProtocolEntry {
   executableProbes?: ExecutableProbeEntry[];
   /** Guidance for how protocol memory should be prioritized and merged. */
   memoryInjectionHints?: string[];
+  /**
+   * Per-protocol composite-attack knowledge consumed by the slot-graph ranker
+   * (src/static-analysis/slot-graph-ranker.ts). Declares value-bearing slots,
+   * dispatcher/snapshot-bound functions, transient locks, false-positive slots
+   * and per-key score weights. When present, the ranker applies protocol-specific
+   * scoring; when absent it falls back to generic name-regex heuristics. No
+   * profile currently defines this — authoring it is what turns the slot-graph
+   * ranker from a generic noise-gate into a protocol-aware prioritizer.
+   */
+  compositeAttackProfile?: import('../static-analysis/slot-graph-types.js').CompositeAttackProfile;
 }
 
 export interface ExploitEntry {

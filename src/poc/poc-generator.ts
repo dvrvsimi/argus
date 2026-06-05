@@ -31,7 +31,7 @@
 import { execSync } from 'child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import type { AnthropicLike } from '../orchestrator.js';
+import type { AnthropicLike } from '../providers/types.js';
 import { selectTemplate, type TemplateParams, type ContractRef, type TokenRef } from './templates.js';
 import { sanitizeSoliditySource } from './sanitizer.js';
 

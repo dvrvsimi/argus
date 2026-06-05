@@ -5,6 +5,7 @@ import { basename, join } from 'path';
 import type { VerdictStore } from '../feedback/store.js';
 import type { Verdict, VerdictStatus } from '../feedback/verdicts.js';
 import { TP_STATUSES } from '../feedback/verdicts.js';
+import { topKByRelevance } from './relevance-scorer.js';
 import { classifyEvidenceClass, inferFileSurfaceFamilies } from '../context/surface-context.js';
 import type { MemoryPolicy, Severity } from '../types/index.js';
 import type { AuditBankCase } from '../knowledge/audit-bank.js';
@@ -958,16 +959,34 @@ export class MemoryStore {
       .sort((a, b) => b.score - a.score)
       .slice(0, 6)
       .map((entry) => entry.lesson);
-    const findings = snapshot.findings
-      .filter((finding) => {
-        const status = finding.verdict_status ?? finding.falsification_status;
-        return status !== 'failed-validation' && !isValidatorIssue(status);
-      })
-      .map((finding) => ({ finding, score: scoreFinding(finding, query) }))
-      .filter((entry) => entry.score > 1.0)
-      .sort((a, b) => b.score - a.score || b.finding.timestamp.localeCompare(a.finding.timestamp))
-      .slice(0, 6)
-      .map((entry) => entry.finding);
+
+    // Top-K relevance-scored findings. No hard-exclude (per 2026-06-02
+    // design review): disproved / false-positive / failed-validation
+    // findings flow through as NEGATIVE-SIGNAL evidence and the
+    // formatter shows the status to differentiate them. Cap at top-K
+    // (default 70 from ARGUS_MEMORY_TOP_K).
+    const scoredFindings = topKByRelevance(
+      snapshot.findings,
+      {
+        protocolId: query.protocolId,
+        protocolType: query.protocolType,
+        surfaceFamilies: query.surfaceFamilies ?? [],
+        invariantTargetTypes: query.findingType ? [query.findingType] : [],
+        invariantTargetDescriptions: [
+          query.functionName ?? '',
+          query.rootCauseKey ?? '',
+        ].filter((s) => s.length > 0),
+      },
+    );
+    const findings = scoredFindings
+      // Keep a small floor so utterly-unrelated memories don't get pulled in
+      // when the K window has slack. With weights summing to 1.0 and
+      // severity-quality at 0.15 always contributing, a memory with zero
+      // protocol/type/surface/attack-class/keyword overlap caps at
+      // ~0.15 * severityTier <= 0.15. Anything below 0.08 has
+      // essentially zero overlap signal.
+      .filter((s) => s.score >= 0.08)
+      .map((s) => s.record);
     const hunterStats = snapshot.hunterStats
       .map((stat) => ({ stat, score: scoreHunterStat(stat, query) }))
       .filter((entry) => entry.score > 0.8)

@@ -1,0 +1,2581 @@
+{
+  "id": "morpho-midnight",
+  "displayName": "Morpho Midnight (fixed-rate, zero-coupon, at-maturity settlement; isolated permissionless markets)",
+  "type": "lending",
+  "immunefiSlug": null,
+  "bountyMeta": {
+    "program": "https://cantina.xyz/competitions/4679e0fa-85f7-4ea5-8827-ee6c70bdee6b",
+    "scopePage": "https://cantina.xyz/competitions/4679e0fa-85f7-4ea5-8827-ee6c70bdee6b",
+    "informationPage": "https://cantina.xyz/competitions/4679e0fa-85f7-4ea5-8827-ee6c70bdee6b",
+    "platform": "cantina",
+    "criticalMaxUsd": 400000,
+    "criticalFloorUsd": 0,
+    "criticalFormula": "Cantina tiered: High pool $400,000; Medium pool $150,000; Low+Informational $20,000 distributed to top-5 by quality. Mandatory POC for High/Medium. KYC required.",
+    "highFlatUsd": 400000,
+    "mediumFlatUsd": 150000,
+    "primacyOfImpact": true,
+    "startDate": "2026-05-29",
+    "endDate": "2026-06-12",
+    "scopeNote": "Repository morpho-org/midnight at commit 7538c438513622721e23a94676b93a335b83dace. In-scope: src/ directory (Midnight.sol core + libraries/ + periphery/ + ratifiers/ + interfaces/). NOT in scope: test/, certora/, lib/. NO Immunefi page exists for this protocol — use --include 'src/**/*.sol' to scope the Argus run.",
+    "inScopeContracts": [
+      {
+        "name": "Midnight (core)",
+        "address": "n/a (Cantina competition repo, not deployed yet)",
+        "chain": "evm",
+        "since": "2026-05-29",
+        "kind": "source",
+        "notes": "981 LOC core protocol contract. Permissionless market creation, take/withdraw/repay/liquidate/multicall entry points. No nonReentrant modifier anywhere."
+      },
+      {
+        "name": "MidnightBundles (periphery composer)",
+        "address": "n/a",
+        "chain": "evm",
+        "since": "2026-05-29",
+        "kind": "source",
+        "notes": "399 LOC. Atomic multi-action bundle executor. Uses Permit2 + permit signatures. try/catch wraps each Midnight.take call — silently skips reverting offers."
+      },
+      {
+        "name": "EcrecoverAuthorizer (delegation signatures)",
+        "address": "n/a",
+        "chain": "evm",
+        "since": "2026-05-29",
+        "kind": "source",
+        "notes": "49 LOC. ECDSA-signed authorization grants. EIP-712 domain typehash omits `name` and `version` — non-standard but functional."
+      },
+      {
+        "name": "EcrecoverRatifier (maker take authorization)",
+        "address": "n/a",
+        "chain": "evm",
+        "since": "2026-05-29",
+        "kind": "source",
+        "notes": "47 LOC. Validates maker's signed offer tree at take time. Returns CALLBACK_SUCCESS bytes4 sentinel."
+      },
+      {
+        "name": "SetterRatifier (flag-based maker authorization)",
+        "address": "n/a",
+        "chain": "evm",
+        "since": "2026-05-29",
+        "kind": "source"
+      }
+    ]
+  },
+  "fingerprint": {
+    "deps": [],
+    "dirs": [],
+    "symbols": [
+      "Midnight",
+      "IMidnight",
+      "MidnightBundles",
+      "IMidnightBundles",
+      "MarketState",
+      "CollateralParams",
+      "Position",
+      "Offer",
+      "EcrecoverRatifier",
+      "EcrecoverAuthorizer",
+      "SetterRatifier",
+      "IRatifier",
+      "ISetterRatifier",
+      "IEcrecoverRatifier",
+      "IEcrecoverAuthorizer",
+      "ConsumableUnitsLib",
+      "TakeAmountsLib",
+      "TickLib",
+      "UtilsLib",
+      "IdLib",
+      "HashLib",
+      "IEnterGate",
+      "ILiquidatorGate",
+      "IBuyCallback",
+      "ISellCallback",
+      "IRepayCallback",
+      "ILiquidateCallback",
+      "IFlashLoanCallback",
+      "touchMarket",
+      "claimContinuousFee",
+      "updatePosition",
+      "updatePositionView",
+      "liquidationLocked",
+      "isHealthy",
+      "setIsAuthorized",
+      "setMarketTickSpacing",
+      "setMarketSettlementFee",
+      "settlementFee",
+      "tickToPrice",
+      "priceToTick",
+      "maxLif"
+    ],
+    "functions": [
+      "bridgeAsset",
+      "claimAsset",
+      "take",
+      "withdraw",
+      "repay",
+      "supplyCollateral",
+      "withdrawCollateral",
+      "liquidate",
+      "setConsumed",
+      "setIsAuthorized",
+      "flashLoan",
+      "touchMarket",
+      "updatePosition",
+      "updatePositionView",
+      "tickToPrice",
+      "priceToTick",
+      "claimSettlementFee",
+      "claimContinuousFee",
+      "setMarketTickSpacing",
+      "setMarketSettlementFee",
+      "setMarketContinuousFee",
+      "setDefaultSettlementFee",
+      "setDefaultContinuousFee",
+      "isHealthy",
+      "settlementFee",
+      "isRatified",
+      "consumableUnits",
+      "buyerAssetsToUnits",
+      "sellerAssetsToUnits"
+    ],
+    "testKeywords": [
+      "BaseTest",
+      "ContinuousFeeTest",
+      "LiquidationTest",
+      "TakeTest",
+      "EcrecoverRatifierTest",
+      "MidnightBundlesTest",
+      "TickLibTest"
+    ]
+  },
+  "trustModel": "Morpho Midnight is a NEW (June 2026 launch) fixed-rate lending protocol with at-maturity zero-coupon settlement. Markets are isolated, immutable, permissionlessly created. Trust model: (1) roleSetter / feeSetter / feeClaimer / tickSpacingSetter are documented protocol-level admin roles; the roleSetter sets the others. (2) Per-market: enterGate (optional) controls credit/debt increase; liquidatorGate (optional) controls who can liquidate; oracle per collateral is market-creator chosen. (3) Maker chooses offer.ratifier and offer.callback — both are external contracts the maker controls. (4) Token safety REQUIRED by documented assumption: ERC20-compliant (return-value optional), exact transfer amounts, no re-entry on transfer/transferFrom. ERC777, fee-on-transfer, rebasing tokens are out of scope per protocol docs. (5) NO nonReentrant anywhere in Midnight.sol — the Certora specs assume external calls (oracle, gate, ratifier, callbacks) do not re-enter Midnight. This is a MODELING ASSUMPTION, not an enforced invariant. (6) Multicall via delegatecall preserves msg.sender. (7) The shared `isAuthorized` mapping grants powers across Midnight + Ratifier + Authorizer simultaneously — authorizing a contract X grants ALL those capabilities. (8) Borrowers can self-liquidate (no msg.sender ≠ borrower check). (9) Settlement at maturity is a TIME-BASED transition, not an event — LIF ramps from 1 to maxLif over TIME_TO_MAX_LIF (15 minutes) post-maturity. (10) Permissionless market creation accepts ANY collateral token, ANY oracle, ANY gate, with the market hash committing to all params. Critical findings require demonstrating fund loss, permanent freezing of funds, or consensus break (in the sense of violating a documented Certora-proven invariant).",
+  "invariants": [
+    "Position credit/debt mutual exclusion: a user NEVER holds both credit and debt simultaneously in the same (market, user) position. take's accounting paths (lines 382-389) ensure debt is reduced first, then credit grows OR credit is reduced first, then debt grows.",
+    "totalUnits accounting identity: marketState.totalUnits == sum(position.debt) + marketState.withdrawable across all entry points. Preserved by take, repay, liquidate, claimContinuousFee.",
+    "Withdrawable monotonicity: marketState.withdrawable increases ONLY by repay (line 509) and liquidate (line 675). Decreases ONLY by withdraw (line 494), claimContinuousFee (line 320). Other entry points leave it unchanged.",
+    "Settlement fee piecewise linearity: settlementFee(id, ttm) is piecewise-linear interpolation between breakpoints at 0d, 1d, 7d, 30d, 90d, 180d, 360d. Post-maturity (ttm=0) uses settlementFeeCbp0. TTM >= 360d uses settlementFeeCbp6.",
+    "Continuous fee accrual bound: lender's pendingFee can ONLY decrease (via _updatePosition or by paying via take). Buyer's pendingFee increase in take is bounded by `buyerCreditIncrease * continuousFee * timeToMaturity / WAD` (mulDivDown).",
+    "Loss factor monotonicity: marketState.lossFactor only ever INCREASES (via liquidate with badDebt > 0). Never decreases. Saturates at type(uint128).max.",
+    "Liquidation lock scope: LIQUIDATION_LOCK_SLOT transient lock is per-(marketId, seller) and set ONLY in take's callback window. liquidate does NOT set this lock — recursive liquidate of the same borrower is allowed and depends on per-call RCF (in normal mode) or per-call collateral availability (in post-maturity mode).",
+    "RCF (Recovery Close Factor) per call: in normal-mode liquidate, repaidUnits <= maxRepaid OR remaining-collateral-value / lif - maxRepaid < market.rcfThreshold. ONE call leaves the position approximately healthy. Across recursive callback-driven liquidations, the per-call bound holds but aggregate may exceed single-call intent.",
+    "LIF (Liquidation Incentive Factor) post-maturity ramp: lif = min(maxLif, WAD + (maxLif - WAD) * (block.timestamp - maturity) / TIME_TO_MAX_LIF). Reaches maxLif at maturity + 15 minutes.",
+    "isHealthy with zero debt: returns true without calling any oracle (line 948 short-circuit). Allows debt-free borrowers to withdraw collateral freely.",
+    "Authorization scope: isAuthorized[A][B] = true grants B the ability to act on A's behalf in Midnight, AND grants B's address as a valid `ratifier` if A's offer uses it, AND lets B sign authorizations on behalf of A via EcrecoverAuthorizer flows. Single mapping, multi-capability.",
+    "Ratifier check ordering: take checks isAuthorized[offer.maker][offer.ratifier] AT LINE 355 BEFORE calling IRatifier.isRatified at line 356. If maker UNAUTHORIZES the ratifier mid-take (via reentry), the check has already passed.",
+    "Take callback ordering: state updates (debt/credit/pendingFee/totalUnits/claimableSettlementFee) at lines 408-418 happen BEFORE the buyerCallback at line 445-453 BEFORE token transfers at lines 455-456 BEFORE sellerCallback at lines 458-474 BEFORE health check at line 476.",
+    "Repay callback ordering: position.debt -= units (line 508) and market.withdrawable += units (line 509) happen BEFORE onRepay callback (line 514) BEFORE safeTransferFrom (line 520). Withdrawable is inflated for the callback window.",
+    "Liquidate callback ordering: state updates (lines 626-677) + collateral safeTransfer to receiver (line 696) happen BEFORE onLiquidate callback (line 698-715) BEFORE safeTransferFrom of loan token (line 717). Collateral leaves the bridge BEFORE the loan token arrives.",
+    "FlashLoan callback ordering: all tokens sent (line 743) BEFORE callback (line 745-748) BEFORE all tokens pulled back (line 750). Multi-token atomic.",
+    "Liquidate input exclusivity: at most one of repaidUnits and seizedAssets can be nonzero (line 595). Both zero allowed (bad-debt-realization-only).",
+    "Liquidate borrower requirement: borrower must have debt > 0 (line 596). Prevents no-op liquidations.",
+    "Liquidate oracle revert propagation: if any activated collateral's oracle reverts on price() (called in the loop at line 607-618), liquidate reverts.",
+    "Liquidate oracle returns 0 — DIVISION CASE: if liquidated collateral's oracle returns 0 AND repaidUnits > 0, the mulDivDown at line 652 divides by 0 → REVERTS. This case is documented in LIVENESS section of Midnight.sol.",
+    "Liquidate oracle returns 0 — SEIZED CASE: if liquidated collateral's oracle returns 0 AND seizedAssets > 0, repaidUnits computed at line 650 = 0 (mulDivUp by 0). The function does NOT revert in this branch — collateral is seized without payment. ⚠️ THIS BEHAVIOR IS NOT DOCUMENTED AND APPEARS TO BE EXPLOITABLE.",
+    "Multicall msg.sender preservation: address(this).delegatecall preserves msg.sender. Admin role checks remain enforced because they use msg.sender == roleHolder.",
+    "Tick spacing monotonicity (refinement only): setMarketTickSpacing can only DECREASE the spacing (newTickSpacing must divide currentTickSpacing). Existing offers at coarser ticks remain accessible.",
+    "Settlement fee per-index cap: setMarketSettlementFee enforces newSettlementFee <= maxSettlementFee(index) AND newSettlementFee % CBP == 0.",
+    "Continuous fee cap: setMarketContinuousFee enforces newContinuousFee <= MAX_CONTINUOUS_FEE.",
+    "TickToPrice bounded: returns prices in [0, WAD]. Reverts on tick > MAX_TICK = 5820.",
+    "Touch market max maturity: touchMarket requires maturity <= block.timestamp + 100 years. NO LOWER BOUND — markets with maturity in the past CAN be created.",
+    "Touch market collateral params: collateral list MUST be non-empty, sorted strictly ascending by token address (no duplicates, no zero token), lengths <= MAX_COLLATERALS = 128, each lltv in allowed tier (LLTV_0..LLTV_8), each maxLif matches the canonical maxLif(lltv, LIQUIDATION_CURSOR_LOW|HIGH).",
+    "Borrower collateral cap: MAX_COLLATERALS_PER_BORROWER = 16. supplyCollateral enforces via countBits check on activation.",
+    "ClaimContinuousFee requires sufficient withdrawable: subtracts amount from continuousFeeCredit AND totalUnits AND withdrawable. If withdrawable < amount, reverts (Solidity underflow). DOCUMENTED via test setup that explicitly repays before claim."
+  ],
+  "historicalExploitClasses": [
+    "[NOVEL design class — fixed-rate-protocol pattern] Maturity-boundary timing exploits. Similar protocols (Notional V2, Element Finance, Term Finance, Pendle) have historically had bugs at the maturity transition where fee accrual, settlement, or LIF ramping math behaves incorrectly at exact-second boundaries. Symptom shape: an attacker times their take/liquidate/withdraw to a specific block.timestamp relative to market.maturity to extract a small but compounding profit. In Midnight, the boundary points to inspect: block.timestamp = maturity exactly (settlement fee transitions from interpolated to fixed at fee0); maturity + 1 to maturity + 15 minutes (LIF ramps); maturity + TIME_TO_MAX_LIF (LIF saturates).",
+    "[NOVEL design class — zero-coupon settlement] At-maturity settlement protocols have had bugs where a holder of credit at maturity could not withdraw because withdrawable was insufficient (continuous fee accrual without backing repays). Symptom shape: lenders' credit ACCRUES protocol fees into continuousFeeCredit but the BACKING tokens are still in borrowers' wallets. Until borrowers repay or are liquidated, the fees are claim-blocked. Documented in Midnight as expected (test/ContinuousFeeTest.sol explicitly repays before claiming).",
+    "[Reentry class — protocol assumes no callback reentry] All Certora specs in /certora/specs/ explicitly assume external calls do not re-enter Midnight. Midnight.sol has ZERO nonReentrant modifiers. The transient LIQUIDATION_LOCK_SLOT is per-(market, seller) and only set in take's callback window. Symptom shapes to inspect: (a) repay callback re-entering withdraw while withdrawable is inflated; (b) liquidate callback re-entering when borrower-debt has been partly mutated; (c) take buyerCallback re-entering when settlement fee has been booked but tokens not yet pulled; (d) flashLoan callback re-entering between send and pull; (e) oracle.price() reentering Midnight via a malicious/buggy oracle.",
+    "[Permissionless market creation class] Markets accept ANY collateral token + ANY oracle + ANY gate. A maliciously crafted market with a manipulable oracle, a fee-on-transfer collateral, or a hook-bearing token (ERC777) breaks the protocol's token-safety assumption. Symptom: attacker creates 'honey-pot' market, lures honest lenders/borrowers, triggers the malicious behavior to extract value.",
+    "[NOVEL Midnight-specific bug] LIQUIDATE WITH ORACLE-RETURNS-ZERO AND SEIZED-ASSETS-PATH: if a borrower has activated collateral whose oracle returns 0 (not revert), an attacker calling `liquidate(market, idx, seizedAssets=X, repaidUnits=0, ...)` causes `liquidatedCollatPrice = 0`, then `repaidUnits = X.mulDivUp(0, ORACLE_PRICE_SCALE) * mulDivUp(WAD, lif) = 0`. The function does NOT revert; it transfers X of collateral to the attacker via safeTransfer at line 696 and pulls 0 loan tokens at line 717. Attacker steals collateral with zero payment. The LIVENESS section docs at Midnight.sol:147 only document the REPAID-INPUT path reverting on price=0; the SEIZED-INPUT path is NOT addressed. Certora's NoDivisionByZero.spec explicitly exempts liquidate-with-collateral-price-zero from its no-divzero proof — coverage gap. **HIGH-severity candidate, POC-able.**",
+    "[NOVEL Midnight-specific bug — oracle reentry causing stale-debt slash] During liquidate, the loop at line 607-618 calls IOracle(...).price() per activated collateral. If the oracle is attacker-controlled, it can reenter Midnight and call repay() on the borrower (mutating _position.debt). The OUTER liquidate's `originalDebt` was captured at line 604 BEFORE the oracle calls — STALE. The badDebt computation uses stale originalDebt, then at line 628 `_position.debt -= badDebt` may UNDERFLOW (if reentry-repay reduced debt below badDebt) or unnecessarily SLASH lenders for losses that didn't occur. MEDIUM-severity (precondition: malicious oracle; consequence: lenders harmed without theft).",
+    "[Acknowledged — fee-rounding manipulation on cheap-gas chains] Midnight.sol:113-116 NatSpec explicitly states: 'the settlement fee has no defined rounding direction, which could lead to fees manipulations on chains with very cheap gas.' Many tiny takes around fee rounding boundaries can extract fractional value. Re-discoveries are NOT bountiable per the documented disclaimer.",
+    "[Acknowledged — lossFactor up-rounding bias] Midnight.sol:117 NatSpec: 'lossFactor is rounded up so lenders collectively lose a bit more than badDebt on each bad debt realization.' Many micro bad-debt realizations compound the bias. Theoretical exploit bound: per-call excess ≈ C / 2^128 (microscopic). NOT exploitable in practice (~3e8 calls needed for 1 wei aggregate). Documented.",
+    "[Acknowledged — lender race for withdrawable] Midnight.sol:28-30 NatSpec: 'When some assets become withdrawable before maturity (after a repayment or a liquidation), there is an incentive to take resting sell offers with price < 1 and withdraw instantly. Lenders (and the fee claimer) might also race to withdraw first.' MEV race for fresh withdrawable is BY DESIGN.",
+    "[Acknowledged — Stage-1 trust assumption on multi-collateral oracle reverts] Midnight.sol:143-149 NatSpec: 'If an activated collateral oracle reverts on price, liquidate, isHealthy, withdrawCollateral and take revert when the user has non-zero debt.' Oracle-revert-as-DoS is documented and accepted.",
+    "[Acknowledged — markets can be created in the past] touchMarket has no lower bound on maturity (only upper bound of 100 years). A market with maturity in the past is technically valid; sellerDebtIncrease is forbidden but other entry points may behave unexpectedly. Documented permissionless behavior.",
+    "[Spec-gap class — no stayHealthyTake rule] Certora's Healthiness.spec proves stayHealthyLiquidateSameBorrower, stayHealthyLiquidateOtherBorrower, and stayHealthy (which FILTERS OUT take and liquidate). Take's health preservation relies SOLELY on the inline check at Midnight.sol:476 (`require(liquidationLocked(id, seller) || isHealthy(...))`). This check is not separately proven against any invariant violation that could be achieved via callback-driven cross-state-changes.",
+    "[Spec-gap class — multicall removed from all specs] All Certora specs delete multicall from the parametric f range with the 'sound by induction' justification. Multicall + transient storage LIQUIDATION_LOCK_SLOT interaction is not separately verified — two takes on the same seller in one multicall observe wasLocked=true on the second call and the lock state may persist incorrectly.",
+    "[Spec-gap class — optimistic_loop=2 vs MAX_COLLATERALS_PER_BORROWER=16] Spec proofs use a bounded-loop summary with iter=2-3. Production allows 16 activated collaterals per borrower. Bugs requiring >=3 activated collaterals (e.g., where msb iteration order interacts with liquidatedCollatPrice capture at line 611) are outside the verified surface.",
+    "[Spec-gap class — Oracle/Gate/Ratifier reentry not modeled] Specs summarize IOracle.price as PER_CALLEE_CONSTANT or NONDET; IEnterGate/ILiquidatorGate as pure bool; IRatifier as pure callback. Production allows arbitrary side effects in these external calls. A malicious oracle/gate/ratifier that reenters Midnight is not modeled by any spec.",
+    "[Generic — Morpho ecosystem prior bug patterns] Morpho Blue has had: (a) interest accrual rounding favoring the protocol; (b) supply cap bypass via deposit timing; (c) collateral price-feed manipulation via low-liquidity pairs. Midnight does NOT use interest accrual (fixed-rate at-maturity), but inherits Morpho's PERMISSIONLESS-MARKET-CREATION trust model — same risk class for oracle/token misbehavior."
+  ],
+  "notABug": [
+    "Bytecode is the source (no deployed address yet): the Cantina competition is on a pre-deployment commit. Findings cannot be validated against deployed bytecode — verification is source-only.",
+    "Permissionless market creation: ANY actor can call touchMarket with any combination of collateral params, oracles, gates, and maturity. The MARKET CREATOR is trusted by users who deposit into the market. Findings of the form 'a malicious market creator can rug their own market' are documented design unless they affect OTHER markets' state.",
+    "ERC777 / fee-on-transfer / rebasing tokens: Midnight.sol:133-139 token safety requirements explicitly exclude tokens that re-enter on transfer/transferFrom or that produce inexact transfer amounts. Findings hinging on these token types are NOT bountiable.",
+    "Settlement fee rounding on cheap-gas chains: explicitly disclaimed in Midnight.sol:113-114. Per-take rounding bias is acknowledged design.",
+    "Lender race for withdrawable / fee claimer race: explicitly disclaimed in Midnight.sol:28-30.",
+    "lossFactor up-rounding bias: explicitly disclaimed in Midnight.sol:117.",
+    "Authorization scope (single mapping multi-capability): documented in Midnight.sol:101-110. Authorizing a contract X grants Midnight + Ratifier + Authorizer capabilities. User responsibility.",
+    "Oracle reverts blocking liquidate/isHealthy/withdrawCollateral/take: documented in Midnight.sol:143-149 LIVENESS section.",
+    "Oracle returns price > uint128.max worth of collateral causing operations to revert: documented in Midnight.sol:147-149.",
+    "Trusted roles (roleSetter / feeSetter / feeClaimer / tickSpacingSetter): documented as trusted. Findings of the form 'trusted role can change parameters unfavorably' are NOT bugs unless they enable unauthorized actions.",
+    "Borrower self-liquidation: take has `require(offer.maker != taker, SelfTake())` but liquidate has NO `msg.sender != borrower` check. Borrower can self-liquidate, including via callbacks — this is documented behavior (allows liquidation as a recovery flow).",
+    "claimMessage no-reentrancy by design: explicitly documented in MidnightBundles-related patterns and core take logic at Midnight.sol:701-704 (similar pattern).",
+    "Frontrunning / mempool MEV on take/repay/liquidate: standard Cantina/Immunefi exclusion. Not a vulnerability unless it breaks a fund-conservation invariant.",
+    "claimContinuousFee requires withdrawable >= amount: documented design via existing testClaimContinuousFee test (test/ContinuousFeeTest.sol:403-438) which EXPLICITLY does a repay before claiming with the comment 'Repay so withdrawable covers the claim'. Re-discoveries on this pattern are NOT bountiable.",
+    "EIP-712 domain typehash omits `name` and `version` in EcrecoverAuthorizer + EcrecoverRatifier: UX/wallet-compat concern but not a SECURITY issue. Signatures still verify correctly with the minimal domain.",
+    "Markets created with maturity in the past: touchMarket has no lower bound. Documented permissionless behavior.",
+    "Multicall via delegatecall: documented pattern; sound by induction (multicall only calls functions of the current contract).",
+    "Loss factor saturation locks `take` for the market: Midnight.sol:120 NatSpec: 'the take function reverts when the loss factor is maxed out.' Existing positions can still wind down via withdraw/repay/liquidate."
+  ],
+  "notABugRules": [
+    {
+      "id": "morpho-midnight-erc777-fee-on-transfer",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": [
+          "**/Midnight.sol",
+          "**/MidnightBundles.sol",
+          "**/SafeTransferLib.sol"
+        ],
+        "attackClasses": [
+          "erc777",
+          "fee-on-transfer",
+          "rebasing",
+          "hook-token",
+          "callback-token",
+          "tokenshook",
+          "non-standard-token"
+        ],
+        "descriptionKeywords": [
+          "erc777",
+          "fee-on-transfer",
+          "fee on transfer",
+          "rebasing",
+          "ampl",
+          "stETH",
+          "tokensToSend",
+          "tokensReceived",
+          "transfer hook",
+          "callback token",
+          "deflationary",
+          "inflationary token"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Midnight.sol:133-139 TOKEN SAFETY REQUIREMENTS section explicitly states: 'It should not re-enter Midnight on transfer nor transferFrom' AND 'Midnight must send/receive exactly the requested amount on transfers.' This excludes ERC777 (hook-bearing), fee-on-transfer, and rebasing tokens from the assumed-safe set. Findings hinging on these token types are documented OOS unless they demonstrate that a MARKET WITH AN OTHERWISE-COMPLIANT TOKEN can be tricked.",
+      "rationale": "The protocol's documented token-safety constraint is the LIVENESS/SAFETY contract with markets. Re-discoveries on this exclusion are not bountiable.",
+      "evidenceSource": "Midnight.sol:133-139",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-acknowledged-rounding",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "rounding",
+          "fee-manipulation",
+          "settlement-fee-rounding",
+          "continuous-fee-rounding",
+          "lossfactor-rounding",
+          "dust",
+          "wei-precision"
+        ],
+        "descriptionKeywords": [
+          "settlement fee",
+          "rounding",
+          "manipulation",
+          "lossFactor",
+          "loss factor",
+          "pendingFee",
+          "pending fee",
+          "wei rounding",
+          "dust extraction",
+          "1 wei"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Midnight.sol:113-117 NatSpec documents multiple acknowledged rounding-direction biases: (a) settlement fee has no defined rounding direction (could lead to fee manipulations on cheap-gas chains); (b) pendingFee updates are rounded in favor of the user (could lead to fee manipulations); (c) lossFactor is rounded up so lenders lose slightly more than badDebt. Re-discoveries on these acknowledged patterns are NOT bountiable.",
+      "rationale": "Per-call rounding biases are bounded and documented as deliberate tradeoffs.",
+      "evidenceSource": "Midnight.sol:112-126 (ROUNDINGS NatSpec section)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-mempool-mev",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol", "**/MidnightBundles.sol"],
+        "attackClasses": [
+          "mev",
+          "frontrun",
+          "front-running",
+          "frontrunning",
+          "sandwich",
+          "mempool",
+          "ordering",
+          "priority-gas",
+          "lender-race",
+          "withdrawable-race",
+          "fee-claimer-race"
+        ],
+        "descriptionKeywords": [
+          "front-run",
+          "frontrun",
+          "sandwich",
+          "mempool",
+          "MEV",
+          "race for withdrawable",
+          "race to withdraw",
+          "lender race",
+          "fee claimer race",
+          "withdraw first"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Midnight.sol:28-30 NatSpec explicitly states: 'When some assets become withdrawable before maturity (after a repayment or a liquidation), there is an incentive to take resting sell offers with price < 1 and withdraw instantly. Lenders (and the fee claimer) might also race to withdraw first.' MEV race for fresh withdrawable is DOCUMENTED DESIGN.",
+      "rationale": "Bridge/lending protocols' mempool MEV is standard exclusion. Per-tx fund safety is preserved.",
+      "evidenceSource": "Midnight.sol:28-30",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-trusted-admin-roles",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "admin",
+          "centralization",
+          "role-setter",
+          "fee-setter",
+          "fee-claimer",
+          "tick-spacing-setter",
+          "trusted-role",
+          "rug"
+        ],
+        "descriptionKeywords": [
+          "roleSetter",
+          "feeSetter",
+          "feeClaimer",
+          "tickSpacingSetter",
+          "trusted admin",
+          "centralized",
+          "owner can",
+          "admin can",
+          "set fee to"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Midnight.sol:160-166 ROLES section documents trusted admin scope: roleSetter sets other roles; feeSetter changes fee parameters; feeClaimer collects fees; tickSpacingSetter refines spacing. These roles are documented as trusted. Findings that 'an admin can adversely change params' are NOT bugs unless they enable UNAUTHORIZED actions beyond the documented role.",
+      "rationale": "Admin trust assumptions are part of the protocol's stated trust model.",
+      "evidenceSource": "Midnight.sol:160-166",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-permissionless-market-creator-trust",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "permissionless-market",
+          "malicious-oracle",
+          "malicious-gate",
+          "malicious-token",
+          "market-creator",
+          "honeypot"
+        ],
+        "descriptionKeywords": [
+          "malicious market",
+          "permissionless market",
+          "market creator",
+          "honey pot",
+          "honeypot",
+          "rug market",
+          "market with malicious oracle",
+          "market with malicious gate"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "medium",
+      "killReason": "Midnight allows permissionless market creation. Users depositing into a market are trusting the MARKET CREATOR's choice of oracle, gates, collateral tokens, and maturity. Findings of the form 'a malicious market creator can exploit users who deposited into their own malicious market' are limited to user error / self-attack. EXCEPTION: if the malicious-market-creator vector causes spillover into OTHER markets' state (e.g., shared storage corruption, gas-griefing other markets), the finding IS in-scope.",
+      "rationale": "Permissionless creation is documented; user vigilance is required. But cross-market spillover would be a real bug.",
+      "evidenceSource": "Midnight.sol:17-30 + the README architecture statement",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-claim-continuous-fee-needs-withdrawable",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "fee-claim-dos",
+          "continuous-fee-locked",
+          "underflow-claim-fee"
+        ],
+        "descriptionKeywords": [
+          "claimContinuousFee",
+          "continuousFeeCredit",
+          "underflow withdrawable",
+          "fee claimer dos",
+          "fee locked",
+          "cannot claim fee"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "test/ContinuousFeeTest.sol:403-438 (testClaimContinuousFee) EXPLICITLY does a repay before calling claimContinuousFee, with the comment 'Repay so withdrawable covers the claim'. This documents that the team is aware that withdrawable must be funded BEFORE claim. claimContinuousFee underflowing on withdrawable is DOCUMENTED DESIGN — fee claimer waits for repay/liquidation. Cousin acknowledged class: Spearbit 5.4.3 (audits/2026-04-07-spearbit-DRAFT.pdf p.19) covers feeClaimer/lender racing-to-withdraw before slashing — related but distinct from the underflow-on-unfunded-withdrawable case here.",
+      "rationale": "Liveness DoS on fee claim is acknowledged via test scaffolding.",
+      "evidenceSource": "test/ContinuousFeeTest.sol:420-423",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-spearbit-5-1-1-oracle-zero-free-seize",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "oracle-zero",
+          "liquidate-free-collateral",
+          "phantom-oracle",
+          "seized-without-payment"
+        ],
+        "descriptionKeywords": [
+          "oracle returns 0",
+          "oracle returning 0",
+          "zero price",
+          "price = 0",
+          "liquidatedCollatPrice = 0",
+          "liquidatedCollatPrice == 0",
+          "seizedAssets",
+          "free collateral",
+          "without re-paying",
+          "without repaying",
+          "seize without paying"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Spearbit 5.1.1 (Zero Oracle Prices are allowed): \"If for some reason an oracle would return 0 for a collateral price. A non-healthy or matured position (with debt) can be liquidated and all its collateral corresponding to this oracle can be seized without re-paying any loan tokens\" — Midnight.sol:531-532. Morpho acknowledged-NOT-fixed: \"We acknowledge this issue, as we don't think that there is something misleading.\" Re-discoveries on this exact pattern are NOT bountiable.",
+      "rationale": "Acknowledged Spearbit DRAFT finding 5.1.1 (April 2026 audit).",
+      "evidenceSource": "Spearbit 5.1.1 (audits/2026-04-07-spearbit-DRAFT.pdf p.4); kill-reason stands on Midnight.sol:531-532 source + acknowledged design",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-spearbit-5-4-2-phantom-collateral-liq-block",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "phantom-collateral",
+          "liquidation-dos",
+          "reverting-oracle-block",
+          "post-incident-activation",
+          "self-freeze-liquidation"
+        ],
+        "descriptionKeywords": [
+          "phantom collateral",
+          "reverting oracle",
+          "oracle revert",
+          "blocks liquidation",
+          "block their own liquidation",
+          "post-incident",
+          "activate such a collateral",
+          "phantom's collateral",
+          "bitmap loop reverts",
+          "supplyCollateral during onLiquidate"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Spearbit 5.4.2 (Phantom collateral can block liquidations): 'A single reverting oracle blocks liquidation for every borrower with that collateral activated, and a borrower can activate such a collateral post-incident to block their own liquidation.' Acknowledged + documented in PR #767. Variants where the activation happens via onLiquidate callback (REACTIVE rather than PROACTIVE) produce the same end-state and are duplicates.",
+      "rationale": "Acknowledged Spearbit 5.4.2; documented in PR #767.",
+      "evidenceSource": "PR #767 docs-only; Spearbit 5.4.2 (audits/2026-04-07-spearbit-DRAFT.pdf p.18); kill-reason stands on Midnight.sol:607-618 oracle loop",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-sherlock-m1-loss-index-saturation",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "loss-index-saturation",
+          "fresh-lender-slash",
+          "uint128-max-lossfactor",
+          "terminal-market-take"
+        ],
+        "descriptionKeywords": [
+          "lossIndex saturation",
+          "lossIndex == type(uint128).max",
+          "lossFactor.max",
+          "lossFactor == max",
+          "terminal market",
+          "fresh lender principal slashed",
+          "take after badDebt",
+          "lossFactor maxed out"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Sherlock M-1: 'When bad debt equals all outstanding units, lossIndex saturates to type(uint128).max and totalUnits drops to zero. The obligation is economically terminal but take() still allows entry. A late lender's fresh credit is zeroed by the next _updatePosition.' Acknowledged WON'T FIX. Re-discoveries on the saturated-lossIndex + fresh-lender-entry pattern are NOT bountiable.",
+      "rationale": "Sherlock contest M-1 acknowledged-won't-fix.",
+      "evidenceSource": "Sherlock issues/23; Blackthorn M-1 (audits/2026-05-21-blackthorn-DRAFT.pdf p.5); kill-reason stands on Sherlock + protocol design",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-sherlock-m2-at-maturity-take-then-liquidate",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "at-maturity-take",
+          "near-maturity-fill",
+          "instant-overdue-debt",
+          "post-maturity-liquidation-bonus",
+          "lif-bonus-extraction"
+        ],
+        "descriptionKeywords": [
+          "near maturity",
+          "near-maturity",
+          "at maturity",
+          "block.timestamp == maturity",
+          "block.timestamp <= maturity",
+          "offer.expiry == maturity",
+          "instantly liquidatable",
+          "instantly-liquidatable",
+          "overdue some blocks later",
+          "6.1% bonus",
+          "post-maturity LIF",
+          "minimum time-to-maturity"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "medium",
+      "killReason": "Sherlock M-2: 'If an offer remains fillable until very close to offer.obligation.maturity, a taker can attack the seller side of that fill by calling Midnight.take() directly... at the last allowed timestamp and then liquidating the newly-created position as overdue some blocks later.' Quoted 6.1% bonus for LLTV=0.77 + cursor=LOW(0.25). Acknowledged WON'T-FIX (#940 added strict post-maturity prevention but kept block.timestamp <= maturity INCLUSIVE — at-maturity-exact still allowed). NOTE: Variants citing significantly higher bonus magnitudes (e.g., LLTV_0 + cursor_HIGH → 44% bonus) may be argued as severity-escalating novel findings — judge discretion.",
+      "rationale": "Sherlock M-2 acknowledged. PR #940 (#940 in snapshot) added a strict-post-maturity-debt-prevention but the boundary case at block.timestamp == maturity exactly remains.",
+      "evidenceSource": "Sherlock issues/40; PR #940 partial fix; Blackthorn M-2 (audits/2026-05-21-blackthorn-DRAFT.pdf p.8); kill-reason stands on Sherlock + on-snapshot L391 source",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-blackthorn-l-16-l-17-authorization-scope",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol", "**/EcrecoverRatifier.sol", "**/EcrecoverAuthorizer.sol"],
+        "attackClasses": [
+          "authorization-scope",
+          "ratifier-overprivilege",
+          "transitive-authorization",
+          "operator-creep",
+          "isAuthorized-multi-capability"
+        ],
+        "descriptionKeywords": [
+          "ratifier overprivilege",
+          "ratifier excessive",
+          "isAuthorized scope",
+          "transitive authorization",
+          "transitive setIsAuthorized",
+          "authorize a ratifier",
+          "operator permissions",
+          "authorize transitive"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Blackthorn L-16 + L-17 (audits/2026-05-21-blackthorn-DRAFT.pdf p.48/p.50): ratifier authorization grants operator-level permissions (L-16); authorization is transitive — an authorized account can authorize further addresses (L-17). Both acknowledged WON'T-FIX per Morpho's whitepaper §6: 'Authorization is deliberately not scoped by action or by market.' Documented design in #741.",
+      "rationale": "Whitepaper §6 explicitly states this is intentional. Acknowledged WON'T-FIX in both audits.",
+      "evidenceSource": "whitepaper §6; Blackthorn L-16 (audits/2026-05-21-blackthorn-DRAFT.pdf p.48), L-17 (p.50); kill-reason stands on whitepaper §6 'authorization deliberately not scoped'",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-blackthorn-l-19-callback-actor-binding",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol", "**/ICallbacks.sol"],
+        "attackClasses": [
+          "callback-reuse",
+          "buyer-callback-drain",
+          "third-party-callback",
+          "callback-msg-sender-check",
+          "buyerCallback-as-takerCallback",
+          "callback-without-actor"
+        ],
+        "descriptionKeywords": [
+          "callback reuse",
+          "msg.sender == Midnight",
+          "buyerCallback",
+          "takerCallback",
+          "blindly approves",
+          "drain callback",
+          "shared callback",
+          "actor binding",
+          "third party callback"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Callback actor-binding class [Spearbit 5.4.5 (audits/2026-04-07-spearbit-DRAFT.pdf p.20) + Blackthorn L-19 (audits/2026-05-21-blackthorn-DRAFT.pdf p.55)]: callback contracts that only check msg.sender == Midnight (and don't bind the buyer/seller/taker identity) can be drained when a different role's callback is invoked. Acknowledged - burden on callback implementers. Same end-state regardless of which callback path is exercised (maker-side, taker-side, flashLoan invoke).",
+      "rationale": "Acknowledged callback-implementer responsibility. Documented.",
+      "evidenceSource": "Spearbit 5.4.5 (audits/2026-04-07-spearbit-DRAFT.pdf p.20); Blackthorn L-19 (audits/2026-05-21-blackthorn-DRAFT.pdf p.55); kill-reason stands on callback-implementer responsibility per documented design",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-blackthorn-l-24-tick-zero-extraction",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol", "**/TickLib.sol", "**/MidnightBundles.sol"],
+        "attackClasses": [
+          "tick-zero-price",
+          "low-price-extraction",
+          "tickToPrice-zero",
+          "buyWithAssetsTarget-extraction"
+        ],
+        "descriptionKeywords": [
+          "tick = 0",
+          "tickToPrice(0)",
+          "tickToPrice = 0",
+          "price = 0 at tick",
+          "sellerPrice = 0",
+          "tick zero",
+          "71,428",
+          "71428",
+          "200x",
+          "200×",
+          "extraction ratio",
+          "inverse trading fee"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "tickToPrice(0) = 0 is unguarded [Blackthorn L-24 (audits/2026-05-21-blackthorn-DRAFT.pdf p.71); Sherlock issues/44 is the verifiable echo]; a sell offer at tick=0 gives buyerPrice=tradingFee, sellerPrice=0. Through MidnightBundles.buyWithAssetsTargetAndWithdrawCollateral, a taker buys credit at inverse-trading-fee rate (200× to 71,428×). Acknowledged WON'T-FIX per Morpho: 'no particular discontinuity, a maker making at a very low tick / very low price will indeed loose a lot.'",
+      "rationale": "Documented maker-side mistake; not bountiable on the protocol side.",
+      "evidenceSource": "Sherlock issues/44; Blackthorn L-24 (audits/2026-05-21-blackthorn-DRAFT.pdf p.71); kill-reason stands on Sherlock + Morpho ack quote",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-spearbit-5-4-6-loss-index-inflation",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "loss-index-inflation",
+          "micro-liquidation-grief",
+          "lossfactor-up-rounding",
+          "dust-position-bad-debt"
+        ],
+        "descriptionKeywords": [
+          "lossIndex inflation",
+          "loss factor inflation",
+          "lossFactor inflation",
+          "many tiny liquidations",
+          "843 bad debt liquidations",
+          "micro liquidation",
+          "dust positions",
+          "self-liquidate dust",
+          "round-up bias"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Spearbit 5.4.6 (Loss index inflation): 'Under certain edge-case market conditions, inflating the obligation loss index iO may be materially easier than in typical states... an attacker may be able to repeatedly open dust positions, avoid repayment, and later self-liquidate to realize bad debt. To end up in a state where lossIndex iO maxes out, there could be 843 bad debt liquidations at 10% of the total units.' Acknowledged.",
+      "rationale": "Documented attacker pathway acknowledged by Morpho.",
+      "evidenceSource": "Spearbit 5.4.6 (audits/2026-04-07-spearbit-DRAFT.pdf p.21); kill-reason stands on Midnight.sol bad-debt math + lossFactor uint128 saturation argument",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-claim-continuousfee-withdrawable-race",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "underflow",
+          "dos",
+          "fee-claim",
+          "withdrawable-race",
+          "claim-revert"
+        ],
+        "descriptionKeywords": [
+          "claimContinuousFee",
+          "withdrawable",
+          "continuousFeeCredit",
+          "fee claimer",
+          "feeClaimer",
+          "underflow",
+          "revert",
+          "race"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Midnight.sol:27-29 NatSpec explicitly documents: 'When some assets become withdrawable before maturity (after a repayment or a liquidation), there is an incentive to take resting sell offers with price < 1 and withdraw instantly. Lenders (and the fee claimer) might also race to withdraw first.' test/ContinuousFeeTest.sol:420-423 enshrines repay-then-claim as the canonical happy path ('Repay so withdrawable covers the claim'). continuousFeeCredit is PRESERVED on revert (no fund loss). In-protocol workaround: multicall(repay, claimContinuousFee). Closest acknowledged: Spearbit 5.4.3 (audits/2026-04-07-spearbit-DRAFT.pdf p.19 — 'the lenders and the feeClaimer can avoid their credits getting slashed'; PR #872); kill-reason stands on the NatSpec + test evidence alone. NOT BOUNTIABLE.",
+      "rationale": "Documented race + persisted credit + multicall workaround.",
+      "evidenceSource": "Midnight.sol:27-29 NatSpec, test/ContinuousFeeTest.sol:420-423, PR #872; Spearbit 5.4.3 (audits/2026-04-07-spearbit-DRAFT.pdf p.19)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-eip712-minimal-domain",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": [
+          "**/EcrecoverAuthorizer.sol",
+          "**/EcrecoverRatifier.sol",
+          "**/IEcrecoverAuthorizer.sol",
+          "**/IEcrecoverRatifier.sol"
+        ],
+        "attackClasses": [
+          "signature-replay",
+          "eip712-domain",
+          "domain-separator",
+          "missing-name-version",
+          "signature-malleability"
+        ],
+        "descriptionKeywords": [
+          "EIP-712",
+          "EIP712",
+          "domain separator",
+          "DOMAIN_TYPEHASH",
+          "name",
+          "version",
+          "replay",
+          "cross-chain replay",
+          "cross-deployment replay",
+          "verifyingContract",
+          "chainId"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "EcrecoverAuthorizer.sol:29 and EcrecoverRatifier.sol:40 both compute DOMAIN_SEPARATOR = keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(this))) where EIP712_DOMAIN_TYPEHASH = keccak256('EIP712Domain(uint256 chainId,address verifyingContract)'). This is the canonical minimal-sufficient EIP-712 binding. (chainId, verifyingContract) prevents cross-chain AND cross-deployment-on-same-chain replay. name/version are wallet-UX niceties, not security primitives. Authorizer further uses nonce[authorizer]++ + deadline; Ratifier uses Merkle-root cancellation. NatSpec on both contracts explicitly documents the hard-fork chainId tradeoff. Spearbit 5.2.6 + 5.2.7 specifically reviewed this surface (cited EcrecoverRatifier.sol#L17-L26) and found different unrelated bugs, fixed in PR #744. NOT BOUNTIABLE.",
+      "rationale": "Minimal-sufficient EIP-712 domain plus nonce/cancellation guards.",
+      "evidenceSource": "EcrecoverAuthorizer.sol:23-29, EcrecoverRatifier.sol:13-40, PR #744; Spearbit 5.2.6 (audits/2026-04-07-spearbit-DRAFT.pdf p.10) and 5.2.7 (p.11); kill-reason stands on canonical EIP-712 chainId + verifyingContract binding in source",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-bundles-approval-drain",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/MidnightBundles.sol"],
+        "attackClasses": [
+          "approval-drain",
+          "forceApproveMax",
+          "max-approval",
+          "leftover-approval",
+          "callback-drain",
+          "permit2-drain"
+        ],
+        "descriptionKeywords": [
+          "forceApproveMax",
+          "max approval",
+          "infinite approval",
+          "MidnightBundles",
+          "bundler approval",
+          "approval drain",
+          "callback drain",
+          "type(uint256).max"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "MidnightBundles.sol:371-375 forceApproveMax leaves max approval to MIDNIGHT after each call. To DRAIN this approval an external actor needs MidnightBundles to appear as PAYER in a Midnight call. payer is computed at Midnight.sol:422 (take), 511 (repay), 679 (liquidate) as `callback != 0 ? callback : (offer.buy ? buyer : msg.sender)`. MidnightBundles is never an offer.buyer/seller (no isAuthorized granted FROM Bundles), and CANNOT serve as callback because it DOES NOT IMPLEMENT IBuyCallback / ISellCallback / IRepayCallback / ILiquidateCallback / IFlashLoanCallback. Any attempt by an attacker to set Bundles as callback reverts at the CALLBACK_SUCCESS sentinel check. Leftover approval is unreachable. NOT BOUNTIABLE.",
+      "rationale": "Approval is harmless without a CALLBACK_SUCCESS path through MidnightBundles.",
+      "evidenceSource": "MidnightBundles.sol:371-375 (forceApproveMax), MidnightBundles.sol no callback interfaces, Midnight.sol:422+511+679 (payer resolution)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-oracle-reentry-withdraw-blocked-by-ishealthy",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "oracle-reentry",
+          "reentrancy-oracle",
+          "callback-collateral-drain",
+          "external-call-mid-loop",
+          "withdrawCollateral-reentry",
+          "malicious-oracle-drain"
+        ],
+        "descriptionKeywords": [
+          "oracle reentry",
+          "malicious oracle",
+          "IOracle",
+          "oracle.price",
+          "collateral drain",
+          "withdrawCollateral",
+          "reentry",
+          "reentrancy",
+          "_position.collateral",
+          "isHealthy",
+          "during oracle"
+        ],
+        "minKeywordHits": 3
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "A malicious oracle's price() call at Midnight.sol:610 can re-enter Midnight, but the path 'oracle re-enters then withdrawCollateral drains' is blocked: withdrawCollateral at Midnight.sol:568 always REQUIRES isHealthy AFTER withdrawal regardless of postMaturityMode. A position in liquidate is by definition either unhealthy (line 622 normal branch) OR post-maturity (line 622 postMaturity branch). withdrawCollateral does NOT have a postMaturityMode bypass — it always enforces isHealthy. Re-entry via take/repay/liquidate either creates new obligations (no drain) or hits liquidationLocked / debt > 0 / isHealthy gates. Phantom-collateral oracle-revert is a separate acknowledged class (Spearbit 5.4.2). NOT BOUNTIABLE without demonstrating a re-entry path that does NOT pass through isHealthy.",
+      "rationale": "withdrawCollateral isHealthy gate blocks oracle-reentry-driven collateral drain.",
+      "evidenceSource": "Midnight.sol:549-573 (withdrawCollateral), Midnight.sol:607-618 (oracle-call loop), Midnight.sol:568 (isHealthy gate); Spearbit 5.4.2 (phantom collateral, audits/2026-04-07-spearbit-DRAFT.pdf p.18)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-liquidate-pushpull-callback-atomic",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "push-pull",
+          "callback-permanent-loss",
+          "solvency-loss",
+          "liquidate-callback",
+          "onLiquidate-reentry"
+        ],
+        "descriptionKeywords": [
+          "push-pull",
+          "push pull",
+          "permanent solvency",
+          "onLiquidate",
+          "liquidate callback",
+          "callback before pull",
+          "collateral before repay",
+          "solvency loss"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "liquidate pushes collateral to receiver at Midnight.sol:696, fires onLiquidate at 698-715, then pulls loanToken from payer at 717. All three operations are in the SAME transaction, so any revert at line 717 (insufficient payer balance/allowance) unwinds the push at 696 atomically. Callback can attempt re-entry but cannot persist a permanent solvency loss: state mutations during the callback are bounded by the tx ACID guarantee and gated by isAuthorized / debt > 0 / isHealthy / liquidationLocked checks on whatever Midnight function the callback re-enters. NOT BOUNTIABLE without demonstrating a state mutation that survives an outer revert.",
+      "rationale": "Push-pull within a single tx is atomic; no permanent loss possible.",
+      "evidenceSource": "Midnight.sol:696 (collateral push), 698-715 (onLiquidate callback), 717 (loan token pull)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-marketid-collision-resistant",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol", "**/IdLib.sol"],
+        "attackClasses": [
+          "id-collision",
+          "market-collision",
+          "touchMarket-frontrun",
+          "create2-collision",
+          "sstore2-collision"
+        ],
+        "descriptionKeywords": [
+          "market id collision",
+          "market collision",
+          "touchMarket frontrun",
+          "id collision",
+          "CREATE2 collision",
+          "SSTORE2",
+          "toId",
+          "address(uint160(id))"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "IdLib.toId at IdLib.sol:25-31 computes id = keccak256(0xff || midnight || chainId || keccak256(SSTORE2_PREFIX || abi.encode(market))) — the canonical CREATE2 address derivation. Collision requires ~2^80 brute-force on the low 160 bits (birthday bound) — computationally infeasible. Even if low-160-bit collision were achieved, the second touchMarket would revert at IdLib.sol:40 (SStore2DeploymentFailed — CREATE2 to address with existing code). High-96-bit-only collisions are useless because toMarket(id) at Midnight.sol:878 requires marketState[id].tickSpacing > 0 for the EXACT bytes32 id. NOT BOUNTIABLE.",
+      "rationale": "Keccak256 collision-resistance plus SSTORE2 revert-on-existing-code prevent market-id manipulation.",
+      "evidenceSource": "IdLib.sol:25-31 (toId), IdLib.sol:35-41 (storeInCode), Midnight.sol:755-791 (touchMarket), Midnight.sol:877-880 (toMarket)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-pr944-maxrepaid-stricter",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "maxRepaid",
+          "rcf",
+          "recovery-close-factor",
+          "over-liquidation",
+          "precision-attack",
+          "rounding-attack"
+        ],
+        "descriptionKeywords": [
+          "maxRepaid",
+          "RCF",
+          "recovery close factor",
+          "PR #944",
+          "PR 944",
+          "lif * lltv",
+          "WAD * WAD",
+          "precision",
+          "more precise"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "PR #944 (snapshot HEAD 7538c43) changed maxRepaid from (debt-maxDebt) * WAD / (WAD - mulDivUp(lif,lltv,WAD)) to (debt-maxDebt) * WAD*WAD / (WAD*WAD - lif*lltv). Because mulDivUp rounds up, the old denominator <= new_denominator/WAD, so new maxRepaid <= old maxRepaid. The change is DEFENSIVE (tighter RCF), not expansive. No denominator overflow possible (lif*lltv < maxLif*WAD < 4e36 << uint256.max). No division-by-zero possible (the lltv < WAD branch guarantees WAD*WAD - lif*lltv > 0). NOT BOUNTIABLE.",
+      "rationale": "Defensive math tightening; no expansion of attack surface.",
+      "evidenceSource": "PR #944 diff (commit 7538c43), Midnight.sol:655-668",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-m2-maturity-take-acknowledged",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "at-maturity-take",
+          "boundary-take",
+          "lif-extraction",
+          "maturity-boundary",
+          "take-then-liquidate"
+        ],
+        "descriptionKeywords": [
+          "at maturity",
+          "exact maturity",
+          "block.timestamp == maturity",
+          "block.timestamp <= maturity",
+          "M-2",
+          "near maturity",
+          "take then liquidate",
+          "sellerDebtIncrease",
+          "LIF extraction",
+          "CannotIncreaseDebtPostMaturity"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "medium",
+      "killReason": "Blackthorn M-2 (audits/2026-05-21-blackthorn-DRAFT.pdf p.8; acknowledged WONT-FIX; Sherlock M-2 in issues/40 is the cross-verifiable echo) covers the at/near-maturity take-then-liquidate class. PR #940 (commit 122edd8) added Midnight.sol:391 `require(block.timestamp <= maturity || sellerDebtIncrease == 0)` — note `<=` (inclusive). This seals strictly-post-maturity debt creation but leaves the at-maturity-exact boundary open. The team's act of merging PR #940 is consistent with the acknowledged class (defense against post-maturity creation), not a reversal of the won't-fix posture. A judge may bucket boundary variants (different LLTV × cursor combos, the `<=` off-by-one) as STILL IN the accepted class. Bountiable claims face HIGH novelty-rejection risk; require explicit argument that PR #940 was a fix attempt that incompletely fixed the boundary.",
+      "rationale": "Acknowledged class with active but incomplete fix attempt; novelty risk is HIGH.",
+      "evidenceSource": "PR #940 commit 122edd8, Midnight.sol:391; Sherlock M-2 issues/40; Blackthorn M-2 (audits/2026-05-21-blackthorn-DRAFT.pdf p.8)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-lltv8-allowed-audit-discrepancy",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/ConstantsLib.sol", "**/Midnight.sol"],
+        "attackClasses": [
+          "lltv-100",
+          "no-liquidation-incentive",
+          "bad-debt-no-liquidator",
+          "audit-fix-discrepancy"
+        ],
+        "descriptionKeywords": [
+          "LLTV_8",
+          "lltv = WAD",
+          "LLTV = 1",
+          "100% LTV",
+          "no liquidation incentive",
+          "PR #749",
+          "Blackthorn L"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "medium",
+      "killReason": "ConstantsLib.sol:37 still defines `LLTV_8 = 1e18` and ConstantsLib.sol:41's isLltvAllowed returns true for LLTV_8. ALLEGED prior audit (Blackthorn L-?) flagged LLTV=1 no-incentive with status `Fixed in PR #749` — Blackthorn DRAFT report IS on disk (audits/2026-05-21-blackthorn-DRAFT.pdf) but NO matching L-? finding for LLTV=1 was located in the 2026-05-21 DRAFT (pages reviewed); the source/finding-id and the claimed `Fixed` status remain unverified and the kill-reason needs independent grounding. PR #749 commit 4475995 is DOCS-ONLY on the snapshot (4 lines added to Midnight.sol NatSpec, ZERO changes to ConstantsLib.sol). At LLTV=WAD, maxLif = WAD/(WAD - cursor*(WAD-WAD)/WAD) = WAD = 1.0 → no LIF bonus → liquidators unprofitable → bad debt accumulates → lenders socialized via Sherlock M-1 lossFactor inflation. Bountiable claims face the Cantina 'previous security reports / audits OOS' rule (and the prior-audit citation here is itself unverified); the only novelty angle is the audit-vs-snapshot resolution discrepancy. A strict judge may rule this an auditor-clerical-issue, not a vulnerability.",
+      "rationale": "Audit-vs-snapshot discrepancy with high 'previous report' rejection risk.",
+      "evidenceSource": "ConstantsLib.sol:37,41, PR #749 commit 4475995; Blackthorn L-? (LLTV=1) ALLEGED — no matching finding located in audits/2026-05-21-blackthorn-DRAFT.pdf on review; rule stands on snapshot source",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-setterratifier-shared-auth-acknowledged",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": [
+          "**/SetterRatifier.sol",
+          "**/EcrecoverRatifier.sol",
+          "**/EcrecoverAuthorizer.sol"
+        ],
+        "attackClasses": [
+          "shared-isAuthorized",
+          "ratifier-auth-bypass",
+          "cross-capability",
+          "authorization-scope"
+        ],
+        "descriptionKeywords": [
+          "SetterRatifier",
+          "isRootRatified",
+          "isAuthorized",
+          "ratifier auth",
+          "L-16",
+          "L-17",
+          "authorization scope",
+          "cross-capability",
+          "shared mapping"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "SetterRatifier.sol:25 gates setIsRootRatified on `msg.sender == maker || IMidnight(MIDNIGHT).isAuthorized(maker, msg.sender)`. Blackthorn L-16/L-17 (audits/2026-05-21-blackthorn-DRAFT.pdf p.48, p.50; acknowledged WONT-FIX, see profile notABug[6]) covers this shared-mapping cross-capability surface — Morpho whitepaper §6 is the canonical anchor: 'Authorization is deliberately not scoped by action or by market.' Authorizing X on Midnight implicitly grants X the ability to set roots on SetterRatifier (and delegated signers on Authorizer). The protocol's documented authorization model is per-user holistic authorization. NOT BOUNTIABLE.",
+      "rationale": "Acknowledged authorization-scope class.",
+      "evidenceSource": "SetterRatifier.sol:24-28, Midnight.sol:101-110 AUTHORIZATIONS NatSpec, Morpho whitepaper §6; Blackthorn L-16/L-17 (audits/2026-05-21-blackthorn-DRAFT.pdf p.48, p.50)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    },
+    {
+      "id": "morpho-midnight-liquidator-self-dos-over-specified-input",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "liquidator-self-dos",
+          "liquidator-input-validation",
+          "seizedAssets-overflow",
+          "seizedAssets-underflow",
+          "postmaturity-no-rcf-cap",
+          "postmaturity-seized-ceiling",
+          "repaidUnits-exceeds-debt",
+          "post-maturity-arithmetic"
+        ],
+        "descriptionKeywords": [
+          "seizedAssets",
+          "seizedassets",
+          "repaidUnits",
+          "_position.debt -= ",
+          "_position.collateral",
+          "postMaturityMode",
+          "post-maturity mode",
+          "RCF gate",
+          "if (!postMaturityMode)",
+          "no cap on repaidUnits",
+          "ceiling-undocumented",
+          "over-specifies",
+          "arithmetic underflow",
+          "ceiling-revert"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "The liquidate function takes `seizedAssets` and `repaidUnits` as CALLER-SUPPLIED inputs (Midnight.sol:587-592). At line 650, repaidUnits is derived from seizedAssets via mulDivUp; at line 676 `_position.debt -= UtilsLib.toUint128(repaidUnits)` and at line 670 `_position.collateral[idx] - UtilsLib.toUint128(seizedAssets)` are exposed to checked-arithmetic underflow. A LIQUIDATOR who over-specifies either input causes their OWN tx to revert — they pay gas, get nothing, and inflict no state change on the borrower or lenders. In postMaturityMode the RCF gate at line 655 is INTENTIONALLY skipped (recovery mode allows full liquidation), but the borrower's collateral and debt are still hard ceilings enforced by Solidity 0.8 checked subtraction at lines 670 and 676. This is INPUT VALIDATION, not a vulnerability — the liquidator chose the inputs that revert. Cross-actor DoS would require mempool MEV (front-run mutation of borrower state) which is documented OOS at Midnight.sol:28-30. Re-discoveries of this pattern across run3, run4, run5 are NOT bountiable.",
+      "rationale": "Caller-supplied inputs that revert harm only the caller. Not exploitable.",
+      "evidenceSource": "Midnight.sol:587-592 (input signature), 650-652 (derive repaidUnits), 655-663 (RCF gate skipped in postMaturityMode), 670 (collateral checked-sub), 676 (debt checked-sub)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-03"
+    },
+    {
+      "id": "morpho-midnight-oracle-scale-documentation-gap",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol", "**/IOracle.sol", "**/interfaces/IOracle.sol"],
+        "attackClasses": [
+          "oracle-scale-undocumented",
+          "oracle-decimals-mismatch",
+          "documentation-gap-oracle",
+          "ORACLE_PRICE_SCALE-implicit",
+          "chainlink-vs-protocol-scale",
+          "uniswap-twap-scale",
+          "market-creator-misconfigure-oracle"
+        ],
+        "descriptionKeywords": [
+          "IOracle",
+          "IOracle.price",
+          "oracle scale",
+          "oracle decimals",
+          "ORACLE_PRICE_SCALE",
+          "1e36",
+          "chainlink 1e8",
+          "uniswap 1e18",
+          "undocumented scale",
+          "miscalibrated maxDebt",
+          "oracle decimals mismatch",
+          "scaling assumption"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "IOracle.price() returning a uint256 scaled to ORACLE_PRICE_SCALE = 1e36 is a MARKET-CREATOR responsibility, not a protocol bug. touchMarket (Midnight.sol:755-791) accepts ANY oracle the market creator wires in; the protocol's permissionless market creation model (notABug[1], `morpho-midnight-permissionless-market-creator-trust`) places oracle-scale verification on the creator. The IOracle interface NatSpec gap is a documentation/QA finding, not a security issue — a Chainlink or Uniswap oracle wired without a scale adapter produces a market that's miscalibrated, but lenders who deposit into that market chose to trust the creator's oracle. Cross-market spillover does not occur because each market has its own collateralParams. Re-discoveries are NOT bountiable as security; eligible as documentation-QA only via the Low-Informational pool (low priority, low payout).",
+      "rationale": "Oracle scale is permissionless-market-creator responsibility; documentation gap is QA-class.",
+      "evidenceSource": "Midnight.sol:755-791 (touchMarket permissionless), interfaces/IOracle.sol (the gap itself), Midnight.sol:17-30 README architecture, notABug[1] permissionless-market-trust",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-03"
+    },
+    {
+      "id": "morpho-midnight-admin-no-timelock-no-multisig-centralization",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "admin-single-key",
+          "no-timelock",
+          "no-multisig",
+          "centralization-risk",
+          "role-rotation-drain",
+          "compromised-admin",
+          "admin-atomic-multicall-drain",
+          "single-eoa-controls-all-roles"
+        ],
+        "descriptionKeywords": [
+          "single key",
+          "single EOA",
+          "no timelock",
+          "no on-chain timelock",
+          "no multisig",
+          "without multisig",
+          "without timelock",
+          "compromised roleSetter",
+          "malicious roleSetter",
+          "atomically rotate",
+          "drain all claimableSettlementFee",
+          "drain continuousFeeCredit",
+          "centralization risk",
+          "centralization concern",
+          "admin can drain",
+          "admin can rotate"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "The roleSetter / feeSetter / feeClaimer / tickSpacingSetter set is documented as a TRUSTED ADMIN tier (Midnight.sol:160-166 ROLES section). Findings of the form 'admin is a single EOA without timelock/multisig and can drain' describe the DOCUMENTED trust model, not a vulnerability — `morpho-midnight-trusted-admin-roles` rule already covers admin-can-change-params variants. Cantina/Immunefi competition rules universally exclude centralization-risk findings: deployment-time governance (timelock, multisig) is a DEPLOYER choice and outside the smart-contract security boundary. The protocol itself contains no claim that these roles are non-EOA. Such findings are NOT bountiable as security; eligible at most as documentation-QA via the Low-Informational pool.",
+      "rationale": "Centralization risk is documented trust model + universal bounty OOS rule.",
+      "evidenceSource": "Midnight.sol:160-166 (ROLES NatSpec), notABug[9] trusted-roles, `morpho-midnight-trusted-admin-roles` (broader rule), Cantina competition scope page",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-03"
+    },
+    {
+      "id": "morpho-midnight-oracle-reentry-during-liquidate-loop-bounded",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": ["**/Midnight.sol"],
+        "attackClasses": [
+          "oracle-reentry-loop",
+          "liquidate-collateral-loop-reentry",
+          "stale-originalDebt",
+          "oracle-call-mid-loop-mutation",
+          "collateral-loop-reentry"
+        ],
+        "descriptionKeywords": [
+          "oracle reentry during loop",
+          "loop at line 607",
+          "collateral loop reentry",
+          "originalDebt stale",
+          "IOracle reentry liquidate",
+          "oracle.price() reentry",
+          "reentry between collateral",
+          "mid-loop oracle"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Oracle-reentry-during-liquidate-loop reduces to Spearbit 5.4.2 (phantom-collateral) class plus push-pull atomicity. The loop at Midnight.sol:607-618 calls IOracle(...).price() per activated collateral; even if a malicious oracle re-enters Midnight mid-loop, the re-entry path either (a) hits liquidate's outer push-pull atomicity (`morpho-midnight-liquidate-pushpull-callback-atomic`), (b) blocked by isHealthy gate on withdraw paths (`morpho-midnight-oracle-reentry-withdraw-blocked-by-ishealthy`), (c) creates new debt obligations that the OUTER liquidate's L626-641 badDebt branch correctly absorbs because `_position.debt` is RE-READ at L628 (not the stale L604 snapshot), or (d) collapses to the phantom-collateral DoS surface (Spearbit 5.4.2 acknowledged). No path produces protocol-level fund loss without invoking an acknowledged class. NOT BOUNTIABLE.",
+      "rationale": "Composite of acknowledged classes (Spearbit 5.4.2 + push-pull atomicity + withdrawCollateral isHealthy gate).",
+      "evidenceSource": "Midnight.sol:607-618 (oracle loop), 626-641 (badDebt reads fresh _position.debt at L628), 696-717 (push-pull atomicity), Spearbit 5.4.2, `morpho-midnight-oracle-reentry-withdraw-blocked-by-ishealthy`",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-03"
+    },
+    {
+      "id": "morpho-midnight-post-blackthorn-delta-explored",
+      "appliesTo": {
+        "protocols": ["morpho-midnight"],
+        "filePatterns": [
+          "**/Midnight.sol",
+          "**/MidnightBundles.sol",
+          "**/ConstantsLib.sol"
+        ],
+        "attackClasses": [
+          "post-audit-delta",
+          "unaudited-pr",
+          "post-blackthorn",
+          "snapshot-delta"
+        ],
+        "descriptionKeywords": [
+          "post-audit",
+          "post audit",
+          "unaudited delta",
+          "PR #914",
+          "PR #935",
+          "PR #942",
+          "PR #944",
+          "PR #928",
+          "PR #951",
+          "post-Blackthorn"
+        ],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "The 245-LOC delta in src/ between a claimed 'Blackthorn final commit' 6783b97 (PR #911) and snapshot HEAD 7538c43 (PR #944) is described as: (a) PR #940 - the at-maturity boundary issue [tracked separately by morpho-midnight-m2-maturity-take-acknowledged]; (b) PR #944 - STRICTER maxRepaid math [tracked separately by morpho-midnight-pr944-maxrepaid-stricter]; (c) PR #942 - no-op refactor (moves debt > 0 check earlier, no behavior change); (d) PR #914 - event/onLiquidate argument reordering (API change, no logic change); (e) PR #935 - view-getter return types narrowed uint256→uint128 (cosmetic); (f) PR #928 - MAX_COLLATERALS_PER_BORROWER raised from 10 to 16 (within bitmap capacity 128); (g) PR #951/#921/#919 - bundles docs and visibility (no behavior change); (h) Certora/docs/style commits. The 'Blackthorn final = 6783b97' commit-hash anchor is UNVERIFIED — although the Blackthorn DRAFT PDF is now on disk, the report does not enumerate the snapshot's exact final commit, and the Morpho Midnight checkout has no independent git history. The per-PR claims need re-verification against the actual snapshot git log before being treated as deduped surface. Rediscovery findings on these PRs are flagged as NOT BOUNTIABLE pending that re-verification.",
+      "rationale": "Post-audit delta has been individually traced; novel surface is exhausted by the two tracked rules.",
+      "evidenceSource": "Claimed git diff 6783b97..7538c43 -- src/ (245 LOC) and per-PR commit hashes (122edd8/7538c43/f4453a3/e3945e7/177d8c0/eb9f8a9/8e43781) — Morpho Midnight subdir not a standalone git repo in this checkout; commit hashes unverified locally; the 'Blackthorn final = 6783b97' commit-hash tag is UNVERIFIED (Blackthorn DRAFT PDF is on disk but does not enumerate the snapshot's exact final commit)",
+      "citesAuthoritativeDocumentation": true,
+      "addedAt": "2026-06-02"
+    }
+  ],
+  "auditorHeuristics": [
+    "For every liquidate candidate: trace from line 595 (input validation) → line 596 (debt > 0) → lines 607-618 (collateral loop with oracle calls) → lines 620-624 (liquidatable check) → lines 626-641 (bad debt realization if any) → lines 643-677 (seize/repay math + RCF check in normal mode) → line 696 (collateral PUSH to receiver) → lines 698-715 (callback) → line 717 (loan token PULL from payer). The push-before-pull asymmetry is real but ACID-bounded by the callback's CALLBACK_SUCCESS requirement.",
+    "For every take candidate: walk lines 346-356 (auth + ratifier checks → RATIFIER IS EXTERNAL CALL THAT CAN REENTER) → lines 358-374 (price/consumed) → lines 375-389 (position deltas) → lines 391-406 (gate checks → GATES ARE EXTERNAL CALLS THAT CAN REENTER) → lines 408-418 (STATE UPDATES) → line 425 (emit event) → line 444 (set lock) → line 445 (BUYER CALLBACK — REENTRY SURFACE) → lines 455-456 (transfers) → line 458 (SELLER CALLBACK — REENTRY SURFACE) → line 475 (unlock) → line 476 (health check). Every external-call point is a potential reentry vector that the Certora specs ASSUME is silent.",
+    "For every oracle-related candidate: if the candidate involves IOracle(.).price() returning 0, IMMEDIATELY check whether the resulting math (lines 613-616 in isHealthy, 614-616 in liquidate loop, 650/652 in liquidate seize/repay branches) handles 0 correctly. The LIVENESS section at line 146 documents ONE case (repaidUnits > 0, oracle = 0 reverts via divide-by-zero) but does NOT cover seizedAssets > 0 with oracle = 0 — this combination MIGHT enable free-collateral seizure. INVESTIGATE.",
+    "For every callback-reentry candidate: confirm the callback is set BY THE OFFER/CALLER, not by the protocol. buyerCallback = offer.callback (if offer.buy) or takerCallback (caller-supplied). sellerCallback = takerCallback (if offer.buy) or offer.callback. The callback contract is USER-CONTROLLED and can do anything during its execution. The Certora spec ASSUMES no reentry — find the chain that violates that.",
+    "For every market-creation candidate: touchMarket has NO LOWER BOUND on maturity (only upper bound of 100 years). Markets with maturity in the past CAN be created. NO COLLATERAL TOKEN VALIDITY check (no code-length check) — markets can have collateral tokens that don't exist. NO ORACLE VALIDITY check (anyone's oracle is accepted).",
+    "For every multicall + transient-storage candidate: multicall delegates to address(this), preserving msg.sender AND transient storage state. Two takes on the same (market, seller) in one multicall observe the LIQUIDATION_LOCK_SLOT set by the first and skipped-unlock for the second — verify the lock state is correctly cleared at the end.",
+    "For every authorization-scope candidate: isAuthorized[A][B] = true grants B the ability to act on A's behalf for ALL Midnight functions (take, withdraw, repay, etc.), AND for any Ratifier/Authorizer functions that share this mapping (e.g., EcrecoverRatifier uses Midnight's isAuthorized via the offer.ratifier mechanism). Find chains where this multi-capability authorization is exploited beyond user expectations.",
+    "[LESSON from Optimism audit] Don't claim 'unfixed historical bug' from line shape alone. Many bugs in similar protocols are fixed by guards UPSTREAM of the visible code line. If you see a pattern that looks like a known bug, FIRST trace the upstream call path for ANY guard that would prevent the symptom, BEFORE filing.",
+    "[LESSON from Optimism audit] Don't stop at 'inconsistency exists'. Trace the inconsistency THROUGH the downstream consumer. An asymmetric check is only exploitable if SOME consumer reads at the affected boundary. Always demand a 'downstream propagation' demonstration.",
+    "[LESSON from Optimism audit] Don't assume the off-chain reference (Certora specs, intended-design docs) matches the spec exactly. Spec-vs-impl divergence requires actually reading both.",
+    "[LESSON from Morpho ecosystem] Permissionless market creation always carries oracle/token risk. Bountiable findings against permissionless markets MUST demonstrate either (a) cross-market spillover, (b) a bug in the protocol itself (not the market creator's choice), OR (c) a specific oracle/token misbehavior that's NOT documented as out of scope.",
+    "For every probe targeting the EXACT MATURITY second: verify whether block.timestamp == market.maturity behaves DIFFERENTLY than block.timestamp == maturity - 1 or == maturity + 1. Settlement fee, LIF, fee accrual, and post-maturity-mode all transition AT maturity.",
+    "For every probe targeting Certora-claimed invariants: VERIFY the invariant is actually claimed in a .spec file (not just hinted at in the README). The .spec files are the source of truth.",
+    "Before filing ANY finding, run the three-question filter: (1) Exploitable from EOA / what's the privilege required? (2) Is this acknowledged in NatSpec or tested as expected behavior? (3) Could the attacker just do this honestly (i.e., is there actual value extraction)?"
+  ],
+  "entryPoints": [
+    "multicall (Midnight.sol:211)",
+    "setRoleSetter (Midnight.sol:224)",
+    "setFeeSetter (Midnight.sol:230)",
+    "setFeeClaimer (Midnight.sol:236)",
+    "setTickSpacingSetter (Midnight.sol:242)",
+    "setMarketTickSpacing (Midnight.sol:249)",
+    "setMarketSettlementFee (Midnight.sol:258)",
+    "setDefaultSettlementFee (Midnight.sol:277)",
+    "setMarketContinuousFee (Midnight.sol:287)",
+    "setDefaultContinuousFee (Midnight.sol:297)",
+    "claimSettlementFee (Midnight.sol:305)",
+    "claimContinuousFee (Midnight.sol:312)",
+    "take (Midnight.sol:337)",
+    "withdraw (Midnight.sol:481)",
+    "repay (Midnight.sol:502)",
+    "supplyCollateral (Midnight.sol:524)",
+    "withdrawCollateral (Midnight.sol:549)",
+    "liquidate (Midnight.sol:581)",
+    "setConsumed (Midnight.sol:723)",
+    "setIsAuthorized (Midnight.sol:731)",
+    "flashLoan (Midnight.sol:737)",
+    "touchMarket (Midnight.sol:755 — public, callable via multicall and indirectly via every market-using entry point)",
+    "updatePosition (Midnight.sol:823)",
+    "updatePositionView (Midnight.sol:797)",
+    "toId (Midnight.sol:871)",
+    "toMarket (Midnight.sol:877)",
+    "isHealthy (Midnight.sol:944 — public view; short-circuits true when debt == 0)",
+    "liquidationLocked (Midnight.sol:937 — public view over transient LIQUIDATION_LOCK_SLOT)",
+    "settlementFee (Midnight.sol:963 — public view; piecewise-linear over the 7 cbp breakpoints)",
+    "settlementFeeCbps (Midnight.sol:908)",
+    "continuousFee (Midnight.sol:921)",
+    "continuousFeeCredit (Midnight.sol:925)",
+    "creditOf (Midnight.sol:883)",
+    "debtOf (Midnight.sol:887)",
+    "totalUnits (Midnight.sol:891)",
+    "lossFactor (Midnight.sol:895)",
+    "tickSpacing (Midnight.sol:899)",
+    "withdrawable (Midnight.sol:903)",
+    "pendingFee (Midnight.sol:929)",
+    "lastAccrual (Midnight.sol:933)",
+    "lastLossFactor (Midnight.sol:859)",
+    "collateralBitmap (Midnight.sol:863)",
+    "collateral (Midnight.sol:867)",
+    "MidnightBundles.buyWithUnitsTargetAndWithdrawCollateral (periphery/MidnightBundles.sol:49)",
+    "MidnightBundles.supplyCollateralAndSellWithUnitsTarget (periphery/MidnightBundles.sol:117)",
+    "MidnightBundles.buyWithAssetsTargetAndWithdrawCollateral (periphery/MidnightBundles.sol:180)",
+    "MidnightBundles.supplyCollateralAndSellWithAssetsTarget (periphery/MidnightBundles.sol:252)",
+    "MidnightBundles.repayAndWithdrawCollateral (periphery/MidnightBundles.sol:315)",
+    "EcrecoverAuthorizer.setIsAuthorized (periphery/EcrecoverAuthorizer.sol:24 — EIP-712-signed authorization grant)",
+    "EcrecoverRatifier.cancelRoot (ratifiers/EcrecoverRatifier.sol:27 — write-once monotonic root cancellation)",
+    "EcrecoverRatifier.isRatified (ratifiers/EcrecoverRatifier.sol:33 — view, invoked from Midnight.take:356)",
+    "SetterRatifier.setIsRootRatified (ratifiers/SetterRatifier.sol:24 — bool toggle, reversible)",
+    "SetterRatifier.isRatified (ratifiers/SetterRatifier.sol:30 — view, invoked from Midnight.take:356)"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "src/Midnight.sol",
+      "functions": [
+        "take",
+        "withdraw",
+        "repay",
+        "supplyCollateral",
+        "withdrawCollateral",
+        "liquidate",
+        "flashLoan",
+        "multicall",
+        "claimContinuousFee",
+        "claimSettlementFee",
+        "touchMarket",
+        "setIsAuthorized",
+        "setConsumed",
+        "updatePosition",
+        "_updatePosition",
+        "isHealthy",
+        "liquidationLocked",
+        "settlementFee"
+      ],
+      "vulnerabilities": [
+        "callback-window reentrancy through buyerCallback at L445-453, sellerCallback at L458-474, onRepay at L514, onLiquidate at L698-715, onFlashLoan",
+        "state-mutation-before-token-pull asymmetry in take (state at L408-418 → buyerCallback at L445 → transfers at L455-456 → sellerCallback at L458 → health check at L476)",
+        "withdrawable inflated for the onRepay callback window (L508-509 increments withdrawable BEFORE callback at L514, safeTransferFrom at L520)",
+        "liquidate push-pull asymmetry (collateral pushed to receiver at L696 BEFORE onLiquidate at L698-715 BEFORE loan-token pull at L717)",
+        "ratifier reentry surface — IRatifier.isRatified at L356 is an EXTERNAL call after the isAuthorized check at L355 — Certora specs ASSUME no reentry",
+        "oracle reentry mid-liquidate-loop (L607-618) with stale originalDebt captured at L604",
+        "at-maturity boundary case at L391 (`<=` inclusive — Sherlock M-2 partial fix in PR #940)",
+        "lossFactor saturation at L349 (entry gate require lossFactor < type(uint128).max) — once saturated, take is blocked but withdraw/repay/liquidate still work",
+        "liquidate with oracle returning 0 + seizedAssets > 0 produces free collateral seize (L650-696-717 path) — Spearbit 5.1.1 acknowledged WON'T-FIX",
+        "liquidate collateralIndex not validated as activated against collateralBitmap (Spearbit 5.2.4; docs-only PR #785)",
+        "tickToPrice(0) = 0 enables low-price-extraction via MidnightBundles.buyWithAssetsTargetAndWithdrawCollateral (Blackthorn L-24)",
+        "LIQUIDATION_LOCK_SLOT (transient) per (id, seller) — set inside take L444, unset L475 — not held by liquidate; multicall sequencing may keep the wasLocked=true path active across calls",
+        "isHealthy short-circuit at L948 (debt == 0 returns true without any oracle call) — debt-free borrowers withdraw collateral freely",
+        "fee-rounding manipulation on cheap-gas chains (Midnight.sol:113-114 acknowledged)",
+        "permissionless market creation accepts ANY oracle/gate/token (touchMarket L755-791) — markets in the past allowed (no lower bound on maturity)",
+        "claimContinuousFee withdrawable-underflow race (Midnight.sol:27-29 acknowledged via multicall(repay, claimContinuousFee) workaround)"
+      ],
+      "searchPatterns": [
+        "LIQUIDATION_LOCK_SLOT",
+        "tExchange",
+        "wasLocked",
+        "liquidationLocked(id, seller)",
+        "isHealthy(",
+        "isAuthorized[",
+        "IRatifier(offer.ratifier).isRatified",
+        "IEnterGate(",
+        "ILiquidatorGate(",
+        "IOracle(_collateralParam.oracle).price()",
+        "IOracle(_collateralParams.oracle).price()",
+        "ORACLE_PRICE_SCALE",
+        "type(uint128).max",
+        "MarketLossFactorMaxedOut",
+        "CannotIncreaseDebtPostMaturity",
+        "RecoveryCloseFactorConditionsViolated",
+        "InconsistentInput",
+        "NotBorrower",
+        "NotLiquidatable",
+        "safeTransfer(",
+        "safeTransferFrom(",
+        "onBuy(",
+        "onSell(",
+        "onRepay(",
+        "onLiquidate(",
+        "onFlashLoan(",
+        "CALLBACK_SUCCESS",
+        "_updatePosition",
+        "withdrawable",
+        "claimableSettlementFee",
+        "continuousFeeCredit",
+        "lossFactor",
+        "TIME_TO_MAX_LIF",
+        "postMaturityMode",
+        "block.timestamp <= offer.market.maturity"
+      ],
+      "surface": "core-protocol",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/periphery/MidnightBundles.sol",
+      "functions": [
+        "buyWithUnitsTargetAndWithdrawCollateral",
+        "supplyCollateralAndSellWithUnitsTarget",
+        "buyWithAssetsTargetAndWithdrawCollateral",
+        "supplyCollateralAndSellWithAssetsTarget",
+        "repayAndWithdrawCollateral",
+        "forceApproveMax",
+        "pullToken"
+      ],
+      "vulnerabilities": [
+        "tickToPrice(0) = 0 + buyWithAssetsTargetAndWithdrawCollateral at L180-251 = the inverse-trading-fee extraction (Blackthorn L-24 acknowledged)",
+        "try/catch wraps each Midnight.take — silently skips reverting offers, can mask state mismatches across offers in one bundle",
+        "forceApproveMax at L371-375 leaves max approval to MIDNIGHT after each call — already proven unreachable as drain (no callback interface), but new callback interface added later would re-enable it",
+        "Permit2 + permit signature handling (pullToken at L378) — replay potential if nonce binding is missed",
+        "approval flow + token-pull asymmetry across the 5 entry points (each does its own approve+pull lifecycle)",
+        "bundle composes take + withdrawCollateral / supplyCollateral + take — cross-call state observation between the two halves"
+      ],
+      "searchPatterns": [
+        "try IMidnight",
+        "catch",
+        "forceApproveMax",
+        "type(uint256).max",
+        "permit",
+        "Permit2",
+        "pullToken",
+        "withdrawCollateral",
+        "supplyCollateral",
+        "IMidnight(MIDNIGHT).take",
+        "tickToPrice"
+      ],
+      "surface": "periphery-bundle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/periphery/EcrecoverAuthorizer.sol",
+      "functions": [
+        "setIsAuthorized"
+      ],
+      "vulnerabilities": [
+        "EIP-712 minimal-domain (omits name/version) — Spearbit 5.2.6/5.2.7 reviewed and fixed in PR #744; rediscoveries are NOT bountiable per notABugRule",
+        "nonce[authorizer]++ replay protection — verify monotonic increment and deadline enforcement",
+        "delegate signing path — `B` can sign on behalf of `A` if `isAuthorized[A][B]` (transitive)"
+      ],
+      "searchPatterns": [
+        "EIP712_DOMAIN_TYPEHASH",
+        "DOMAIN_SEPARATOR",
+        "block.chainid",
+        "address(this)",
+        "nonce[",
+        "deadline",
+        "ecrecover",
+        "Authorization"
+      ],
+      "surface": "ecrecover-authorizer",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/ratifiers/EcrecoverRatifier.sol",
+      "functions": [
+        "cancelRoot",
+        "isRatified"
+      ],
+      "vulnerabilities": [
+        "cancelRoot is MONOTONIC write-once (L29, sets true only) — by-design per B-2 informational; any fix that adds uncancelRoot reintroduces signature-replay",
+        "isRatified invoked by Midnight.take at L356 — external call inside take's critical section, ratifier can reenter Midnight",
+        "minimal EIP-712 domain (chainId + verifyingContract) — Spearbit 5.2.6/5.2.7 fixed via PR #744",
+        "merkle-root cancellation surface — verify a partially-revealed proof cannot bypass cancellation"
+      ],
+      "searchPatterns": [
+        "cancelRoot",
+        "isCancelled",
+        "merkleVerify",
+        "MerkleProof",
+        "EIP712_DOMAIN_TYPEHASH",
+        "isAuthorized",
+        "IMidnight(MIDNIGHT)"
+      ],
+      "surface": "ecrecover-ratifier",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/ratifiers/SetterRatifier.sol",
+      "functions": [
+        "setIsRootRatified",
+        "isRatified"
+      ],
+      "vulnerabilities": [
+        "setIsRootRatified is REVERSIBLE bool toggle (L24-28) — asymmetric to EcrecoverRatifier.cancelRoot (one-way) — by-design per B-2 informational",
+        "gate at L25: `msg.sender == maker || IMidnight(MIDNIGHT).isAuthorized(maker, msg.sender)` — Blackthorn L-16/L-17 cross-capability authorization (acknowledged via notABugRule)",
+        "isRatified invoked by Midnight.take at L356 — same external-call reentry surface as the Ecrecover variant"
+      ],
+      "searchPatterns": [
+        "setIsRootRatified",
+        "isRootRatified",
+        "isAuthorized",
+        "IMidnight(MIDNIGHT).isAuthorized"
+      ],
+      "surface": "setter-ratifier",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/libraries/IdLib.sol",
+      "functions": [
+        "toId",
+        "storeInCode",
+        "loadFromCode"
+      ],
+      "vulnerabilities": [
+        "marketId collision via CREATE2 + SSTORE2 (~2^80 brute-force — NOT BOUNTIABLE per notABugRule morpho-midnight-marketid-collision-resistant)",
+        "any change to the toId derivation that drops chainId or midnight-address binding would enable cross-deployment collisions",
+        "storeInCode failure mode (CREATE2 to existing-code address reverts — SStore2DeploymentFailed) is the defense"
+      ],
+      "searchPatterns": [
+        "toId",
+        "keccak256",
+        "0xff",
+        "block.chainid",
+        "SStore2DeploymentFailed",
+        "storeInCode",
+        "loadFromCode"
+      ],
+      "surface": "id-derivation",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/libraries/EventsLib.sol",
+      "functions": [
+        "Take",
+        "Withdraw",
+        "Repay",
+        "SupplyCollateral",
+        "WithdrawCollateral",
+        "Liquidate",
+        "FlashLoan",
+        "TouchMarket",
+        "SetIsAuthorized",
+        "SetConsumed"
+      ],
+      "vulnerabilities": [
+        "PR #914 reordered event/onLiquidate arguments — indexer or off-chain bot built against pre-PR-#914 layouts will mis-bind",
+        "event arg ordering must match the natural order assumed by downstream tooling (subgraph, watcher)",
+        "no security bug expected — surfaced for completeness for indexers"
+      ],
+      "searchPatterns": [
+        "EventsLib.Take",
+        "EventsLib.Liquidate",
+        "EventsLib.Repay",
+        "EventsLib.Withdraw",
+        "EventsLib.FlashLoan",
+        "EventsLib.TouchMarket"
+      ],
+      "surface": "events",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/libraries/ConstantsLib.sol",
+      "functions": [
+        "isLltvAllowed",
+        "maxLif"
+      ],
+      "vulnerabilities": [
+        "LLTV_8 = 1e18 (100% LTV) still defined at L37 and accepted by isLltvAllowed at L41 — PR #749 is docs-only, ConstantsLib unchanged (audit-vs-snapshot discrepancy — see notABugRule morpho-midnight-lltv8-allowed-audit-discrepancy)",
+        "maxLif(lltv, cursor) formula MUST match canonical curve; any drift gates liquidator profitability",
+        "LIQUIDATION_CURSOR_LOW vs LIQUIDATION_CURSOR_HIGH selection drives LIF bonus magnitude",
+        "ORACLE_PRICE_SCALE = 1e36 — market-creator must normalize Chainlink (1e8), Uniswap V3 TWAP (1e18), Pyth (variable) to 1e36",
+        "TIME_TO_MAX_LIF = 15 minutes — boundary case at maturity + 15min (LIF saturates)",
+        "MAX_COLLATERALS = 128, MAX_COLLATERALS_PER_BORROWER = 16 (raised from 10 by PR #928 — within bitmap capacity)"
+      ],
+      "searchPatterns": [
+        "LLTV_0",
+        "LLTV_1",
+        "LLTV_2",
+        "LLTV_3",
+        "LLTV_4",
+        "LLTV_5",
+        "LLTV_6",
+        "LLTV_7",
+        "LLTV_8",
+        "isLltvAllowed",
+        "maxLif",
+        "MAX_CONTINUOUS_FEE",
+        "MAX_TICK",
+        "ORACLE_PRICE_SCALE",
+        "TIME_TO_MAX_LIF",
+        "MAX_COLLATERALS",
+        "MAX_COLLATERALS_PER_BORROWER",
+        "LIQUIDATION_CURSOR_LOW",
+        "LIQUIDATION_CURSOR_HIGH"
+      ],
+      "surface": "constants",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/libraries/UtilsLib.sol",
+      "functions": [
+        "tExchange",
+        "toUint128",
+        "msb",
+        "countBits",
+        "setBit",
+        "clearBit",
+        "atMostOneNonZero",
+        "zeroFloorSub",
+        "min",
+        "max"
+      ],
+      "vulnerabilities": [
+        "tExchange (transient storage exchange) backs LIQUIDATION_LOCK_SLOT — multicall composition + nested take reentry can leave wasLocked=true",
+        "toUint128 reverts on overflow — the protocol relies on this for many internal invariants (totalUnits, lossFactor, debt, credit, pendingFee bounds)",
+        "msb iteration order in the liquidate loop (L607-618) — collateralIndex's relation to the iteration sequence affects when liquidatedCollatPrice is captured",
+        "zeroFloorSub used to convert pendingFee reductions to safe-decrease and for several boundary clamps"
+      ],
+      "searchPatterns": [
+        "tExchange",
+        "tstore",
+        "tload",
+        "LIQUIDATION_LOCK_SLOT",
+        "toUint128",
+        "msb(",
+        "countBits",
+        "setBit",
+        "clearBit",
+        "zeroFloorSub",
+        "atMostOneNonZero"
+      ],
+      "surface": "utils",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/libraries/TickLib.sol",
+      "functions": [
+        "tickToPrice",
+        "priceToTick",
+        "wExp"
+      ],
+      "vulnerabilities": [
+        "tickToPrice(0) = 0 (Blackthorn L-24 acknowledged — extraction via low-price offer)",
+        "MAX_TICK = 5820 — boundary check at the upper edge",
+        "wExp monotonicity is fuzz-tested (test/WExpMonotonicityFuzz.t.sol) — any precision drift between bounds affects price derivation"
+      ],
+      "searchPatterns": [
+        "tickToPrice",
+        "priceToTick",
+        "wExp",
+        "MAX_TICK",
+        "5820"
+      ],
+      "surface": "tick-math",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/libraries/SafeTransferLib.sol",
+      "functions": [
+        "safeTransfer",
+        "safeTransferFrom"
+      ],
+      "vulnerabilities": [
+        "documented token-safety contract requires: no callback on transfer/transferFrom (excludes ERC777, ERC1363, etc.), exact transfer amounts (excludes fee-on-transfer, rebasing). Re-discoveries on these excluded token classes are NOT bountiable",
+        "any fee-on-transfer integration breaks the totalUnits / claimableSettlementFee accounting — only relevant if the protocol relaxes the assumption"
+      ],
+      "searchPatterns": [
+        "safeTransfer",
+        "safeTransferFrom",
+        "ERC20"
+      ],
+      "surface": "token-safety",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/interfaces/ICallbacks.sol",
+      "functions": [
+        "onBuy",
+        "onSell",
+        "onRepay",
+        "onLiquidate",
+        "onFlashLoan"
+      ],
+      "vulnerabilities": [
+        "callback identity confusion: a callback that only checks msg.sender == MIDNIGHT cannot distinguish buyer / seller / taker / liquidator role (Blackthorn L-19 + Spearbit 5.4.5 acknowledged; burden on integrator)",
+        "CALLBACK_SUCCESS sentinel — `keccak256(IFooCallback.onFoo.selector)` per callback type — invalid return value reverts the outer call",
+        "any new callback type added that re-uses an existing CALLBACK_SUCCESS digest would enable cross-callback impersonation"
+      ],
+      "searchPatterns": [
+        "IBuyCallback",
+        "ISellCallback",
+        "IRepayCallback",
+        "ILiquidateCallback",
+        "IFlashLoanCallback",
+        "CALLBACK_SUCCESS",
+        "onBuy",
+        "onSell",
+        "onRepay",
+        "onLiquidate",
+        "onFlashLoan"
+      ],
+      "surface": "callback-interface",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/interfaces/IOracle.sol",
+      "functions": [
+        "price"
+      ],
+      "vulnerabilities": [
+        "interface omits ORACLE_PRICE_SCALE = 1e36 documentation (Section B-1 informational — manual-run/midnight-informationals.md:100-128)",
+        "market-creator chooses oracle; misconfiguration (raw Chainlink 1e8 against expected 1e36) silently miscalibrates maxDebt",
+        "oracle returning 0 with seizedAssets > 0 path produces free-seize (Spearbit 5.1.1 — acknowledged)",
+        "oracle returning > uint128.max worth of collateral reverts (acknowledged in LIVENESS NatSpec L147-149)",
+        "phantom collateral DoS: reverting oracle blocks liquidation for every borrower with that collateral activated (Spearbit 5.4.2 — acknowledged, PR #767 docs-only)"
+      ],
+      "searchPatterns": [
+        "IOracle",
+        "price()",
+        "ORACLE_PRICE_SCALE",
+        "1e36"
+      ],
+      "surface": "oracle-interface",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/interfaces/IGate.sol",
+      "functions": [
+        "canIncreaseCredit",
+        "canIncreaseDebt",
+        "canLiquidate"
+      ],
+      "vulnerabilities": [
+        "gates are EXTERNAL calls invoked at Midnight.take L397-406 (enterGate) and L597-600 (liquidatorGate) — Certora specs model them as pure-bool but production allows side effects (reentry surface)",
+        "market-creator-chosen — a malicious gate that selectively rejects honest actors is documented permissionless-market trust",
+        "gate revert propagates and blocks the operation (acknowledged in LIVENESS NatSpec L150-152)"
+      ],
+      "searchPatterns": [
+        "IEnterGate",
+        "ILiquidatorGate",
+        "enterGate",
+        "liquidatorGate",
+        "canIncreaseCredit",
+        "canIncreaseDebt",
+        "canLiquidate"
+      ],
+      "surface": "gate-interface",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "audits/2026-04-07-spearbit-DRAFT.pdf|audits/2026-05-21-blackthorn-DRAFT.pdf|Sherlock-issues|whitepaper-§6|certora/specs|certora/README.md",
+      "functions": [
+        "5.1.1",
+        "5.2.4",
+        "5.2.6",
+        "5.2.7",
+        "5.4.2",
+        "5.4.5",
+        "5.4.6",
+        "M-1",
+        "M-2",
+        "L-16",
+        "L-17",
+        "L-19",
+        "L-24",
+        "PR #741",
+        "PR #744",
+        "PR #749",
+        "PR #767",
+        "PR #785",
+        "PR #872",
+        "PR #911",
+        "PR #914",
+        "PR #921",
+        "PR #928",
+        "PR #935",
+        "PR #940",
+        "PR #942",
+        "PR #944",
+        "PR #951"
+      ],
+      "vulnerabilities": [
+        "duplicate of acknowledged Spearbit / Sherlock / Blackthorn finding",
+        "audit-vs-snapshot discrepancy (docs-only PRs: #749 / #767 / #785)",
+        "post-Blackthorn delta (commits 6783b97..7538c43 in src/) already individually traced via notABugRule morpho-midnight-post-blackthorn-delta-explored",
+        "Certora HAVOC_ALL DELETE on multicall — 24 of 32 specs delete multicall from parametric ranges (Section B-5 informational); cross-call invariants under multicall composition are unproven"
+      ],
+      "searchPatterns": [
+        "Acknowledged",
+        "Won't fix",
+        "WONT-FIX",
+        "Fixed in PR",
+        "Documented",
+        "HAVOC_ALL",
+        "DELETE",
+        "multicall(bytes[]) external"
+      ],
+      "surface": "audit-history",
+      "evidenceClass": "audit-history"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "take with buyer + seller callbacks (the BAYC-style ordering)",
+      "path": "external taker → Midnight.take (L337) → require taker authorization (L346) → touchMarket (L347) → lossFactor saturation gate (L349) → offer field validation (L350-354) → isAuthorized[maker][ratifier] (L355) → IRatifier.isRatified EXTERNAL (L356) → settlementFee + price math (L358-374) → consumed update (L367-373) → _updatePosition for buyer + seller (L379-380) → delta math (L382-389) → post-maturity gate (L391) → enterGate.canIncreaseCredit / canIncreaseDebt EXTERNAL (L397-406) → STATE WRITES (debt/credit/pendingFee/totalUnits/claimableSettlementFee, L408-418) → emit Take (L425-442) → tExchange(LIQUIDATION_LOCK_SLOT, id, seller, true) (L444) → IBuyCallback.onBuy EXTERNAL (L445-453) → safeTransferFrom payer→Midnight (L455) → safeTransferFrom payer→receiver (L456) → ISellCallback.onSell EXTERNAL (L458-474) → tExchange unlock (L475) → require liquidationLocked || isHealthy (L476)",
+      "check": "Prove that every callback re-entry into Midnight either (a) hits liquidationLocked at L937 and is gated by the seller-side check at L476, (b) re-enters a different function whose own invariants must hold (withdraw needs isHealthy, repay reduces debt, liquidate gated by !liquidationLocked), or (c) cannot violate accounting because the post-mutation state (L408-418) is already consistent. The lossFactor entry gate at L349 (`MarketLossFactorMaxedOut`) PREVENTS new take into a terminal market — but Sherlock M-1 documents that take into a NEAR-saturated market is still permitted and a fresh lender's credit is zeroed on next _updatePosition. The post-maturity boundary at L391 (`<=` inclusive) is the Sherlock M-2 partial-fix gap.",
+      "surface": "core-protocol"
+    },
+    {
+      "name": "repay with onRepay callback (withdrawable inflated during callback)",
+      "path": "external caller → Midnight.repay (L502) → require onBehalf authorization (L505) → touchMarket (L506) → STATE WRITES position[id][onBehalf].debt -= units (L508), marketState[id].withdrawable += units (L509) → emit Repay (L512) → IRepayCallback.onRepay EXTERNAL (L514-519) → safeTransferFrom payer→Midnight (L520)",
+      "check": "During the callback window (L514-519) withdrawable is inflated by `units` but the loan tokens have NOT yet been pulled. A reentered withdraw at this moment lets the caller drain the inflated withdrawable. Prove the withdraw path (L481) requires the caller to be authorized FOR the same onBehalf and that the withdrawable budget is correctly attributed. Note: prove no path lets a different user observe the inflated withdrawable without the corresponding lender credit.",
+      "surface": "core-protocol"
+    },
+    {
+      "name": "liquidate with badDebt + onLiquidate + withdrawCollateral by borrower",
+      "path": "external liquidator → Midnight.liquidate (L581) → touchMarket (L592) → require atMostOneNonZero(repaidUnits, seizedAssets) (L595) → require debt > 0 (L596) → liquidatorGate.canLiquidate EXTERNAL (L597-600) → snapshot originalDebt (L604) → collateral loop with IOracle.price() EXTERNAL per index (L607-618) → require !liquidationLocked && (postMaturityMode ? timestamp > maturity : originalDebt > maxDebt) (L620-624) → badDebt branch: debt -= badDebt + lossFactor update + totalUnits -= badDebt + continuousFeeCredit scaled (L626-641) → repaid/seized branch: derive repaidUnits ↔ seizedAssets via lif (L643-653) → RCF gate (L655-668, SKIPPED in postMaturityMode) → collateral subtraction + bitmap update (L670-674) → withdrawable += repaidUnits + debt -= repaidUnits (L675-676) → emit Liquidate (L681-694) → safeTransfer(collateral) to receiver (L696) → ILiquidateCallback.onLiquidate EXTERNAL (L698-715) → safeTransferFrom(loanToken) from payer (L717)",
+      "check": "Prove the push-pull atomicity: any revert at L717 (payer balance / allowance insufficient) reverts the L696 collateral push. Prove that during the onLiquidate callback window, the borrower CANNOT call withdrawCollateral (L549) successfully because (a) isHealthy enforced at L568 — borrower is by definition liquidatable or post-maturity, AND (b) liquidate is NOT inside the LIQUIDATION_LOCK_SLOT (only take is). Verify the badDebt branch reads `_position.debt` FRESH at L628 (not the L604 stale snapshot) — this defeats the naive 'stale-debt slash' hypothesis. The Spearbit 5.1.1 path remains: seizedAssets > 0 + oracle returning 0 → repaidUnits = 0 (no revert) → free seize. Spearbit 5.2.4 path: collateralIndex not validated as activated; docs-only PR #785.",
+      "surface": "core-protocol"
+    },
+    {
+      "name": "flashLoan with multi-token atomic send/pull and callback",
+      "path": "external caller → Midnight.flashLoan (L737) → require tokens.length == assets.length (L740) → safeTransfer each token to callback OR caller (L743-equivalent) → IFlashLoanCallback.onFlashLoan EXTERNAL → safeTransferFrom each token back to Midnight",
+      "check": "Verify multi-token atomicity: ALL tokens sent before callback, ALL tokens pulled back after. Verify the callback cannot accumulate uncovered debt across tokens (e.g., by manipulating one token's transferFrom to silently reduce the pull amount — the token-safety contract excludes this class). Prove no interleaving of the callback with another protocol entry point produces a transient drain.",
+      "surface": "core-protocol"
+    },
+    {
+      "name": "offer signing + EcrecoverRatifier + take",
+      "path": "off-chain maker → sign offer-tree merkle root → EcrecoverRatifier.cancelRoot (optional, monotonic, L27-30) → on-chain taker → Midnight.take with offer + ratifierData → isAuthorized[maker][offer.ratifier] check (Midnight.sol:355) → IRatifier(offer.ratifier).isRatified(offer, ratifierData) EXTERNAL (Midnight.sol:356) → EcrecoverRatifier.isRatified (ratifiers/EcrecoverRatifier.sol:33) verifies merkle proof and signature + checks NOT cancelled → returns CALLBACK_SUCCESS → take proceeds",
+      "check": "Prove the EIP-712 domain separator (chainId + verifyingContract) at EcrecoverRatifier.sol:13-40 prevents cross-chain and cross-deployment replay (PR #744; Spearbit 5.2.6/5.2.7 — audits/2026-04-07-spearbit-DRAFT.pdf p.10, p.11). Prove a cancelled root cannot be revived (cancelRoot is write-once at L29). Prove a partially-revealed merkle proof cannot bypass cancellation. The shared isAuthorized mapping (L355 check) is the cross-capability surface — whitepaper §6 acknowledged design (Blackthorn L-16/L-17 — audits/2026-05-21-blackthorn-DRAFT.pdf p.48, p.50).",
+      "surface": "ecrecover-ratifier"
+    },
+    {
+      "name": "offer signing + EcrecoverAuthorizer + signed setIsAuthorized + take",
+      "path": "off-chain maker → sign EIP-712 Authorization (authorizer, authorized, isAuthorized, nonce, deadline) → external caller → EcrecoverAuthorizer.setIsAuthorized (periphery/EcrecoverAuthorizer.sol:24) → verify ecrecover yields authorizer + nonce[authorizer]++ + deadline + writes IMidnight.setIsAuthorized(authorized, isAuthorized, authorizer) → Midnight.isAuthorized[authorizer][authorized] = true → authorized may now act on authorizer's behalf across Midnight, both Ratifiers, and recursively (transitive auth)",
+      "check": "Prove nonce monotonic + deadline enforced + chainId bound. Verify that an authorized delegate (B for A) cannot use this surface to grant authorization on a THIRD party's behalf (C for D); the gate must read `authorizer == ecrecover output` and not `isAuthorized[authorizer][submitter]`. The transitive authorization (B authorizes C on A's behalf via Midnight.setIsAuthorized at L731-735) IS by-design per whitepaper §6 (Blackthorn L-17 — audits/2026-05-21-blackthorn-DRAFT.pdf p.50).",
+      "surface": "ecrecover-authorizer"
+    },
+    {
+      "name": "multicall composition + transient LIQUIDATION_LOCK_SLOT across calls",
+      "path": "external caller → Midnight.multicall (L211-220) → address(this).delegatecall each call → each call observes the SAME msg.sender AND the SAME transient storage state",
+      "check": "Two takes on the same (id, seller) in one multicall: first take sets LIQUIDATION_LOCK_SLOT to true at L444, second take observes wasLocked=true and SKIPS the unlock at L475. Verify the final state of LIQUIDATION_LOCK_SLOT after multicall unwinds is correctly cleared. The Certora spec gap (24 of 32 specs apply `multicall(bytes[]) external => HAVOC_ALL DELETE` per Section B-5 informational) means this composition is UNPROVEN. Probe: chained take with same (id, seller) attempting to leave the lock set past the multicall end.",
+      "surface": "core-protocol"
+    },
+    {
+      "name": "MidnightBundles.buyWithAssetsTargetAndWithdrawCollateral with tick=0 offer (tick-zero extraction; Blackthorn L-24)",
+      "path": "external taker → MidnightBundles.buyWithAssetsTargetAndWithdrawCollateral (L180-251) → IMidnight.take with the maker's tick=0 offer → TickLib.tickToPrice(0) = 0 → sellerPrice = 0 (offer.buy = false branch) → buyerPrice = settlementFee → buyer (taker) pays settlementFee for `units` of credit → withdrawCollateral inside the bundle → net: 200× to 71,428× extraction ratio",
+      "check": "Acknowledged WON'T-FIX (maker-side responsibility) — Blackthorn L-24 (audits/2026-05-21-blackthorn-DRAFT.pdf p.71); Sherlock issues/44 is the cross-verifiable echo. Re-discoveries are NOT bountiable per notABugRule morpho-midnight-blackthorn-l-24-tick-zero-extraction. Variants that produce CROSS-MARKET spillover or violate the protocol's totalUnits/claimableSettlementFee accounting may be in-scope.",
+      "surface": "periphery-bundle"
+    },
+    {
+      "name": "permissionless touchMarket → market lifecycle (market in the past, malicious oracle/gate/token)",
+      "path": "any actor → Midnight.touchMarket (L755-791) → validate collateral params (sorted, no duplicates, lengths <= MAX_COLLATERALS, each lltv allowed, maxLif matches canonical curve) → validate maturity <= timestamp + 100 years (NO lower bound) → IdLib.toId → SSTORE2 store market params → emit TouchMarket → market is live",
+      "check": "Markets with maturity in the past CAN be created. The market creator is trusted by depositors per notABug[1]. Cross-market spillover is the bountiable angle: if a market with a malicious oracle/gate/token can corrupt OTHER markets' storage (e.g., via the shared isAuthorized mapping cross-capability, or via SSTORE2 collision in IdLib), that's a real bug.",
+      "surface": "core-protocol"
+    },
+    {
+      "name": "claimContinuousFee withdrawable-race + multicall(repay, claimContinuousFee) workaround",
+      "path": "feeClaimer or authorized → Midnight.claimContinuousFee (L312) → updates _marketState.continuousFeeCredit -= amount + totalUnits -= amount + withdrawable -= amount + safeTransfer(token, receiver, amount) → if withdrawable < amount, Solidity 0.8 checked underflow REVERTS",
+      "check": "Documented design — NatSpec Midnight.sol:27-29 explicitly notes the race; test/ContinuousFeeTest.sol:420-423 enshrines the multicall(repay, claimContinuousFee) workaround. continuousFeeCredit is PRESERVED on revert (no fund loss). Re-discoveries are NOT bountiable per notABugRule morpho-midnight-claim-continuous-fee-needs-withdrawable.",
+      "surface": "core-protocol"
+    }
+  ],
+  "specificChecks": [
+    { "check": "For every external function in Midnight.sol, verify the documented authorization check `onBehalf == msg.sender || isAuthorized[onBehalf][msg.sender]` is present (or its take/liquidate variant). The shared isAuthorized mapping is the cross-capability surface — whitepaper §6 (Blackthorn L-16/L-17 — audits/2026-05-21-blackthorn-DRAFT.pdf p.48, p.50).", "surface": "core-protocol", "evidenceClass": "implementation" },
+    { "check": "For Midnight.take at L337-479, walk the documented callback ordering: state updates (L408-418) → emit Take (L425-442) → set LIQUIDATION_LOCK_SLOT (L444) → buyerCallback (L445-453) → safeTransferFrom (L455-456) → sellerCallback (L458-474) → unlock if !wasLocked (L475) → health check (L476). Any deviation in the snapshot vs this sequence is a regression candidate.", "surface": "core-protocol", "evidenceClass": "implementation" },
+    { "check": "For Midnight.liquidate at L581-720, verify (a) `_position.debt` is read FRESH at L628 inside the badDebt branch (NOT the L604 originalDebt snapshot) — this defeats the 'oracle-reentry stale-debt' hypothesis; (b) the RCF gate at L655-668 is INTENTIONALLY skipped in postMaturityMode (recovery mode allows full liquidation); (c) the seizedAssets > 0 + oracle returning 0 path at L650 is the Spearbit 5.1.1 free-seize (acknowledged).", "surface": "core-protocol", "evidenceClass": "implementation" },
+    { "check": "For Midnight.repay at L502-521, verify the withdrawable inflation window (L509 → L520) cannot be exploited by a reentered withdraw. The withdraw path at L481-498 requires isAuthorized for onBehalf and accounting must attribute correctly.", "surface": "core-protocol", "evidenceClass": "implementation" },
+    { "check": "Trace `MarketLossFactorMaxedOut` at Midnight.sol:349. Confirm take is the ONLY entry blocked when lossFactor == type(uint128).max — withdraw / repay / liquidate / withdrawCollateral all still operate. Sherlock M-1 acknowledged WON'T-FIX.", "surface": "core-protocol", "evidenceClass": "implementation" },
+    { "check": "For Midnight.sol:391 (`require(block.timestamp <= offer.market.maturity || sellerDebtIncrease == 0, CannotIncreaseDebtPostMaturity())`), verify whether the `<=` is inclusive (post-fix PR #940) and whether the boundary case `block.timestamp == maturity` exactly allows seller debt increase. Sherlock M-2 partial-fix gap.", "surface": "core-protocol", "evidenceClass": "implementation" },
+    { "check": "For Midnight.sol:944 isHealthy short-circuit at L948 (debt == 0 returns true) — confirm withdrawCollateral can be called freely by debt-free borrowers without any oracle interaction.", "surface": "core-protocol", "evidenceClass": "implementation" },
+    { "check": "For each of the 5 callback interfaces (IBuyCallback, ISellCallback, IRepayCallback, ILiquidateCallback, IFlashLoanCallback) in ICallbacks.sol, verify the CALLBACK_SUCCESS sentinel value derivation is unique per interface (`keccak256(IFoo.onFoo.selector)`). Cross-callback impersonation requires sentinel collision.", "surface": "callback-interface", "evidenceClass": "implementation" },
+    { "check": "Verify EcrecoverRatifier.cancelRoot at L27-30 writes `true` only (write-once monotonic, no uncancel). Verify SetterRatifier.setIsRootRatified at L24-28 accepts `bool newIsRootRatified` (reversible toggle). Asymmetry is BY DESIGN per Section B-2 informational — fixing the asymmetry would reintroduce signature-replay.", "surface": "ecrecover-ratifier", "evidenceClass": "implementation" },
+    { "check": "Confirm IdLib.toId at L25-31 binds (0xff || midnight || chainId || keccak256(SSTORE2_PREFIX || abi.encode(market))) — the canonical CREATE2 derivation. Any change that drops chainId or midnight binding enables cross-deployment collisions.", "surface": "id-derivation", "evidenceClass": "implementation" },
+    { "check": "For ConstantsLib.sol:37 (`LLTV_8 = 1e18`) and L41 (isLltvAllowed accepts LLTV_8), confirm PR #749 is docs-only (no ConstantsLib change). At LLTV=WAD, maxLif = WAD → liquidators unprofitable → bad debt → lossFactor saturation. Audit-vs-snapshot discrepancy per notABugRule morpho-midnight-lltv8-allowed-audit-discrepancy.", "surface": "constants", "evidenceClass": "implementation" },
+    { "check": "For touchMarket at L755-791, verify NO lower bound on maturity (only upper bound of 100 years) — markets in the past CAN be created. The market creator is trusted per the permissionless-market-trust notABugRule.", "surface": "core-protocol", "evidenceClass": "implementation" },
+    { "check": "For multicall at L211-220, verify the documented sound-by-induction pattern — multicall only invokes functions of the current contract. Cross-call invariants under multicall composition are UNPROVEN by Certora (24 of 32 specs apply HAVOC_ALL DELETE per Section B-5).", "surface": "core-protocol", "evidenceClass": "implementation" },
+    { "check": "Diff git 6783b97..7538c43 in src/ to enumerate the claimed post-Blackthorn delta (PRs #911 / #914 / #921 / #928 / #935 / #940 / #942 / #944 / #951). The 'Blackthorn final = 6783b97' commit-hash anchor is UNVERIFIED (the Blackthorn DRAFT PDF is on disk but does not enumerate the snapshot's exact final commit); re-verify the anchor against the snapshot git log before treating any PR as deduped. Each PR is a candidate site for fix regression. The traced PRs are documented in notABugRule morpho-midnight-post-blackthorn-delta-explored.", "surface": "audit-history", "evidenceClass": "audit-history" },
+    { "check": "For MidnightBundles, verify it implements NO callback interface (IBuyCallback / ISellCallback / IRepayCallback / ILiquidateCallback / IFlashLoanCallback). If a new callback interface is added to Bundles in a future PR, the forceApproveMax leftover-approval class re-opens.", "surface": "periphery-bundle", "evidenceClass": "implementation" },
+    { "check": "Walk every notABug entry AND every notABugRule before promoting a candidate. The notABugRules list (29 typed) covers the documented acknowledged-not-fixed surface from Sherlock (verifiable), Spearbit (audits/2026-04-07-spearbit-DRAFT.pdf — finding-ids verified) and Blackthorn (audits/2026-05-21-blackthorn-DRAFT.pdf — finding-ids verified except the LLTV=1 placeholder), plus notable PR fixes.", "surface": "audit-history", "evidenceClass": "audit-history" }
+  ],
+  "postMortemAttackPlaybook": [
+    {
+      "incident": "Sherlock M-1 (acknowledged WON'T-FIX) — lossFactor saturation zeros fresh lender principal",
+      "source": "manual-run/midnight-informationals.md A-3; profile notABugRules[morpho-midnight-sherlock-m1-loss-index-saturation]",
+      "attackLesson": "marketState.lossFactor is uint128 and monotonically increases on bad-debt liquidations. Once at type(uint128).max, take is blocked (Midnight.sol:349) but the market is economically terminal — fresh lenders entering via take BEFORE saturation get their credit zeroed on first _updatePosition. Symptom: socialized loss falls on lenders who joined too late.",
+      "waysToBreak": [
+        "Saturate lossFactor in a low-activity market via Spearbit 5.4.6's micro-bad-debt iteration (~843 dust positions at 10% badDebt each)",
+        "Time a victim lender's take just before saturation",
+        "Find a path where lossFactor saturates WITHOUT the L349 gate firing — that would let take continue while credit is structurally zero"
+      ],
+      "entryPoints": [
+        "take (Midnight.sol:337)",
+        "liquidate (Midnight.sol:581) with bad debt",
+        "_updatePosition (Midnight.sol:832)"
+      ],
+      "validImpactShape": "Lender credit zeroed by lossFactor saturation in a path that is NOT documented as terminal — e.g., cross-market spillover or saturation-without-saturation-flag-set."
+    },
+    {
+      "incident": "Sherlock M-2 (acknowledged WON'T-FIX; partial PR #940) — at-maturity take then liquidate boundary",
+      "source": "manual-run/midnight-informationals.md A-4; profile notABugRules[morpho-midnight-sherlock-m2-at-maturity-take-then-liquidate]",
+      "attackLesson": "PR #940 added Midnight.sol:391 `require(block.timestamp <= maturity || sellerDebtIncrease == 0)`. The `<=` is inclusive — debt increase at the exact maturity timestamp is still allowed. A taker can call take at block.timestamp == maturity, create new seller debt, then liquidate them in the next block under the post-maturity LIF ramp for a 6.1% to ~44% bonus depending on LLTV × cursor.",
+      "waysToBreak": [
+        "Probe the EXACT block.timestamp == maturity boundary across the LLTV × cursor matrix",
+        "Look for a path where settlement-fee or LIF math at the boundary produces DIFFERENT amounts than at maturity-1 or maturity+1",
+        "Probe whether the boundary affects continuousFee accrual or fees rounding"
+      ],
+      "entryPoints": [
+        "take (Midnight.sol:337)",
+        "liquidate (Midnight.sol:581) with postMaturityMode = true",
+        "settlementFee (Midnight.sol:963)"
+      ],
+      "validImpactShape": "Boundary case at block.timestamp == maturity exactly that produces a STRICTLY-stronger-than-M-2 extraction (different LLTV × cursor combination, different attack mechanic)."
+    },
+    {
+      "incident": "Spearbit 5.1.1 (acknowledged WON'T-FIX) — liquidate free seize via oracle returning 0",
+      "source": "manual-run/midnight-informationals.md A-1; profile notABugRules[morpho-midnight-spearbit-5-1-1-oracle-zero-free-seize]",
+      "attackLesson": "liquidate's L650 `repaidUnits = seizedAssets.mulDivUp(0, ORACLE_PRICE_SCALE).mulDivUp(WAD, lif) = 0` when liquidatedCollatPrice = 0 (oracle returned 0). No revert. L696 transfers seizedAssets of collateral to receiver, L717 pulls 0 loan tokens. Attacker walks away with collateral for free.",
+      "waysToBreak": [
+        "Find a market with an oracle that legitimately returns 0 (degenerate Chainlink answer, Pyth zero, custom oracle bug)",
+        "Walk the path through MidnightBundles to wrap the attack atomically",
+        "Find a cross-market path where one oracle's zero affects ANOTHER market's accounting"
+      ],
+      "entryPoints": [
+        "liquidate (Midnight.sol:581)",
+        "MidnightBundles.* (periphery)"
+      ],
+      "validImpactShape": "Free-seize that affects a market the attacker didn't create (cross-market spillover) OR that violates a documented Certora-proven invariant."
+    },
+    {
+      "incident": "Spearbit 5.4.2 (acknowledged; PR #767 docs-only) — phantom collateral blocks liquidation",
+      "source": "manual-run/midnight-informationals.md A-2; profile notABugRules[morpho-midnight-spearbit-5-4-2-phantom-collateral-liq-block]",
+      "attackLesson": "liquidate's L607-618 loop calls IOracle.price() per activated collateral. A reverting oracle propagates revert. A borrower can supply collateral (Midnight.sol:524) backed by a reverting oracle to block their own liquidation post-incident.",
+      "waysToBreak": [
+        "Probe the supplyCollateral path inside an onLiquidate callback (REACTIVE rather than PROACTIVE phantom activation)",
+        "Look for variants where partial unwinding of activated collateral is gated incorrectly",
+        "Find a path that lets one phantom collateral block liquidation of a different position"
+      ],
+      "entryPoints": [
+        "supplyCollateral (Midnight.sol:524)",
+        "liquidate (Midnight.sol:581)",
+        "onLiquidate callback (interfaces/ICallbacks.sol)"
+      ],
+      "validImpactShape": "Cross-position liquidation block (one phantom collateral blocks liquidation of multiple positions) OR a path that survives the L568 isHealthy gate."
+    },
+    {
+      "incident": "Callback-actor-binding class (acknowledged) — callback contracts checking only msg.sender == MIDNIGHT are drainable [Blackthorn L-19 (audits/2026-05-21-blackthorn-DRAFT.pdf p.55) + Spearbit 5.4.5 (audits/2026-04-07-spearbit-DRAFT.pdf p.20)]",
+      "source": "manual-run/midnight-informationals.md A-7; profile notABugRules[morpho-midnight-blackthorn-l-19-callback-actor-binding]; Midnight.sol callback sites L445-474 / L698-715 (verifiable)",
+      "attackLesson": "Callbacks deliver (id, market, ..., data) to user-supplied contracts. A callback that ONLY verifies msg.sender == Midnight cannot distinguish role (buyer vs seller vs taker vs liquidator). An attacker can invoke a victim callback under a role the victim didn't intend, draining approvals.",
+      "waysToBreak": [
+        "Find a callback in any in-scope integrator that doesn't verify the role-binding fields (buyer / seller / caller / borrower)",
+        "Construct a take + liquidate sequence that fires multiple callbacks on the same victim contract with mismatched roles"
+      ],
+      "entryPoints": [
+        "take buyerCallback (Midnight.sol:445-453)",
+        "take sellerCallback (Midnight.sol:458-474)",
+        "repay onRepay (Midnight.sol:514)",
+        "liquidate onLiquidate (Midnight.sol:698-715)",
+        "flashLoan onFlashLoan (Midnight.sol:737)"
+      ],
+      "validImpactShape": "Concrete drain of a known integrator's callback contract via role-confusion path. Burden on the integrator per acknowledged stance — only bountiable if an IN-SCOPE callback exhibits the bug."
+    },
+    {
+      "incident": "tickToPrice(0) = 0 extraction via MidnightBundles (acknowledged WON'T-FIX) [Blackthorn L-24 (audits/2026-05-21-blackthorn-DRAFT.pdf p.71); Sherlock issues/44 is the cross-verifiable echo]",
+      "source": "manual-run/midnight-informationals.md A-8; profile notABugRules[morpho-midnight-blackthorn-l-24-tick-zero-extraction]; Sherlock issues/44; TickLib.sol:44-51 (verifiable)",
+      "attackLesson": "tickToPrice(0) = 0 makes sellerPrice = 0 on a sell offer at tick=0. Via MidnightBundles.buyWithAssetsTargetAndWithdrawCollateral the taker extracts 200× to 71,428× of their input. Maker-side mistake per acknowledged response.",
+      "waysToBreak": [
+        "Find a CROSS-MARKET impact (a tick=0 offer in one market drains state in another)",
+        "Find a path where the protocol's totalUnits or claimableSettlementFee accounting is corrupted",
+        "Look for similar discontinuities at MAX_TICK = 5820 or near WAD-boundary ticks"
+      ],
+      "entryPoints": [
+        "MidnightBundles.buyWithAssetsTargetAndWithdrawCollateral (periphery/MidnightBundles.sol:180)",
+        "TickLib.tickToPrice (libraries/TickLib.sol)",
+        "take (Midnight.sol:337)"
+      ],
+      "validImpactShape": "Cross-market spillover or accounting corruption beyond a single maker's loss."
+    },
+    {
+      "incident": "Morpho ecosystem prior: permissionless market creation oracle/token risk",
+      "source": "Morpho Blue historical postmortems; profile notABugRules[morpho-midnight-permissionless-market-creator-trust]",
+      "attackLesson": "Morpho Blue's permissionless market creation model has been the source of multiple oracle/token misbehavior reports. Midnight inherits this model. The bountiable angle is ALWAYS cross-market spillover OR a bug in the protocol itself (not the market creator's choice of components).",
+      "waysToBreak": [
+        "Find a path where one market's state mutation affects another market's accounting (totalUnits, lossFactor, withdrawable, claimableSettlementFee)",
+        "Find a path where the shared isAuthorized mapping cross-capability surface produces unauthorized actions",
+        "Find a path where SSTORE2-stored market params are read incorrectly from a different market id"
+      ],
+      "entryPoints": [
+        "touchMarket (Midnight.sol:755)",
+        "IdLib.toId",
+        "marketState[id] (storage)",
+        "isAuthorized[A][B] (storage)"
+      ],
+      "validImpactShape": "Cross-market accounting corruption OR shared-storage collision."
+    }
+  ],
+  "researchReferences": [
+    {
+      "title": "Spearbit DRAFT audit (April 2026)",
+      "source": "audits/2026-04-07-spearbit-DRAFT.pdf — PDF on disk; finding-ids (5.1.1, 5.2.4, 5.2.6, 5.2.7, 5.4.2, 5.4.3, 5.4.5, 5.4.6) have been verified against the report",
+      "takeaway": "Documents 5.1.1 (p.4 oracle-zero free seize, acknowledged WON'T-FIX), 5.2.4 (p.9 collateralIndex not validated as activated, PR #785 docs-only), 5.2.6 (p.10) + 5.2.7 (p.11) (EIP-712 minimal domain reviewed, PR #744 fixed), 5.4.2 (p.18 phantom collateral DoS, acknowledged), 5.4.3 (p.19 lenders/feeClaimer can avoid credits getting slashed, PR #872 partial), 5.4.5 (p.20 callback actor-binding, acknowledged), 5.4.6 (p.21 lossFactor inflation via micro liquidations, acknowledged).",
+      "offensiveUse": "Use the acknowledged-not-fixed list to dedupe candidates before promotion. The PR #744 + PR #767 + PR #785 + PR #872 cluster is the docs-only / partial-fix surface — re-reading the snapshot against these PRs validates the audit-vs-snapshot delta."
+    },
+    {
+      "title": "Sherlock contest (April-May 2026)",
+      "source": "Sherlock issues/23 (M-1) + issues/40 (M-2) + issues/44 (L-24 echo)",
+      "takeaway": "M-1: lossFactor saturation zeros fresh lender principal (acknowledged WON'T-FIX). M-2: at-maturity take then liquidate boundary (acknowledged; partial PR #940 fix kept `<=` inclusive). Issue 44 covers the tick=0 extraction (the Blackthorn L-24 echo — audits/2026-05-21-blackthorn-DRAFT.pdf p.71; Sherlock issues/44 is the cross-verifiable anchor).",
+      "offensiveUse": "M-2's partial-fix gap at block.timestamp == maturity exactly is the highest-novelty residual surface — only escalates beyond M-2 if the boundary produces a strictly-stronger LLTV × cursor extraction."
+    },
+    {
+      "title": "Blackthorn DRAFT audit (May 21, 2026)",
+      "source": "audits/2026-05-21-blackthorn-DRAFT.pdf — PDF on disk; finding-ids M-1 (p.5), M-2 (p.8), L-16 (p.48), L-17 (p.50), L-19 (p.55), L-24 (p.71) have been verified against the report. The previously-claimed 'Blackthorn 5.4.3' citation was a misattribution — Blackthorn uses M-/L- numbering, and the actual matching finding is Spearbit 5.4.3 (p.19). The 'Blackthorn L-? (LLTV=1)' placeholder has NO matching finding located in this DRAFT on review — the LLTV=1 attribution remains ALLEGED and needs independent grounding.",
+      "takeaway": "Acknowledgement-status claims attributed to Blackthorn (WON'T-FIX, acknowledged, docs-only, partial-fix) are now grounded in the on-disk PDF. Cross-reference with Sherlock where overlapping (M-1 / issues/23, M-2 / issues/40, L-24 / issues/44).",
+      "offensiveUse": "Cite Blackthorn alongside whitepaper §6 and Sherlock issues. The LLTV=1 attribution remains the only unresolved gap — do not quote it without re-locating the finding in the report."
+    },
+    {
+      "title": "Morpho whitepaper §6 — Authorization",
+      "source": "https://github.com/morpho-org/morpho-blue (whitepaper §6)",
+      "takeaway": "Authorization in the Morpho family is deliberately unscoped by action or by market. Authorize-X grants X all capabilities the authorizer has. This is THE source of truth for the L-16 / L-17 / setterRatifier-shared-isAuthorized acknowledgements.",
+      "offensiveUse": "Cite this as the authoritative reason any finding of the form 'authorization is too broad' is by-design."
+    },
+    {
+      "title": "Certora specs corpus (29 .spec files in certora/specs/)",
+      "source": "certora/specs/*.spec + certora/README.md",
+      "takeaway": "Extensive formal verification coverage. Healthiness.spec proves stayHealthyLiquidateSameBorrower, stayHealthyLiquidateOtherBorrower, and a stayHealthy that FILTERS OUT take and liquidate — take's health preservation relies on the inline L476 check. Most specs apply `multicall(bytes[]) external => HAVOC_ALL DELETE` (24 of 32 per Section B-5 informational). Oracle/Gate/Ratifier are modeled as PER_CALLEE_CONSTANT or NONDET — reentry is NOT modeled. optimistic_loop=2 vs MAX_COLLATERALS_PER_BORROWER=16 leaves >=3-collateral cases outside the verified surface.",
+      "offensiveUse": "Probe the SPEC GAPS explicitly: (a) multicall composition with transient storage, (b) Oracle/Gate/Ratifier reentry, (c) 3+ activated collaterals interaction with msb iteration order at liquidate's L607-618 loop. Verify any 'proven by Certora' claim against the actual .spec file before treating it as a guarantee."
+    },
+    {
+      "title": "Cantina competition page",
+      "source": "https://cantina.xyz/competitions/4679e0fa-85f7-4ea5-8827-ee6c70bdee6b",
+      "takeaway": "$400K High pool, $150K Medium pool, $20K Low+Info pool distributed to top-5. Mandatory POC for High/Medium. KYC required. NO Immunefi page — use --include 'src/**/*.sol' to scope Argus.",
+      "offensiveUse": "Submission strategy: High/Medium needs coded POC; Low+Info competes for top-5 placement (the manual-run/midnight-informationals.md consolidated QA report is one such submission)."
+    },
+    {
+      "title": "manual-run/midnight-informationals.md — consolidated 15-item QA report",
+      "source": "manual-run/midnight-informationals.md",
+      "takeaway": "Argus's own hard-won QA work. 10 prior-audit-acknowledged items (Section A) + 5 novel QA observations (Section B). Each item is anchored at exact file:line and source-verified against the snapshot commit 7538c438513622721e23a94676b93a335b83dace.",
+      "offensiveUse": "Treat as the canonical pre-submission dedupe list. Do NOT re-discover any of the 15 items; they are either acknowledged-by-team (Section A) or being submitted directly (Section B)."
+    },
+    {
+      "title": "Carryover from sibling-team protocol 3F Grunt",
+      "source": "src/knowledge/protocols/grunt.json",
+      "takeaway": "Grunt is a Morpho-Blue-based RWA leverage vault aggregator with shared design philosophy: oracle-outage acceptance, permissionless components within bounds, async-settlement windows, broad role authority with multisig as off-chain mitigation. Differences: Grunt has nonReadReentrant guards on PM views (Cantina 3.3.11 PR #183); Midnight has ZERO nonReentrant anywhere. Grunt admin-gates addBorrowModule; Midnight allows permissionless market creation.",
+      "offensiveUse": "Apply the cross-protocol carryover checklist (block semantics, boundary timestamps, push-pull callbacks, shared auth, audit-fix discrepancy, post-audit delta, lossFactor saturation, convergent-hunter noise, source-not-read self-ack) explicitly against Midnight before claiming severity."
+    }
+  ],
+  "fixRegressionChecks": [
+    {
+      "issue": "PR #940 at-maturity boundary partial fix (Sherlock M-2)",
+      "lesson": "PR #940 added Midnight.sol:391 `require(block.timestamp <= offer.market.maturity || sellerDebtIncrease == 0, CannotIncreaseDebtPostMaturity())`. The `<=` is inclusive, so the at-maturity-exact boundary still allows seller debt increase. Sherlock M-2's bonus pattern is narrowed but not closed.",
+      "attackerObjective": "Take at the exact maturity timestamp, create seller debt, then liquidate next block under the post-maturity LIF ramp for the 6.1%-44% bonus depending on LLTV × cursor.",
+      "targets": [
+        "src/Midnight.sol (L391 boundary)",
+        "src/libraries/ConstantsLib.sol (LIQUIDATION_CURSOR_LOW / HIGH / LLTV_x curves)",
+        "src/Midnight.sol:643-653 (post-maturity LIF ramp)"
+      ],
+      "probeIdeas": [
+        "Foundry test: warp block.timestamp == maturity exactly, attempt take with sellerDebtIncrease > 0, then warp +1 block, liquidate with postMaturityMode = true. Confirm the bonus extraction.",
+        "Sweep LLTV × cursor (LLTV_0 × CURSOR_HIGH = 44% bonus, LLTV_7 × CURSOR_LOW = lower bonus) to find the maximum extraction at the boundary.",
+        "Probe whether the boundary case produces DIFFERENT settlement-fee or continuousFee numbers than maturity-1 / maturity+1."
+      ],
+      "falsifiesIf": [
+        "The boundary case produces NO stronger extraction than the acknowledged 6.1% baseline (Sherlock M-2 stays bounded).",
+        "Settlement-fee or continuousFee at maturity-exact does not deviate from the documented piecewise-linear interpolation."
+      ]
+    },
+    {
+      "issue": "PR #944 stricter maxRepaid math (RCF tightening)",
+      "lesson": "PR #944 changed maxRepaid from `(debt - maxDebt) * WAD / (WAD - mulDivUp(lif, lltv, WAD))` to `(debt - maxDebt) * WAD * WAD / (WAD * WAD - lif * lltv)`. The change is DEFENSIVE (tighter RCF). No overflow possible (lif * lltv < maxLif * WAD << uint256.max). No div-by-zero (lltv < WAD branch guarantees WAD*WAD - lif*lltv > 0).",
+      "attackerObjective": "Find a state where the new math admits MORE repaid units than the old math (i.e., the change accidentally LOOSENED the RCF), enabling over-liquidation.",
+      "targets": [
+        "src/Midnight.sol:655-668 (RCF gate)",
+        "src/libraries/ConstantsLib.sol (LIQUIDATION_CURSOR_LOW / HIGH)",
+        "test/LiquidationTest.sol (existing RCF tests)"
+      ],
+      "probeIdeas": [
+        "Symbolic: prove new_maxRepaid <= old_maxRepaid for ALL (debt, maxDebt, lif, lltv) within bounds.",
+        "Fuzz: random (debt, maxDebt, lif, lltv) inputs comparing old vs new formulas.",
+        "Boundary: lltv near WAD, lif near maxLif (LIF curve endpoints)."
+      ],
+      "falsifiesIf": [
+        "Symbolic / fuzz proves new_maxRepaid <= old_maxRepaid uniformly.",
+        "No (debt, maxDebt, lif, lltv) tuple produces new > old."
+      ]
+    },
+    {
+      "issue": "PR #872 claimContinuousFee withdrawable race [Spearbit 5.4.3 attribution — audits/2026-04-07-spearbit-DRAFT.pdf p.19; the previously-cited 'Blackthorn 5.4.3' was a misattribution (Blackthorn uses M-/L- numbering, not 5.x)]",
+      "lesson": "The claimContinuousFee withdrawable-underflow race was flagged by Spearbit 5.4.3 (audits/2026-04-07-spearbit-DRAFT.pdf p.19 — 'the lenders and the feeClaimer can avoid their credits getting slashed'). PR #872 was the partial fix that documented the multicall(repay, claimContinuousFee) workaround in test/ContinuousFeeTest.sol:420-423 ('Repay so withdrawable covers the claim'). continuousFeeCredit is PRESERVED on revert. The PR, the test-file artefact, and the Spearbit citation are all verifiable.",
+      "attackerObjective": "Find a path where claimContinuousFee can be PERMANENTLY DoSed (not just revert-retry), e.g., by trapping continuousFeeCredit in a state where no repay can ever cover it.",
+      "targets": [
+        "src/Midnight.sol:312 (claimContinuousFee)",
+        "test/ContinuousFeeTest.sol:420-423",
+        "Midnight.sol:27-29 (NatSpec)"
+      ],
+      "probeIdeas": [
+        "Construct a market with no borrowers (totalUnits > 0 from continuous fee accrual only, no debt to repay) and probe whether withdrawable can be funded externally.",
+        "Try to corrupt continuousFeeCredit via a state mutation in a different entry point that bypasses the L312 path."
+      ],
+      "falsifiesIf": [
+        "Any market state can eventually be repaid or liquidated to fund withdrawable.",
+        "continuousFeeCredit is only mutated by claimContinuousFee, _updatePosition, and liquidate's badDebt scaling — no bypass path exists."
+      ]
+    },
+    {
+      "issue": "PR #749 LLTV_8 = WAD docs-only fix",
+      "lesson": "An ALLEGED prior audit (attributed to Blackthorn — DRAFT PDF now on disk, but NO matching L-? finding for LLTV=1 was located in audits/2026-05-21-blackthorn-DRAFT.pdf on review) flagged that LLTV_8 = WAD (100% LTV) creates markets with zero liquidation incentive (maxLif = WAD = 1.0). PR #749 commit 4475995 added 4 lines of NatSpec warning about LLTV=1 but made ZERO changes to ConstantsLib.sol. LLTV_8 is still allowed by isLltvAllowed. The snapshot source is verifiable; the prior-audit attribution remains ungrounded.",
+      "attackerObjective": "Find a CROSS-MARKET impact: a malicious LLTV_8 market accumulates bad debt that affects other markets' accounting (it doesn't, because each market has independent state — but the existence of the market type may surface a documentation-vs-implementation discrepancy).",
+      "targets": [
+        "src/libraries/ConstantsLib.sol:37 (LLTV_8 = 1e18)",
+        "src/libraries/ConstantsLib.sol:41 (isLltvAllowed)",
+        "src/Midnight.sol (NatSpec)"
+      ],
+      "probeIdeas": [
+        "Create an LLTV_8 market and observe whether bad-debt liquidations produce a different lossFactor saturation rate than LLTV_7 markets.",
+        "Check whether maxLif(LLTV_8, cursor) returns WAD in BOTH cursor cases (HIGH and LOW)."
+      ],
+      "falsifiesIf": [
+        "LLTV_8 markets do NOT cause cross-market spillover.",
+        "maxLif(LLTV_8, *) returns WAD as documented (zero incentive — markets opt into self-bricking)."
+      ]
+    },
+    {
+      "issue": "PR #767 phantom collateral docs-only fix (Spearbit 5.4.2)",
+      "lesson": "PR #767 documented the phantom-collateral DoS but made NO code change. A borrower can supply collateral backed by a reverting oracle to block their own liquidation.",
+      "attackerObjective": "Find a variant that AMPLIFIES the documented DoS: e.g., one phantom collateral blocks liquidation of multiple unrelated positions, or the activation is reactive (during onLiquidate) rather than proactive.",
+      "targets": [
+        "src/Midnight.sol:524 (supplyCollateral)",
+        "src/Midnight.sol:607-618 (liquidate oracle loop)",
+        "interfaces/IOracle.sol",
+        "interfaces/ICallbacks.sol (onLiquidate)"
+      ],
+      "probeIdeas": [
+        "Inside onLiquidate, attempt supplyCollateral to add a phantom collateral mid-liquidate (REACTIVE rather than PROACTIVE).",
+        "Find a path where ONE phantom collateral blocks multiple borrowers' liquidations.",
+        "Combine the phantom activation with isHealthy's L948 short-circuit (debt == 0)."
+      ],
+      "falsifiesIf": [
+        "Reactive phantom activation produces the same end-state as proactive (covered by acknowledgement).",
+        "Cross-position DoS requires the malicious oracle to be shared across positions — already covered."
+      ]
+    },
+    {
+      "issue": "PR #785 collateralIndex-not-activated docs-only fix (Spearbit 5.2.4)",
+      "lesson": "Spearbit 5.2.4: liquidate accesses _position.collateral[collateralIndex] without verifying collateralBitmap.getBit(collateralIndex) == 1. PR #785 added NatSpec only; no activation check was added.",
+      "attackerObjective": "Find a path where operating against a NON-ACTIVATED collateralIndex (e.g., one supplied long ago, then withdrawn to zero with bitmap cleared) produces an EXPLOITABLE accounting drift (free seize, debt mis-attribution, lossFactor mis-update).",
+      "targets": [
+        "src/Midnight.sol:643-680 (liquidate seizedAssets/repaidUnits path)",
+        "src/libraries/UtilsLib.sol (bitmap helpers)"
+      ],
+      "probeIdeas": [
+        "Activate collateral, withdrawCollateral to zero, clear the bit, then liquidate with the same collateralIndex. Confirm the path either no-ops (no bug) or produces drift (bug candidate).",
+        "Probe the case where _position.collateral[collateralIndex] == 0 but the bitmap was never cleared (does Solidity 0 storage match Solidity 1 storage in this context?)."
+      ],
+      "falsifiesIf": [
+        "Operating on a non-activated index produces 0 effect (collateral storage is 0, subtraction is 0, no state change).",
+        "No path causes price-zero free-seize through this surface beyond Spearbit 5.1.1."
+      ]
+    },
+    {
+      "issue": "PR #911 post-audit delta (commits 6783b97..7538c43) — 'Blackthorn-final' commit-hash anchor unverified",
+      "lesson": "The 245-LOC delta in src/ between PR #911 (claimed 'Blackthorn final' commit-hash anchor — Blackthorn DRAFT PDF is on disk but does not enumerate the snapshot's exact final commit, so the anchor remains unverified) and the snapshot HEAD has been individually traced (see notABugRule morpho-midnight-post-blackthorn-delta-explored): PR #940 (M-2 partial fix, tracked separately), PR #944 (stricter maxRepaid, tracked separately), PR #942 (no-op refactor), PR #914 (event/onLiquidate argument reorder), PR #935 (view return-type narrowing), PR #928 (MAX_COLLATERALS_PER_BORROWER 10→16), PR #951/#921/#919 (bundles/docs). The per-PR claims need re-verification against the snapshot git log.",
+      "attackerObjective": "Find a novel surface introduced by the post-audit delta that ISN'T already in the M-2 / RCF / event-reorder / view-narrowing / bitmap-capacity buckets.",
+      "targets": [
+        "git diff 6783b97..7538c43 -- src/",
+        "All eight PR commits"
+      ],
+      "probeIdeas": [
+        "PR #914 event/onLiquidate reorder: confirm no in-scope contract depends on the old argument order.",
+        "PR #935 view return-type narrowing: confirm uint128 fits all reachable values (lossFactor up to type(uint128).max is at the boundary).",
+        "PR #928 MAX_COLLATERALS_PER_BORROWER = 16: probe the bitmap capacity (128) and the liquidate loop's msb iteration order for >=10 activated collaterals."
+      ],
+      "falsifiesIf": [
+        "Each individual PR is bucketable into the documented categories.",
+        "PR #928's capacity raise produces no liquidate-loop ordering issues at 10..16 collaterals."
+      ]
+    }
+  ],
+  "criticalBugPatterns": [
+    {
+      "pattern": "Callback-window reentrancy via push-pull asymmetry",
+      "whyCritical": "Midnight has ZERO nonReentrant modifiers. Five callback surfaces (onBuy, onSell, onRepay, onLiquidate, onFlashLoan) each invoke external user-supplied contracts after state mutations but BEFORE final token transfers. The Certora specs ASSUME no reentry — production allows arbitrary reentry. Push-pull is atomic within ONE tx, but state observations across reentered calls can break accounting.",
+      "attackerGoal": "Re-enter Midnight during a callback window and observe / exploit half-mutated state (inflated withdrawable in repay, partially-pulled tokens in take, pushed-but-not-pulled collateral in liquidate).",
+      "mustTrace": [
+        "The EXACT line where each callback is invoked (Midnight.sol:445 onBuy, :458 onSell, :514 onRepay, :698 onLiquidate, in flashLoan onFlashLoan)",
+        "Which state was mutated BEFORE the callback vs AFTER",
+        "Whether the LIQUIDATION_LOCK_SLOT (transient, set only in take at L444) gates the reentered function",
+        "Whether the reentered function has its own invariant gate (isHealthy on withdraw / withdrawCollateral, debt > 0 on liquidate, etc.)"
+      ],
+      "invariantsToBreak": [
+        "totalUnits == sum(position.debt) + marketState.withdrawable (across reentered state)",
+        "Per-(market, user) credit/debt mutual exclusion",
+        "withdrawable monotonicity within a single state-mutation context"
+      ],
+      "skepticalChecks": [
+        "Is the reentered path gated by isAuthorized for the same onBehalf?",
+        "Does the LIQUIDATION_LOCK_SLOT block the only path of concern?",
+        "Is the supposed accounting drift actually observable (state was already consistent at the mutation point) or only stale-read?"
+      ]
+    },
+    {
+      "pattern": "At-maturity boundary timing exploits (LIF ramp + settlement fee transition + post-maturity gate)",
+      "whyCritical": "Multiple time-dependent quantities transition AT maturity: settlementFee leaves piecewise interpolation (transitions to fee0), LIF starts the ramp from WAD to maxLif over TIME_TO_MAX_LIF = 15 min, the sellerDebtIncrease gate at L391 is `<=` inclusive (Sherlock M-2 partial-fix gap), continuousFee accrual stops accruing. The exact-maturity-second is a high-density discontinuity surface.",
+      "attackerGoal": "Time a take/liquidate/withdraw to block.timestamp == maturity exactly to extract a bonus that's strictly larger than the documented Sherlock M-2 6.1% or that exploits a settlement-fee / continuousFee transition.",
+      "mustTrace": [
+        "Midnight.sol:391 boundary gate",
+        "Midnight.sol:643-653 lif derivation (post-maturity)",
+        "Midnight.sol:963 settlementFee piecewise function",
+        "ConstantsLib.sol LIF curve constants (CURSOR_LOW / HIGH, LLTV_x)",
+        "TIME_TO_MAX_LIF = 15 min"
+      ],
+      "invariantsToBreak": [
+        "Sherlock M-2's 6.1% bonus bound (cited for LLTV=0.77 + CURSOR_LOW)",
+        "Settlement fee piecewise continuity at the maturity transition",
+        "continuousFee accrual stop at maturity"
+      ],
+      "skepticalChecks": [
+        "Is the boundary case actually distinguishable from maturity-1 / maturity+1 in terms of attacker EV?",
+        "Does the LIF ramp at +1 second produce significantly different bonus than at +0 second?",
+        "Is the candidate's extraction strictly stronger than the acknowledged M-2 buckets?"
+      ]
+    },
+    {
+      "pattern": "lossFactor saturation + fresh-lender slash",
+      "whyCritical": "marketState.lossFactor is uint128 and monotonically increases on bad-debt liquidations. At saturation, take is BLOCKED by Midnight.sol:349. But a fresh lender who entered just before saturation has their credit slashed to 0 by the next _updatePosition. Sherlock M-1 acknowledged WON'T-FIX. Spearbit 5.4.6 documents the ~843-iteration micro-bad-debt path to deliberate saturation.",
+      "attackerGoal": "Saturate lossFactor in a low-activity market via micro bad-debt liquidations, then time fresh victim lenders to enter just before saturation.",
+      "mustTrace": [
+        "Midnight.sol:349 (take gate on lossFactor < type(uint128).max)",
+        "Midnight.sol:626-641 (badDebt branch updates lossFactor with up-rounding bias)",
+        "Midnight.sol:832-857 (_updatePosition reads lossFactor and slashes lender credit)",
+        "IMidnight.sol:42 (uint128 lossFactor storage)"
+      ],
+      "invariantsToBreak": [
+        "Lender credit conservation across lossFactor updates",
+        "The 'market is economically terminal at saturation' acknowledged stance"
+      ],
+      "skepticalChecks": [
+        "Is the attack economically rational (attacker burns dust to grief)?",
+        "Does the path produce CROSS-MARKET spillover beyond a single market's saturation?",
+        "Is the candidate just the acknowledged M-1 / 5.4.6 in different language?"
+      ]
+    },
+    {
+      "pattern": "Oracle returning 0 + seizedAssets > 0 free-seize",
+      "whyCritical": "Spearbit 5.1.1 acknowledged WON'T-FIX. The seizedAssets > 0 + oracle = 0 path at Midnight.sol:650 computes repaidUnits = 0, does not revert, pushes seizedAssets of collateral at L696, pulls 0 loan tokens at L717. The LIVENESS NatSpec at L146 documents the SYMMETRIC repaidUnits > 0 + oracle = 0 path (which reverts via div-by-zero) but not this path.",
+      "attackerGoal": "Find a market with an oracle that returns 0 (degenerate Chainlink answer, Pyth zero answer, custom oracle bug), and liquidate to extract collateral for free.",
+      "mustTrace": [
+        "Midnight.sol:650 (seizedAssets > 0 branch)",
+        "Midnight.sol:696 (collateral push)",
+        "Midnight.sol:717 (loan token pull = 0)",
+        "Midnight.sol:142-158 (LIVENESS NatSpec — asymmetric coverage)",
+        "interfaces/IOracle.sol (no scale or revert-on-zero requirement)"
+      ],
+      "invariantsToBreak": [
+        "Liquidate seizes collateral commensurate with debt repaid (Certora NoDivisionByZero.spec exempts this case)",
+        "Liquidator-pays-for-collateral",
+        "Cross-market accounting (if the attacker can use this path in one market to affect another)"
+      ],
+      "skepticalChecks": [
+        "Is the market actually attacker-reachable (permissionless market creator may be honest)?",
+        "Is the attacker also the market creator (then the bug self-attacks)?",
+        "Is the path strictly the acknowledged Spearbit 5.1.1 in different language?"
+      ]
+    },
+    {
+      "pattern": "Multicall composition + transient LIQUIDATION_LOCK_SLOT cross-call sequencing",
+      "whyCritical": "multicall at Midnight.sol:211-220 delegatecalls into the same contract, preserving msg.sender AND the transient LIQUIDATION_LOCK_SLOT state. take at L444 sets the slot, at L475 it unsets if `!wasLocked`. Two chained takes on the same (id, seller) leave the lock set across calls. Certora spec gap: 24 of 32 specs apply `multicall(bytes[]) external => HAVOC_ALL DELETE` — multicall composition is UNPROVEN.",
+      "attackerGoal": "Compose multicall sequence (take, take, liquidate, take, ...) that leaves LIQUIDATION_LOCK_SLOT in a state that bypasses the L476 take-side health check OR that lets liquidate operate against a position that should be locked.",
+      "mustTrace": [
+        "Midnight.sol:211-220 (multicall body)",
+        "Midnight.sol:444 (lock set in take)",
+        "Midnight.sol:475 (lock unlock conditional on wasLocked)",
+        "Midnight.sol:476 (take exit health check)",
+        "Midnight.sol:620 (liquidate !liquidationLocked gate)",
+        "libraries/UtilsLib.sol tExchange (transient storage exchange)"
+      ],
+      "invariantsToBreak": [
+        "After multicall returns, LIQUIDATION_LOCK_SLOT is cleared for any (id, seller) it set",
+        "Take's exit invariant (liquidationLocked || isHealthy) holds at every take's exit boundary",
+        "Liquidate cannot operate against a position whose seller is in a callback window"
+      ],
+      "skepticalChecks": [
+        "Does the wasLocked check actually persist across delegatecalls in a multicall? (tstore semantics: yes — transient slots persist within the tx)",
+        "Is the supposed bug observable across the multicall boundary or only within one call?",
+        "Does the Certora spec gap actually leave room — or are the per-call invariants sufficient by induction?"
+      ]
+    },
+    {
+      "pattern": "Permissionless market creator trust + oracle/gate/token misbehavior",
+      "whyCritical": "touchMarket accepts ANY collateral token, oracle, gate, maturity (within 100 years, NO lower bound). Markets in the past CAN be created. The market creator chooses oracle (an external contract that can return any value or revert), gate (an external contract that can selectively reject), collateral token (which the protocol assumes is ERC20-compliant per the documented contract). Findings against malicious-market-creator self-attacks are documented OOS; cross-market spillover IS bountiable.",
+      "attackerGoal": "Find a path where a malicious market (or a market with malicious components) corrupts the state of OTHER markets (totalUnits, lossFactor, withdrawable, claimableSettlementFee, isAuthorized).",
+      "mustTrace": [
+        "Midnight.sol:755 (touchMarket)",
+        "marketState[id] storage isolation",
+        "isAuthorized[A][B] (shared across all markets)",
+        "claimableSettlementFee[token] (shared across markets with the same loan token)"
+      ],
+      "invariantsToBreak": [
+        "Per-market accounting isolation",
+        "Cross-market non-interference"
+      ],
+      "skepticalChecks": [
+        "Is the cross-market path actually exploitable, or does each market's state remain isolated by id?",
+        "Does the shared claimableSettlementFee[token] mapping enable cross-market drain? (Verify with the L418 update site)",
+        "Is the shared isAuthorized mapping abuse a re-discovery of L-16/L-17?"
+      ]
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Prove or falsify the totalUnits accounting identity (totalUnits == sum(position.debt) + marketState.withdrawable) across every entry point including the callback windows. Probe the lossFactor saturation and continuousFee accrual paths for cross-market spillover.",
+      "playbookInputs": [
+        "Sherlock M-1 (lossFactor saturation acknowledged)",
+        "Spearbit 5.4.6 (lossFactor inflation via micro liquidations acknowledged)",
+        "Midnight.sol:626-641 (badDebt branch updates lossFactor + totalUnits + continuousFeeCredit)",
+        "Midnight.sol:312 (claimContinuousFee withdrawable race)",
+        "Midnight.sol:408-418 (take state updates)",
+        "Midnight.sol:508-509 (repay debt-down + withdrawable-up)",
+        "Midnight.sol:675-676 (liquidate withdrawable-up + debt-down)"
+      ],
+      "passes": [
+        "totalUnits conservation pass (cross-entry-point)",
+        "lossFactor monotonicity + saturation gate pass",
+        "continuousFee accrual + withdrawable race pass",
+        "claimableSettlementFee cross-market pass (shared per loan token)"
+      ]
+    },
+    {
+      "hunter": "precision-boundaries",
+      "goal": "Probe the at-maturity boundary (Midnight.sol:391), the RCF gate (L655-668, post-maturity skipped), the maxLif saturation curve, the settlementFee piecewise interpolation breakpoints, the lossFactor up-rounding bias, and the TickToPrice / PriceToTick endpoints.",
+      "playbookInputs": [
+        "Sherlock M-2 (at-maturity boundary acknowledged)",
+        "PR #940 partial fix",
+        "PR #944 stricter maxRepaid",
+        "ConstantsLib LLTV_0..LLTV_8 curves",
+        "TIME_TO_MAX_LIF = 15 min",
+        "ORACLE_PRICE_SCALE = 1e36",
+        "MAX_TICK = 5820"
+      ],
+      "passes": [
+        "block.timestamp == maturity exact-boundary pass",
+        "LLTV × cursor × LIF maximum-extraction pass",
+        "settlementFee piecewise breakpoint pass (0d, 1d, 7d, 30d, 90d, 180d, 360d)",
+        "lossFactor rounding bias inflation pass"
+      ]
+    },
+    {
+      "hunter": "callback-ordering",
+      "goal": "Trace every callback surface (onBuy at Midnight.sol:445-453, onSell at L458-474, onRepay at L514, onLiquidate at L698-715, onFlashLoan in flashLoan) and prove or falsify the documented BEFORE/AFTER ordering relative to state writes and token transfers. The Certora specs ASSUME no reentry — production allows it.",
+      "playbookInputs": [
+        "Callback actor-binding acknowledged class [Blackthorn L-19 (audits/2026-05-21-blackthorn-DRAFT.pdf p.55) + Spearbit 5.4.5 (audits/2026-04-07-spearbit-DRAFT.pdf p.20) — see notABugRules[morpho-midnight-blackthorn-l-19-callback-actor-binding]]",
+        "Midnight.sol:444 LIQUIDATION_LOCK_SLOT set/clear",
+        "interfaces/ICallbacks.sol CALLBACK_SUCCESS sentinels",
+        "Section B-5 informational: multicall HAVOC_ALL DELETE spec gap"
+      ],
+      "passes": [
+        "implementation-line citation pass (reject any candidate citing interface comments instead of Midnight.sol callback invocation lines)",
+        "callback reentry chain into withdraw / supplyCollateral / withdrawCollateral / repay / take / liquidate (verify each is gated)",
+        "LIQUIDATION_LOCK_SLOT cross-multicall pass",
+        "callback identity confusion (cross-role reentry)"
+      ]
+    },
+    {
+      "hunter": "flash-loan",
+      "goal": "Model the flashLoan multi-token send-callback-pull cycle (Midnight.sol:737+) and verify multi-token atomicity. Probe the interaction with the LIQUIDATION_LOCK_SLOT and with multicall composition.",
+      "playbookInputs": [
+        "Midnight.sol:737-748 (flashLoan body)",
+        "interfaces/ICallbacks.sol IFlashLoanCallback",
+        "test/FlashloanTest.sol (existing tests)"
+      ],
+      "passes": [
+        "multi-token atomicity (all sent then all pulled)",
+        "flashLoan-inside-multicall LIQUIDATION_LOCK_SLOT interaction",
+        "flashLoan callback re-entry into take / liquidate / repay"
+      ]
+    },
+    {
+      "hunter": "token-behavior",
+      "goal": "Walk every SafeTransferLib.safeTransfer and safeTransferFrom call site (take L455-456, withdraw, repay L520, supplyCollateral L545, withdrawCollateral L572, liquidate L696 + L717, flashLoan, claim fees) and verify the documented token-safety contract holds — no callback on transfer (ERC777 excluded), exact transfer amounts (fee-on-transfer / rebasing excluded). Re-discoveries on the excluded classes are NOT bountiable per notABugRule morpho-midnight-erc777-fee-on-transfer.",
+      "playbookInputs": [
+        "Midnight.sol:133-139 (token safety NatSpec)",
+        "libraries/SafeTransferLib.sol",
+        "test/SafeTransferLibTest.sol + test/erc20s/ adversarial ERC20 variants"
+      ],
+      "passes": [
+        "safeTransfer / safeTransferFrom call-site enumeration",
+        "ERC777 / fee-on-transfer / rebasing exclusion verification",
+        "USDT-style no-revert / no-return / revert-to-zero ERC20 quirk testing using test/erc20s/ variants"
+      ]
+    },
+    {
+      "hunter": "authorization-and-signature",
+      "goal": "Walk every isAuthorized check and every signature verification in EcrecoverAuthorizer + EcrecoverRatifier. Verify EIP-712 domain bindings (chainId + verifyingContract), nonce monotonicity, deadline enforcement, and the documented transitivity of isAuthorized. Confirm the cross-capability surface (whitepaper §6 + SetterRatifier-shared-isAuthorized; Blackthorn L-16/L-17 — audits/2026-05-21-blackthorn-DRAFT.pdf p.48, p.50) is exactly the documented design.",
+      "playbookInputs": [
+        "Whitepaper §6 (authorization deliberately unscoped)",
+        "Blackthorn L-16 + L-17 (audits/2026-05-21-blackthorn-DRAFT.pdf p.48, p.50; whitepaper §6 is the canonical anchor)",
+        "Spearbit 5.2.6 (audits/2026-04-07-spearbit-DRAFT.pdf p.10) + 5.2.7 (p.11) fixed in PR #744",
+        "EcrecoverAuthorizer.sol:23-29 (DOMAIN_SEPARATOR)",
+        "EcrecoverRatifier.sol:13-40 (DOMAIN_SEPARATOR + cancelRoot)",
+        "SetterRatifier.sol:24-28 (setIsRootRatified)"
+      ],
+      "passes": [
+        "isAuthorized cross-surface pass (Midnight + Authorizer + Ratifier)",
+        "EIP-712 domain separator chainId binding",
+        "Authorizer nonce monotonicity + deadline",
+        "EcrecoverRatifier cancelRoot monotonicity (write-once)",
+        "SetterRatifier setIsRootRatified reversibility (bool toggle)"
+      ]
+    },
+    {
+      "hunter": "scope-and-acknowledgement",
+      "goal": "Before promoting any candidate, dedupe against (a) the 19+ notABug entries, (b) the 29 typed notABugRules, (c) the 7 Spearbit + 2 Sherlock + 5 Blackthorn acknowledged findings (Spearbit + Blackthorn PDFs on disk — finding-ids verified except the LLTV=1 Blackthorn placeholder; Sherlock issues 23/40/44 are verifiable), (d) the 15-item manual-run/midnight-informationals.md QA report.",
+      "playbookInputs": [
+        "audits/2026-04-07-spearbit-DRAFT.pdf [on disk — citations verified]",
+        "audits/2026-05-21-blackthorn-DRAFT.pdf [on disk — citations verified except LLTV=1 placeholder]",
+        "Sherlock issues 23, 40, 44 [verifiable]",
+        "manual-run/midnight-informationals.md",
+        "All 29 notABugRules in this profile"
+      ],
+      "passes": [
+        "exact-acknowledgement match",
+        "stronger-variant differentiation",
+        "OOS containment (token classes, mempool MEV, admin trust, permissionless creator self-attack)"
+      ]
+    }
+  ],
+  "executableProbes": [
+    {
+      "name": "midnight forge base test suite",
+      "command": ["forge", "test", "--no-match-test", "^invariant"],
+      "reason": "Run Foundry tests against the in-repo test/ scaffold (BaseTest.sol + 24 *.t.sol). Establishes harness sanity before targeted probes.",
+      "surfaces": [
+        "core-protocol",
+        "periphery-bundle",
+        "ecrecover-authorizer",
+        "ecrecover-ratifier",
+        "setter-ratifier",
+        "id-derivation",
+        "tick-math",
+        "utils",
+        "token-safety"
+      ],
+      "invariantKeywords": [
+        "baseline",
+        "harness sanity"
+      ],
+      "timeoutMs": 300000
+    },
+    {
+      "name": "midnight take suite",
+      "command": ["forge", "test", "--match-path", "test/TakeTest.sol"],
+      "reason": "Targets the take entry point including auth, ratifier, post-maturity boundary, callback ordering, and lossFactor saturation gate (Midnight.sol:337-479). Highest-density bug surface.",
+      "surfaces": ["core-protocol"],
+      "invariantKeywords": [
+        "take callback ordering",
+        "post-maturity boundary",
+        "lossFactor saturation gate",
+        "buyerCallback sellerCallback"
+      ],
+      "timeoutMs": 300000
+    },
+    {
+      "name": "midnight liquidation suite",
+      "command": ["forge", "test", "--match-path", "test/LiquidationTest.sol"],
+      "reason": "Targets liquidate (Midnight.sol:581-720) including badDebt branch, lossFactor update, RCF gate (post-maturity skipped), push-pull asymmetry, and the Spearbit 5.1.1 oracle-zero free-seize path.",
+      "surfaces": ["core-protocol"],
+      "invariantKeywords": [
+        "badDebt branch",
+        "lossFactor monotonicity",
+        "RCF gate",
+        "push-pull atomicity",
+        "oracle zero seize"
+      ],
+      "timeoutMs": 300000
+    },
+    {
+      "name": "midnight continuous fee suite",
+      "command": ["forge", "test", "--match-path", "test/ContinuousFeeTest.sol"],
+      "reason": "Targets claimContinuousFee withdrawable race (Midnight.sol:312). test/ContinuousFeeTest.sol:420-423 explicitly does repay-before-claim ('Repay so withdrawable covers the claim') — the canonical happy-path workaround.",
+      "surfaces": ["core-protocol"],
+      "invariantKeywords": [
+        "continuousFeeCredit",
+        "withdrawable race",
+        "repay before claim"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "midnight ecrecover ratifier suite",
+      "command": ["forge", "test", "--match-path", "test/EcrecoverRatifierTest.sol", "--match-path", "test/EcrecoverRatifierIntegrationTest.sol"],
+      "reason": "Targets EcrecoverRatifier signature verification, cancelRoot monotonicity, and the EIP-712 domain separator (Spearbit 5.2.6/5.2.7 fixed in PR #744).",
+      "surfaces": ["ecrecover-ratifier"],
+      "invariantKeywords": [
+        "EIP-712 domain",
+        "cancelRoot write-once",
+        "merkle root cancellation"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "midnight bundles suite",
+      "command": ["forge", "test", "--match-path", "test/MidnightBundlesTest.sol"],
+      "reason": "Targets the periphery composer — forceApproveMax (L371-375), try/catch around Midnight.take, Permit2 integration, and the 5 bundle entry points including the tick-zero extraction path (buyWithAssetsTargetAndWithdrawCollateral) [Blackthorn L-24 (audits/2026-05-21-blackthorn-DRAFT.pdf p.71); Sherlock issues/44 is the cross-verifiable echo].",
+      "surfaces": ["periphery-bundle"],
+      "invariantKeywords": [
+        "forceApproveMax",
+        "tick zero extraction",
+        "Permit2 nonce",
+        "bundle atomicity"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "midnight tick math fuzz",
+      "command": ["forge", "test", "--match-path", "test/WExpMonotonicityFuzz.t.sol"],
+      "reason": "Validates wExp monotonicity (TickLib.sol) — confirms tickToPrice produces a monotonic sequence. Boundary at tick=0 (price=0) and tick=MAX_TICK=5820 are the high-value extraction surfaces.",
+      "surfaces": ["tick-math"],
+      "invariantKeywords": [
+        "wExp monotonicity",
+        "tickToPrice boundary",
+        "MAX_TICK"
+      ],
+      "timeoutMs": 240000
+    },
+    {
+      "name": "midnight multicall + transient lock probe",
+      "command": ["forge", "test", "--match-path", "test/MulticallTest.sol"],
+      "reason": "Targets the multicall composition. Spec gap: 24 of 32 Certora specs apply HAVOC_ALL DELETE on multicall — cross-call invariants under composition are unproven. Critical for the LIQUIDATION_LOCK_SLOT cross-call sequencing pattern.",
+      "surfaces": ["core-protocol"],
+      "invariantKeywords": [
+        "multicall composition",
+        "LIQUIDATION_LOCK_SLOT cross-call",
+        "transient storage"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "midnight authorization suite",
+      "command": ["forge", "test", "--match-path", "test/AuthorizationTest.sol", "--match-path", "test/SetIsAuthorizedWithSigTest.sol"],
+      "reason": "Targets the cross-capability isAuthorized mapping (Midnight + Ratifier + Authorizer) — Blackthorn L-16/L-17 acknowledged surface (audits/2026-05-21-blackthorn-DRAFT.pdf p.48, p.50; whitepaper §6 is the canonical anchor) plus EcrecoverAuthorizer signature path.",
+      "surfaces": ["core-protocol", "ecrecover-authorizer"],
+      "invariantKeywords": [
+        "isAuthorized cross-surface",
+        "transitive authorization",
+        "Authorizer nonce monotonicity"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "midnight idLib + hashLib + safeTransferLib + utilsLib units",
+      "command": ["forge", "test", "--match-path", "test/IdLibTest.sol", "--match-path", "test/HashLibTest.sol", "--match-path", "test/SafeTransferLibTest.sol", "--match-path", "test/UtilsLibTest.sol", "--match-path", "test/TickLibTest.sol"],
+      "reason": "Pure-library proofs (IdLib CREATE2 derivation, HashLib EIP-712 digests, SafeTransferLib ERC20 quirks, UtilsLib bitmap + transient, TickLib math). Each library is a defense plank.",
+      "surfaces": ["id-derivation", "tick-math", "utils", "token-safety"],
+      "invariantKeywords": [
+        "id collision resistance",
+        "EIP-712 digest",
+        "ERC20 adversarial",
+        "bitmap + tstore"
+      ],
+      "timeoutMs": 240000
+    },
+    {
+      "name": "midnight settlement fee piecewise probe",
+      "command": ["forge", "test", "--match-path", "test/SettlementFeeTest.sol"],
+      "reason": "Targets the piecewise-linear interpolation breakpoints (0d, 1d, 7d, 30d, 90d, 180d, 360d) at Midnight.sol:963. Manipulability on cheap-gas chains is acknowledged (Midnight.sol:113-114).",
+      "surfaces": ["core-protocol"],
+      "invariantKeywords": [
+        "settlementFee breakpoints",
+        "piecewise interpolation",
+        "TTM transitions"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "midnight setters + tick gating + max amounts + take amounts + frontend signatures",
+      "command": ["forge", "test", "--match-path", "test/SettersTest.sol", "--match-path", "test/TickGatingTest.sol", "--match-path", "test/MaxAmountsTest.sol", "--match-path", "test/TakeAmountsTest.sol", "--match-path", "test/FrontendSignatureTest.sol"],
+      "reason": "Covers admin setter authorization, tick-gating refinement (setMarketTickSpacing monotonicity), max-units / max-assets consumed updates, take's accounting math, and the frontend signature wrapper.",
+      "surfaces": ["core-protocol", "ecrecover-authorizer"],
+      "invariantKeywords": [
+        "setter authorization",
+        "tick monotonicity",
+        "consumed mapping",
+        "take amounts"
+      ],
+      "timeoutMs": 240000
+    }
+  ],
+  "memoryInjectionHints": [
+    "Morpho Midnight is a NEW (June 2026 launch) fixed-rate lending protocol. Cantina competition is live with $400K High pool, ends 12 Jun 2026. Mandatory POC for High/Medium findings. KYC required.",
+    "Scope is `src/` of morpho-org/midnight at commit 7538c438513622721e23a94676b93a335b83dace. NO Immunefi page exists; use --include 'src/**/*.sol' to scope Argus.",
+    "Protocol has EXTENSIVE Certora coverage (29 .spec files). Most easy bugs are formally proven absent. Look for: (a) spec-gap reentry chains, (b) novel mechanics not modeled, (c) oracle/gate/callback adversarial behavior, (d) maturity-boundary timing.",
+    "REFUTED probes (do not re-flag): P-016 free-collateral-seize-via-oracle-zero is the Spearbit 5.1.1 class duplicate (acknowledged WONT-FIX — audits/2026-04-07-spearbit-DRAFT.pdf p.4; Midnight.sol:531-532 source confirms the path). H12 claimContinuousFee underflow is documented design (NatSpec :27-29, test :420-423). EIP-712 missing name/version is cryptographically safe (chainId + verifyingContract bind). MidnightBundles max-approval drain is unreachable (Bundles implements no callback interface). Oracle re-entry collateral drain is blocked by withdrawCollateral isHealthy gate (Midnight.sol:568). Push-pull liquidate is atomic. touchMarket id collision requires ~2^80 brute-force. SetterRatifier shared isAuthorized is the whitepaper §6 acknowledged design [Blackthorn L-16/L-17 — audits/2026-05-21-blackthorn-DRAFT.pdf p.48, p.50].",
+    "Three concrete reentry surfaces with state-update-before-token-pull pattern: (a) repay at lines 508-520 (withdrawable inflated for callback window); (b) liquidate at lines 670-717 (collateral pushed before callback before loan token pulled); (c) take at lines 408-476 (state updated before buyerCallback before transfers before sellerCallback before health check). Each is a potential reentry vector.",
+    "Permissionless market creation accepts ANY collateral token, oracle, gate, maturity (within 100 years). Markets-with-malicious-components are USER-RESPONSIBILITY per protocol docs UNLESS they enable cross-market spillover or protocol-state-corruption.",
+    "Three lessons enforced (from prior Optimism cycle): (1) don't pattern-match without tracing upstream guards; (2) don't stop at inconsistency, trace downstream propagation; (3) don't assume off-chain reference matches the spec.",
+    "Cantina submission requirements: each High/Medium finding MUST include a coded POC. Foundry tests against test/BaseTest.sol scaffold are standard. The test scaffold already includes adversarial ERC20 variants (USDT-style, no-revert, no-return, revert-to-zero) — leverage these for token-misbehavior tests.",
+    "Profile lookup falls back to fingerprint-match when no Immunefi slug. Fingerprint includes symbols 'Midnight', 'IMidnight', 'EcrecoverRatifier', 'MidnightBundles' — strong distinguishing signals."
+  ]
+}

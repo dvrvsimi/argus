@@ -90,10 +90,20 @@ function roundEffort(baseEffort: EffortLevel, round: number): EffortLevel {
 export function buildRoundConfigs(config: HunterConfig): RoundConfig[] {
   const roundOneEffort: EffortLevel =
     config.type === 'adversarial'
-      ? 'xhigh'
-      : config.type === 'chain-hunter' || config.type === 'path-hunter' || config.type === 'accounting-invariants' || config.type === 'precision-boundaries'
+      ? 'high'
+      : config.type === 'chain-hunter' || config.type === 'path-hunter' || config.type === 'accounting-invariants' || config.type === 'precision-boundaries' || config.type === 'access-control'
         ? 'medium'
         : 'low';
+  // access-control: bumped from 'low' to 'medium' on 2026-06-02 after the
+  // Morpho-Midnight run idle-timed-out 3 rounds at 180s/360s/540s on a
+  // 121K-char prompt. The baseline 'low' idle window (180s) is too tight
+  // for large explicit-scope corpora where first-token can lag while the
+  // model loads the context. 'medium' gives a 6-min idle ceiling, large
+  // enough to absorb realistic stream-start delays without inflating
+  // total spend (the underlying maxTurns still bounds the call).
+  // adversarial: dropped from 'xhigh' to 'high' on the same date per
+  // the orchestrator-v2 zero-output cost detector ($4.20 burned on 0
+  // candidates from the Polygon run).
 
   return [
     {
@@ -197,6 +207,11 @@ export interface PriorCandidate {
   runtimeDependency?: string;
   severityRationale?: string;
   duplicateRisk?: string;
+  // Source hunter (e.g. 'slot-graph', 'access-control'). Used by
+  // `buildSlotGraphCompositionSeedsSegment` to identify slot-graph
+  // verdicts for injection as composition seeds into chain-hunter's
+  // payload. Optional for backward-compat with prior-stored candidates.
+  hunter?: string;
 }
 
 /**
@@ -334,6 +349,7 @@ export type HunterType =
   | 'token-behavior'
   | 'accounting-invariants'
   | 'precision-boundaries'
+  | 'slot-graph'
   // Stellar/Soroban
   | 'stellar-auth'
   | 'stellar-storage'
@@ -401,28 +417,48 @@ function resolvePromptPath(hunterType: HunterType, chain: ChainType): string {
  */
 function buildConfig(hunterType: HunterType, chain: ChainType): HunterConfig {
   const isAdversarial = hunterType === 'adversarial';
+  const isSlotGraph = hunterType === 'slot-graph';
   // Meta hunters run AFTER pattern hunters complete all rounds and receive
   // cumulative findings as context.
   //   - adversarial: reasons backward from profit, needs to know what patterns found
   //   - chain-hunter (and legacy path-hunter alias): composes prior findings
   //     into multi-step attack chains using the pre-computed relational graph
-  const isMeta = hunterType === 'chain-hunter' || hunterType === 'path-hunter' || hunterType === 'adversarial';
+  //   - slot-graph: judges (W, R, gates) hypotheses pre-computed by the
+  //     static slither extractor; runs as a meta hunter so the ranked
+  //     hypotheses are available before dispatch
+  const isMeta =
+    hunterType === 'chain-hunter' ||
+    hunterType === 'path-hunter' ||
+    hunterType === 'adversarial' ||
+    isSlotGraph;
+
+  // Slot-graph runs at `high` (was `xhigh`, reduced after run9 verified
+  // the model exhausted output budget on a single hypothesis at xhigh
+  // before completing the 15-hypothesis batch). The new tight prompt
+  // does not need the deeper-thinking budget xhigh affords; the LLM's
+  // job is fast per-hypothesis verdicts (≤400 chars each), not
+  // multi-paragraph traces.
+  const effort: EffortLevel = isAdversarial
+    ? DEFAULT_EFFORT.hunter_adversarial
+    : isSlotGraph
+      ? 'high'
+      : DEFAULT_EFFORT.hunter;
 
   return {
     type: hunterType,
     promptPath: resolvePromptPath(hunterType, chain),
     model: isAdversarial ? resolveModelForRole('hunter_adversarial') : resolveModelForRole('hunter'),
-    effort: isAdversarial ? DEFAULT_EFFORT.hunter_adversarial : DEFAULT_EFFORT.hunter,
+    effort,
     isMeta,
   };
 }
 
 // ─── Valid Hunters Per Chain ────────────────────────────────────────────────
 
-const VALID_HUNTERS_BY_CHAIN: Record<ChainType, Set<HunterType>> = {
+export const VALID_HUNTERS_BY_CHAIN: Record<ChainType, Set<HunterType>> = {
   evm: new Set([
     'reentrancy', 'flash-loan', 'access-control', 'proxy-upgrade', 'token-behavior',
-    'accounting-invariants', 'precision-boundaries',
+    'accounting-invariants', 'precision-boundaries', 'slot-graph',
     'adversarial', 'chain-hunter', 'path-hunter',
   ]),
   solana: new Set([
@@ -467,8 +503,15 @@ export function resolveHunters(
   }
   const valid = VALID_HUNTERS_BY_CHAIN[resolvedChain];
   const defaultRequested = resolvedChain === 'evm'
-    ? [...valid].filter((hunter) => hunter !== 'accounting-invariants' && hunter !== 'precision-boundaries')
+    ? [...valid].filter((hunter) =>
+        hunter !== 'accounting-invariants' &&
+        hunter !== 'precision-boundaries')
     : [...valid];
+  // slot-graph is on by default. The hunter dispatches with the pre-
+  // computed static-analysis hypotheses when slither is reachable, and
+  // returns an empty result via <slot_graph_unavailable> when not — so
+  // including it by default never errors a run. Disable explicitly with
+  // ARGUS_SLOT_GRAPH_OFF=1 at the orchestrator layer.
 
   // EVM default mode still prefers maximum coverage because recon alone cannot
   // see deep in-source triggers. Guided/strict modes are used once scope,

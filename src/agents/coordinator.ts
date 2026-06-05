@@ -48,6 +48,13 @@ import type { AuditContext, FindingV2 } from '../types/index.js';
 import { inferReasoningFromRawFinding } from '../reasoning/chains.js';
 import { capSeverity } from '../memory/store.js';
 import { citedGraphNodes } from '../verify/static-checks.js';
+import { preserveForTrace } from '../trace/tracer.js';
+import {
+  matchesHistoricalExploitClass,
+  matchNotABugRules,
+  pickActiveMatch,
+  citesAuthoritativeDocumentation,
+} from '../verify/notabug-matcher.js';
 
 // ─── Chain-hunter prompt-wiring helpers ─────────────────────────────────────
 
@@ -104,6 +111,167 @@ export function buildChainHunterRelationalSegment(
     directive: '',
     slice: context.relationalContextByHunter?.[hunterType]?.injectionText ?? '',
   };
+}
+
+/**
+ * Build the slot-graph hunter's `<slot_graph_hypotheses>` segment.
+ *
+ * Returns '' for all non-slot-graph hunters. For slot-graph: emits the
+ * ranked hypothesis list as an XML block the prompt template knows how
+ * to consume. When the static-analysis pre-flight didn't run or failed,
+ * emits a fallback directive that tells the LLM to bail (it has no
+ * structured input to judge).
+ *
+ * Each hypothesis is rendered with stable id, slot, write/read sites,
+ * reentry flags, score, and the score-breakdown rules that fired. The
+ * structured shape keeps the LLM in JUDGMENT mode (per the prompt's
+ * design) rather than letting it invent pairs.
+ */
+export function buildSlotGraphSegment(
+  hunterType: string,
+  context: AuditContext,
+): string {
+  if (hunterType !== 'slot-graph') return '';
+  const ctx = context.slotGraphContext;
+  if (!ctx || context.slotGraphAvailable === false) {
+    return [
+      '<slot_graph_unavailable>',
+      'The slot-graph pre-flight did not produce hypotheses for this run.',
+      'You MUST return {"findings":[],"candidates":[]} — the slot-graph hunter',
+      'has no work to do without structured input.',
+      '</slot_graph_unavailable>',
+    ].join('\n');
+  }
+  const lines: string[] = [];
+  lines.push('<slot_graph_hypotheses>');
+  lines.push(
+    '<!-- Pre-computed by slither + heuristic ranker. Each H-NNN is ONE ' +
+    'composite-attack hypothesis. Judge each independently per the prompt ' +
+    'procedure. Do NOT invent additional pairs. -->',
+  );
+  ctx.hypotheses.forEach((h, idx) => {
+    const tag = `H-${String(idx + 1).padStart(3, '0')}`;
+    const flags: string[] = [];
+    if (h.pair.reentrant) flags.push('reentrant');
+    if (h.pair.viaCallback) flags.push('viaCallback');
+    const flagStr = flags.length ? ` flags="${flags.join(',')}"` : '';
+    lines.push(`<hypothesis id="${tag}" score="${h.score}"${flagStr}>`);
+    lines.push(`  slot: ${h.pair.slotId}`);
+    lines.push(
+      `  write: ${h.pair.write.file}:${h.pair.write.line} ` +
+      `${h.pair.write.contract}.${h.pair.write.function} (${h.pair.write.functionVisibility})`,
+    );
+    if (h.pair.write.modifiers && h.pair.write.modifiers.length > 0) {
+      lines.push(`  write_modifiers: ${h.pair.write.modifiers.join(', ')}`);
+    }
+    lines.push(
+      `  read: ${h.pair.read.file}:${h.pair.read.line} ` +
+      `${h.pair.read.contract}.${h.pair.read.function} (${h.pair.read.functionVisibility})`,
+    );
+    if (h.pair.read.modifiers && h.pair.read.modifiers.length > 0) {
+      lines.push(`  read_modifiers: ${h.pair.read.modifiers.join(', ')}`);
+    }
+    lines.push('  score_breakdown:');
+    for (const c of h.scoreBreakdown) {
+      lines.push(`    ${c.rule} (${c.delta >= 0 ? '+' : ''}${c.delta}): ${c.reason}`);
+    }
+    if (h.pair.extractedGates && h.pair.extractedGates.length > 0) {
+      // Tier 1 hook: when the gate extractor populates these, render them
+      // so the LLM judges only the listed gates and doesn't re-enumerate.
+      lines.push('  extracted_gates:');
+      for (const g of h.pair.extractedGates) {
+        lines.push(`    [${g.kind}] ${g.file}:${g.line}: ${g.predicate}`);
+        if (g.readsSlots.length > 0) {
+          lines.push(`      reads: ${g.readsSlots.join(', ')}`);
+        }
+      }
+    }
+    lines.push('</hypothesis>');
+  });
+  lines.push('</slot_graph_hypotheses>');
+  return lines.join('\n');
+}
+
+/**
+ * Build the chain-hunter's `<slot_graph_composition_seeds>` segment.
+ *
+ * Returns '' for any hunter other than chain-hunter / path-hunter.
+ *
+ * For chain-hunter, filters `priorCandidates` to those produced by the
+ * slot-graph hunter that survived its own judgment (status !== 'falsified')
+ * and renders them as a distinct XML block of HIGH-CONFIDENCE composition
+ * seeds. These are W→R storage transitions the slot-graph hunter already
+ * judged worth pursuing — chain-hunter should prefer chains that traverse
+ * them over chains built from raw pattern-hunter candidates.
+ *
+ * Wire context: this segment only carries content when slot-graph runs
+ * BEFORE chain-hunter in the meta phase. The meta-hunter dispatch is split
+ * into two waves (slot-graph first, then chain-hunter + adversarial) so the
+ * slot-graph candidates are available in `priorCandidates` at chain-hunter
+ * dispatch time. Without that split, the two hunters run in parallel and
+ * this segment is empty.
+ */
+export function buildSlotGraphCompositionSeedsSegment(
+  hunterType: string,
+  priorCandidates: PriorCandidate[],
+): string {
+  if (hunterType !== 'chain-hunter' && hunterType !== 'path-hunter') return '';
+
+  // NOTE: this filter relies on every PriorCandidate carrying the `hunter`
+  // field. Candidates flowing through `candidateToPriorCandidate` get it
+  // populated from `CandidateV2.hunter`. Manually-constructed PriorCandidates
+  // (e.g. older persisted state loaded from disk) may not have it, in which
+  // case the filter silently misses them. The wave-1 → wave-2 wire only
+  // depends on in-run conversions so the gap is theoretical for now, but
+  // the diagnostic below surfaces it if any slot-graph candidate is
+  // dropped purely because of the status filter.
+  const slotGraphAll = priorCandidates.filter((c) => c.hunter === 'slot-graph');
+  const slotGraphSeeds = slotGraphAll.filter((c) => c.status !== 'falsified');
+  if (slotGraphSeeds.length === 0) {
+    if (slotGraphAll.length > 0) {
+      console.error(
+        `[CHAIN-HUNTER] slot-graph candidates present (${slotGraphAll.length}) ` +
+          `but all marked falsified — no composition seeds available.`,
+      );
+    }
+    return '';
+  }
+
+  const out: string[] = [];
+  out.push('<slot_graph_composition_seeds>');
+  out.push(
+    '<!-- Slot-graph hunter judged these W→R pairs as worth pursuing ' +
+      '(verdicts: needs-context / needs-poc / triage / promoted). Treat ' +
+      'them as HIGH-CONFIDENCE composition seeds in PHASE 1 — they are ' +
+      'static-analysis-verified storage transitions the protocol exposes. ' +
+      'Prefer chains that traverse these seeds over chains built from raw ' +
+      'pattern-hunter candidates. -->',
+  );
+  for (const c of slotGraphSeeds) {
+    const sev = escapeXml(c.severityGuess ?? 'unknown');
+    const fn = escapeXml(c.function ?? '?');
+    const file = escapeXml(c.file || '?');
+    out.push(
+      `<seed id="${escapeXml(c.id)}" status="${escapeXml(c.status)}" severity="${sev}">`,
+    );
+    out.push(`  location: ${file} ${fn}`);
+    // Truncate hypothesis to 400 chars with explicit "..." marker so the
+    // model sees the cut. Replace newlines so the single-line `key: value`
+    // shape inside the XML body stays readable.
+    const hypRaw = (c.hypothesis ?? '').replace(/\n/g, ' ');
+    const hyp = truncateText(hypRaw, 400);
+    if (hyp) out.push(`  hypothesis: ${escapeXml(hyp)}`);
+    if (c.rootCause) {
+      out.push(`  root_cause: ${escapeXml(truncateText(c.rootCause, 200))}`);
+    }
+    if (c.invariant) {
+      out.push(`  invariant: ${escapeXml(truncateText(c.invariant, 200))}`);
+    }
+    if (c.actor) out.push(`  actor: ${escapeXml(c.actor)}`);
+    out.push(`</seed>`);
+  }
+  out.push('</slot_graph_composition_seeds>');
+  return out.join('\n');
 }
 
 /**
@@ -188,8 +356,10 @@ function logChainHunterCitations(
   const includedNodes = slice?.includedNodes ?? [];
   const Y = includedNodes.length;
   const N = findings.length;
-  // Skip telemetry if there's nothing to measure (no slice and no findings).
-  if (Y === 0 && N === 0) return;
+  // Citation telemetry only makes sense when findings exist. "0 of N cited
+  // across 0 findings" is trivially correct and reads as a graph-injection
+  // failure to humans skimming the log.
+  if (N === 0) return;
   const includedSet = new Set<string>(includedNodes);
   const { uniqueCitedIds, perFindingCounts } = citedGraphNodes(findings, includedSet);
   const X = uniqueCitedIds.size;
@@ -264,6 +434,35 @@ export interface CandidateV2 {
   hunter: string;
   round: number;
   batch: number;
+  /**
+   * Set when a deterministic match against the protocol profile's
+   * `historicalExploitClasses` succeeds. Tagged candidates are NEVER
+   * promoted to findings and are routed into the AUDIT-REDISCOVERY bucket
+   * in the report. Caller-set in postprocessCandidates after hunter
+   * output is parsed — independent of the hunter's own status verdict
+   * (a hunter can mark a candidate `unproven` while still re-discovering
+   * a published audit finding; we don't want to trust the hunter to
+   * always self-falsify).
+   */
+  auditRediscoveryMatch?: {
+    matchedClass: string;
+    phraseHits: number;
+    overlapCount: number;
+    overlapRatio: number;
+  };
+  /**
+   * Set when a typed `notABugRule` from the protocol profile matches the
+   * candidate AND the rule cites authoritative documentation (protocol
+   * docs, audit README, Immunefi exclusion, GHSA/CVE). Symmetric to the
+   * falsifier's auto-reject path for findings at falsifier.ts:1018-1063.
+   * Tagged candidates are blocked from promotion via isPromotableCandidate.
+   */
+  notABugRuleMatch?: {
+    ruleId: string;
+    killReason: string;
+    score: number;
+    confidence: string;
+  };
 }
 
 export interface HunterOutputIssue {
@@ -386,7 +585,45 @@ function hunterMaxTurns(): number {
   if (Number.isFinite(configured) && configured > 0) {
     return Math.max(1, Math.floor(configured));
   }
-  return 3;
+  // Default bumped from 3 → 5 after run9 saw accounting-invariants
+  // round-3 (max effort) exit with `error_max_turns / stop_reason:
+  // tool_use` — the model wanted another tool call when it ran out of
+  // turns. 5 gives deep-effort hunters the headroom for Read+Grep
+  // chains without dramatically inflating cost for lower-effort
+  // hunters (which usually finish in 1-2 turns regardless).
+  //
+  // Note: this value is floored at 10 inside the SDK client (engine/
+  // sdk-client.ts:276) for tool-using calls, so the effective minimum
+  // pattern hunters see is 10. Meta hunters use metaHunterMaxTurns()
+  // below to override that floor with explicit headroom.
+  return 5;
+}
+
+function metaHunterMaxTurns(): number {
+  const configured = Number(process.env.ARGUS_META_HUNTER_MAX_TURNS);
+  if (Number.isFinite(configured) && configured > 0) {
+    const requested = Math.max(1, Math.floor(configured));
+    // SDK-client floor caveat: engine/sdk-client.ts:276 enforces a minimum
+    // of 10 for tool-using calls regardless of what we return here.
+    // Setting the env var to 5 would silently produce 10 at dispatch time.
+    if (requested < 10) {
+      console.warn(
+        `[WARN] ARGUS_META_HUNTER_MAX_TURNS=${requested} is below the SDK ` +
+          `client floor of 10. Effective value will be 10. Set >=10 to override.`,
+      );
+    }
+    return requested;
+  }
+  // Meta hunters (chain-hunter, slot-graph, adversarial) do MORE tool-call
+  // work than pattern hunters: chain-hunter traces 4-hop paths across the
+  // relational graph with citation discipline; slot-graph judges 15
+  // pre-computed hypotheses with one Read per write/read site; adversarial
+  // reasons backward from profit over the full prior-finding set.
+  // Run10 saw chain-hunter exit with `Reached maximum number of turns (10)`
+  // — the SDK client floor (engine/sdk-client.ts:276) capped what
+  // hunterMaxTurns() returned. Bumping meta hunters to 20 gives the
+  // composition stages headroom without inflating pattern-hunter cost.
+  return 20;
 }
 
 const DIRECT_HUNTER_OUTPUT_SCHEMA: Record<string, unknown> = {
@@ -872,13 +1109,36 @@ function parseDirectHunterFindings(
   }
 }
 
+export interface HunterPayload {
+  /** Final prompt joined for callers that don't split cacheable prefix. */
+  prompt: string;
+  /**
+   * Stable audit-wide + hunter-stable prefix — the portion that is
+   * IDENTICAL across rounds for the same hunter AND across hunters with
+   * the same code corpus (explicit-scope path). Marked cacheable in the
+   * provider when supported (claude-direct). Logical layout:
+   *   audit_context → surface_context → hunter_surface_intent →
+   *   protocol_context → invariant_targets → test_gap_hints →
+   *   evidenceCorpus → code_to_audit
+   *
+   * Putting `code_to_audit` at the END of this prefix is intentional:
+   * it's the largest block and the most important to keep cached. The
+   * variable tail at `variableTail` comes after.
+   */
+  cacheablePrefix: string;
+  /**
+   * Variable parts — prior round findings/candidates and memory bundles
+   * — that change per round and per hunter. Append after the prefix.
+   */
+  variableTail: string;
+}
+
 export function buildHunterPayload(
   priorContext: string,
   context: AuditContext,
   hunterType: HunterType,
   codeContent: string,
-): string {
-  const parts: string[] = [];
+): HunterPayload {
   const protocolHeuristics = context.protocolMatch
     ? [
         ...context.protocolMatch.entry.auditorHeuristics,
@@ -887,34 +1147,17 @@ export function buildHunterPayload(
       ]
     : [];
 
-  if (priorContext) {
-    parts.push(priorContext);
-  }
-
-  if (context.huntMemoryContext) {
-    parts.push(`<argus_memory>
-${context.huntMemoryContext}
-</argus_memory>`);
-  }
-
-  if (context.attackMemoryContext) {
-    parts.push(context.attackMemoryContext);
-  }
-
-  const invariantTargets = formatInvariantTargets(context);
-  if (invariantTargets) {
-    parts.push(invariantTargets);
-  }
-
-  const postMortemAttackMemory = formatPostMortemAttackMemory(context, hunterType);
-  if (postMortemAttackMemory) {
-    parts.push(postMortemAttackMemory);
-  }
-
   const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
   const evidenceCorpus = formatEvidenceCorpus(context, hunterType, codeContent);
+  const invariantTargets = formatInvariantTargets(context);
+  const postMortemAttackMemory = formatPostMortemAttackMemory(context, hunterType);
 
-  parts.push(
+  // STABLE PREFIX — audit-wide + per-hunter-but-cross-round.
+  // Order chosen so the model reads context → code BEFORE seeing the
+  // variable tail (prior findings + memory). The "Anthropic prompt
+  // caching minimum" is 1024 tokens on Sonnet 4.6 / 4096 on Opus 4.7;
+  // typical audit prefixes blow past both floors once the code is in.
+  const cacheableParts: string[] = [
     `<audit_context>
   <chain>${context.recon.chain}</chain>
   <framework>${context.recon.framework}</framework>
@@ -939,11 +1182,6 @@ ${context.huntMemoryContext}
   <rationale>${hunterIntent.rationale.join(' | ')}</rationale>
 </hunter_surface_intent>`
       : '',
-    context.testGapHints && context.testGapHints.length > 0
-      ? `<test_gap_hints>
-  ${context.testGapHints.join('\n  ')}
-</test_gap_hints>`
-      : '',
     context.protocolMatch
       ? `<protocol_context>
   <protocol>${context.protocolMatch.entry.displayName}</protocol>
@@ -954,13 +1192,40 @@ ${context.huntMemoryContext}
   <runtime_signals>${(context.protocolRuntimeSignals ?? []).join(' | ')}</runtime_signals>
 </protocol_context>`
       : '',
+    invariantTargets || '',
+    context.testGapHints && context.testGapHints.length > 0
+      ? `<test_gap_hints>
+  ${context.testGapHints.join('\n  ')}
+</test_gap_hints>`
+      : '',
     evidenceCorpus,
     `<code_to_audit>
 ${codeContent}
 </code_to_audit>`,
-  );
+  ].filter((s) => s && s.length > 0);
 
-  return parts.join('\n\n');
+  // VARIABLE TAIL — priorContext (round-N-specific) and memory bundles
+  // (per-hunter-type but may evolve as memory store changes). Postmortem
+  // attack memory is per-hunter so it COULD go in the prefix; placed in
+  // tail because the postmortem store updates more often than the audit
+  // corpus and we want to avoid cache invalidation churn.
+  const tailParts: string[] = [];
+  if (priorContext) tailParts.push(priorContext);
+  if (context.huntMemoryContext) {
+    tailParts.push(`<argus_memory>
+${context.huntMemoryContext}
+</argus_memory>`);
+  }
+  if (context.attackMemoryContext) tailParts.push(context.attackMemoryContext);
+  if (postMortemAttackMemory) tailParts.push(postMortemAttackMemory);
+
+  const cacheablePrefix = cacheableParts.join('\n\n');
+  const variableTail = tailParts.join('\n\n');
+  const prompt = variableTail.length > 0
+    ? `${cacheablePrefix}\n\n${variableTail}`
+    : cacheablePrefix;
+
+  return { prompt, cacheablePrefix, variableTail };
 }
 
 function evidenceRetrievalQuery(context: AuditContext, hunterType: HunterType, codeContent: string): string {
@@ -1496,9 +1761,31 @@ export async function runCoordinator(
       config.type,
       buildHunterSurfaceIntent(config.type as HunterType, selectedFiles, context.surfaceContext),
     );
-    console.error(
-      `[HUNT] Hunter scope ${config.type}: ${selectedFiles.length} file(s), ${selectedFiles.reduce((sum, file) => sum + file.chars, 0).toLocaleString()} chars`,
+    // Log top-3 files by size so operators can see at a glance whether the
+    // hunter is looking at the right targets (e.g., precision-boundaries on
+    // Midnight previously got 1 file / 188 chars — the IOracle interface —
+    // and never saw Midnight.sol). Verbosity controlled via
+    // ARGUS_HUNTER_SCOPE_LOG_FILES (default 3, set to 0 to disable).
+    const topFilesLogCount = Math.max(
+      0,
+      Number(process.env.ARGUS_HUNTER_SCOPE_LOG_FILES ?? '') || 3,
     );
+    const totalChars = selectedFiles.reduce((sum, file) => sum + file.chars, 0);
+    console.error(
+      `[HUNT] Hunter scope ${config.type}: ${selectedFiles.length} file(s), ${totalChars.toLocaleString()} chars`,
+    );
+    if (topFilesLogCount > 0 && selectedFiles.length > 0) {
+      const top = [...selectedFiles]
+        .sort((a, b) => b.chars - a.chars)
+        .slice(0, topFilesLogCount);
+      const sample = top
+        .map((f) => `${f.path.split('/').slice(-2).join('/')} (${f.chars.toLocaleString()}c)`)
+        .join(', ');
+      const overflow = selectedFiles.length > topFilesLogCount
+        ? `, +${selectedFiles.length - topFilesLogCount} more`
+        : '';
+      console.error(`[HUNT] Hunter scope ${config.type} top: ${sample}${overflow}`);
+    }
   }
   context.hunterSurfaceIntents = Object.fromEntries(hunterSurfaceIntents);
 
@@ -1793,36 +2080,65 @@ export async function runCoordinator(
       roundOneWasBarren = true;
     }
 
-    if (roundOneWasBarren && roundNum === 1 && roundsToRun > 1) {
-      const implementationBearing = context.surfaceContext?.scopeSufficiency === 'implementation-bearing';
-      const selectionMode = context.recon.hunterSelectionMode ?? 'default';
-      const hasPathHunter = metaConfigs.some((config) => config.type === 'path-hunter');
-      const canFallbackToFreshPathHunter =
-        runMetaHunters &&
-        hasPathHunter &&
-        implementationBearing &&
-        selectionMode === 'guided';
-
-      if (canFallbackToFreshPathHunter) {
-        console.error('[HUNT] Round 1 was barren; skipping follow-on pattern rounds and falling back to a fresh path-hunter pass');
-      } else {
-        console.error('[HUNT] Stopping after round 1: no findings and no rejections to build on');
-      }
+    // BARREN-ROUND-1 HANDLING (2026-06-03 reversal).
+    //
+    // The legacy behavior was: if round 1 produced nothing, break out of
+    // the round loop entirely. The reasoning ("no findings and no
+    // rejections to build on") is wrong — round 2 + round 3 run at
+    // ESCALATED effort and re-process the same code with a "refute or
+    // build on prior candidates" directive. Even with no candidates
+    // from round 1, a stronger effort pass can still surface novel
+    // findings that the round-1 budget didn't allow. Skipping rounds
+    // 2-3 on a barren round 1 is exactly the wrong move on a well-
+    // defended protocol where round-1 low effort can't crack the surface.
+    //
+    // New behavior: always continue to rounds 2-3. The earlier "fresh
+    // path-hunter pass" fallback was a workaround for the same root
+    // cause; with the round loop continuing, the meta-hunter dispatch
+    // at the END of the round loop handles synthesis correctly.
+    //
+    // Opt back into the legacy break via
+    // ARGUS_BREAK_ON_BARREN_ROUND1=1 — defensive escape hatch for the
+    // rare case where round 1 truly indicates a wrong scope and rounds
+    // 2-3 will only waste tokens.
+    if (
+      roundOneWasBarren &&
+      roundNum === 1 &&
+      roundsToRun > 1 &&
+      process.env.ARGUS_BREAK_ON_BARREN_ROUND1 === '1'
+    ) {
+      console.error(
+        '[HUNT] Round 1 barren AND ARGUS_BREAK_ON_BARREN_ROUND1=1 set; stopping. Default behavior would continue to round 2-3 at escalated effort.',
+      );
       endedEarlyAfterBarrenRoundOne = true;
       break;
     }
+    if (roundOneWasBarren && roundNum === 1 && roundsToRun > 1) {
+      console.error(
+        '[HUNT] Round 1 barren — continuing to round 2 at escalated effort. ' +
+        'Rounds 2-3 re-run with refute-or-build directive; LLMs sometimes ' +
+        'surface novel findings from re-reading the same code at higher effort.',
+      );
+    }
 
-    // Round-1-sufficient early exit. Rounds 2-3 are higher-effort refinement
-    // passes that, in practice, also catch the brunt of SDK idle-timeouts
-    // (longer per-call thinking windows = more chances for a streaming
-    // stall). When round 1 already produced enough candidates to keep the
-    // falsifier busy, the marginal value of grinding rounds 2-3 is low and
-    // the idle-timeout cost is high — observed 66% timeout rate on a recent
-    // Optimism run that lost 12 / 18 follow-on calls to no-progress stalls.
+    // ROUND-1-SUFFICIENT EARLY EXIT (2026-06-03 reversal).
     //
-    // Threshold tunable via ARGUS_HUNT_ROUND1_SUFFICIENT_CANDIDATES; default 6.
-    // Set to 0 to disable the gate (force all rounds to run).
-    const sufficientThreshold = Number(process.env.ARGUS_HUNT_ROUND1_SUFFICIENT_CANDIDATES ?? 6);
+    // The legacy default was: if round 1 produced ≥ 6 findings+candidates,
+    // skip rounds 2-3. The reasoning was "keep falsifier busy, dodge SDK
+    // idle-timeouts on long round 2-3 thinking windows". Observed in the
+    // polygon-run3 trace as `8 candidates ≥ 6; skipping follow-on pattern
+    // rounds` — which directly contradicts the user's standing directive
+    // "i don't care if resources are wasted, don't leave out any valuable
+    // thing". A round-1 batch at LOW effort cannot exhaustively reason;
+    // rounds 2-3 at escalated effort have a chance to surface findings
+    // round 1 missed, especially with the audit-rediscovery tagger now
+    // suppressing known-issue noise so rounds 2-3 don't grind on the
+    // already-disclosed surface.
+    //
+    // New default: 0 = gate disabled, ALL rounds run. Opt back into the
+    // legacy savings via ARGUS_HUNT_ROUND1_SUFFICIENT_CANDIDATES=6 (or
+    // any positive integer) for cost-bounded scoped runs.
+    const sufficientThreshold = Number(process.env.ARGUS_HUNT_ROUND1_SUFFICIENT_CANDIDATES ?? 0);
     if (
       roundNum === 1 &&
       sufficientThreshold > 0 &&
@@ -1830,7 +2146,7 @@ export async function runCoordinator(
       (roundFindingsCount + roundCandidatesCount) >= sufficientThreshold
     ) {
       console.error(
-        `[HUNT] Round 1 produced ${roundFindingsCount} findings + ${roundCandidatesCount} candidates (≥ ${sufficientThreshold}); skipping follow-on pattern rounds (override via ARGUS_HUNT_ROUND1_SUFFICIENT_CANDIDATES=0)`,
+        `[HUNT] Round 1 produced ${roundFindingsCount} findings + ${roundCandidatesCount} candidates (≥ ${sufficientThreshold}); skipping follow-on pattern rounds — opt-in via ARGUS_HUNT_ROUND1_SUFFICIENT_CANDIDATES=${sufficientThreshold}. Unset (or =0) to force all rounds.`,
       );
       break;
     }
@@ -1865,88 +2181,137 @@ export async function runCoordinator(
     // hardcoded `hunter: 'path-hunter'`, mislabeling every chain-hunter /
     // adversarial crash as a path-hunter error.
     type PromiseMeta = { hunterType: string; batchIdx: number };
-    const metaPromises: Array<Promise<SingleRunResult>> = [];
-    const metaPromiseOwners: PromiseMeta[] = [];
-
-    for (const metaConfig of metaConfigs) {
-      const batches = hunterBatches.get(metaConfig.type) ?? [];
-      for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
-        metaPromises.push(
-          runMetaHunterCall(
-            metaConfig,
-            batchIdx,
-            batches[batchIdx],
-            systemPrompts.get(metaConfig.type)!,
-            cumulativeFindings,
-            cumulativeRejections,
-            cumulativeCandidates,
-            context,
-            tracer,
-            metaSpanId,
-          ),
-        );
-        metaPromiseOwners.push({ hunterType: metaConfig.type, batchIdx });
-      }
-    }
-
-    const metaResults = await Promise.allSettled(metaPromises);
     let metaFindingsCount = 0;
 
-    for (let i = 0; i < metaResults.length; i++) {
-      const settled = metaResults[i];
-      const owner = metaPromiseOwners[i] ?? { hunterType: 'unknown', batchIdx: 0 };
-      if (settled.status === 'fulfilled') {
-        const r = settled.value;
-        allHunterResults.push({
-          hunter: r.hunterType,
-          round: 0, // meta-round
-          batch: r.batch,
-          model: r.model,
-          findingsCount: r.findings.length,
-          candidatesCount: r.candidates.length,
-          rejectionsCount: r.rejections.length,
-          costUsd: r.costUsd,
-          durationMs: r.durationMs,
-          effort: r.effort,
-          outputStatus: r.outputStatus,
-          invalidCandidates: r.invalidCandidates,
-          normalizationWarnings: r.normalizationWarnings,
-          rawOutputChars: r.rawOutputChars,
-        });
-        if (r.outputStatus !== 'ok') {
-          hunterOutputIssues.push({
+    // Inline helper: dispatch a wave of meta configs in parallel, collect
+    // their results into cumulative + global aggregates, and return the
+    // candidates produced by this wave so the next wave can see them.
+    // Used to split the meta phase into two sub-waves (slot-graph first,
+    // then chain-hunter + adversarial) so slot-graph's REAL verdicts flow
+    // into chain-hunter as `<slot_graph_composition_seeds>`. Without this
+    // split, all meta hunters run in parallel and chain-hunter sees only
+    // pattern-hunter candidates as priorCandidates.
+    const dispatchMetaWave = async (
+      configs: HunterConfig[],
+      priorFindings: PriorFinding[],
+      priorRejections: PriorRejection[],
+      priorCandidates: PriorCandidate[],
+    ): Promise<CandidateV2[]> => {
+      const promises: Array<Promise<SingleRunResult>> = [];
+      const owners: PromiseMeta[] = [];
+      for (const metaConfig of configs) {
+        const batches = hunterBatches.get(metaConfig.type) ?? [];
+        for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+          promises.push(
+            runMetaHunterCall(
+              metaConfig,
+              batchIdx,
+              batches[batchIdx],
+              systemPrompts.get(metaConfig.type)!,
+              priorFindings,
+              priorRejections,
+              priorCandidates,
+              context,
+              tracer,
+              metaSpanId,
+            ),
+          );
+          owners.push({ hunterType: metaConfig.type, batchIdx });
+        }
+      }
+
+      const settledList = await Promise.allSettled(promises);
+      const waveCandidates: CandidateV2[] = [];
+
+      for (let i = 0; i < settledList.length; i++) {
+        const settled = settledList[i];
+        const owner = owners[i] ?? { hunterType: 'unknown', batchIdx: 0 };
+        if (settled.status === 'fulfilled') {
+          const r = settled.value;
+          allHunterResults.push({
             hunter: r.hunterType,
-            round: 0,
+            round: 0, // meta-round
             batch: r.batch,
             model: r.model,
+            findingsCount: r.findings.length,
+            candidatesCount: r.candidates.length,
+            rejectionsCount: r.rejections.length,
+            costUsd: r.costUsd,
+            durationMs: r.durationMs,
+            effort: r.effort,
             outputStatus: r.outputStatus,
             invalidCandidates: r.invalidCandidates,
             normalizationWarnings: r.normalizationWarnings,
             rawOutputChars: r.rawOutputChars,
           });
+          if (r.outputStatus !== 'ok') {
+            hunterOutputIssues.push({
+              hunter: r.hunterType,
+              round: 0,
+              batch: r.batch,
+              model: r.model,
+              outputStatus: r.outputStatus,
+              invalidCandidates: r.invalidCandidates,
+              normalizationWarnings: r.normalizationWarnings,
+              rawOutputChars: r.rawOutputChars,
+            });
+          }
+          totalCost += r.costUsd;
+          allFindings.push(...r.findings);
+          allCandidates.push(...r.candidates);
+          waveCandidates.push(...r.candidates);
+          metaFindingsCount += r.findings.length;
+        } else {
+          const err = settled.reason instanceof Error
+            ? settled.reason.message
+            : String(settled.reason);
+          allHunterResults.push({
+            hunter: owner.hunterType,
+            round: 0,
+            batch: owner.batchIdx,
+            model: 'unknown',
+            findingsCount: 0,
+            candidatesCount: 0,
+            rejectionsCount: 0,
+            costUsd: 0,
+            durationMs: 0,
+            effort: 'unknown',
+            error: err,
+          });
         }
-        totalCost += r.costUsd;
-        allFindings.push(...r.findings);
-        allCandidates.push(...r.candidates);
-        metaFindingsCount += r.findings.length;
-      } else {
-        const err = settled.reason instanceof Error
-          ? settled.reason.message
-          : String(settled.reason);
-        allHunterResults.push({
-          hunter: owner.hunterType,
-          round: 0,
-          batch: owner.batchIdx,
-          model: 'unknown',
-          findingsCount: 0,
-          candidatesCount: 0,
-          rejectionsCount: 0,
-          costUsd: 0,
-          durationMs: 0,
-          effort: 'unknown',
-          error: err,
-        });
       }
+
+      return waveCandidates;
+    };
+
+    // Wave 1: slot-graph alone. Runs FIRST so its surviving candidates can
+    // be injected as composition seeds for wave 2's chain-hunter.
+    const wave1Configs = metaConfigs.filter((c) => c.type === 'slot-graph');
+    const wave2Configs = metaConfigs.filter((c) => c.type !== 'slot-graph');
+
+    let wave1Candidates: CandidateV2[] = [];
+    if (wave1Configs.length > 0) {
+      wave1Candidates = await dispatchMetaWave(
+        wave1Configs,
+        cumulativeFindings,
+        cumulativeRejections,
+        cumulativeCandidates,
+      );
+    }
+
+    // Wave 2: everyone else (chain-hunter, adversarial, path-hunter alias).
+    // Sees the wave-1 slot-graph candidates as part of priorCandidates so
+    // `buildSlotGraphCompositionSeedsSegment` can render them in chain-
+    // hunter's payload. Wave-1 returns `CandidateV2[]` (raw hunter output);
+    // convert to `PriorCandidate[]` to match the dispatch signature.
+    if (wave2Configs.length > 0) {
+      const wave1AsPrior = wave1Candidates.map(candidateToPriorCandidate);
+      await dispatchMetaWave(
+        wave2Configs,
+        cumulativeFindings,
+        cumulativeRejections,
+        [...cumulativeCandidates, ...wave1AsPrior],
+      );
     }
 
     tracer.endSpan(metaSpanId, { meta_findings: metaFindingsCount });
@@ -2067,9 +2432,125 @@ export async function runCoordinator(
     total_cost_usd: totalCost,
   });
 
+  // AUDIT-REDISCOVERY CANDIDATE TAGGING (protocol-agnostic). Runs after
+  // all hunter output is collected but BEFORE candidate-promotion sees the
+  // candidate ledger. Every candidate is checked against the matched
+  // protocol profile's `historicalExploitClasses` regardless of the
+  // hunter-assigned status — we don't trust the hunter to always
+  // self-falsify a re-discovery.
+  //
+  // Tagged candidates carry the matched class so candidate-promotion can
+  // refuse to promote them to findings, and the report layer can bucket
+  // them into an explicit AUDIT-REDISCOVERY section.
+  //
+  // FINDINGS are tagged elsewhere: the falsifier audit-rediscovery gate
+  // (src/verify/falsifier.ts) handles already-elevated findings during
+  // falsification, setting `falsification.status = 'triage' | 'needs-context'`
+  // and `reportabilityBlocker = 'AUDIT-REDISCOVERY: ...'`. Doing it twice
+  // here would double-prefix the blocker string. Single source of truth
+  // per finding.
+  const protocolEntry = context.protocolMatch?.entry;
+  const historicalClasses = protocolEntry?.historicalExploitClasses ?? [];
+  const typedRules = protocolEntry?.notABugRules ?? [];
+  const protocolId = protocolEntry?.id ?? 'unknown';
+  const dedupedCandidates = deduplicateCandidates(allCandidates);
+  let auditRediscoveryTagged = 0;
+  let notABugRuleTagged = 0;
+
+  // Convert a candidate to the FindingV2 shape the matcher consumes.
+  // Hoist out of the loop so we only build the shim object once per
+  // candidate even when both matchers run.
+  const candidateToFindingShape = (c: CandidateV2): FindingV2 => ({
+    id: c.id,
+    type: c.type as FindingV2['type'],
+    severity: (c.severityGuess ?? 'medium') as FindingV2['severity'],
+    confidence: 0,
+    chain: 'evm' as FindingV2['chain'],
+    file: c.file,
+    lines: c.lines ?? [1, 1],
+    function: c.function,
+    codeSnippet: '',
+    description: c.hypothesis,
+    brokenAssumption: c.rootCause ?? c.invariant,
+    exploitScenario: [c.evidence, c.nextProbe].filter(Boolean) as string[],
+    prerequisites: [],
+    recommendation: '',
+    references: [],
+    validated: false,
+    excluded: false,
+    trace_id: '',
+    audit_id: '',
+    perspective: c.hunter,
+  });
+
+  if (historicalClasses.length > 0 || typedRules.length > 0) {
+    for (const candidate of dedupedCandidates) {
+      // (a) historicalExploitClasses match — already-public exploit class.
+      if (historicalClasses.length > 0) {
+        const match = matchesHistoricalExploitClass(
+          {
+            type: candidate.type,
+            description: candidate.hypothesis,
+            brokenAssumption: candidate.rootCause ?? candidate.invariant,
+            exploitScenario: [candidate.evidence, candidate.nextProbe].filter(Boolean) as string[],
+          },
+          historicalClasses,
+        );
+        if (match) {
+          candidate.auditRediscoveryMatch = {
+            matchedClass: match.class,
+            phraseHits: match.phraseHits,
+            overlapCount: match.overlapCount,
+            overlapRatio: match.overlapRatio,
+          };
+          auditRediscoveryTagged++;
+        }
+      }
+
+      // (b) typed notABugRule match with authoritative-docs gating.
+      // Mirrors falsifier.ts:1018-1063 auto-reject logic for findings,
+      // applied symmetrically at candidate stage. Only rules that cite
+      // authoritative documentation (Spearbit/Blackthorn/Immunefi/CVE/
+      // protocol docs) trigger the block — softer "convention" rules are
+      // left for the falsifier's severity-aware downgrade path.
+      if (typedRules.length > 0 && !candidate.notABugRuleMatch) {
+        const matches = matchNotABugRules(
+          candidateToFindingShape(candidate),
+          typedRules,
+          { protocolId },
+          { validateAtLoad: false },
+        );
+        // pickActiveMatch with score >= 0.6 + confidence >= medium mirrors
+        // the active threshold used in falsifier.ts:999.
+        const active = pickActiveMatch(matches.filter((m) => m.score >= 0.6), 'medium');
+        if (active && citesAuthoritativeDocumentation(active.rule.killReason ?? '')) {
+          candidate.notABugRuleMatch = {
+            ruleId: active.rule.id,
+            killReason: preserveForTrace(active.rule.killReason ?? ''),
+            score: active.score,
+            confidence: active.rule.confidence ?? 'medium',
+          };
+          notABugRuleTagged++;
+        }
+      }
+    }
+
+    if (auditRediscoveryTagged > 0 || notABugRuleTagged > 0) {
+      console.error(
+        `[HUNT] Candidate audit-rediscovery tagger: ` +
+        `${auditRediscoveryTagged} historicalExploitClass match(es) ` +
+        `(of ${historicalClasses.length} class entries), ` +
+        `${notABugRuleTagged} authoritative-docs notABugRule match(es) ` +
+        `(of ${typedRules.length} typed rules) ` +
+        `against protocol '${protocolId}'. ` +
+        `Tagged candidates will NOT be promoted to findings.`
+      );
+    }
+  }
+
   return {
     findings: deduped,
-    candidates: deduplicateCandidates(allCandidates),
+    candidates: dedupedCandidates,
     totalFindingsRaw: allFindings.length,
     hunterResults: allHunterResults,
     hunterOutputIssues,
@@ -2102,7 +2583,36 @@ async function runMetaHunterCall(
     parentSpanId,
   );
 
-  const effort = 'max' as const; // meta-hunters get max effort — they synthesize
+  // Meta-hunter effort is split per type, NOT a single 'max' hardcode.
+  // History: the original line was `const effort = 'max' as const` and the
+  // Fix #3 from 2026-06-02 attempted to dial adversarial down via
+  // DEFAULT_EFFORT.hunter_adversarial — that field is never consulted on
+  // this path, so the change had ZERO runtime effect. Result observed in
+  // the post-fix run: `[adversarial] 0 findings, 0 candidates ($4.0919)`
+  // because at `max` on Opus 4.7 the extended-thinking budget swallows
+  // the output budget and the model exits before emitting structured JSON.
+  //
+  //   - adversarial: 'high' — reasoning capacity is still substantial
+  //     (Opus 4.7) but the output budget is preserved. The hunter's job
+  //     is to compose adversarial attack chains, not exhaustive proof —
+  //     a smaller thinking budget is appropriate.
+  //   - chain-hunter / path-hunter: 'max' kept — these genuinely benefit
+  //     from deep synthesis of the relational graph and prior candidates;
+  //     they tend to emit terse single-line citations so the output budget
+  //     isn't strained the same way.
+  //
+  // Override via ARGUS_META_HUNTER_EFFORT={low|medium|high|xhigh|max} as
+  // an escape hatch — applies to all meta types uniformly.
+  const envEffort = (process.env.ARGUS_META_HUNTER_EFFORT ?? '').toLowerCase();
+  const isValidEffort = (
+    e: string,
+  ): e is 'low' | 'medium' | 'high' | 'xhigh' | 'max' =>
+    e === 'low' || e === 'medium' || e === 'high' || e === 'xhigh' || e === 'max';
+  const effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' = isValidEffort(envEffort)
+    ? envEffort
+    : config.type === 'adversarial'
+      ? 'high'
+      : 'max';
   let lastProgressLine = '';
   const onProgress = (phase: string, progress: number, message?: string) => {
     const normalized = Number.isFinite(progress) && progress > 0
@@ -2159,6 +2669,15 @@ async function runMetaHunterCall(
   const { directive: unavailableDirective, slice: relationalSlice } =
     buildChainHunterRelationalSegment(config.type, context);
   const invariantsSegment = buildProtocolInvariantsSegment(config.type, context);
+  const slotGraphSegment = buildSlotGraphSegment(config.type, context);
+  // Slot-graph composition seeds — chain-hunter only, only meaningful when
+  // slot-graph ran first and produced surviving candidates in the same meta
+  // phase. Empty for any other hunter or when no slot-graph candidates
+  // exist in priorCandidates yet.
+  const slotGraphSeedsSegment = buildSlotGraphCompositionSeedsSegment(
+    config.type,
+    priorCandidates,
+  );
 
   const priorContext = [
     buildRootCauseContext(priorFindings, priorRejections),
@@ -2166,17 +2685,66 @@ async function runMetaHunterCall(
   ].filter(Boolean).join('\n\n');
 
   const codeContent = formatBatchCode(batch, context.profile.language);
-  const synthesisDirective = [
-    '<meta_hunter_task>',
-    'You are operating on deduplicated root causes from earlier rounds, not fresh raw findings.',
-    'Only emit a finding if you either:',
-    '1. compose multiple prior root causes into a new exploit chain, or',
-    '2. discover a materially broader root cause that collapses weaker variants into one stronger attack-centric report.',
-    '3. find a code path that violates one of the explicit `<protocol_invariants>` listed below.',
-    'If you cannot produce a stronger synthesized attack than the prior root causes/candidates already imply, AND no invariant-violation path exists, return {"findings":[],"candidates":[]}.',
-    '</meta_hunter_task>',
-  ].join('\n');
-  const userPrompt = buildHunterPayload(
+  // Per-hunter meta-task directive. Slot-graph and chain-hunter both need
+  // different framing than the original "compose stronger chains from prior
+  // findings or return empty" directive — verified broken in run9:
+  //   - slot-graph received the directive AND its own "judge each
+  //     hypothesis" prompt. The LLM tried to obey both, blew the output
+  //     budget on H-001, then emitted a fallback empty JSON.
+  //   - chain-hunter literally followed the directive and returned
+  //     `{"findings":[],"candidates":[]}` (31 chars) because prior
+  //     candidates were dominated by acknowledged-class re-discoveries —
+  //     no "stronger chain" existed by the directive's bar.
+  const synthesisDirective = (() => {
+    if (config.type === 'slot-graph') {
+      // Slot-graph's task is structured judgment of pre-computed
+      // (W, R, gates) hypotheses — NOT synthesis from prior findings.
+      // The <slot_graph_hypotheses> block is its input; the slot-graph.md
+      // prompt is its task. No meta directive needed.
+      return '';
+    }
+    if (config.type === 'chain-hunter' || config.type === 'path-hunter') {
+      // Chain-hunter composes multi-step chains. Allow it to emit
+      // candidates with `status: needs-context` for the most plausible
+      // chains even when they're not strictly STRONGER than prior
+      // findings — corroborating composition has value when prior
+      // candidates are mostly known classes.
+      //
+      // The "SHOULD NOT return empty" rule was added to fix run9's
+      // chain-hunter returning exactly `{}` on dominated-by-known-class
+      // priors. With slot-graph seeds now also injected, the input space
+      // is richer — but if seeds + invariants + prior all yield no
+      // plausible composition, forcing a low-quality emission just
+      // pollutes the falsifier. The directive now permits empty output
+      // when every source is genuinely weak.
+      return [
+        '<meta_hunter_task>',
+        'You compose multi-step attack chains across the relational graph using prior findings, slot-graph composition seeds, and protocol invariants as seed material.',
+        'Emit:',
+        '  1. A FINDING when a composed chain demonstrates a NEW exploit not visible in any single prior root cause.',
+        '  2. A CANDIDATE (status: needs-context) for the most plausible composed chain you can build from the prior material, even if you cannot prove novelty.',
+        '  3. A FINDING when a code path violates one of the explicit `<protocol_invariants>` listed below.',
+        'You MAY return an empty result ONLY if ALL of the following hold:',
+        '  (a) `<slot_graph_composition_seeds>` is absent or contains no seed with non-trivial graph fan-out reachable from an attacker-controlled entry, AND',
+        '  (b) `<prior_audit_context>` contains only acknowledged-class re-discoveries with no composable extension, AND',
+        '  (c) No protocol invariant has a defensible violation path through the relational graph.',
+        'Otherwise, emit the strongest candidate-grade composition you can defend and let the falsifier disprove it. Forcing weak compositions when all three inputs are genuinely empty just pollutes the ledger.',
+        '</meta_hunter_task>',
+      ].join('\n');
+    }
+    // Default meta-hunter directive (adversarial + future meta types).
+    return [
+      '<meta_hunter_task>',
+      'You are operating on deduplicated root causes from earlier rounds, not fresh raw findings.',
+      'Only emit a finding if you either:',
+      '1. compose multiple prior root causes into a new exploit chain, or',
+      '2. discover a materially broader root cause that collapses weaker variants into one stronger attack-centric report.',
+      '3. find a code path that violates one of the explicit `<protocol_invariants>` listed below.',
+      'If you cannot produce a stronger synthesized attack than the prior root causes/candidates already imply, AND no invariant-violation path exists, return {"findings":[],"candidates":[]}.',
+      '</meta_hunter_task>',
+    ].join('\n');
+  })();
+  const payload = buildHunterPayload(
     priorContext,
     context,
     config.type as HunterType,
@@ -2184,6 +2752,8 @@ async function runMetaHunterCall(
       synthesisDirective,
       unavailableDirective,
       invariantsSegment,
+      slotGraphSegment,
+      slotGraphSeedsSegment,
       relationalSlice,
       preamble,
       codeContent,
@@ -2193,11 +2763,12 @@ async function runMetaHunterCall(
   try {
     const result: AgentCallResult = await agentCallAuto(
       {
-        prompt: userPrompt,
+        prompt: payload.variableTail.length > 0 ? payload.variableTail : payload.prompt,
+        cacheableUserPrefix: payload.variableTail.length > 0 ? payload.cacheablePrefix : undefined,
         model: config.model,
         systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
         callName: `hunter_${config.type}_meta_b${batchIdx}`,
-        maxTurns: hunterMaxTurns(),
+        maxTurns: metaHunterMaxTurns(),
         effort,
         cwd: context.repoPath,
         outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
@@ -2245,6 +2816,14 @@ async function runMetaHunterCall(
       normalization_warnings: parsedOutput.normalizationWarnings,
       output_status: parsedOutput.outputStatus,
       raw_output_chars: result.text.length,
+      // Preserve the FULL raw model output in the trace. When a hunter
+      // emits 0 findings + 0 candidates (e.g., the polygon-run3
+      // adversarial $2.65 zero-output case), the only forensic signal
+      // left is the raw text — without it we can't tell whether the
+      // model produced no output, malformed JSON, an error message, or
+      // ran out of budget mid-emit. Disk space is cheaper than re-running.
+      // Cap via ARGUS_TRACE_TRUNCATE_CHARS (default unlimited).
+      raw_output: preserveForTrace(result.text),
       cost_usd: result.costUsd,
     });
 
@@ -2365,13 +2944,15 @@ async function runSingleHunterCall(
   const { directive: unavailableDirectiveSingle, slice: relationalSliceSingle } =
     buildChainHunterRelationalSegment(config.type, context);
   const invariantsSegmentSingle = buildProtocolInvariantsSegment(config.type, context);
-  const userPrompt = buildHunterPayload(
+  const slotGraphSegmentSingle = buildSlotGraphSegment(config.type, context);
+  const payload = buildHunterPayload(
     priorContext,
     context,
     config.type as HunterType,
     [
       unavailableDirectiveSingle,
       invariantsSegmentSingle,
+      slotGraphSegmentSingle,
       relationalSliceSingle,
       preamble,
       codeContent,
@@ -2381,7 +2962,8 @@ async function runSingleHunterCall(
   try {
     const result: AgentCallResult = await agentCallAuto(
       {
-        prompt: userPrompt,
+        prompt: payload.variableTail.length > 0 ? payload.variableTail : payload.prompt,
+        cacheableUserPrefix: payload.variableTail.length > 0 ? payload.cacheablePrefix : undefined,
         model: config.model,
         systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
         callName: `hunter_${config.type}_round${round}_b${batchIdx}`,
@@ -2436,6 +3018,8 @@ async function runSingleHunterCall(
       normalization_warnings: parsedOutput.normalizationWarnings,
       output_status: parsedOutput.outputStatus,
       raw_output_chars: result.text.length,
+      // Full raw model output — see the meta-hunter span for rationale.
+      raw_output: preserveForTrace(result.text),
       cost_usd: result.costUsd,
       token_usage: result.usage,
     });
@@ -2593,6 +3177,7 @@ function candidateToPriorCandidate(candidate: CandidateV2): PriorCandidate {
     runtimeDependency: candidate.runtimeDependency,
     severityRationale: candidate.severityRationale,
     duplicateRisk: candidate.duplicateRisk,
+    hunter: candidate.hunter,
   };
 }
 

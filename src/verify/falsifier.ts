@@ -25,7 +25,7 @@ import { jsonrepair } from 'jsonrepair';
 
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole } from '../engine/sdk-client.js';
 import type { CallGraph } from '../context/deterministic.js';
-import type { Tracer } from '../trace/tracer.js';
+import { preserveForTrace, type Tracer } from '../trace/tracer.js';
 import type { DeploymentStatus, FindingV2, FalsificationResult, FalsificationAttempt, ProofLevel } from '../types/index.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { InvariantTarget } from '../invariants/targets.js';
@@ -40,6 +40,7 @@ import {
   canAutoDisproveNotABug as canAutoDisproveNotABugCore,
   citesAuthoritativeDocumentation,
   containsAny,
+  matchesHistoricalExploitClass,
   matchNotABugRules,
   matchesNotABug,
   MATERIAL_IMPACT_TERMS,
@@ -350,7 +351,7 @@ function appendExecutionProbeAttempt(
         description: 'Repository environment readiness probe',
         result: 'inconclusive',
         evidence: formatExecutionProbeEvidence(executionProbe),
-        execution_output: [executionProbe.stdout, executionProbe.stderr].filter(Boolean).join('\n').slice(0, 8_000),
+        execution_output: preserveForTrace([executionProbe.stdout, executionProbe.stderr].filter(Boolean).join('\n')),
       },
     ],
     environmentEvidence: [
@@ -388,11 +389,12 @@ function appendInvariantProbeAttempt(
           ? 'confirmed'
           : 'inconclusive',
         evidence: formatInvariantProbeEvidence(relevantProbeResults),
-        execution_output: relevantProbeResults
-          .map((probe) => [probe.stdout, probe.stderr].filter(Boolean).join('\n'))
-          .filter(Boolean)
-          .join('\n\n')
-          .slice(0, 8_000),
+        execution_output: preserveForTrace(
+          relevantProbeResults
+            .map((probe) => [probe.stdout, probe.stderr].filter(Boolean).join('\n'))
+            .filter(Boolean)
+            .join('\n\n'),
+        ),
       },
     ],
   };
@@ -479,6 +481,34 @@ export function isInvariantProbeRelevantToFinding(
     Boolean(functionName && functionName.length >= 4 && commandText.includes(functionName));
 
   return directPathOrFunctionMatch || (targetMatched && overlap >= 2) || (!targetMatched && overlap >= 4);
+}
+
+/**
+ * Stricter sibling of {@link isInvariantProbeRelevantToFinding}, used ONLY by
+ * the probe-failure resurrection gate (enforceProofFirstStatus). Requires a
+ * DIRECT binding between probe and finding — the cited file leaf or function
+ * name appears in the probe command, or they share an invariant target id.
+ * Deliberately DROPS the `overlap >= 4` token-similarity path: generic
+ * protocol-vocabulary overlap is enough to surface a probe NEXT TO a finding,
+ * but must never be enough for that probe's failure to CONFIRM the finding.
+ */
+export function isFindingSpecificInvariantProbe(
+  finding: FindingV2,
+  probe: Pick<InvariantExecutionProbeResult, 'targetIds' | 'plan'>,
+  invariantTargets: InvariantTarget[] | undefined = [],
+): boolean {
+  const relevantTargetIds = invariantTargetIdsForFinding(finding, invariantTargets);
+  const targetMatched =
+    relevantTargetIds.size > 0 &&
+    (probe.targetIds.some((targetId) => relevantTargetIds.has(targetId)) ||
+      probe.plan.targetIds.some((targetId) => relevantTargetIds.has(targetId)));
+  const commandText = probe.plan.command.join(' ').toLowerCase();
+  const fileLeaf = finding.file.split('/').pop()?.toLowerCase();
+  const functionName = finding.function?.toLowerCase();
+  const directPathOrFunctionMatch =
+    Boolean(fileLeaf && commandText.includes(fileLeaf)) ||
+    Boolean(functionName && functionName.length >= 4 && commandText.includes(functionName));
+  return directPathOrFunctionMatch || targetMatched;
 }
 
 function findingProbeText(finding: FindingV2): string {
@@ -604,6 +634,18 @@ function canConfirmWithProof(proofLevel: ProofLevel | undefined): boolean {
 }
 
 /**
+ * Statuses that a finding-specific failing invariant probe is allowed to
+ * promote to `confirmed`. EXCLUDES every validator REJECTION
+ * ('disproved'/'failed-validation'/'validator-error'/'validator-parse-error'/
+ * 'validator-inconclusive') — a probe failure must never override an explicit
+ * disproval. Only findings the validator left genuinely OPEN pending proof are
+ * resurrectable.
+ */
+function isResurrectablePendingStatus(status: ValidatorLikeResult['status']): boolean {
+  return status === 'triage' || status === 'needs-poc' || status === 'needs-context';
+}
+
+/**
  * Tag the falsification result with deployment status. For `local-only`
  * findings (cited file exists in the local repo but NOT in the pre-loaded
  * scope set — the F1-class pre-deployment regression case), promote any
@@ -692,10 +734,26 @@ function enforceProofFirstStatus(
     };
   }
 
+  // Probe-failure RESURRECTION. A failing invariant probe can promote a
+  // PENDING finding (one the validator left open for proof) to confirmed.
+  // This branch is strictly gated to prevent it from inverting the verdict:
+  //   1. Never resurrect a finding the validator explicitly REJECTED
+  //      ('disproved'/'design-decision' → status not in the pending set).
+  //      "Proof is proof" must never override an explicit disproval — a
+  //      generic red test elsewhere in the suite is not a refutation of the
+  //      validator's reasoning.
+  //   2. The proof-backed failing probe must be FINDING-SPECIFIC (direct
+  //      file/function/target binding), not merely token-overlapping. A
+  //      generic `forge test --match-contract X` whose suite happens to have
+  //      an unrelated failing test must not confirm this finding.
   if (
-    parsed.status !== 'confirmed' &&
+    isResurrectablePendingStatus(parsed.status) &&
     canConfirmWithProof(proofLevel) &&
-    relevantProbeResults.some(isProofBackedInvariantFailure)
+    relevantProbeResults.some(
+      (probe) =>
+        isProofBackedInvariantFailure(probe) &&
+        isFindingSpecificInvariantProbe(finding, probe, ctx.invariantTargets),
+    )
   ) {
     return {
       ...parsed,
@@ -834,7 +892,7 @@ export async function falsifyFinding(
       survived: false,
       status: staticFailure.status,
       method: 'deterministic_static_gate',
-      evidence: staticFailure.attempts[0]?.evidence.slice(0, 500),
+      evidence: preserveForTrace(staticFailure.attempts[0]?.evidence),
       deployment_status: deployment.status,
     });
     return {
@@ -872,7 +930,7 @@ export async function falsifyFinding(
       survived: false,
       status: citationFailure.status,
       method: 'invented_graph_citation',
-      evidence: citationFailure.attempts[0]?.evidence.slice(0, 500),
+      evidence: preserveForTrace(citationFailure.attempts[0]?.evidence),
       deployment_status: deployment.status,
     });
     return {
@@ -917,7 +975,7 @@ export async function falsifyFinding(
       survived: false,
       status: sourceReadFailure.status,
       method: 'source_read_gate',
-      evidence: sourceReadFailure.attempts[0]?.evidence.slice(0, 500),
+      evidence: preserveForTrace(sourceReadFailure.attempts[0]?.evidence),
       deployment_status: deployment.status,
     });
     return {
@@ -980,9 +1038,78 @@ export async function falsifyFinding(
         },
         proofStatus: 'disproved',
         proofLevel: 'static',
-        reportabilityBlocker: `Out-of-scope attack class (${excluded.label}): ${excluded.evidence.slice(0, 200)}`,
+        reportabilityBlocker: `Out-of-scope attack class (${excluded.label}): ${preserveForTrace(excluded.evidence)}`,
       };
     }
+  }
+
+  // AUDIT-KNOWN-ISSUE REDISCOVERY GATE (protocol-agnostic, deterministic).
+  // If the candidate matches an entry in the protocol profile's
+  // `historicalExploitClasses` — short prose strings describing prior audit
+  // findings, post-mortems, and disclosed exploits — it MUST be triaged,
+  // not promoted. Bugs already in the public record never become
+  // "confirmed" regardless of LLM verdict. The downstream report
+  // aggregator can bucket all `reportabilityBlocker`s prefixed with
+  // `AUDIT-REDISCOVERY:` into a single informational doc.
+  //
+  // Runs BEFORE notABug-rule matching because the prose `notABug` corpus
+  // is curated guidance whose handling is severity-aware (high-impact
+  // claims survive as needs-context). historicalExploitClasses is the
+  // public record itself — re-litigating it is informational, never a
+  // "solid bug." A high-severity LLM hallucination on top of a known
+  // class is exactly what this gate is built to neutralize.
+  const protocolEntry = ctx.protocolMatch?.entry;
+  const historicalClasses = protocolEntry?.historicalExploitClasses ?? [];
+  const historicalMatch = matchesHistoricalExploitClass(finding, historicalClasses);
+  if (historicalMatch) {
+    const status: 'triage' | 'needs-context' =
+      finding.severity === 'critical' || finding.severity === 'high' ? 'needs-context' : 'triage';
+    const matchEvidence = `[AUDIT-REDISCOVERY] Matches historical exploit class on file ${protocolEntry?.id ?? 'unknown protocol profile'}: "${preserveForTrace(historicalMatch.class)}" (phraseHits=${historicalMatch.phraseHits}, overlap=${historicalMatch.overlapCount}, ratio=${historicalMatch.overlapRatio.toFixed(2)}).`;
+    tracer.endSpan(spanId, {
+      finding_id: finding.id,
+      survived: true,
+      status,
+      method: 'audit_known_issue_rediscovery_gate',
+      matched_class: preserveForTrace(historicalMatch.class),
+      phrase_hits: historicalMatch.phraseHits,
+      overlap_ratio: historicalMatch.overlapRatio,
+      deployment_status: deployment.status,
+    });
+    return {
+      ...finding,
+      falsification: {
+        finding_id: finding.id,
+        trace_id: spanId,
+        survived: true,
+        status,
+        proofLevel: 'static',
+        deploymentStatus: deployment.status,
+        deploymentEvidence: deployment.evidence,
+        reportabilityBlocker:
+          `AUDIT-REDISCOVERY: this finding pattern is in the protocol's public record (historicalExploitClasses on profile '${protocolEntry?.id ?? 'unknown'}'). Re-discoveries of disclosed exploits are aggregated into the informational section and never auto-promoted to a confirmed bug. Matched class: ${preserveForTrace(historicalMatch.class)}`,
+        attempts: [{
+          method: 'invariant_check',
+          description: `Candidate matches a known historical exploit class on the protocol profile. Re-discovery is informational, not a fresh finding.`,
+          result: 'inconclusive',
+          evidence: matchEvidence,
+        }],
+      },
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
+      reportabilityBlocker:
+        `AUDIT-REDISCOVERY: matches '${preserveForTrace(historicalMatch.class)}' in protocol profile's public exploit-class record.`,
+      reasoning: finding.reasoning
+        ? {
+            ...finding.reasoning,
+            evidence_against: [
+              ...finding.reasoning.evidence_against,
+              matchEvidence,
+            ],
+            resolution: 'rejected_by_falsifier',
+            resolution_reason: `Audit re-discovery (historical exploit class match)`,
+          }
+        : undefined,
+    };
   }
 
   // Pre-filter: check typed notABug rules FIRST (structural match), then
@@ -991,7 +1118,6 @@ export async function falsifyFinding(
   // matched-rule text. Severity-aware downgrade semantics from the
   // existing logic are preserved — typed rules do NOT auto-kill
   // high/critical findings; they supply cleaner provenance only.
-  const protocolEntry = ctx.protocolMatch?.entry;
   const typedRules = protocolEntry?.notABugRules ?? [];
   const typedMatches = typedRules.length > 0
     ? matchNotABugRules(finding, typedRules, { protocolId: protocolEntry?.id ?? 'unknown' })
@@ -1036,7 +1162,7 @@ export async function falsifyFinding(
           finding_id: finding.id,
           survived: false,
           method: 'not_a_bug_documented_design_auto_reject',
-          matched_rule: matchedRule.slice(0, 200),
+          matched_rule: preserveForTrace(matchedRule),
           phrase_hits: tightPhraseHits,
           overlap_ratio: tightOverlap.ratio,
         });
@@ -1050,14 +1176,14 @@ export async function falsifyFinding(
             proofLevel: 'static',
             attempts: [{
               method: 'invariant_check',
-              description: `Matches protocol not_a_bug rule that cites authoritative documentation (public docs / audit README / Immunefi exclusion). High-impact framing does not bypass documented design: ${matchedRule.slice(0, 300)}`,
+              description: `Matches protocol not_a_bug rule that cites authoritative documentation (public docs / audit README / Immunefi exclusion). High-impact framing does not bypass documented design: ${preserveForTrace(matchedRule)}`,
               result: 'disproved',
               evidence: `Tight match: phraseHits=${tightPhraseHits}, overlap.ratio=${tightOverlap.ratio.toFixed(2)}. Auto-rejected per documented-design rule.`,
             }],
           },
           proofStatus: 'disproved',
           proofLevel: 'static',
-          reportabilityBlocker: `Documented design (auto-rejected): ${matchedRule.slice(0, 240)}`,
+          reportabilityBlocker: `Documented design (auto-rejected): ${preserveForTrace(matchedRule)}`,
         };
       }
     }
@@ -1069,10 +1195,10 @@ export async function falsifyFinding(
         survived: true,
         status: highImpact ? 'needs-context' : 'triage',
         proofLevel: 'static',
-        reportabilityBlocker: `Matches protocol not_a_bug guidance but material-impact or high-severity claims require context/proof before dismissal: ${matchedRule.slice(0, 240)}`,
+        reportabilityBlocker: `Matches protocol not_a_bug guidance but material-impact or high-severity claims require context/proof before dismissal: ${preserveForTrace(matchedRule)}`,
         attempts: [{
           method: 'invariant_check',
-          description: `Protocol not_a_bug rule is treated as context, not disproval: ${matchedRule.slice(0, 300)}`,
+          description: `Protocol not_a_bug rule is treated as context, not disproval: ${preserveForTrace(matchedRule)}`,
           result: 'inconclusive',
           evidence: 'Known design guidance matched, but proof-first mode preserves this finding for manual review unless concrete negative evidence rules it out.',
         }],
@@ -1082,7 +1208,7 @@ export async function falsifyFinding(
         survived: true,
         status: result.status,
         method: 'not_a_bug_context_downgrade',
-        matched_rule: matchedRule.slice(0, 200),
+        matched_rule: preserveForTrace(matchedRule),
       });
       return {
         ...finding,
@@ -1097,7 +1223,7 @@ export async function falsifyFinding(
       finding_id: finding.id,
       survived: false,
       method: 'not_a_bug_pre_filter',
-      matched_rule: matchedRule.slice(0, 200),
+      matched_rule: preserveForTrace(matchedRule),
     });
     return {
       ...finding,
@@ -1109,7 +1235,7 @@ export async function falsifyFinding(
         proofLevel: 'static',
         attempts: [{
           method: 'invariant_check',
-          description: `Matches protocol not_a_bug rule: ${matchedRule.slice(0, 300)}`,
+          description: `Matches protocol not_a_bug rule: ${preserveForTrace(matchedRule)}`,
           result: 'disproved',
           evidence: `Protocol library not_a_bug rule match. This pattern is by design.`,
         }],
@@ -1119,7 +1245,7 @@ export async function falsifyFinding(
             ...finding.reasoning,
             evidence_against: [
               ...finding.reasoning.evidence_against,
-              `Matches curated not_a_bug rule: "${matchedRule.slice(0, 200)}"`,
+              `Matches curated not_a_bug rule: "${preserveForTrace(matchedRule)}"`,
             ],
             resolution: 'rejected_by_falsifier',
             resolution_reason: `Matches protocol library not_a_bug rule`,
@@ -1219,7 +1345,7 @@ export async function falsifyFinding(
       attempts: parsed.attempts.map((a) => ({
         method: a.method,
         result: a.result,
-        evidence_summary: a.evidence.slice(0, 240),
+        evidence_summary: preserveForTrace(a.evidence),
       })),
       methods_used: parsed.attempts.map((a) => a.method),
       taint_trace: taintTrace?.summary,
@@ -1236,8 +1362,14 @@ export async function falsifyFinding(
       reportabilityBlocker: parsed.reportabilityBlocker,
       proofObligations: parsed.proofObligations,
       coverageWarnings: parsed.coverageWarnings,
-      deploymentStatus: parsed.deploymentStatus,
-      deploymentEvidence: parsed.deploymentEvidence,
+      // Bug #6 fix: prefer the pre-computed deployment.status (ground truth
+      // from fileContentMap membership) over parsed.deploymentStatus (which
+      // depends on the validator response wrapping chain — observed missing
+      // on LLM-validated findings in audit cd75e5d2, leaving deployed scope-
+      // set files mis-tagged as `unknown` and excluded from the CLI's
+      // "immediately submittable" intersection).
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
       reasoning: finding.reasoning
         ? {
             ...finding.reasoning,
@@ -1441,12 +1573,17 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
   }, null, 2));
   parts.push('```');
 
-  // Corroboration signal — high-corroboration findings need stronger evidence to disprove
+  // Convergence signal — NOT a confidence boost. Multiple hunters share the
+  // same model priors and frequently converge on the SAME surface-level
+  // misread (wrong source file, wrong chain semantics, an audit fix they all
+  // missed). Treat agreement across hunters as a NOISE indicator, not as
+  // corroboration — apply TIGHTER source-read scrutiny, not a higher disproof
+  // bar. (This mirrors the convergent-hunter-noise gate at
+  // candidate-promotion.ts; the two stages must not disagree.)
   const corroboration = extractCorroborationCount(finding);
   if (corroboration > 1) {
     parts.push('');
-    parts.push(`**Corroboration:** This finding was independently reported by ${corroboration} different hunters/rounds.`);
-    parts.push(`A finding with this level of corroboration requires STRONG concrete evidence to disprove — multiple independent auditors identified this pattern.`);
+    parts.push(`**Convergence (NOISE check, not confidence):** ${corroboration} hunters/rounds independently flagged this. Hunters share priors and routinely converge on the same MISREAD — so convergence is a reason for MORE skepticism, not less. Before letting this survive, verify the cited file/line actually exhibits the claimed defect; do NOT treat the count as supporting evidence.`);
   }
 
   parts.push('');
@@ -1645,12 +1782,68 @@ function mapValidatedSeverity(
   return null;
 }
 
+/**
+ * Bug #7 fix: tolerant JSON extractor for validator responses that wrap the
+ * verdict object in prose + markdown code fences (a common LLM output shape
+ * — e.g., "Now I'll assemble the verdict. **Key observations...** ```json\n
+ * {...}\n```"). jsonrepair on the whole response fails because the prose
+ * isn't JSON. We strip code fences and isolate the LAST top-level `{...}`
+ * block before parsing; that block carries the verdict in the canonical
+ * validator schema. If no JSON-shaped block is found, returns null so the
+ * caller can fall back to validator-parse-error.
+ */
+function extractCanonicalVerdictBlock(text: string): string | null {
+  const trimmed = text.trim();
+
+  // Pull JSON from a fenced ```json ... ``` block if present (take the last one).
+  const fenceMatches = [...trimmed.matchAll(/```(?:json)?\s*\n([\s\S]*?)\n```/g)];
+  if (fenceMatches.length > 0) {
+    return fenceMatches[fenceMatches.length - 1][1].trim();
+  }
+
+  // Otherwise find the LAST balanced top-level {...} block.
+  let depth = 0;
+  let start = -1;
+  let lastBlock: string | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        lastBlock = trimmed.slice(start, i + 1);
+        start = -1;
+      }
+    }
+  }
+  return lastBlock;
+}
+
 function parseValidatorAsFalsification(
   text: string,
   finding: FindingV2,
 ): ValidatorLikeResult {
   try {
-    const repaired = jsonrepair(text.trim());
+    // Try direct parse first (legacy path: validator emits clean JSON).
+    let repaired: string;
+    try {
+      repaired = jsonrepair(text.trim());
+      // Probe that the repaired string actually starts with `{` — jsonrepair
+      // sometimes wraps prose with quotes instead of finding embedded JSON.
+      if (!repaired.trim().startsWith('{')) {
+        throw new Error('non-object repair');
+      }
+    } catch {
+      // Bug #7 fix: fall back to extracting the LAST JSON block. Catches the
+      // "prose around a ```json code fence```" shape that produced two
+      // validator-parse-error findings in audit cd75e5d2 even though the
+      // embedded verdict was a clean `"verdict": "false-positive"`.
+      const block = extractCanonicalVerdictBlock(text);
+      if (!block) throw new Error('no JSON block in validator response');
+      repaired = jsonrepair(block);
+    }
     const parsed = JSON.parse(repaired) as {
       verdict?: 'confirmed' | 'triage' | 'false-positive' | 'design-decision' | 'needs-context' | 'needs-poc';
       validatedSeverity?: string | null;
@@ -1704,7 +1897,7 @@ function parseValidatorAsFalsification(
               : verdict === 'false-positive' || verdict === 'design-decision'
                 ? 'disproved'
                 : 'inconclusive',
-        evidence: parsed.notes ?? parsed.impactAssessment ?? JSON.stringify(parsed.checklistResults ?? {}).slice(0, 2000),
+        evidence: parsed.notes ?? parsed.impactAssessment ?? preserveForTrace(JSON.stringify(parsed.checklistResults ?? {})),
       });
     }
 
@@ -1729,7 +1922,7 @@ function parseValidatorAsFalsification(
         '',
         'validator-parse-error',
         'Validator response parse failed',
-        text.slice(0, 2000),
+        preserveForTrace(text),
       ),
       validatedSeverity: null,
       proofLevel: 'none',

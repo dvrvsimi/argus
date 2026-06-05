@@ -29,15 +29,24 @@ export interface ScopeFilterResult {
 /**
  * Files that should never reach hunters regardless of what recon says.
  */
-function shouldExclude(filePath: string, content: string): string | null {
-  // Test files by path
-  if (/\btests?\//.test(filePath) && !/^src\//.test(filePath)) {
-    return 'Test file — not part of deployed contract';
-  }
+function shouldExclude(filePath: string, content: string, trustExplicitScope = false): string | null {
+  // Path-based test/benchmark heuristics are SKIPPED when the file came from a
+  // human-curated explicit scope. The `tests?/` rule matches any path segment
+  // named test/tests, which silently dropped in-scope contracts that legitimately
+  // live under `.../test/` or `lib/.../test/` directories — overriding the
+  // caller's curated scope. When the human put it in scope, trust them; only the
+  // genuinely-non-runtime exclusions (build scripts, proc-macros, files that are
+  // literally test modules by content) still apply below.
+  if (!trustExplicitScope) {
+    // Test files by path
+    if (/\btests?\//.test(filePath) && !/^src\//.test(filePath)) {
+      return 'Test file — not part of deployed contract';
+    }
 
-  // Benchmark files
-  if (/\bbenche?s?\//.test(filePath) || /_bench\.rs$/.test(filePath)) {
-    return 'Benchmark file — not part of deployed contract';
+    // Benchmark files
+    if (/\bbenche?s?\//.test(filePath) || /_bench\.rs$/.test(filePath)) {
+      return 'Benchmark file — not part of deployed contract';
+    }
   }
 
   // Build scripts
@@ -104,13 +113,15 @@ export async function filterScope(
   files: FileContent[],
   repoPath: string,
   chain: 'solana' | 'evm' | 'stellar',
+  options?: { trustExplicitScope?: boolean },
 ): Promise<ScopeFilterResult> {
   const kept: FileContent[] = [];
   const excluded: Array<{ path: string; reason: string }> = [];
+  const trustExplicitScope = options?.trustExplicitScope === true;
 
   for (const file of files) {
     // Check basic exclusions
-    const basicExclusion = shouldExclude(file.path, file.content);
+    const basicExclusion = shouldExclude(file.path, file.content, trustExplicitScope);
     if (basicExclusion) {
       excluded.push({ path: file.path, reason: basicExclusion });
       continue;

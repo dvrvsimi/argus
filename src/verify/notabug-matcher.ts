@@ -242,23 +242,32 @@ export function matchesNotABug(
     exploitScenario,
   ].join(' ').toLowerCase();
 
+  // Pick the BEST-scoring matching rule, not the first. The match set (and thus
+  // the suppression rate) is unchanged — but returning the first match let a
+  // loosely-related rule shadow a precise, source-cited one (the GraphTokenLock
+  // critical was attributed to an unrelated RecurringCollector rule). Specificity
+  // order: more literal-phrase hits first, then higher token overlap.
+  let best: { rule: string; phraseHits: number; overlap: number } | null = null;
   for (const rule of notABugRules) {
     if (requiresModelReviewDespiteNotABug(rule, findingText)) {
       continue;
     }
 
     const directPhraseHits = phraseHits(rule, findingText);
-    if (directPhraseHits >= 1) {
-      return rule;
-    }
-
     const overlap = tokenOverlapScore(rule, findingText);
-    if (overlap.overlap >= 4 && overlap.ratio >= 0.45) {
-      return rule;
+    const matches = directPhraseHits >= 1 || (overlap.overlap >= 4 && overlap.ratio >= 0.45);
+    if (!matches) continue;
+
+    if (
+      best === null ||
+      directPhraseHits > best.phraseHits ||
+      (directPhraseHits === best.phraseHits && overlap.overlap > best.overlap)
+    ) {
+      best = { rule, phraseHits: directPhraseHits, overlap: overlap.overlap };
     }
   }
 
-  return null;
+  return best?.rule ?? null;
 }
 
 /**
@@ -275,6 +284,246 @@ export function canAutoDisproveNotABug(
   const text = normalize(deploymentCheckText);
   const rule = normalize(matchedRule);
   return rule.length > 0 && text.includes(rule) && !containsAny(text, MATERIAL_IMPACT_TERMS);
+}
+
+// ─── Historical-exploit-class matcher ───────────────────────────────────────
+
+/**
+ * Tokenize text for bigram extraction. Preserves identifier-token boundaries
+ * while stripping low-signal stopwords. Camel/snake case identifiers in the
+ * source-cited claim (e.g. `bridgeAsset`, `_setProxiedTokensManagerFromProxy`)
+ * are kept as single tokens so they can act as ANCHORS — see anchorIntersect.
+ */
+function tokenizeForClassMatch(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/0x[a-f0-9]{8,}/g, ' address ')
+    .split(/[^a-z0-9_]+/u)
+    .filter((t) => t.length >= 3 && !NOT_A_BUG_STOPWORDS.has(t));
+}
+
+/**
+ * Extract bigrams (adjacent token pairs). Bigrams are MUCH more specific than
+ * single tokens for matching: "proxy admin" is 1 bigram, but the words "proxy"
+ * and "admin" appear separately in dozens of unrelated classes. A shared
+ * bigram is real semantic signal; a shared single token often is not.
+ */
+function bigrams(tokens: string[]): Set<string> {
+  const out = new Set<string>();
+  for (let i = 0; i < tokens.length - 1; i++) {
+    out.add(`${tokens[i]} ${tokens[i + 1]}`);
+  }
+  return out;
+}
+
+/**
+ * Extract "anchor" identifiers — CamelCase / underscore-prefixed function and
+ * contract names that are unlikely to recur in unrelated audit classes. If
+ * the candidate's claim names `AgglayerBridge.initialize` and a matched class
+ * also names `AgglayerBridge.initialize`, that's nearly certain to be the
+ * same bug class. Conversely, if neither shares any anchor, even high token
+ * overlap is likely incidental keyword bleed.
+ */
+function anchorTokens(text: string): Set<string> {
+  const out = new Set<string>();
+  // CamelCase identifiers (≥ 2 capital letters, length ≥ 4)
+  const camelRe = /\b([A-Z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]+)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = camelRe.exec(text)) !== null) {
+    out.add(m[1].toLowerCase());
+  }
+  // Underscore-prefixed identifiers (Solidity convention for internal funcs)
+  const underRe = /\b(_[a-zA-Z][a-zA-Z0-9_]{3,})\b/g;
+  while ((m = underRe.exec(text)) !== null) {
+    out.add(m[1].toLowerCase());
+  }
+  return out;
+}
+
+/**
+ * Document-frequency table over the historical-class corpus. Used to compute
+ * IDF on shared tokens between candidate and a class: a token appearing in 1
+ * of 29 classes carries ~3.4 nats; a token in all 29 carries 0. The matcher
+ * sums IDF over shared bigrams, NOT raw single-token overlap counts — this
+ * is what makes "proxy admin upgrade" weigh less than "AgglayerBridge
+ * proxiedTokensManager".
+ */
+function buildBigramDocumentFrequency(classes: string[]): Map<string, number> {
+  const df = new Map<string, number>();
+  for (const cls of classes) {
+    const bgs = bigrams(tokenizeForClassMatch(cls));
+    for (const bg of bgs) {
+      df.set(bg, (df.get(bg) ?? 0) + 1);
+    }
+  }
+  return df;
+}
+
+/**
+ * Match a finding against the protocol profile's `historicalExploitClasses`
+ * array — short prose strings describing audit findings, post-mortems, and
+ * disclosed exploits that already exist in the public record.
+ *
+ * 2026-06-03 rewrite. The original implementation (single-token Jaccard +
+ * phrase hits) over-matched on the Polygon profile — 9 HIGH-severity
+ * candidates were wrongly tagged because their claim text shared generic
+ * tokens like "bridge", "claim", "proxy", "manager" with audit classes
+ * describing DIFFERENT bug mechanisms. The new matcher attacks the
+ * over-match at four levels:
+ *
+ *   1. **Bigrams instead of tokens.** Word-PAIR overlap is much more
+ *      specific than single-token overlap. "proxy admin" appears in maybe
+ *      20% of classes; "AgglayerBridge proxiedTokensManager" appears in
+ *      maybe one.
+ *   2. **TF-IDF weighting.** Bigrams that appear in many classes (low
+ *      discriminative power) get low weight. Score is the SUM of IDF
+ *      across shared bigrams, not a raw count.
+ *   3. **Anchor cross-check.** CamelCase identifiers and underscore-prefixed
+ *      internal-function names extracted from the candidate must appear in
+ *      the matched class for the match to count. No anchor match → reject
+ *      even at high IDF (likely incidental keyword bleed).
+ *   4. **Disambiguation.** If the second-best class scores within 20% of
+ *      the best, the match is ambiguous (the candidate matches multiple
+ *      classes similarly) and we refuse to tag.
+ *
+ * Caller (coordinator audit-rediscovery tagger, falsifier audit-rediscovery
+ * gate) FORCES triage on any returned match — re-discoveries of publicly-
+ * disclosed bugs never become "confirmed" findings.
+ *
+ * Protocol-agnostic. Operates only on the candidate's claim text and the
+ * profile's class strings.
+ *
+ * Backward-compatible return shape: callers that previously read
+ * `phraseHits` / `overlapRatio` / `overlapCount` still get those fields,
+ * now derived from the bigram path (phraseHits = unique anchor matches,
+ * overlapCount = shared bigram count, overlapRatio = bigram-overlap ratio).
+ */
+export function matchesHistoricalExploitClass(
+  finding: {
+    type?: string;
+    description?: string;
+    brokenAssumption?: string;
+    exploitScenario?: string | string[];
+  },
+  classes: string[],
+): { class: string; phraseHits: number; overlapRatio: number; overlapCount: number } | null {
+  if (!Array.isArray(classes) || classes.length === 0) return null;
+
+  const exploitScenario = Array.isArray(finding.exploitScenario)
+    ? finding.exploitScenario.join(' ')
+    : typeof finding.exploitScenario === 'string'
+      ? finding.exploitScenario
+      : '';
+  const candidateText = [
+    finding.type ?? '',
+    finding.description ?? '',
+    finding.brokenAssumption ?? '',
+    exploitScenario,
+  ].join(' ');
+  if (candidateText.trim().length === 0) return null;
+
+  const candidateTokens = tokenizeForClassMatch(candidateText);
+  const candidateBigrams = bigrams(candidateTokens);
+  const candidateAnchors = anchorTokens(candidateText);
+
+  // Skip when the candidate is too short to produce a meaningful match.
+  // 4 bigrams ≈ 5-6 content tokens minimum. Below that, even a perfect
+  // overlap is too thin to call.
+  if (candidateBigrams.size < 4) return null;
+
+  const dfBigrams = buildBigramDocumentFrequency(classes);
+  const totalClasses = classes.length;
+
+  type Scored = {
+    class: string;
+    sharedBigrams: number;
+    idfSum: number;
+    anchorOverlap: number;
+    bigramRatio: number;
+  };
+  const scored: Scored[] = [];
+
+  for (const entry of classes) {
+    if (typeof entry !== 'string' || entry.trim().length === 0) continue;
+
+    const classTokens = tokenizeForClassMatch(entry);
+    const classBigrams = bigrams(classTokens);
+    const classAnchors = anchorTokens(entry);
+
+    let sharedBigrams = 0;
+    let idfSum = 0;
+    for (const bg of candidateBigrams) {
+      if (!classBigrams.has(bg)) continue;
+      sharedBigrams++;
+      const df = dfBigrams.get(bg) ?? totalClasses;
+      // IDF in nats; cap at log(totalClasses) for stability.
+      idfSum += Math.log(Math.max(1.001, totalClasses / df));
+    }
+
+    let anchorOverlap = 0;
+    for (const a of candidateAnchors) {
+      if (classAnchors.has(a)) anchorOverlap++;
+    }
+
+    const bigramRatio =
+      Math.min(candidateBigrams.size, classBigrams.size) > 0
+        ? sharedBigrams / Math.min(candidateBigrams.size, classBigrams.size)
+        : 0;
+
+    if (sharedBigrams === 0) continue;
+    scored.push({ class: entry, sharedBigrams, idfSum, anchorOverlap, bigramRatio });
+  }
+
+  if (scored.length === 0) return null;
+
+  scored.sort((a, b) => b.idfSum - a.idfSum || b.sharedBigrams - a.sharedBigrams);
+  const best = scored[0];
+
+  // Hard thresholds, tuned to scale with corpus size.
+  //
+  //   - sharedBigrams >= 2 : need at least two shared word-pairs. One
+  //     bigram could be coincidence; two bigrams that survive the IDF
+  //     gate below is meaningful.
+  //   - idfSum >= max(1.5, log(N) * 1.5) where N = corpus size.
+  //     Rationale: in a 3-class test corpus, 2 specific bigrams each
+  //     carry log(3) ≈ 1.10 IDF, summing to ~2.2 — passes a 1.66 floor.
+  //     In a 29-class polygon corpus, 2 moderately-generic bigrams
+  //     (appearing in ~5 of 29 classes) each carry log(29/5) ≈ 1.76,
+  //     summing to ~3.52 — fails the 5.06 floor. The 1.5× multiplier on
+  //     log(N) tightens as the corpus diversifies, which is exactly
+  //     where over-match becomes a problem (more classes → more
+  //     surface-vocabulary collisions).
+  //   - anchorOverlap >= 1 (when candidate emits any anchors): the
+  //     candidate's named identifiers must appear in the matched class.
+  //     If candidate cites `_setProxiedTokensManagerFromProxy` but the
+  //     matched class doesn't name it, the apparent token overlap is
+  //     just shared protocol vocabulary, not the same bug. UNLESS the
+  //     candidate emits no anchors at all (very generic text); then we
+  //     fall through to idfSum-only — the score must clear the IDF
+  //     gate by itself.
+  const MIN_BIGRAMS = 2;
+  const MIN_IDF = Math.max(1.5, Math.log(Math.max(2, totalClasses)) * 1.5);
+  const REQUIRES_ANCHOR = candidateAnchors.size > 0;
+
+  if (best.sharedBigrams < MIN_BIGRAMS) return null;
+  if (best.idfSum < MIN_IDF) return null;
+  if (REQUIRES_ANCHOR && best.anchorOverlap === 0) return null;
+
+  // Disambiguation: if the second-best class scores within 20% of the
+  // best, the match is ambiguous — the candidate's text matches multiple
+  // classes similarly, which means the matcher is responding to shared
+  // protocol-vocabulary rather than a specific bug class. Don't tag.
+  const second = scored[1];
+  if (second && (best.idfSum - second.idfSum) / best.idfSum < 0.20) {
+    return null;
+  }
+
+  return {
+    class: best.class,
+    phraseHits: best.anchorOverlap,
+    overlapRatio: best.bigramRatio,
+    overlapCount: best.sharedBigrams,
+  };
 }
 
 function normalize(value: string | undefined): string {

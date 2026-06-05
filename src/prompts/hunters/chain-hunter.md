@@ -39,6 +39,13 @@ tool to open source files directly, and cite each chain step by
 - **`<prior_audit_context>`**: pattern-hunter findings + candidates + rejections
   from rounds 1-3. Composing these into a multi-step chain is a valid
   second-priority finding shape (next to invariant-violation).
+- **`<slot_graph_composition_seeds>`** (when slot-graph ran first and produced
+  surviving candidates): the slot-graph hunter judged a curated set of W→R
+  storage transitions worth pursuing. Each `<seed>` is a high-confidence
+  composition anchor — a storage write site and a corresponding read site
+  the static-analysis tier already vetted. **Prefer chains that traverse
+  these seeds over chains built only from raw pattern-hunter candidates.**
+  They have the strongest static backing and the lowest false-positive risk.
 - Source files: consult to confirm parameter passing semantics (memory vs
   storage, calldata layout) when the graph alone can't disambiguate, OR
   as the PRIMARY trace source when `<relational_context_unavailable>` is
@@ -96,14 +103,25 @@ already covered. Aim for ≤2 invariant-violation chains, prioritized by the
 severity of the property at stake (fund loss > state corruption > liveness >
 information disclosure).
 
-### PHASE 1 — Pick seeds (composing prior findings)
+### PHASE 1 — Pick seeds (composing prior findings + slot-graph seeds)
 
-Walk `<prior_audit_context>` and `<relational_context>`. Choose ≤3 seed
-findings/candidates whose locations have non-trivial fan-out in the graph
-(many `reaches` / `writes` / `gates` edges). Skip seeds with zero
-cross-contract edges — they're already covered. Combine with PHASE 0
-results: an invariant-violation chain that also composes a prior finding
-is the strongest possible report.
+Walk THREE sources in priority order:
+
+1. **`<slot_graph_composition_seeds>` first.** Each `<seed>` is a W→R
+   storage transition the slot-graph hunter already judged worth pursuing.
+   These are HIGH-CONFIDENCE anchors with static-analysis backing. For each
+   seed, ask: "does the relational graph reveal cross-contract or
+   cross-function paths that traverse this seed's storage transition? Can
+   a multi-step chain compose this seed with a prior pattern-hunter
+   finding?" Pick up to 2 slot-graph seeds with non-trivial graph fan-out.
+2. **Then `<prior_audit_context>`** for additional seed candidates whose
+   locations have non-trivial fan-out in the graph (many `reaches` /
+   `writes` / `gates` edges). Pick up to 1 prior-finding seed.
+3. **Skip seeds with zero cross-contract edges** — they're already covered.
+
+Combine with PHASE 0 results: an invariant-violation chain that also
+composes a slot-graph seed AND a prior finding is the strongest possible
+report.
 
 ### PHASE 2 — Trace candidate chains
 

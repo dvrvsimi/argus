@@ -22,6 +22,33 @@ import { writeFile } from 'fs/promises';
 import type { Span, SpanType } from './spans.js';
 import { createSpan, endSpan as finalizeSpan } from './spans.js';
 
+/**
+ * Single source of truth for trace/report content truncation policy.
+ *
+ * Default behavior on 2026-06-03: NO TRUNCATION. The trace and report
+ * preserve every byte of evidence, matched class strings, kill reasons,
+ * and intermediate context. Disk space is cheap; losing the byte that
+ * explains why a finding got triaged is expensive — see the polygon-run3
+ * postmortem where chain-hunter errors were silently lost mid-string.
+ *
+ * Opt back into the legacy 500-char cap via ARGUS_TRACE_TRUNCATE_CHARS=500
+ * (or any positive integer). 0 or unset = unlimited.
+ *
+ * Use everywhere a string is going into:
+ *   - tracer.endSpan / tracer.addAttributes
+ *   - FalsificationResult.attempts[].evidence / .description
+ *   - FalsificationResult.reportabilityBlocker
+ *   - any *.reasoning.evidence_for / evidence_against entry
+ */
+export function preserveForTrace(text: string | undefined | null): string {
+  if (typeof text !== 'string') return '';
+  const cap = Number(process.env.ARGUS_TRACE_TRUNCATE_CHARS ?? '') || 0;
+  if (cap > 0 && text.length > cap) {
+    return `${text.slice(0, cap)}…[truncated ${text.length - cap} chars; raise ARGUS_TRACE_TRUNCATE_CHARS]`;
+  }
+  return text;
+}
+
 export class Tracer {
   private spans: Map<string, Span> = new Map();
   private rootId: string | null = null;

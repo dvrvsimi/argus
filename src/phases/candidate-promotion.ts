@@ -1,7 +1,30 @@
 import type { CandidateV2 } from '../agents/coordinator.js';
 import type { AuditContext, FileContent, FindingV2 } from '../types/index.js';
+import { detectSourceNotLoadedSelfAck, runSourceReadGate } from '../verify/source-read-gate.js';
 
 const IMPLEMENTATION_EXTENSIONS = ['.sol', '.rs', '.vy'];
+
+/**
+ * Build the same claim-text shape the source-read gate uses against a
+ * candidate (which has no FindingV2 yet). Mirrors the FindingV2 field set
+ * the gate's selfAck classifier scans.
+ */
+function candidateClaimText(candidate: CandidateV2): string {
+  return [
+    candidate.type ?? '',
+    candidate.hypothesis,
+    candidate.evidence,
+    candidate.rootCause ?? '',
+    candidate.invariant ?? '',
+    candidate.invariantTarget ?? '',
+    candidate.severityRationale ?? '',
+    candidate.duplicateRisk ?? '',
+    candidate.runtimeDependency ?? '',
+    candidate.blocker ?? '',
+    candidate.nextProbe ?? '',
+    candidate.falsificationCondition ?? '',
+  ].filter(Boolean).join(' ');
+}
 
 function isImplementationFile(path: string): boolean {
   return IMPLEMENTATION_EXTENSIONS.some((ext) => path.endsWith(ext));
@@ -72,6 +95,23 @@ export function isPromotableCandidate(candidate: CandidateV2): boolean {
   if (!['critical', 'high', 'medium'].includes(candidate.severityGuess ?? '')) return false;
   if (!candidate.lines && !candidate.function) return false;
   if ((candidate.invariantScore ?? 0) < 0.12 && !candidate.invariant && !candidate.invariantTargetId) return false;
+  // AUDIT-REDISCOVERY HARD STOP. Deterministically-matched candidates against
+  // the protocol profile's historicalExploitClasses NEVER become findings.
+  // The tag is set by the coordinator after all hunters complete (see
+  // src/agents/coordinator.ts AUDIT-REDISCOVERY TAGGING block). Even a
+  // critical-severity tag with an exploit-shaped evidence blob stops here
+  // — the public record exists, the protocol team has had time to triage,
+  // and the Cantina "previous security reports / audits" OOS rule will
+  // reject the submission. Tagged candidates flow through to the report's
+  // dedicated rediscovery bucket via candidate.auditRediscoveryMatch.
+  if (candidate.auditRediscoveryMatch) return false;
+  // NOTABUGRULE HARD STOP. Symmetric to the historicalExploit gate above.
+  // The coordinator tags candidates whose claim matches a typed notABug
+  // rule that cites authoritative documentation (audit reports, protocol
+  // docs, GHSA/CVE). Same logic the falsifier auto-rejects via at
+  // falsifier.ts:1018-1063 for findings; running it here saves a wasted
+  // promotion + LLM falsifier call per tagged candidate.
+  if (candidate.notABugRuleMatch) return false;
 
   const evidenceBlob = [
     candidate.hypothesis,
@@ -172,6 +212,7 @@ export function promoteHighEvidenceCandidates(
     finding.function ?? '',
   ].join('::')));
   const bestByInvariantPath = new Map<string, CandidateV2>();
+  const huntersByKey = new Map<string, Set<string>>();
   const severityRank: Record<string, number> = { critical: 5, high: 4, medium: 3, low: 2, info: 1 };
   const lifecycleRank: Record<string, number> = {
     reportable: 7,
@@ -189,20 +230,124 @@ export function promoteHighEvidenceCandidates(
     (lifecycleRank[candidate.lifecycleStage ?? 'candidate'] ?? 0) +
     (candidate.invariantScore ?? 0);
 
+  // PRE-PROMOTION SOURCE-READ SELF-ACK GATE (deterministic, zero LLM cost).
+  // If the candidate text admits the source wasn't loaded/read, drop it
+  // before it enters the bestByInvariantPath map. The falsifier source-read
+  // gate would catch this later, but only after expensive promotion +
+  // deployment-status checks. Catching it here also keeps the candidate
+  // ledger honest — self-admitted dead leads no longer inflate the count.
+  const droppedBySelfAck: Array<{ candidate: CandidateV2; quote: string }> = [];
   for (const candidate of candidates) {
     if (!isPromotableCandidate(candidate)) continue;
+    const selfAckQuote = detectSourceNotLoadedSelfAck(candidateClaimText(candidate));
+    if (selfAckQuote) {
+      droppedBySelfAck.push({ candidate, quote: selfAckQuote });
+      continue;
+    }
     const key = [candidate.invariantTargetId ?? candidate.type, candidate.file, candidate.function ?? ''].join('::');
     if (existingKeys.has(key)) continue;
+    const hunters = huntersByKey.get(key) ?? new Set<string>();
+    hunters.add(candidate.hunter);
+    huntersByKey.set(key, hunters);
     const current = bestByInvariantPath.get(key);
     if (!current || candidateScore(candidate) > candidateScore(current)) {
       bestByInvariantPath.set(key, candidate);
     }
   }
 
-  return [...bestByInvariantPath.values()].map((candidate) =>
-    promoteCandidateToFinding({
+  if (droppedBySelfAck.length > 0) {
+    console.error(
+      `[PROMOTE] Dropped ${droppedBySelfAck.length} candidate(s) pre-promotion ` +
+      `via source-read self-ack gate (claim text admitted source not loaded). ` +
+      `First match: "${droppedBySelfAck[0].quote.slice(0, 160)}"`
+    );
+  }
+
+  // CONVERGENT-HUNTER SIGNAL INVERSION (per project memory: multi-hunter
+  // convergence is NOISE, not confidence). When 2+ distinct hunters land
+  // on the same (invariantTargetId, file, function) key without one of
+  // them reading the cited file, the convergence usually reflects a
+  // shared surface-pattern mis-read. Until the source-read gate confirms
+  // at least one of the converging hunters loaded the file, demote the
+  // promoted finding's hypothesis-confidence and emit a warning so the
+  // falsifier can apply tighter scrutiny.
+  const convergencePromotionReasons = new Map<string, string>();
+  for (const [key, hunters] of huntersByKey) {
+    if (hunters.size >= 2 && bestByInvariantPath.has(key)) {
+      const winner = bestByInvariantPath.get(key)!;
+      convergencePromotionReasons.set(
+        key,
+        `Convergent hunters (${[...hunters].join(', ')}) on ${winner.file}:${winner.function ?? '?'} — treat as noise indicator, not confidence. ` +
+        `Falsifier should apply source-read gate before accepting.`
+      );
+      console.error(
+        `[PROMOTE] Convergent-hunter inversion: ${hunters.size} hunters (${[...hunters].join(', ')}) ` +
+        `landed on key '${key}'. Promoting once, but downstream gates should treat this as a noise indicator.`
+      );
+    }
+  }
+
+  // FILE-BOUND SOURCE-READ GATE (pre-promotion). The selfAck gate above
+  // catches candidates that openly admit "source not loaded". This second
+  // pass catches candidates whose CITED FILE in fact contains the guard
+  // the candidate claims is missing (e.g. `_disableInitializers()` is
+  // present, candidate claims it's missing — 4-for-4 Polygon false
+  // positive). Without this gate the noise candidates flow into
+  // falsification and burn LLM cycles for the same deterministic
+  // refutation the regex would produce in microseconds.
+  //
+  // Built on the same runSourceReadGate the falsifier uses — single
+  // source of truth for "claim shape X requires file presence Y".
+  // Protocol-agnostic by construction: classifiers live in
+  // source-read-gate.ts and key off claim regexes + file patterns, never
+  // on protocol identifiers.
+  const fileContentMap = new Map<string, string>(files.map((f) => [f.path, f.content]));
+  const droppedByFileBoundGate: Array<{ candidate: CandidateV2; blocker: string }> = [];
+  const promoted: FindingV2[] = [];
+
+  for (const candidate of bestByInvariantPath.values()) {
+    const key = [candidate.invariantTargetId ?? candidate.type, candidate.file, candidate.function ?? ''].join('::');
+    const convergenceNote = convergencePromotionReasons.get(key);
+    const reason = `Promoted from ${candidate.lifecycleStage ?? 'candidate'} because it maps to invariant target ${candidate.invariantTargetId ?? 'n/a'} with score ${candidate.invariantScore ?? 0}.` +
+      (convergenceNote ? ` [CONVERGENT-HUNTER-NOISE] ${convergenceNote}` : '');
+    const finding = promoteCandidateToFinding({
       ...candidate,
-      promotionReason: `Promoted from ${candidate.lifecycleStage ?? 'candidate'} because it maps to invariant target ${candidate.invariantTargetId ?? 'n/a'} with score ${candidate.invariantScore ?? 0}.`,
-    }, context, files),
-  );
+      promotionReason: reason,
+    }, context, files);
+
+    // runSourceReadGate runs selfAck (cheap, already passed once but
+    // harmless to re-check on the full FindingV2 shape) then iterates
+    // file-bound classifiers. Returns non-null on refutation. Wrapped in
+    // try/catch so a bug in any single classifier can't take down the
+    // whole promotion phase — the candidate still flows through, falsifier
+    // will catch it.
+    let sourceReadFailure;
+    try {
+      sourceReadFailure = runSourceReadGate(finding, { fileContentMap }, '');
+    } catch (err) {
+      sourceReadFailure = null;
+      console.error(
+        `[PROMOTE] runSourceReadGate threw on candidate ${candidate.id} (${candidate.file}); ` +
+        `letting it flow to falsifier: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (sourceReadFailure) {
+      droppedByFileBoundGate.push({
+        candidate,
+        blocker: sourceReadFailure.reportabilityBlocker ?? 'source-read deterministic refutation',
+      });
+      continue;
+    }
+    promoted.push(finding);
+  }
+
+  if (droppedByFileBoundGate.length > 0) {
+    console.error(
+      `[PROMOTE] Dropped ${droppedByFileBoundGate.length} candidate(s) pre-promotion ` +
+      `via source-read file-bound classifiers (cited file contained the guard the ` +
+      `candidate claimed missing). First refutation: "${droppedByFileBoundGate[0].blocker.slice(0, 200)}"`
+    );
+  }
+
+  return promoted;
 }

@@ -1,0 +1,1388 @@
+{
+  "id": "grunt",
+  "displayName": "3F Grunt (Morpho-Blue-based RWA leverage vault aggregator)",
+  "type": "leveraged-rwa-vault",
+  "immunefiSlug": null,
+  "bountyMeta": {
+    "program": "https://cantina.xyz/bounties/d558609e-d378-446b-a69d-2a577533f333",
+    "scopePage": "https://cantina.xyz/bounties/d558609e-d378-446b-a69d-2a577533f333",
+    "informationPage": "https://cantina.xyz/bounties/d558609e-d378-446b-a69d-2a577533f333",
+    "platform": "cantina",
+    "scopeRepo": "https://github.com/3FLabs/grunt",
+    "scopeBranch": "main",
+    "scopeCommit": "89cbfa01e5d14c34354ef715757bc84289cc2d04",
+    "scopePath": "src/",
+    "pocRequirement": "Foundry. forge test against the in-repo test/ harness (Solidity 0.8.34, ^0.8.22 pragma). Mandatory for High and Critical.",
+    "payoutCurrency": "Per Cantina bounty terms; KYC + $50 submission deposit required.",
+    "primacyOfImpact": true,
+    "criticalMaxUsd": 250000,
+    "highFlatUsd": 25000,
+    "mediumFlatUsd": 2500,
+    "lowFlatUsd": null,
+    "lowDiscretionary": true,
+    "kycRequired": true,
+    "submissionDepositUsd": 50,
+    "auditCorpus": [
+      "audits/Cantina_3F_Grunt_Audit_2026-05.pdf — main Cantina audit (May 2026, 28 low-severity informationals)",
+      "audits/Cantina_3F_Grunt_FeeReview_2026-05-27.pdf — fee math follow-up review (May 27, 2026)",
+      "audits/ChainSecurity_3F_Grunt_Audit_2026-04.pdf — ChainSecurity main (April 2026, 0 Critical / 1 High [fixed] / 17 Medium [16 fixed] / 48 Low)",
+      "audits/ChainSecurity_3F_GruntFunds_Audit_2026-04.pdf — ChainSecurity funds-module audit (April 2026)"
+    ],
+    "explicitlyOutOfScope": [
+      "src/facility/IntentDescriptor.sol — explicit out-of-scope per bounty terms",
+      "Centrifuge, Pareto, Superstate USCC vault contracts (external integrations)",
+      "Morpho Blue mainline contracts (3F runs a 3FLabs fork at branch feat/flexible-pragma commit f81b659 — fork is OOS as a third-party library per ChainSecurity §2.1.1)",
+      "Chainlink oracle contracts",
+      "USDC token contract",
+      "Vendored libs: Solady, forge-std",
+      "Deployment configuration and economic model parameters",
+      "Off-chain bots and keeper infrastructure"
+    ],
+    "inScopeContracts": [
+      { "name": "Facility (orchestrator)", "address": "n/a (no production deployment in scope; source-only)", "chain": "evm", "since": "2026-05", "kind": "source", "notes": "Central ERC-6909 multi-token orchestrator; intent state machine + signed setFund/setRequest/swap (EIP-712 with usedDigests)." },
+      { "name": "PositionManager", "address": "n/a", "chain": "evm", "since": "2026-05", "kind": "source", "notes": "Aggregates Morpho borrow modules; nonReentrant + nonReadReentrant guards on state-changing AND view paths (totalAssets/totalSupply/collateralAmount/debtAmount/pendingFees)." },
+      { "name": "Request (PT/YT dual-token vault)", "address": "n/a", "chain": "evm", "since": "2026-05", "kind": "source", "notes": "Offer-based bridge loans. Two callback interfaces: onRequestConsumed (BEFORE asset transfer, Request.sol L424) and onPullFunds (AFTER asset transfer, Request.sol L331)." },
+      { "name": "MorphoFlashLoanRequest", "address": "n/a", "chain": "evm", "since": "2026-05", "kind": "source", "notes": "Whitelisted-script delegatecall executor. Uses ERC-7201 slot 0xe235e8...c600 plus transient `_RAW_DEBT_TSLOT` (tstore/tload, Solidity ^0.8.22)." },
+      { "name": "MorphoBorrowPosition", "address": "n/a", "chain": "evm", "since": "2026-05", "kind": "source", "notes": "Morpho Blue wrapper with custom IPreLiquidationCallback (collateral pushed BEFORE callback BEFORE repay pull)." },
+      { "name": "USCCFund / CentrifugeFund / ParetoFund + factories", "address": "n/a", "chain": "evm", "since": "2026-05", "kind": "source", "notes": "Per-fund order state machine; pull-based fund interface (no callback from fund back to facility)." },
+      { "name": "WrappedAsset / SuperstateRestrictedWrappedAsset", "address": "n/a", "chain": "evm", "since": "2026-05", "kind": "source", "notes": "Issuer/Sender/Receiver roles; virtual isAllowed hook overridden by SuperstateRestrictedWrappedAsset to gate against Superstate allowlist." },
+      { "name": "TransferGuard", "address": "n/a", "chain": "evm", "since": "2026-05", "kind": "source", "notes": "Compliance/Pauser roles; 4 TokenModes (BLOCKLIST/WHITELIST/NATIVE_ONLY/NATIVE_WHITELIST) x 4 AddressStatus (NONE/WHITELIST/BLOCKLIST/NATIVE). uint40 pausedUntil with PERMANENT_PAUSE = type(uint40).max." }
+    ]
+  },
+  "fingerprint": {
+    "deps": [
+      "lib/solady",
+      "lib/morpho-blue",
+      "lib/forge-std"
+    ],
+    "dirs": [
+      "src/facility",
+      "src/facility/base",
+      "src/manager",
+      "src/manager/base",
+      "src/manager/rebalancer",
+      "src/borrow",
+      "src/request",
+      "src/request/abstract",
+      "src/request/abstract/tokens",
+      "src/request/abstract/vault",
+      "src/request/scripts",
+      "src/funds",
+      "src/funds/USCC",
+      "src/funds/centrifuge",
+      "src/funds/pareto",
+      "src/guard",
+      "src/libs",
+      "src/libs/facility",
+      "src/libs/manager",
+      "src/libs/borrow",
+      "src/libs/request",
+      "src/libs/funds",
+      "src/libs/common",
+      "src/interfaces"
+    ],
+    "symbols": [
+      "Facility",
+      "FacilityIntents",
+      "FacilityLP",
+      "FacilityFunds",
+      "FacilityRequests",
+      "FacilityPositionManager",
+      "FacilitySwap",
+      "FacilityRoles",
+      "PositionManager",
+      "PositionManagerBase",
+      "PositionManagerLP",
+      "PositionManagerAdmin",
+      "PositionManagerRebalancing",
+      "PositionManagerFactory",
+      "MorphoRebalancer",
+      "MorphoBorrowPosition",
+      "MorphoBorrowPositionFactory",
+      "MorphoFlashLoanRequest",
+      "MorphoFlashLoanRequestFactory",
+      "Request",
+      "RequestFactory",
+      "Vault",
+      "ControlledToken",
+      "ControlledVault",
+      "TokenController",
+      "VaultController",
+      "OfferReceiver",
+      "SyncDeposit",
+      "SyncWithdrawal",
+      "WrappedAsset",
+      "SuperstateRestrictedWrappedAsset",
+      "USCCFund",
+      "USCCFundFactory",
+      "CentrifugeFund",
+      "CentrifugeFundFactory",
+      "ParetoFund",
+      "ParetoFundFactory",
+      "TransferGuard",
+      "TransferGuardFactory",
+      "LibIntent",
+      "LibStorage",
+      "LibPause",
+      "LibChecks",
+      "LibCommonErrors",
+      "LibMintAuth",
+      "LibAllowance",
+      "LibTokenController",
+      "LibOperations",
+      "LibExecutor",
+      "LibView",
+      "MorphoBalancesLib",
+      "SharesMathLib",
+      "Order",
+      "LibOrder",
+      "Intent",
+      "IntentProperties",
+      "FACILITATOR_ROLE",
+      "GUARDIAN_ROLE",
+      "COMPLIANCE_ROLE",
+      "MINTER_ROLE",
+      "CURATOR_ROLE",
+      "REBALANCER_ROLE",
+      "EXECUTOR_ROLE",
+      "_ROLE_PULLER",
+      "_ROLE_CONSUMER",
+      "ISSUER_ROLE",
+      "SENDER_ROLE",
+      "RECEIVER_ROLE",
+      "OPERATOR_ROLE",
+      "DEPOSITOR_ROLE",
+      "_COMPLIANCE_ROLE",
+      "_PAUSER_ROLE",
+      "_OPERATOR_ROLE",
+      "_DEPOSITOR_ROLE",
+      "IRequestCallback",
+      "IRequestInteractionsCallback",
+      "IPreLiquidationCallback",
+      "IMorphoFlashLoanCallback",
+      "IFund",
+      "ITransferGuard",
+      "TokenMode",
+      "AddressStatus",
+      "State",
+      "Mode",
+      "SET_FUND_PARAMS_TYPEHASH",
+      "SET_REQUEST_PARAMS_TYPEHASH",
+      "SWAP_PARAMS_TYPEHASH",
+      "usedDigests",
+      "checkDigest",
+      "PERMANENT_PAUSE"
+    ],
+    "testKeywords": [
+      "Facility",
+      "PositionManager",
+      "Request",
+      "MorphoFlashLoanRequest",
+      "MorphoBorrowPosition",
+      "USCCFund",
+      "CentrifugeFund",
+      "ParetoFund",
+      "TransferGuard",
+      "WrappedAsset",
+      "intent",
+      "resolve",
+      "preLiquidate",
+      "onMorphoFlashLoan",
+      "onRequestConsumed",
+      "onPullFunds",
+      "flashLoan",
+      "rebalance",
+      "syncDeposit",
+      "syncWithdrawal"
+    ]
+  },
+  "trustModel": "3F Grunt is a leveraged-RWA vault aggregator built on a 3FLabs fork of Morpho Blue. Users deposit stablecoins; bridge-loan Facilitators provide upfront capital for leveraged Morpho positions; the Facility coordinates intent state, fund order lifecycles (Centrifuge/Pareto/Superstate USCC), and flash-loan-orchestrated rebalances. ChainSecurity §4 documents three explicit trust tiers: (a) FULLY TRUSTED — Owners, Proxy Admins, Superstate, Chainlink, USDC; (b) SEMI-TRUSTED (can cause partial loss or liveness disruption but not full drain) — Facilitator, Rebalancer, Curator, Consumer (bots), Morpho itself; (c) UNTRUSTED — external counterparties such as Prime Brokers and LPs. ChainSecurity Executive Summary (p3) states verbatim: 'On escalation of privileges, the protocol relies on several privileged accounts that are by design underconstrained in their operations to support a wide range of use cases. As these accounts are controlled by hot wallets, compromising them should not lead to a complete loss of user funds. Earlier iterations contained issues in which the operational freedom of these accounts could be abused to steal user assets.' Reportable findings must show: (1) an UNTRUSTED actor can violate the documented loss-budget tier (e.g., total drain rather than partial loss), (2) a SEMI-TRUSTED role can exceed its documented bounded-loss authority, (3) cross-module accounting break (Facility ↔ PositionManager ↔ Request ↔ Fund), (4) callback ordering or transient-storage misuse that bypasses an invariant, or (5) a fix-regression on the High and Medium findings already resolved by the audits (CS-GRUNT-001 High, CS-GRUNT-081 Medium, CS-GRUNT-085 Medium and the Cantina-fixed entries — see fixRegressionChecks). Centralization-risk findings against FULLY TRUSTED roles are out of scope.",
+  "invariants": [
+    "Facility intent state-machine monotonicity: an Intent progresses DEPOSITING (resolveStart > block.timestamp && !resolved) → RESOLVING (resolveStart <= block.timestamp && !resolved) → RESOLVED (resolved == true). The state is derived from `Intent.properties.resolveStart` (uint40) and `Intent.resolved` (bool) per src/libs/facility/LibIntent.sol L95-113. No path may reset `resolved` to false or rewind `resolveStart`.",
+    "Order state-machine monotonicity: per src/libs/funds/Order.sol, a Fund order progresses EMPTY → ACCEPTED|PENDING → PROCESSING → UNLOCKING|RECOVERING → ENDED. Sync-back into Facility happens only when IFund(_fund).state(order) == ENDED (LibIntent.sol L163).",
+    "EIP-712 digest non-replay: setFund, setRequest, swap, and guardian-signed paths must mark the digest in `FacilityStorageData.usedDigests` before any state mutation; LibStorage.checkDigest (src/libs/facility/LibStorage.sol L144-146) reverts on second use.",
+    "Guardian signature ordering and uniqueness: FacilityRoles._checkSignatures (FacilityRoles.sol L26-48) requires signers strictly ascending by address (no duplicates), each holding GUARDIAN_ROLE, and at least `quorum` valid ECDSA/EIP-1271 signatures. Quorum == 0 is a no-op short-circuit.",
+    "PositionManager view-side reentrancy guard: collateralAmount, collateralAmountQuoted, debtAmount, totalAssets, totalSupply, and pendingFees are gated by `nonReadReentrant` (Solady ReentrancyGuardTransient) so any read DURING a state-changing call REVERTS. This is the PR 183 hardening — see PositionManager.sol L130-186.",
+    "ERC-7201 storage isolation: PositionManager (slot 0x5214b8a1...0c00, src/libs/manager/LibConstants.sol L53-54), MorphoBorrowPosition (slot 0xe3d52ac7...3c00, MorphoBorrowPosition.sol L63), MorphoFlashLoanRequest (slot 0xe235e826...c600, MorphoFlashLoanRequest.sol L107), and Facility (slot 0x17225e1c...a900, src/libs/facility/LibConstants.sol L19) must not be cross-aliased. Modules sharing the same proxy must use independent slots.",
+    "MorphoFlashLoanRequest transient debt slot: `_RAW_DEBT_TSLOT = uint256(keccak256('MorphoFlashLoanRequest.debt')) - 1` (MorphoFlashLoanRequest.sol L121) MUST be cleared to zero before each top-level execute() and after each callback unwind. Stale tload at the start of a new tx would corrupt accounting.",
+    "Whitelisted-script delegatecall integrity: MorphoFlashLoanRequest.execute() delegatecalls only into a script address listed in the storage whitelist (MorphoFlashLoanRequest.sol L199 setter, L221 use). No external-caller-controlled address may be delegatecalled.",
+    "Request callback ordering — onRequestConsumed: IRequestCallback.onRequestConsumed(Offer, signature, ptAmount, ytAmount) is invoked at Request.sol L424 BEFORE the corresponding asset transfer. State mutations protecting asset accounting MUST complete before the callback returns.",
+    "Request callback ordering — onPullFunds: IRequestInteractionsCallback.onPullFunds(amount, data) is invoked at Request.sol L331 AFTER asset transfer. The pre-callback transfer must not credit the caller asynchronously such that the callback can re-pull.",
+    "MorphoBorrowPosition preLiquidate ordering: IPreLiquidationCallback.onPreLiquidate is invoked at MorphoBorrowPosition.sol L423 AFTER collateral has been pushed to the liquidator BUT BEFORE the loan-token repayment is pulled. The transaction must atomically revert if the pull fails — no partial state may persist.",
+    "Request rate-binding (CS-GRUNTFUND-059 partial): Funding-to-Utilization phase boundary in the Request lifecycle is intentionally non-strict to allow increasing borrow amount in case of errors; reportable claims must demonstrate value extraction not bounded by per-phase economic limits.",
+    "PositionManager fee accrual atomicity: `_accrueFees()` must not be reachable via a Morpho oracle that reverts (CS-GRUNTFUND-013); the team has acknowledged it as upgrade-able. Any path that LOCKS PM fees permanently without an external trigger to reset must reproduce on a non-Morpho-oracle-revert path.",
+    "TransferGuard mode semantics: BLOCKLIST allows everything except BLOCKLIST-status; WHITELIST permits only WHITELIST/NATIVE status; NATIVE_ONLY requires at least one NATIVE party (mints/burns bypass); NATIVE_WHITELIST requires both WHITELIST/NATIVE on both sides AND at least one NATIVE. Per src/interfaces/guard/ITransferGuard.sol L6-27.",
+    "TransferGuard zero-delta calls go through canTransfer (PR 176 fix for 3.3.24): the canTransfer check is NOT skipped on amount == 0 paths.",
+    "Solady OwnableRoles bitmask roles: no two-step ownership transfer exists anywhere in the protocol. Owner is single-step. Findings that assume the presence of acceptOwnership / pendingOwner are off-base.",
+    "LibPause uint40 timestamp ceiling: paused-until uses uint40 with PERMANENT_PAUSE = type(uint40).max. Pause-window arithmetic must not exceed uint40 range (≈ year 36812).",
+    "Per-(fund,order-id) uniqueness: LibOrder.toId hashes (block.chainid, fund, Order) so an order id is bound to chain-and-fund — cross-chain or cross-fund collisions are not feasible without keccak preimage attack.",
+    "WrappedAsset.isAllowed override path: WrappedAsset (src/funds/WrappedAsset.sol) exposes a virtual isAllowed hook; SuperstateRestrictedWrappedAsset overrides it to gate against the Superstate allowlist. Any path that mints/transfers wUSCC without consulting isAllowed when wired to SuperstateRestrictedWrappedAsset breaks the compliance invariant.",
+    "PositionManager beacon-proxy initialization safety: Solady LibClone beacon proxies (PositionManagerFactory, RequestFactory, MorphoBorrowPositionFactory, USCCFundFactory, CentrifugeFundFactory, ParetoFundFactory, MorphoFlashLoanRequestFactory, TransferGuardFactory) — implementations must remain uninitialized when called directly; admin must not be address(0) on UpgradeableBeacon (Cantina 3.3.28 acknowledged-as-known)."
+  ],
+  "historicalExploitClasses": [
+    "[CS-GRUNT-001 HIGH, FIXED] Stale Morpho market data when `accrueInterest()` is not called first before reading position math — pre-fix path produced incorrect liquidation thresholds.",
+    "[CS-GRUNT-081 MEDIUM, FIXED] Facilitator overpaying Request via setRepaid to drain LP deposits — fixed with min/max balance bounds on setRepaid.",
+    "[CS-GRUNT-085 MEDIUM, FIXED] Partial pre-liquidation reverts due to sequential-flooring rounding mismatch between local debt math and Morpho's repay shares calculation.",
+    "[Cantina 3.3.11 LOW, FIXED PR 183] Read-only reentrancy on PositionManager share price between a token transfer and `settleShares()` — fixed by adding nonReadReentrant to all view functions touching live state.",
+    "[Cantina 3.3.14 LOW, PARTIAL FIX PR 182] USCCFund only validated the fund itself, not the eventual restricted-wrapper receiver of the wUSCC mint.",
+    "[Cantina 3.3.15 LOW, FIXED PR 175] PM fee shares minted against pre-fee base, underpaying configured fees — fixed to compute fees against post-fee base.",
+    "[Cantina 3.3.22 LOW, FIXED PR 181] ParetoFund blocked redeems that the upstream Pareto vault would have allowed — pessimistic-check regression.",
+    "[Cantina 3.3.24 LOW, FIXED PR 176] TransferGuard.canTransfer() was skipped on zero-share delta — let blocklisted users move 0-amount transfers that should still gate-check (regen/staleness side effects).",
+    "[Cantina 3.3.27 LOW, FIXED PR 142] resolve() emitted incorrect orderID after struct mutation — observability bug; downstream indexers may have ingested stale ids.",
+    "[Class — callback ordering reentrancy] Five callback surfaces (onRequestConsumed, onPullFunds, onPreLiquidate, onMorphoFlashLoan, IFund pull) each have specific BEFORE/AFTER orderings relative to asset transfers and state writes. Any candidate must trace the exact line numbers and prove the invariant violation; convergent hunters on these surfaces tend to mis-cite ordering.",
+    "[Class — Morpho-fork divergence] The protocol uses 3FLabs/morpho-blue branch feat/flexible-pragma commit f81b659 rather than the audited mainline. ChainSecurity §2.1.1 marks third-party libs OOS, but if a fork-specific code path affects in-scope contracts, a fix-regression / divergence-from-mainline claim may be in scope.",
+    "[Class — Morpho-ecosystem first-depositor / donation] Morpho Blue lineage has historical first-depositor and direct-collateral-donation share-inflation surfaces. CS-GRUNTFUND-032 acknowledged this is only partially fixed; mechanism remains. Re-discoveries on the acknowledged shape are bountiable only if a STRONGER variant breaks per-protocol bounds.",
+    "[Class — ERC-7540 / Centrifuge / Pareto / Superstate async-settlement] The Fund order lifecycle (EMPTY → ENDED) and the per-tranche minimum-liquidity burn on Pareto (3.3.23) follow async-settlement semantics; misclassification of state, dust-stuck deposits, and rate movement between create() and commit() (3.3.10) are known.",
+    "[Class — guardian-signature replay across chains] The protocol uses Solady EIP712 with explicit typed-data hash plus usedDigests; cross-chain replay protection depends on the EIP712 domain (chainid + verifyingContract). Findings that depend on cross-chain replay must show the chainId is not bound in the digest.",
+    "[Class — transient storage corruption] MorphoFlashLoanRequest uses tstore/tload at `_RAW_DEBT_TSLOT`. A finding that proves a re-entered execute() observes stale debt or that nested tstore frames un-clear cleanly is in scope."
+  ],
+  "notABug": [
+    "[Cantina 3.3.9 acknowledged] Guardian signatures have no nonce. Team verbatim: 'Unless at some point it starts to be a problem for integrations, we will think about doing it.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.10 acknowledged] No slippage check at Fund commit; rate may move between create() and commit(). Team verbatim: 'It depends on the fund we are interacting with. At the moment, with the current implementations, we are executing create and commit almost at the same time.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.12 acknowledged] Blocklisted approved spenders can still move shares via pre-existing approvals. Team verbatim: 'Acknowledged.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.13 acknowledged] Morpho oracle revert causes permanent PM DoS through `_accrueFees()`. Team verbatim: 'If it happens we can upgrade the PositionManager contract... In the history of DeFi, none of the major lending protocols have experienced a prolonged outage lasting days or weeks.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.16 acknowledged] `checkCollateralAllowed` can brick PM fee accrual. Team verbatim: 'Acknowledged.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.17 acknowledged] NAV jumps on addBorrowModule / removeBorrowModule are sandwichable. Team verbatim: 'Acknowledged.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.18 acknowledged] Dust orders accepted with zero output. Team verbatim: 'Even if the output is 0, the commitment is close to 0.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.19 acknowledged] Pause does not freeze every flow. Team verbatim: 'Indeed, it's not stopping everything. But the facility is the central piece of the protocol, stopping most of the flows.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.20 acknowledged] Dust borrow shares prevent final exit. Team verbatim: 'Acknowledged.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.21 acknowledged] Anyone can repay Morpho debt on behalf of PM sleeve; the repayment is counted as PM performance. Team verbatim: 'Acknowledged.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.23 acknowledged] First Pareto tranche deposit gets stuck due to MIN_LIQUIDITY burn upstream. Team verbatim: 'Acknowledged.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.25 acknowledged] Executor can run facilitator-level operations on any intent's LP capital. Team verbatim: 'Acknowledged.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.26 acknowledged] Attacker can grief intent LP deposits with fake fills. Team verbatim: 'We will look at potential manipulations.' Re-discoveries are NOT bountiable.",
+    "[Cantina 3.3.28 acknowledged] UpgradeableBeacon admin can be address(0). Team verbatim: 'Acknowledged.' Re-discoveries are NOT bountiable.",
+    "[CS-GRUNTFUND-084 acknowledged] Bad-debt PM state is abandoned by design. Team verbatim: 'the strategy is to effectively abandon PositionManager instances that reach this state, rather than continuing to support user interactions on a PositionManager affected by bad debt.' Re-discoveries are NOT bountiable.",
+    "[CS-GRUNTFUND-016 acknowledged] Payable ERC-6909 transfers can lock ETH. Team verbatim: 'We don't want to override the ERC-6909 transfer functions and we accept the consequences.' Re-discoveries are NOT bountiable.",
+    "[CS-GRUNTFUND-064 acknowledged] Last shareholder dust prevents clean exit. Team verbatim: 'The residual dust is not a significant problem in practice.' Re-discoveries are NOT bountiable.",
+    "[CS-GRUNTFUND-022 acknowledged] Management fee overcharge on growing AUM. Team verbatim: 'We don't know what the AUM curve will look like; we take the simplest approach for fee estimation.' Re-discoveries are NOT bountiable.",
+    "[CS-GRUNTFUND-059 acknowledged] Missing Funding-to-Utilization phase boundary in Request lifecycle. Team verbatim: 'The state transition is intentionally non-strict to allow increasing the borrow amount in case of errors.' Re-discoveries are NOT bountiable unless a stronger variant demonstrates value extraction beyond the documented flexibility.",
+    "[CS-GRUNTFUND-065 acknowledged] Missing token allowlist on funds/positions. Team verbatim: 'We do not support exotic ERC20s.' ERC777, fee-on-transfer, rebasing claims are NOT bountiable.",
+    "[CS-GRUNTFUND-026 acknowledged] Operator can cause loss for a particular intent. Team verbatim: 'In the case of USCCFund, the operator will be a multisig. The flexibility might be important in some situations.' Re-discoveries are NOT bountiable.",
+    "[CS-GRUNTFUND-032 PARTIALLY FIXED — acknowledged residual] Share inflation via direct Morpho collateral donation is only partially fixed; the mechanism remains. Re-discoveries are NOT bountiable unless a STRONGER variant breaks a documented per-protocol bound.",
+    "[CS-GRUNTFUND-037 acknowledged] USCCFund missing Chainlink freshness check. Team verbatim: 'The totalAssets value is not critical to our system's core operations.' Re-discoveries are NOT bountiable.",
+    "[CS-GRUNTFUND-036 acknowledged] USCCFund totalAssets reports the global wUSCC supply, not per-fund. Team verbatim: 'By nature, all the funds share the same totalAssets().' Re-discoveries are NOT bountiable.",
+    "[CS-GRUNTFUND-038 PARTIALLY FIXED — acknowledged residual] Unbacked YT minting is partially fixed via a cooling-off period; risk remains that a compromised consumer near the deadline can mint unbacked YT. Re-discoveries are NOT bountiable unless the path bypasses the cooling-off bound.",
+    "Centralization risk against FULLY TRUSTED tier (Owners, Proxy Admins, Superstate, Chainlink, USDC) is out of scope per ChainSecurity §4 trust model.",
+    "SEMI-TRUSTED roles (Facilitator, Rebalancer, Curator, Consumer bots, Morpho) causing partial loss or liveness disruption within documented bounds is design — ChainSecurity Executive Summary p3 states their operational freedom is intentionally underconstrained and hot-wallet compromise must NOT lead to complete user fund loss. Findings must EXCEED the documented partial-loss budget.",
+    "Out-of-scope contracts per bounty page: src/facility/IntentDescriptor.sol explicitly excluded. Findings against IntentDescriptor are NOT bountiable.",
+    "Out-of-scope dependencies: Centrifuge, Pareto, Superstate USCC vault contracts (external integrations); Morpho Blue mainline; Chainlink oracle contracts; USDC token contract; vendored libs (Solady, forge-std); deployment config and economic model parameters.",
+    "Morpho-blue fork (3FLabs/morpho-blue feat/flexible-pragma f81b659) IS in the dependency lib/ tree but is OOS per ChainSecurity §2.1.1 as a third-party library. Findings against the fork code itself are NOT bountiable; findings in IN-SCOPE contracts whose behavior depends on a fork-specific divergence MAY be bountiable.",
+    "No nonce on guardian signatures + Solady EIP712 with usedDigests is the documented replay-protection design. Findings claiming nonce-replay across chains must demonstrate that chainId is not bound in the EIP712 domain — the domain is Solady-standard and chainid is bound.",
+    "Solady OwnableRoles has no two-step transfer. Findings of the form 'no acceptOwnership / pendingOwner' are documented design, not vulnerabilities."
+  ],
+  "notABugRules": [
+    {
+      "id": "grunt-acknowledged-cantina-3-3-9-guardian-nonce",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/FacilityRoles.sol", "**/FacilitySwap.sol", "**/FacilityIntents.sol"],
+        "attackClasses": ["signature-replay", "missing-nonce", "guardian-signature-replay"],
+        "descriptionKeywords": ["guardian signature", "no nonce", "missing nonce", "signature replay", "guardian replay", "_checkSignatures"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Cantina 3.3.9 explicitly raised the missing-nonce-on-guardian-signature surface. Team response: 'Unless at some point it starts to be a problem for integrations, we will think about doing it.' Replay protection is provided instead by FacilityStorageData.usedDigests (LibStorage.sol L144-146) — each EIP-712 digest is consumed on first use.",
+      "rationale": "Acknowledged-not-fixed; usedDigests provides per-digest non-replay.",
+      "evidenceSource": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf finding 3.3.9; src/libs/facility/LibStorage.sol L25, L144-146",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-acknowledged-cantina-3-3-13-morpho-oracle-revert-dos",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/PositionManager.sol", "**/PositionManagerBase.sol", "**/MorphoBorrowPosition.sol"],
+        "attackClasses": ["oracle-dos", "morpho-oracle-revert", "fee-accrual-dos", "pm-permanent-dos"],
+        "descriptionKeywords": ["oracle revert", "_accrueFees", "morpho oracle", "PM DoS", "permanent DoS", "fee accrual"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Cantina 3.3.13 covers Morpho-oracle-revert-causing-PM-DoS through _accrueFees(). Team verbatim: 'If it happens we can upgrade the PositionManager contract... In the history of DeFi, none of the major lending protocols have experienced a prolonged outage lasting days or weeks.' This is acknowledged-by-design with upgrade as mitigation.",
+      "rationale": "Acknowledged; mitigation is admin upgrade, considered acceptable liveness tradeoff.",
+      "evidenceSource": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf finding 3.3.13",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-acknowledged-cantina-3-3-17-nav-sandwich",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/PositionManager.sol", "**/PositionManagerAdmin.sol"],
+        "attackClasses": ["sandwich", "nav-jump", "addBorrowModule-sandwich", "module-add-mev"],
+        "descriptionKeywords": ["addBorrowModule", "removeBorrowModule", "NAV jump", "sandwich", "share price jump"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Cantina 3.3.17: NAV jumps on addBorrowModule / removeBorrowModule are sandwichable. Team: 'Acknowledged.' Re-discoveries are NOT bountiable.",
+      "rationale": "Acknowledged MEV class against semi-trusted Curator role.",
+      "evidenceSource": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf finding 3.3.17",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-acknowledged-cantina-3-3-21-permissionless-morpho-repay",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/PositionManager.sol", "**/MorphoBorrowPosition.sol"],
+        "attackClasses": ["permissionless-repay", "morpho-repay-on-behalf", "performance-injection"],
+        "descriptionKeywords": ["repay on behalf", "morpho repay", "PM performance", "permissionless repayment"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Cantina 3.3.21: anyone can repay Morpho debt on behalf of PM sleeve, counted as PM performance. Team: 'Acknowledged.' Re-discoveries are NOT bountiable as design.",
+      "rationale": "Acknowledged; performance-injection is upside, not loss.",
+      "evidenceSource": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf finding 3.3.21",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-acknowledged-cantina-3-3-19-pause-incompleteness",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/LibPause.sol", "**/Facility.sol", "**/PositionManager.sol", "**/TransferGuard.sol"],
+        "attackClasses": ["pause-incomplete", "pause-bypass", "partial-pause-coverage"],
+        "descriptionKeywords": ["pause not complete", "pause incomplete", "pause does not cover", "pause bypass", "partial pause", "facility pause"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Cantina 3.3.19: pause does not freeze every flow. Team verbatim: 'Indeed, it's not stopping everything. But the facility is the central piece of the protocol, stopping most of the flows.' Pause covers Facility entrypoints by design; non-Facility paths intentionally remain live.",
+      "rationale": "Acknowledged scope of pause coverage.",
+      "evidenceSource": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf finding 3.3.19; src/libs/common/LibPause.sol",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-acknowledged-cantina-3-3-25-executor-cross-intent-authority",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/MorphoFlashLoanRequest.sol", "**/PositionManager.sol", "**/Facility.sol"],
+        "attackClasses": ["executor-overprivilege", "cross-intent-authority", "facilitator-scope"],
+        "descriptionKeywords": ["executor", "EXECUTOR_ROLE", "facilitator on any intent", "cross-intent", "operates on any LP capital"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Cantina 3.3.25: executor can run facilitator-level operations on any intent's LP capital. Team: 'Acknowledged.' Executor is a SEMI-TRUSTED role per ChainSecurity §4 — partial-loss authority is documented design.",
+      "rationale": "Semi-trusted role with bounded loss budget per trust tier.",
+      "evidenceSource": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf finding 3.3.25",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-acknowledged-cantina-3-3-12-blocklist-bypass-via-approval",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/TransferGuard.sol", "**/ControlledToken.sol", "**/WrappedAsset.sol"],
+        "attackClasses": ["blocklist-bypass", "approval-survives-blocklist", "pre-existing-allowance"],
+        "descriptionKeywords": ["blocklisted spender", "pre-existing approval", "approval survives", "transferFrom", "approved before blocklist"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "Cantina 3.3.12: blocklisted approved spenders can still move shares via pre-existing approvals. Team: 'Acknowledged.' canTransfer is the active gate, but ERC20 allowances granted before blocklist remain usable. NOT bountiable.",
+      "rationale": "Acknowledged ERC20-allowance-vs-blocklist semantic.",
+      "evidenceSource": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf finding 3.3.12",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-acknowledged-cs-gruntfund-065-exotic-tokens-oos",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/*.sol"],
+        "attackClasses": ["fee-on-transfer", "rebasing", "erc777", "hook-token", "deflationary-token", "non-standard-token"],
+        "descriptionKeywords": ["fee on transfer", "fee-on-transfer", "rebasing", "ERC777", "tokensToSend", "tokensReceived", "deflationary", "non-standard token", "exotic ERC20"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "ChainSecurity CS-GRUNTFUND-065 explicitly raised the missing-token-allowlist surface. Team verbatim: 'We do not support exotic ERC20s.' Findings hinging on ERC777, fee-on-transfer, or rebasing token misbehavior are documented OOS.",
+      "rationale": "Acknowledged; protocol assumes vanilla ERC20 token-class.",
+      "evidenceSource": "audits/ChainSecurity_3F_GruntFunds_Audit_2026-04.pdf finding CS-GRUNTFUND-065",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-acknowledged-cs-gruntfund-084-bad-debt-pm-abandonment",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/PositionManager.sol", "**/PositionManagerBase.sol"],
+        "attackClasses": ["bad-debt-pm", "pm-abandonment", "post-baddebt-interactions"],
+        "descriptionKeywords": ["bad debt", "bad-debt PM", "PM abandoned", "PositionManager bad debt", "post-bad-debt", "abandoned PM"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "CS-GRUNTFUND-084 explicitly covers bad-debt PM state. Team verbatim: 'the strategy is to effectively abandon PositionManager instances that reach this state, rather than continuing to support user interactions on a PositionManager affected by bad debt.' Post-bad-debt user-interaction findings are NOT bountiable.",
+      "rationale": "Acknowledged abandonment strategy.",
+      "evidenceSource": "audits/ChainSecurity_3F_GruntFunds_Audit_2026-04.pdf finding CS-GRUNTFUND-084",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-trust-model-semi-trusted-bounded-loss",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/*.sol"],
+        "attackClasses": ["facilitator-misuse", "rebalancer-misuse", "curator-misuse", "consumer-bot-misuse", "semi-trusted-role-misuse"],
+        "descriptionKeywords": ["facilitator can", "rebalancer can", "curator can", "consumer can", "operator can", "semi-trusted", "compromised facilitator", "hot wallet"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "ChainSecurity §4 documents three trust tiers. SEMI-TRUSTED roles (Facilitator, Rebalancer, Curator, Consumer bots, Morpho) are by-design underconstrained to support flexible operations. ChainSecurity Executive Summary p3: 'compromising them should not lead to a complete loss of user funds. Earlier iterations contained issues in which the operational freedom of these accounts could be abused to steal user assets.' Findings against semi-trusted role misuse are bountiable ONLY if they exceed the documented partial-loss authority and reach complete fund loss or unauthorized transfer outside the role's bounded scope.",
+      "rationale": "Trust-tier doctrine: partial-loss authority is design; full-drain is bug.",
+      "evidenceSource": "audits/ChainSecurity_3F_Grunt_Audit_2026-04.pdf §4 + Executive Summary p3",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-trust-model-fully-trusted-roles",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/*.sol"],
+        "attackClasses": ["owner-compromise", "proxy-admin-compromise", "superstate-compromise", "chainlink-compromise", "usdc-compromise", "centralization-risk"],
+        "descriptionKeywords": ["owner can", "proxy admin can", "Superstate compromised", "Chainlink compromised", "USDC compromised", "centralization", "no timelock", "no multisig", "single key"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "ChainSecurity §4 lists Owners, Proxy Admins, Superstate, Chainlink, USDC as FULLY TRUSTED. Centralization-risk findings against these actors are out of scope. Cantina bounty rules + standard Immunefi exclusions apply.",
+      "rationale": "Documented trust tier.",
+      "evidenceSource": "audits/ChainSecurity_3F_Grunt_Audit_2026-04.pdf §4",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-intent-descriptor-out-of-scope",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/IntentDescriptor.sol"],
+        "attackClasses": ["any"],
+        "descriptionKeywords": ["IntentDescriptor"],
+        "minKeywordHits": 1
+      },
+      "verdict": "kill",
+      "confidence": "high",
+      "killReason": "src/facility/IntentDescriptor.sol is explicitly out-of-scope per the Cantina bounty page. All findings against IntentDescriptor are unbountiable regardless of severity.",
+      "rationale": "Explicit OOS contract.",
+      "evidenceSource": "Cantina bounty d558609e scope page",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-morpho-fork-third-party-lib",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["lib/morpho-blue/**/*.sol"],
+        "attackClasses": ["any"],
+        "descriptionKeywords": ["morpho-blue", "lib/morpho-blue", "Morpho Blue fork", "feat/flexible-pragma"],
+        "minKeywordHits": 1
+      },
+      "verdict": "kill",
+      "confidence": "high",
+      "killReason": "Morpho Blue fork (3FLabs/morpho-blue branch feat/flexible-pragma commit f81b659) lives under lib/morpho-blue/ and is OOS as a third-party library per ChainSecurity §2.1.1. Findings against the fork code itself are NOT bountiable. Findings in IN-SCOPE contracts (src/) whose behavior depends on a fork-specific divergence are still in scope — file under the in-scope sink instead.",
+      "rationale": "Vendored third-party library.",
+      "evidenceSource": "audits/ChainSecurity_3F_Grunt_Audit_2026-04.pdf §2.1.1; .gitmodules",
+      "addedAt": "2026-06-04"
+    },
+    {
+      "id": "grunt-solady-no-two-step-ownership",
+      "appliesTo": {
+        "protocols": ["grunt"],
+        "filePatterns": ["**/*.sol"],
+        "attackClasses": ["two-step-ownership", "missing-acceptOwnership", "ownable-single-step"],
+        "descriptionKeywords": ["acceptOwnership", "pendingOwner", "two-step transfer", "Ownable2Step", "missing accept"],
+        "minKeywordHits": 2
+      },
+      "verdict": "downgrade-to-context",
+      "confidence": "high",
+      "killReason": "The protocol uses Solady's OwnableRoles with single-step transferOwnership. There is no two-step / Ownable2Step / pendingOwner pattern anywhere by design. Findings claiming 'missing acceptOwnership' are documented design, not vulnerabilities.",
+      "rationale": "Documented library choice.",
+      "evidenceSource": "src/manager/base/PositionManagerBase.sol L4 (Solady OwnableRoles import); src/facility/base/FacilityRoles.sol L4",
+      "addedAt": "2026-06-04"
+    }
+  ],
+  "auditorHeuristics": [
+    "Before filing ANY candidate, read manual-run/ for prior probes against grunt and audits/ for ALL four audit PDFs (Cantina_3F_Grunt_Audit_2026-05.pdf, Cantina_3F_Grunt_FeeReview_2026-05-27.pdf, ChainSecurity_3F_Grunt_Audit_2026-04.pdf, ChainSecurity_3F_GruntFunds_Audit_2026-04.pdf). Two audit firms across four reports cover 24 acknowledged-not-fixed items and 9 fixed Cantina + ChainSecurity findings — re-discoveries are NOT bountiable.",
+    "For every Facility hypothesis, prove the path is reachable from an UNTRUSTED actor. SEMI-TRUSTED roles (Facilitator, Rebalancer, Curator, Consumer bots, Morpho) have documented partial-loss authority per ChainSecurity §4; findings must exceed that bound to be bountiable.",
+    "For every callback-ordering hypothesis, cite the EXACT line numbers from the implementation: onRequestConsumed at Request.sol L424 (BEFORE asset transfer), onPullFunds at Request.sol L331 (AFTER asset transfer), onPreLiquidate at MorphoBorrowPosition.sol L423 (AFTER collateral push, BEFORE repay pull), onMorphoFlashLoan in MorphoFlashLoanRequest. Convergent hunters on callback ordering frequently mis-cite — verify the implementation, not the interface comment.",
+    "For every guardian-signature hypothesis, trace FacilityRoles._checkSignatures (FacilityRoles.sol L26-48) AND LibStorage.checkDigest (LibStorage.sol L144-146); replay is gated by usedDigests, NOT a nonce (Cantina 3.3.9 acknowledged). Cross-chain replay requires showing chainid is not bound — Solady EIP712 binds chainid in the domain.",
+    "For every PositionManager hypothesis, distinguish state-changing entry (nonReentrant) from view entry (nonReadReentrant). PR 183 added nonReadReentrant to ALL view paths reading live state; findings claiming view-state staleness must show a path that bypasses both guards.",
+    "For every Morpho-fork claim, FIRST check whether the divergent line lives in lib/morpho-blue/ (OOS) or in src/ (in scope). If a fork-specific code path affects an in-scope contract's behavior, file the finding against the in-scope sink — not against lib/morpho-blue/.",
+    "For every share-inflation / first-depositor hypothesis, check CS-GRUNTFUND-032 acknowledgement first; the mechanism is partially fixed but remains. Stronger variants exceeding documented bounds may be bountiable.",
+    "For every guard-bypass hypothesis on TransferGuard, enumerate the 4 modes (BLOCKLIST=0, WHITELIST=1, NATIVE_ONLY=2, NATIVE_WHITELIST=3) and 4 statuses (NONE, WHITELIST, BLOCKLIST, NATIVE) and trace the path through canTransfer; the PR 176 fix ensures zero-delta is still gated.",
+    "For every transient-storage hypothesis on MorphoFlashLoanRequest, model the FULL execute() → onMorphoFlashLoan → callback → unwind cycle and show that `_RAW_DEBT_TSLOT` is observed in a state inconsistent with the documented push-pull ordering.",
+    "For every state-machine hypothesis (intent DEPOSITING → RESOLVING → RESOLVED; order EMPTY → ACCEPTED|PENDING → PROCESSING → UNLOCKING|RECOVERING → ENDED), build a before/after table for each transition and prove no path resets a monotonic flag.",
+    "Carryover from morpho-midnight: this protocol depends on Morpho-style economic primitives. Inherit the cross-protocol checklist — boundary timestamps, push-pull callbacks, shared isAuthorized creep, audit-fix discrepancy, post-audit delta, lossFactor saturation, convergent-hunter noise, source-not-read self-ack — and walk it explicitly before claiming severity.",
+    "Apply the three-question judge filter before claiming severity: (1) exploitable from EOA / what privilege required, (2) acknowledged in the audit corpus or team responses, (3) workaround / can the attacker just do this honestly. If any kills it, downgrade.",
+    "Apply the three confirmation gates before calling any candidate 'confirmed': (1) check codebase + Cantina/ChainSecurity acknowledged-not-fixed list, (2) prove no protocol-side mitigation/workaround, (3) integration probe on real contracts (not math sim). Failing any gate = NOT confirmed.",
+    "Solidity 0.8.34 compiler is pinned via foundry.toml; checked arithmetic applies. Overflow/underflow claims must show a path through unchecked blocks or assembly.",
+    "Solidity ^0.8.22 pragma in source files allows tstore/tload usage. MorphoFlashLoanRequest is the only contract using transient storage in production code."
+  ],
+  "entryPoints": [
+    "deposit",
+    "withdraw",
+    "claim",
+    "lock",
+    "resolveStart",
+    "resolve",
+    "setFund",
+    "setRequest",
+    "swap",
+    "create",
+    "commit",
+    "unlock",
+    "recover",
+    "cancel",
+    "issue",
+    "burn",
+    "transfer",
+    "transferFrom",
+    "rebalance",
+    "addBorrowModule",
+    "removeBorrowModule",
+    "borrow",
+    "repay",
+    "preLiquidate",
+    "execute",
+    "onMorphoFlashLoan",
+    "onRequestConsumed",
+    "onPullFunds",
+    "onPreLiquidate",
+    "pullFunds",
+    "consume",
+    "setRepaid",
+    "syncRepaidStatus",
+    "canTransfer",
+    "pause",
+    "pauseFor",
+    "unpause",
+    "setAddressStatus",
+    "setTokenMode"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "src/facility/Facility.sol|src/facility/base/FacilityIntents.sol|src/facility/base/FacilityLP.sol|src/facility/base/FacilityFunds.sol|src/facility/base/FacilityRequests.sol|src/facility/base/FacilityPositionManager.sol|src/facility/base/FacilitySwap.sol|src/facility/base/FacilityRoles.sol",
+      "functions": [
+        "deposit",
+        "withdraw",
+        "claim",
+        "lock",
+        "resolveStart",
+        "resolve",
+        "setFund",
+        "setRequest",
+        "swap",
+        "_checkSignatures",
+        "checkDigest"
+      ],
+      "vulnerabilities": [
+        "intent state-machine bypass",
+        "guardian signature replay",
+        "EIP-712 digest replay",
+        "facilitator overprivilege beyond bounded-loss tier",
+        "swap signature scope confusion across funds/requests",
+        "intent transferability bypass when transferableIntent=false"
+      ],
+      "searchPatterns": [
+        "SET_FUND_PARAMS_TYPEHASH",
+        "SET_REQUEST_PARAMS_TYPEHASH",
+        "SWAP_PARAMS_TYPEHASH",
+        "usedDigests",
+        "checkDigest",
+        "_hashTypedData",
+        "isDepositing",
+        "isResolving",
+        "isResolved",
+        "GUARDIAN_ROLE",
+        "FACILITATOR_ROLE",
+        "COMPLIANCE_ROLE"
+      ],
+      "surface": "facility-orchestration",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/manager/PositionManager.sol|src/manager/base/PositionManagerBase.sol|src/manager/base/PositionManagerLP.sol|src/manager/base/PositionManagerAdmin.sol|src/manager/base/PositionManagerRebalancing.sol|src/manager/rebalancer/MorphoRebalancer.sol",
+      "functions": [
+        "deposit",
+        "mint",
+        "withdraw",
+        "redeem",
+        "totalAssets",
+        "totalSupply",
+        "collateralAmount",
+        "debtAmount",
+        "pendingFees",
+        "addBorrowModule",
+        "removeBorrowModule",
+        "rebalance",
+        "_accrueFees",
+        "settleShares"
+      ],
+      "vulnerabilities": [
+        "read-only reentrancy bypassing nonReadReentrant",
+        "fee accrual permanent DoS via oracle revert (Cantina 3.3.13 acknowledged — needs stronger variant)",
+        "NAV sandwich on addBorrowModule/removeBorrowModule (Cantina 3.3.17 acknowledged — needs stronger variant)",
+        "PM fee minting math regression vs PR 175",
+        "bad-debt PM interaction post-CS-GRUNTFUND-084 abandonment",
+        "permissionless Morpho repay-on-behalf inflating PM performance (Cantina 3.3.21 acknowledged)"
+      ],
+      "searchPatterns": [
+        "nonReentrant",
+        "nonReadReentrant",
+        "_accrueFees",
+        "settleShares",
+        "ReentrancyGuardTransient",
+        "ERC20.totalSupply",
+        "MINTER_ROLE",
+        "CURATOR_ROLE",
+        "REBALANCER_ROLE",
+        "0x5214b8a1"
+      ],
+      "surface": "position-manager",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/borrow/MorphoBorrowPosition.sol|src/borrow/MorphoBorrowPositionFactory.sol|src/libs/borrow/MorphoBalancesLib.sol|src/libs/borrow/SharesMathLib.sol",
+      "functions": [
+        "borrow",
+        "repay",
+        "preLiquidate",
+        "onPreLiquidate",
+        "supplyCollateral",
+        "withdrawCollateral",
+        "accrueInterest"
+      ],
+      "vulnerabilities": [
+        "preLiquidate ordering bug — collateral pushed before repay pulled",
+        "sequential-flooring rounding mismatch vs Morpho (CS-GRUNT-085 fix regression)",
+        "stale Morpho market data without accrueInterest first (CS-GRUNT-001 fix regression)",
+        "share-vs-asset rounding direction inversion"
+      ],
+      "searchPatterns": [
+        "onPreLiquidate",
+        "IPreLiquidationCallback",
+        "accrueInterest",
+        "SharesMathLib",
+        "mulDivDown",
+        "mulDivUp",
+        "0xe3d52ac7"
+      ],
+      "surface": "morpho-borrow",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/request/Request.sol|src/request/RequestFactory.sol|src/request/Vault.sol|src/request/abstract/OfferReceiver.sol|src/request/abstract/tokens/ControlledToken.sol|src/request/abstract/tokens/TokenController.sol|src/request/abstract/vault/ControlledVault.sol|src/request/abstract/vault/VaultController.sol",
+      "functions": [
+        "consume",
+        "pullFunds",
+        "setRepaid",
+        "syncRepaidStatus",
+        "onRequestConsumed",
+        "onPullFunds",
+        "deposit",
+        "withdraw",
+        "redeem",
+        "mint",
+        "burn"
+      ],
+      "vulnerabilities": [
+        "Funding-to-Utilization phase boundary missing (CS-GRUNTFUND-059 acknowledged — needs stronger variant)",
+        "onRequestConsumed re-entry between state and asset transfer",
+        "onPullFunds re-entry exploiting post-transfer credit",
+        "PT/YT dual-token accounting drift",
+        "unbacked YT minting post-cooling-off (CS-GRUNTFUND-038 acknowledged residual)"
+      ],
+      "searchPatterns": [
+        "IRequestCallback",
+        "IRequestInteractionsCallback",
+        "onRequestConsumed",
+        "onPullFunds",
+        "_ROLE_PULLER",
+        "_ROLE_CONSUMER",
+        "setRepaid",
+        "syncRepaidStatus"
+      ],
+      "surface": "request-vault",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/request/MorphoFlashLoanRequest.sol|src/request/MorphoFlashLoanRequestFactory.sol|src/request/scripts/SyncDeposit.sol|src/request/scripts/SyncWithdrawal.sol",
+      "functions": [
+        "execute",
+        "onMorphoFlashLoan",
+        "setWhitelistedScript"
+      ],
+      "vulnerabilities": [
+        "non-whitelisted script delegatecall",
+        "transient `_RAW_DEBT_TSLOT` stale read between txs",
+        "nested execute() corrupting transient debt state",
+        "EXECUTOR_ROLE cross-intent authority (Cantina 3.3.25 acknowledged — needs stronger variant)"
+      ],
+      "searchPatterns": [
+        "EXECUTOR_ROLE",
+        "_RAW_DEBT_TSLOT",
+        "tstore",
+        "tload",
+        "delegatecall",
+        "IMorphoFlashLoanCallback",
+        "onMorphoFlashLoan",
+        "0xe235e826"
+      ],
+      "surface": "flash-loan-orchestration",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/funds/WrappedAsset.sol|src/funds/USCC/USCCFund.sol|src/funds/USCC/USCCFundFactory.sol|src/funds/USCC/SuperstateRestrictedWrappedAsset.sol|src/funds/centrifuge/CentrifugeFund.sol|src/funds/centrifuge/CentrifugeFundFactory.sol|src/funds/pareto/ParetoFund.sol|src/funds/pareto/ParetoFundFactory.sol|src/libs/funds/Order.sol",
+      "functions": [
+        "create",
+        "commit",
+        "unlock",
+        "recover",
+        "cancel",
+        "state",
+        "issue",
+        "redeem",
+        "isAllowed"
+      ],
+      "vulnerabilities": [
+        "Fund order state-machine bypass (EMPTY → ENDED)",
+        "isAllowed override missing on SuperstateRestrictedWrappedAsset path",
+        "first Pareto tranche deposit stuck (Cantina 3.3.23 acknowledged)",
+        "USCCFund totalAssets is global, not per-fund (CS-GRUNTFUND-036 acknowledged)",
+        "USCCFund missing Chainlink freshness (CS-GRUNTFUND-037 acknowledged)",
+        "rate movement between create() and commit() (Cantina 3.3.10 acknowledged)",
+        "dust order accepted with zero output (Cantina 3.3.18 acknowledged)"
+      ],
+      "searchPatterns": [
+        "IFund",
+        "Order",
+        "LibOrder.toId",
+        "State.EMPTY",
+        "State.ACCEPTED",
+        "State.PENDING",
+        "State.PROCESSING",
+        "State.UNLOCKING",
+        "State.RECOVERING",
+        "State.ENDED",
+        "isAllowed",
+        "ISSUER_ROLE",
+        "OPERATOR_ROLE",
+        "DEPOSITOR_ROLE"
+      ],
+      "surface": "fund-async-settlement",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/guard/TransferGuard.sol|src/guard/TransferGuardFactory.sol|src/interfaces/guard/ITransferGuard.sol",
+      "functions": [
+        "canTransfer",
+        "paused",
+        "pause",
+        "pauseFor",
+        "unpause",
+        "setAddressStatus",
+        "setTokenMode",
+        "setTokenConfig"
+      ],
+      "vulnerabilities": [
+        "TokenMode x AddressStatus matrix bypass",
+        "zero-delta canTransfer skip regression (PR 176 fix)",
+        "PERMANENT_PAUSE bypass via uint40 boundary",
+        "pre-existing approval bypass on blocklist (Cantina 3.3.12 acknowledged)"
+      ],
+      "searchPatterns": [
+        "TokenMode",
+        "AddressStatus",
+        "NATIVE_ONLY",
+        "NATIVE_WHITELIST",
+        "PERMANENT_PAUSE",
+        "_COMPLIANCE_ROLE",
+        "_PAUSER_ROLE",
+        "canTransfer"
+      ],
+      "surface": "transfer-guard",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/libs/facility/LibStorage.sol|src/libs/facility/LibConstants.sol|src/libs/manager/LibStorage.sol|src/libs/manager/LibConstants.sol|src/libs/facility/LibIntent.sol|src/libs/common/LibPause.sol|src/libs/common/LibChecks.sol",
+      "functions": [
+        "checkDigest",
+        "isDepositing",
+        "isResolving",
+        "isResolved",
+        "hasActiveOrder",
+        "syncRepaidStatus"
+      ],
+      "vulnerabilities": [
+        "ERC-7201 storage slot collision across modules",
+        "intent-state monotonicity violation",
+        "uint40 timestamp overflow on pause",
+        "usedDigests not marked atomically"
+      ],
+      "searchPatterns": [
+        "STORAGE_SLOT",
+        "0x17225e1c",
+        "0x5214b8a1",
+        "0xe3d52ac7",
+        "0xe235e826",
+        "PERMANENT_PAUSE",
+        "uint40",
+        "type(uint40).max"
+      ],
+      "surface": "storage-and-state",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf|audits/Cantina_3F_Grunt_FeeReview_2026-05-27.pdf|audits/ChainSecurity_3F_Grunt_Audit_2026-04.pdf|audits/ChainSecurity_3F_GruntFunds_Audit_2026-04.pdf",
+      "functions": [
+        "3.3.9",
+        "3.3.10",
+        "3.3.11",
+        "3.3.12",
+        "3.3.13",
+        "3.3.14",
+        "3.3.15",
+        "3.3.16",
+        "3.3.17",
+        "3.3.18",
+        "3.3.19",
+        "3.3.20",
+        "3.3.21",
+        "3.3.22",
+        "3.3.23",
+        "3.3.24",
+        "3.3.25",
+        "3.3.26",
+        "3.3.27",
+        "3.3.28",
+        "CS-GRUNT-001",
+        "CS-GRUNT-081",
+        "CS-GRUNT-085",
+        "CS-GRUNTFUND-084",
+        "CS-GRUNTFUND-016",
+        "CS-GRUNTFUND-064",
+        "CS-GRUNTFUND-022",
+        "CS-GRUNTFUND-059",
+        "CS-GRUNTFUND-065",
+        "CS-GRUNTFUND-026",
+        "CS-GRUNTFUND-032",
+        "CS-GRUNTFUND-037",
+        "CS-GRUNTFUND-036",
+        "CS-GRUNTFUND-038"
+      ],
+      "vulnerabilities": [
+        "duplicate of acknowledged finding",
+        "fix-regression on previously-resolved finding",
+        "scope mismatch (IntentDescriptor / morpho-blue fork / out-of-scope deps)"
+      ],
+      "searchPatterns": [
+        "Acknowledged",
+        "Fixed in PR",
+        "Resolved",
+        "Mitigated",
+        "By design"
+      ],
+      "surface": "audit-history",
+      "evidenceClass": "audit-history"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "intent deposit → resolve → claim end-to-end",
+      "path": "Facility.deposit (LP delivers stablecoin) → FacilityIntents.lock/resolveStart (DEPOSITING → RESOLVING) → FacilityRequests.setRequest (signed) → Request.consume → IRequestCallback.onRequestConsumed (Request.sol L424, BEFORE transfer) → asset transfer → Request.pullFunds → IRequestInteractionsCallback.onPullFunds (Request.sol L331, AFTER transfer) → FacilityFunds.setFund (signed) → IFund.create/commit/state→ENDED → resolve() → LP claim",
+      "check": "Prove no LP-deposit accounting state can be observed inconsistently across either callback, and that intent monotonicity (resolveStart, resolved) is preserved across every transition.",
+      "surface": "facility-orchestration"
+    },
+    {
+      "name": "PositionManager rebalance via MorphoFlashLoanRequest",
+      "path": "PositionManager.addBorrowModule / rebalance → MorphoFlashLoanRequest.execute (onlyRoles EXECUTOR_ROLE) → delegatecall(whitelistedScript) → Morpho.flashLoan → onMorphoFlashLoan callback → tstore(_RAW_DEBT_TSLOT) → SyncDeposit/SyncWithdrawal script effects → tload(_RAW_DEBT_TSLOT) → repay → execute returns",
+      "check": "Prove `_RAW_DEBT_TSLOT` is cleared before every top-level execute and is never observed by a reentered execute. Prove the delegatecall target is always whitelisted at the moment of the call.",
+      "surface": "flash-loan-orchestration"
+    },
+    {
+      "name": "MorphoBorrowPosition preLiquidation",
+      "path": "external liquidator → MorphoBorrowPosition.preLiquidate → collateral safeTransfer to liquidator (line ~before L423) → IPreLiquidationCallback.onPreLiquidate (L423) → liquidator must transferFrom loan token → repay pulled → checkpoint",
+      "check": "Prove that any revert at the repay-pull step atomically unwinds the collateral push. Prove the rounding mismatch fixed in CS-GRUNT-085 does not regress.",
+      "surface": "morpho-borrow"
+    },
+    {
+      "name": "Fund async order lifecycle (USCC / Centrifuge / Pareto)",
+      "path": "FacilityFunds.setFund signed → IFund.create (EMPTY → ACCEPTED|PENDING) → operator commit (PROCESSING) → unlock/recover (UNLOCKING|RECOVERING) → state→ENDED → LibIntent.syncRepaidStatus / settle back to Facility",
+      "check": "Prove no path can reset State.ENDED back to a prior state. Prove SuperstateRestrictedWrappedAsset.isAllowed is consulted on every wUSCC mint and transfer. Prove dust orders (Cantina 3.3.18 acknowledged) do not let the protocol accept a zero-output commit on a non-USCC fund where the team's response does not apply.",
+      "surface": "fund-async-settlement"
+    },
+    {
+      "name": "Guardian-signed setFund / setRequest / swap (EIP-712)",
+      "path": "Off-chain quorum sign EIP-712 digest with SET_FUND_PARAMS_TYPEHASH / SET_REQUEST_PARAMS_TYPEHASH / SWAP_PARAMS_TYPEHASH → caller submits signers+signatures+params → FacilityRoles._checkSignatures (signers ascending, GUARDIAN_ROLE, valid sig) → LibStorage.checkDigest (mark used) → state mutation",
+      "check": "Prove no path mutates state before checkDigest succeeds. Prove the SWAP_PARAMS_TYPEHASH does not let a swap-context signature be replayed as a setFund/setRequest signature. Prove signer ordering enforcement cannot be bypassed via address(0) or signer-equal-to-lastSigner.",
+      "surface": "facility-orchestration"
+    },
+    {
+      "name": "PositionManager view-side reentrancy guard",
+      "path": "external contract attempts to read PositionManager.totalAssets / totalSupply / collateralAmount / debtAmount / pendingFees DURING an in-flight state-changing call from the same PM",
+      "check": "Prove nonReadReentrant guards (PR 183) actually fire — any view path that bypasses ReentrancyGuardTransient internal state is a 3.3.11 regression.",
+      "surface": "position-manager"
+    },
+    {
+      "name": "TransferGuard mode x status matrix",
+      "path": "ControlledToken.transfer / WrappedAsset.mint / WrappedAsset.burn → TransferGuard.canTransfer(token, from, to, amount) → mode-dependent branch (BLOCKLIST / WHITELIST / NATIVE_ONLY / NATIVE_WHITELIST) → status check on from, to",
+      "check": "Enumerate the 4x4 matrix (mode x status pair) and prove no branch yields canTransfer=true when policy says false. Confirm PR 176 zero-delta fix is in place.",
+      "surface": "transfer-guard"
+    }
+  ],
+  "specificChecks": [
+    { "check": "Diff src/borrow/MorphoBorrowPosition.sol L423 against the audited preLiquidate callback ordering described in CS-GRUNT-085 fix; reject candidates whose claimed ordering disagrees with the implementation.", "surface": "morpho-borrow", "evidenceClass": "implementation" },
+    { "check": "For every signed-typehash path (SET_FUND_PARAMS_TYPEHASH at FacilityIntents.sol L32, SET_REQUEST_PARAMS_TYPEHASH at L37, SWAP_PARAMS_TYPEHASH at FacilitySwap.sol L49), reconstruct the abi.encode preimage and prove every fund-impacting parameter is bound in the hash.", "surface": "facility-orchestration", "evidenceClass": "implementation" },
+    { "check": "Build a 4-mode x 4-status truth table for TransferGuard.canTransfer and prove each cell matches the documented semantics (ITransferGuard.sol L6-27).", "surface": "transfer-guard", "evidenceClass": "implementation" },
+    { "check": "For every PositionManager view function (totalAssets, totalSupply, collateralAmount, debtAmount, pendingFees), confirm `nonReadReentrant` is present and that PositionManagerLP path uses `ERC20.totalSupply()` to bypass the override only inside trusted internal call paths (PositionManagerBase.sol L104 and PositionManagerLP.sol L52, L98, L138 are documented bypasses).", "surface": "position-manager", "evidenceClass": "implementation" },
+    { "check": "For MorphoFlashLoanRequest.execute, prove that on every entry the transient `_RAW_DEBT_TSLOT` starts at zero or that nested re-entry is gated by EXECUTOR_ROLE check plus state-machine guard.", "surface": "flash-loan-orchestration", "evidenceClass": "implementation" },
+    { "check": "For every fund file (USCCFund, CentrifugeFund, ParetoFund), confirm the State machine transition matrix maps to the documented EMPTY → ACCEPTED|PENDING → PROCESSING → UNLOCKING|RECOVERING → ENDED graph in src/libs/funds/Order.sol L19-34.", "surface": "fund-async-settlement", "evidenceClass": "implementation" },
+    { "check": "Confirm SuperstateRestrictedWrappedAsset.isAllowed actually consults the Superstate allowlist (the abstract WrappedAsset.isAllowed is virtual; the restricted subclass MUST override). PR 182 noted this only partially-fixes the receiver-validation gap.", "surface": "fund-async-settlement", "evidenceClass": "implementation" },
+    { "check": "Read every audit PDF in audits/ and dedupe candidate against the 24 acknowledged-not-fixed list AND the 9 fixed Cantina entries before promoting any finding.", "surface": "audit-history", "evidenceClass": "audit-history" },
+    { "check": "Verify the Morpho-blue lib used is 3FLabs/morpho-blue branch feat/flexible-pragma commit f81b659, not mainline. Findings depending on mainline-only code paths are invalid.", "surface": "audit-history", "evidenceClass": "config" },
+    { "check": "For Cantina FeeReview report (audits/Cantina_3F_Grunt_FeeReview_2026-05-27.pdf), read the fee-math follow-up findings; the PR 175 fix (3.3.15) was a fee-base regression — confirm the FeeReview did not surface a second regression.", "surface": "audit-history", "evidenceClass": "audit-history" }
+  ],
+  "postMortemAttackPlaybook": [
+    {
+      "incident": "CS-GRUNT-001 (High, fixed) — stale Morpho market data without accrueInterest first",
+      "source": "audits/ChainSecurity_3F_Grunt_Audit_2026-04.pdf finding CS-GRUNT-001",
+      "attackLesson": "Morpho borrow math drifts if the position reads market state without first calling accrueInterest. Mature lending integrations must call accrueInterest at every state-read boundary.",
+      "waysToBreak": [
+        "Find a code path that reads totalBorrowAssets / totalBorrowShares from Morpho without calling accrueInterest first.",
+        "Race a Morpho IRM update with a PositionManager fee accrual to detect stale-data drift.",
+        "Compare local SharesMathLib output against MorphoBalancesLib snapshot."
+      ],
+      "entryPoints": [
+        "borrow",
+        "repay",
+        "preLiquidate",
+        "_accrueFees",
+        "settleShares"
+      ],
+      "validImpactShape": "Wrongful liquidation, fee under-accrual, or share-price mismatch reproducible on a Foundry fork."
+    },
+    {
+      "incident": "CS-GRUNT-081 (Medium, fixed) — Facilitator overpaying Request to drain LP deposits",
+      "source": "audits/ChainSecurity_3F_Grunt_Audit_2026-04.pdf finding CS-GRUNT-081",
+      "attackLesson": "Facilitator is SEMI-TRUSTED; setRepaid must enforce min/max balance bounds so a malicious or buggy facilitator cannot over-credit a Request and drain LP capital. The fix added the bounds.",
+      "waysToBreak": [
+        "Search for any new path that calls setRepaid without going through the min/max bound check.",
+        "Look for an alternate path that mutates Request._repaid storage outside of setRepaid.",
+        "Test what happens at the bound boundary (exact min, exact max)."
+      ],
+      "entryPoints": [
+        "setRepaid",
+        "syncRepaidStatus"
+      ],
+      "validImpactShape": "Documented LP drain pattern executed by SEMI-TRUSTED Facilitator exceeding the bounded loss tier."
+    },
+    {
+      "incident": "CS-GRUNT-085 (Medium, fixed) — partial pre-liquidation revert via rounding mismatch",
+      "source": "audits/ChainSecurity_3F_Grunt_Audit_2026-04.pdf finding CS-GRUNT-085",
+      "attackLesson": "Local debt math used sequential mulDivDown while Morpho's repay shares computation used a different rounding direction; partial pre-liquidations reverted at the Morpho boundary. The fix aligned rounding.",
+      "waysToBreak": [
+        "Recompute repaid shares using local SharesMathLib and compare against Morpho's expected shares for the same assets input.",
+        "Run partial preLiquidate with amounts crafted to land on rounding boundaries.",
+        "Test partial liquidation under fork conditions where IRM has been ticking for ≫1 block."
+      ],
+      "entryPoints": [
+        "preLiquidate"
+      ],
+      "validImpactShape": "Partial liquidation revert leaving a position uneconomic to fully liquidate."
+    },
+    {
+      "incident": "Cantina 3.3.11 (Low, fixed PR 183) — read-only reentrancy on PositionManager share price",
+      "source": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf finding 3.3.11",
+      "attackLesson": "External contracts reading PositionManager view functions between a token transfer and settleShares() observed an inconsistent share-price. The fix added nonReadReentrant to all view functions touching live state. Any new view function added without the guard is a regression.",
+      "waysToBreak": [
+        "Grep src/manager/ for new view functions added since PR 183 and verify each has nonReadReentrant.",
+        "Find a state-mutating internal helper that calls a view function indirectly, bypassing the guard.",
+        "Probe whether ERC20.totalSupply override path (PositionManagerLP.sol L52, L98, L138) is reachable from an untrusted caller."
+      ],
+      "entryPoints": [
+        "totalAssets",
+        "totalSupply",
+        "collateralAmount",
+        "debtAmount",
+        "pendingFees",
+        "settleShares"
+      ],
+      "validImpactShape": "Concrete share-price misread observed by an external integrator during a state-changing call."
+    },
+    {
+      "incident": "Cantina 3.3.24 (Low, fixed PR 176) — TransferGuard.canTransfer skipped on zero-share delta",
+      "source": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf finding 3.3.24",
+      "attackLesson": "An optimization path skipped canTransfer when amount == 0, but zero-amount transfers can still trigger receiver-side regen / staleness invariants downstream. The fix enforces the call even on zero delta.",
+      "waysToBreak": [
+        "Look for any other path that short-circuits the guard on a 'no-op' precondition.",
+        "Find a downstream invariant that depends on canTransfer firing for zero-amount events."
+      ],
+      "entryPoints": [
+        "canTransfer",
+        "transfer",
+        "transferFrom"
+      ],
+      "validImpactShape": "Blocklisted address triggers a downstream effect that should have been gated."
+    }
+  ],
+  "researchReferences": [
+    {
+      "title": "ChainSecurity 3F Grunt main audit (April 2026)",
+      "source": "audits/ChainSecurity_3F_Grunt_Audit_2026-04.pdf",
+      "takeaway": "Documents the three trust tiers (FULLY/SEMI/UNTRUSTED), the High finding CS-GRUNT-001 (fixed), Medium findings CS-GRUNT-081 and CS-GRUNT-085 (fixed), and the 48 Low items. §4 trust model is the single source of truth on role authority.",
+      "offensiveUse": "Use the trust tiers to filter candidates: SEMI-TRUSTED partial-loss authority is design; full-drain is bug. The Executive Summary p3 quote about hot-wallet compromise bounds the entire centralization-risk class."
+    },
+    {
+      "title": "ChainSecurity 3F GruntFunds audit (April 2026)",
+      "source": "audits/ChainSecurity_3F_GruntFunds_Audit_2026-04.pdf",
+      "takeaway": "Funds-module specific. Documents CS-GRUNTFUND-084 (bad-debt PM abandonment), CS-GRUNTFUND-022 (mgmt fee), CS-GRUNTFUND-032 (donation residual), CS-GRUNTFUND-036/037/038 (USCCFund acknowledgements), and the 'no exotic ERC20s' assumption (065).",
+      "offensiveUse": "Walk this report's acknowledgement list before raising any fund-side finding. Stronger variants of the partially-fixed donation (032) and unbacked-YT (038) patterns are the highest residual EV."
+    },
+    {
+      "title": "Cantina 3F Grunt main audit (May 2026)",
+      "source": "audits/Cantina_3F_Grunt_Audit_2026-05.pdf",
+      "takeaway": "28 low-severity informationals. Contains the canonical 14 acknowledged-not-fixed entries (3.3.9, 3.3.10, 3.3.12, 3.3.13, 3.3.16, 3.3.17, 3.3.18, 3.3.19, 3.3.20, 3.3.21, 3.3.23, 3.3.25, 3.3.26, 3.3.28) and the 9 fixed entries with PR numbers (3.3.11/183, 3.3.14/182 partial, 3.3.15/175, 3.3.22/181, 3.3.24/176, 3.3.27/142).",
+      "offensiveUse": "Auto-reject anything matching the acknowledged list; treat the fixed PRs as fix-regression candidates if the PR is reverted or weakly re-introduced."
+    },
+    {
+      "title": "Cantina 3F Grunt Fee Review (May 27, 2026)",
+      "source": "audits/Cantina_3F_Grunt_FeeReview_2026-05-27.pdf",
+      "takeaway": "Fee math follow-up. Confirms PR 175 (3.3.15) fee-base correction. Surface any residual fee-accounting drift the follow-up flagged.",
+      "offensiveUse": "Re-read after the main Cantina report to ensure no fee-side regression was introduced."
+    },
+    {
+      "title": "Carryover from sibling-team protocol Morpho Midnight",
+      "source": "src/knowledge/protocols/morpho-midnight.json",
+      "takeaway": "Sibling team shares design philosophy: oracle-outage acceptance, permissionless components within bounds, async-settlement windows, broad role authority with multisig as off-chain mitigation. Different surfaces: midnight lacks nonReadReentrant; grunt has them. Midnight allows permissionless market creation; grunt admin-gates addBorrowModule.",
+      "offensiveUse": "Walk the cross-protocol carryover checklist (block semantics, boundary timestamps, push-pull callbacks, shared auth, audit-fix discrepancy, post-audit delta, lossFactor saturation, convergent-hunter noise, source-not-read self-ack) explicitly against grunt before claiming severity."
+    },
+    {
+      "title": "Morpho Blue mainline (reference, OOS dependency)",
+      "source": "https://github.com/morpho-org/morpho-blue",
+      "takeaway": "3F runs a fork at 3FLabs/morpho-blue branch feat/flexible-pragma commit f81b659. The fork is OOS but its divergence may shape in-scope behavior.",
+      "offensiveUse": "Diff the fork against mainline to identify Morpho-fork-specific divergence; any in-scope contract that depends on a divergence is a candidate site."
+    }
+  ],
+  "fixRegressionChecks": [
+    {
+      "issue": "PositionManager view-side reentrancy (Cantina 3.3.11 → PR 183)",
+      "lesson": "All PositionManager view functions touching live state must have nonReadReentrant. New view functions added after PR 183 are the regression vector.",
+      "attackerObjective": "Observe an inconsistent share-price by reading PM state during an in-flight state-changing call.",
+      "targets": [
+        "src/manager/PositionManager.sol",
+        "src/manager/base/PositionManagerLP.sol",
+        "src/manager/base/PositionManagerBase.sol"
+      ],
+      "probeIdeas": [
+        "Enumerate every public view in src/manager/ and verify nonReadReentrant is present.",
+        "For every internal helper called from a view, confirm it does not transitively perform an external call that resets the transient lock.",
+        "Force an external receiver during deposit/withdraw to call back into PM.totalAssets and assert revert."
+      ],
+      "falsifiesIf": [
+        "Every PM view path either reverts on reentry or proves it reads only checkpointed snapshot state."
+      ]
+    },
+    {
+      "issue": "TransferGuard zero-delta skip (Cantina 3.3.24 → PR 176)",
+      "lesson": "canTransfer must be invoked even when amount == 0.",
+      "attackerObjective": "Find a zero-delta path that still triggers a downstream side-effect (regen, staleness, balance-snapshot) without the guard firing.",
+      "targets": [
+        "src/guard/TransferGuard.sol",
+        "src/funds/WrappedAsset.sol",
+        "src/request/abstract/tokens/ControlledToken.sol"
+      ],
+      "probeIdeas": [
+        "Search for `amount > 0` short-circuits in any wrapper, vault, or controlled-token path.",
+        "Test a blocklisted from address transferring 0 to a normal receiver across each TokenMode."
+      ],
+      "falsifiesIf": [
+        "All zero-delta paths invoke canTransfer; PR 176 still present and not regressed."
+      ]
+    },
+    {
+      "issue": "PM fee minting base regression (Cantina 3.3.15 → PR 175)",
+      "lesson": "Fee shares must be minted against the post-fee base, not the pre-fee base.",
+      "attackerObjective": "Trigger fee under-collection so the configured fee rate is silently lower than expected.",
+      "targets": [
+        "src/manager/base/PositionManagerBase.sol",
+        "src/manager/base/PositionManagerLP.sol",
+        "src/manager/base/PositionManagerAdmin.sol"
+      ],
+      "probeIdeas": [
+        "Compute expected fee shares against post-fee base and compare to the value minted across deposit/withdraw/rebalance.",
+        "Examine the Cantina FeeReview (May 27, 2026) for any residual fee-math drift the follow-up flagged."
+      ],
+      "falsifiesIf": [
+        "Fee-share math uses post-fee base in every path that mints fee shares."
+      ]
+    },
+    {
+      "issue": "Facilitator overpayment via setRepaid (CS-GRUNT-081 → min/max bounds fix)",
+      "lesson": "setRepaid must clamp credit to [min, max] bounds derived from observable balances.",
+      "attackerObjective": "Find a path that lets a Facilitator over-credit the Request beyond the bounded loss tier.",
+      "targets": [
+        "src/request/Request.sol",
+        "src/request/abstract/OfferReceiver.sol"
+      ],
+      "probeIdeas": [
+        "Grep for every storage write to `_repaid` / `repaid` and verify each goes through the bound check.",
+        "Look for syncRepaidStatus paths that bypass setRepaid."
+      ],
+      "falsifiesIf": [
+        "All Request._repaid writes are gated by the min/max bound; no bypass via syncRepaidStatus."
+      ]
+    },
+    {
+      "issue": "Preliquidation rounding mismatch (CS-GRUNT-085 → aligned rounding fix)",
+      "lesson": "Local SharesMathLib rounding must match Morpho's repay-shares rounding direction.",
+      "attackerObjective": "Cause a partial liquidation to revert at the Morpho boundary, leaving an uneconomic-to-fully-liquidate position.",
+      "targets": [
+        "src/borrow/MorphoBorrowPosition.sol",
+        "src/libs/borrow/SharesMathLib.sol",
+        "src/libs/borrow/MorphoBalancesLib.sol"
+      ],
+      "probeIdeas": [
+        "Recompute repaidShares with mulDivDown vs mulDivUp and compare against Morpho's contract-side computation.",
+        "Test boundary values where the two roundings diverge by exactly 1 wei."
+      ],
+      "falsifiesIf": [
+        "Local rounding direction agrees with Morpho's contract for every (assets, totalAssets, totalShares) tuple."
+      ]
+    },
+    {
+      "issue": "USCCFund only validates fund, not eventual restricted-wrapper receiver (Cantina 3.3.14 → PR 182 partial)",
+      "lesson": "USCCFund's mint path must validate the eventual receiver of wUSCC against SuperstateRestrictedWrappedAsset.isAllowed, not only the fund itself.",
+      "attackerObjective": "Mint wUSCC to a non-allowed receiver via a path that only checks the fund.",
+      "targets": [
+        "src/funds/USCC/USCCFund.sol",
+        "src/funds/USCC/SuperstateRestrictedWrappedAsset.sol",
+        "src/funds/WrappedAsset.sol"
+      ],
+      "probeIdeas": [
+        "Trace every wUSCC mint sink and confirm SuperstateRestrictedWrappedAsset.isAllowed gates the eventual receiver, not only the immediate caller.",
+        "Look for receiver-substitution paths (callback, transfer, hook) that bypass the check."
+      ],
+      "falsifiesIf": [
+        "Every wUSCC mint path checks the ultimate receiver via the isAllowed override."
+      ]
+    }
+  ],
+  "criticalBugPatterns": [
+    {
+      "pattern": "Untrusted-actor reaches full drain despite ChainSecurity §4 trust-tier bound",
+      "whyCritical": "Trust model explicitly states hot-wallet compromise of SEMI-TRUSTED roles must NOT lead to complete fund loss. A path that reaches full drain breaks the documented invariant.",
+      "attackerGoal": "Drain all user LP capital from a Facility intent OR drain all PM collateral without any owner / proxy-admin signature.",
+      "mustTrace": [
+        "Caller authorization at the Facility entry — is the caller UNTRUSTED, SEMI-TRUSTED, or FULLY TRUSTED per ChainSecurity §4?",
+        "Every state mutation between entry and final asset transfer",
+        "Every external call and its callback ordering",
+        "Whether the path crosses a usedDigests gate or skips it"
+      ],
+      "invariantsToBreak": [
+        "ChainSecurity §4 trust-tier bound (SEMI-TRUSTED cannot reach full drain)",
+        "Intent state-machine monotonicity",
+        "usedDigests single-consumption guarantee"
+      ],
+      "skepticalChecks": [
+        "Is the attacker actually UNTRUSTED, or is the path inherently gated by FACILITATOR_ROLE / GUARDIAN_ROLE / MINTER_ROLE / EXECUTOR_ROLE / OPERATOR_ROLE?",
+        "Does an existing notABug rule already kill this candidate?",
+        "Has the candidate's exact shape been acknowledged in any of the 4 audits?"
+      ]
+    },
+    {
+      "pattern": "Callback reentry that breaks an invariant by observing post-transfer pre-state",
+      "whyCritical": "Five callback surfaces (onRequestConsumed, onPullFunds, onPreLiquidate, onMorphoFlashLoan, IFund pull) each have specific ordering. A callback that re-enters another flow while the protocol is in a half-mutated state can violate an accounting invariant.",
+      "attackerGoal": "Use a callback to re-enter PM / Facility / Request / Fund and read or write inconsistent state.",
+      "mustTrace": [
+        "The exact line at which the callback is invoked (cite line numbers, not interface comments)",
+        "Which state was mutated BEFORE the callback and which AFTER",
+        "Whether nonReentrant / nonReadReentrant / liquidationLock guards fire on the reentered function"
+      ],
+      "invariantsToBreak": [
+        "PositionManager view-side reentrancy guard (PR 183)",
+        "MorphoFlashLoanRequest transient `_RAW_DEBT_TSLOT` consistency",
+        "Request.consume vs Request.pullFunds asset accounting"
+      ],
+      "skepticalChecks": [
+        "Is the cited line number actually where the implementation calls the callback (NOT where the interface declares it)?",
+        "Does Solady ReentrancyGuardTransient cover the reentered function?",
+        "Is the callback a callback in the CALLBACK_SUCCESS-sentinel pattern, or a fire-and-forget?"
+      ]
+    },
+    {
+      "pattern": "Signed-typehash scope confusion across setFund / setRequest / swap",
+      "whyCritical": "Three distinct EIP-712 typehashes coexist in the Facility (SET_FUND_PARAMS_TYPEHASH 0x5b29fe7a..., SET_REQUEST_PARAMS_TYPEHASH 0x3fab97cd..., SWAP_PARAMS_TYPEHASH 0x8b4e1825...). A signature collected for one context must not be replayable into another, even with usedDigests.",
+      "attackerGoal": "Replay a swap-context signature into a setFund or setRequest path (or vice versa) to mutate state the signers did not authorize.",
+      "mustTrace": [
+        "The hash preimage in each path (abi.encode of typehash + params)",
+        "Whether the typehash bytes alone disambiguate the contexts",
+        "Whether checkDigest is called on the FULL typed-data hash, not just the inner params hash"
+      ],
+      "invariantsToBreak": [
+        "EIP-712 typehash domain separation",
+        "usedDigests scope (must cover all three contexts)"
+      ],
+      "skepticalChecks": [
+        "Does the implementation hash (typehash, params) exactly the same way in each path?",
+        "Does the digest fed to checkDigest include the typehash?"
+      ]
+    },
+    {
+      "pattern": "MorphoFlashLoanRequest transient debt-slot corruption",
+      "whyCritical": "`_RAW_DEBT_TSLOT` uses tstore/tload (Solidity ^0.8.22 transient storage). A re-entered execute() that observes stale tload, or a nested callback that fails to clear tstore before unwind, corrupts debt accounting.",
+      "attackerGoal": "Re-enter execute() during the Morpho flash-loan callback (or via an external call from the delegatecalled script) and observe a stale debt value.",
+      "mustTrace": [
+        "Every tstore and tload of `_RAW_DEBT_TSLOT` (MorphoFlashLoanRequest.sol L387-397)",
+        "Whether execute() guards against nested entry via EXECUTOR_ROLE alone or also via a state-machine flag",
+        "Whether the delegatecalled script can perform an external call that re-enters execute()"
+      ],
+      "invariantsToBreak": [
+        "Transient debt-slot zero-on-entry invariant",
+        "Whitelisted-script delegatecall integrity"
+      ],
+      "skepticalChecks": [
+        "Does the script whitelist actually contain ONLY SyncDeposit / SyncWithdrawal?",
+        "Can the delegatecalled script make an external call that re-enters MorphoFlashLoanRequest?"
+      ]
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Prove or falsify the trust-tier bound on SEMI-TRUSTED roles (Facilitator, Rebalancer, Curator, Consumer bots, Morpho). For each role, build a state-transition matrix showing the maximum extractable value within and beyond the documented partial-loss budget.",
+      "playbookInputs": [
+        "ChainSecurity §4 trust tiers",
+        "Cantina 3.3.25 acknowledgement (executor cross-intent authority)",
+        "CS-GRUNTFUND-026 acknowledgement (operator partial-intent loss)",
+        "PR 175 / PR 183 fix snapshots"
+      ],
+      "passes": [
+        "single-role conservation",
+        "two-role conservation (Facilitator + Curator, Rebalancer + Consumer)",
+        "fix-regression on PR 175 + PR 183"
+      ]
+    },
+    {
+      "hunter": "callback-ordering",
+      "goal": "Trace every callback surface (onRequestConsumed at Request.sol L424, onPullFunds at L331, onPreLiquidate at MorphoBorrowPosition.sol L423, onMorphoFlashLoan) and prove or falsify the documented BEFORE/AFTER ordering relative to asset transfers and state writes.",
+      "playbookInputs": [
+        "Cantina 3.3.11 PR 183 (read-only reentrancy on PM)",
+        "CS-GRUNT-085 fix (preLiquidate rounding)",
+        "Solady ReentrancyGuardTransient placement"
+      ],
+      "passes": [
+        "implementation-line citation pass",
+        "transient lock interaction pass",
+        "view-during-mutation pass"
+      ]
+    },
+    {
+      "hunter": "signature-binding",
+      "goal": "Reconstruct each EIP-712 typed-hash preimage byte-by-byte and prove every fund-impacting parameter is bound. Verify usedDigests covers all three typehashes (SET_FUND, SET_REQUEST, SWAP).",
+      "playbookInputs": [
+        "FacilityIntents.sol L32-37 (SET_FUND_PARAMS_TYPEHASH, SET_REQUEST_PARAMS_TYPEHASH)",
+        "FacilitySwap.sol L49 (SWAP_PARAMS_TYPEHASH)",
+        "LibStorage.checkDigest at L144-146",
+        "FacilityRoles._checkSignatures at L26-48"
+      ],
+      "passes": [
+        "preimage reconstruction",
+        "cross-context replay",
+        "signer-ordering boundary"
+      ]
+    },
+    {
+      "hunter": "transient-storage",
+      "goal": "Model the MorphoFlashLoanRequest execute() → onMorphoFlashLoan → delegatecalled-script lifecycle and verify _RAW_DEBT_TSLOT is observed only in consistent states.",
+      "playbookInputs": [
+        "MorphoFlashLoanRequest.sol L107 (storage slot), L121 (tslot), L387-397 (tload/tstore)",
+        "Whitelisted-script set (SyncDeposit, SyncWithdrawal)",
+        "Solidity ^0.8.22 tstore/tload semantics"
+      ],
+      "passes": [
+        "zero-on-entry pass",
+        "nested-execute pass",
+        "script-external-call pass"
+      ]
+    },
+    {
+      "hunter": "scope-and-acknowledgement",
+      "goal": "Before any candidate promotion, dedupe against (a) the 14 Cantina acknowledged-not-fixed entries (3.3.9, 3.3.10, 3.3.12, 3.3.13, 3.3.16, 3.3.17, 3.3.18, 3.3.19, 3.3.20, 3.3.21, 3.3.23, 3.3.25, 3.3.26, 3.3.28), (b) the 10 ChainSecurity acknowledged residuals (CS-GRUNTFUND-084, 016, 064, 022, 059, 065, 026, 032 partial, 037, 036, 038 partial), (c) the OOS list (IntentDescriptor, Morpho-blue fork, Centrifuge/Pareto/Superstate, Chainlink, USDC, vendored libs).",
+      "playbookInputs": [
+        "All 4 audit PDFs",
+        "ChainSecurity §4 trust tiers",
+        "Cantina bounty page d558609e scope"
+      ],
+      "passes": [
+        "exact-acknowledgement match",
+        "stronger-variant differentiation",
+        "OOS containment"
+      ]
+    },
+    {
+      "hunter": "fix-regression",
+      "goal": "Re-test every fixed finding (CS-GRUNT-001, CS-GRUNT-081, CS-GRUNT-085, Cantina 3.3.11/PR 183, 3.3.14/PR 182, 3.3.15/PR 175, 3.3.22/PR 181, 3.3.24/PR 176, 3.3.27/PR 142) for regression. Each fix is a probe site.",
+      "playbookInputs": [
+        "PR numbers from the Cantina report",
+        "ChainSecurity-resolved findings list",
+        "fixRegressionChecks block of this profile"
+      ],
+      "passes": [
+        "patch persistence",
+        "alternate-path variant",
+        "boundary-condition revisit"
+      ]
+    }
+  ],
+  "executableProbes": [
+    {
+      "name": "grunt forge test base",
+      "command": [
+        "forge",
+        "test",
+        "--no-match-test",
+        "^invariant"
+      ],
+      "reason": "Runs the default Foundry test suite at Solidity 0.8.34. Establishes that the harness is green before any probe-specific tests are introduced.",
+      "surfaces": [
+        "facility-orchestration",
+        "position-manager",
+        "morpho-borrow",
+        "request-vault",
+        "flash-loan-orchestration",
+        "fund-async-settlement",
+        "transfer-guard"
+      ],
+      "invariantKeywords": [
+        "baseline",
+        "harness sanity"
+      ],
+      "timeoutMs": 300000
+    },
+    {
+      "name": "grunt invariant tests",
+      "command": [
+        "forge",
+        "test",
+        "--match-test",
+        "^invariant"
+      ],
+      "reason": "Runs the invariant suite separately (foundry.toml excludes them from default runs because they are expensive). Useful for surfacing accounting drift.",
+      "surfaces": [
+        "facility-orchestration",
+        "position-manager",
+        "request-vault"
+      ],
+      "invariantKeywords": [
+        "accounting invariant",
+        "share/asset conservation"
+      ],
+      "timeoutMs": 600000
+    }
+  ],
+  "memoryInjectionHints": [
+    "Prioritize implementation-line citations (file:line) for any callback-ordering or signature-binding claim — comments and interfaces do NOT prove the ordering.",
+    "Walk the 4-PDF acknowledgement list BEFORE promoting any candidate. The 14 Cantina + 10 ChainSecurity acknowledged entries cover most low-hanging shapes.",
+    "Apply the morpho-midnight cross-protocol carryover checklist explicitly: boundary timestamps, push-pull callbacks, shared auth, audit-fix discrepancy, post-audit delta, lossFactor saturation, convergent-hunter noise, source-not-read self-ack.",
+    "Treat SEMI-TRUSTED-role partial-loss findings as design unless they reach full drain. Treat FULLY-TRUSTED-role findings as out-of-scope centralization risk.",
+    "Filter convergent multi-hunter findings — agreement is a noise indicator, not confidence (per cross-protocol noise lesson).",
+    "Source-verify storage slots, role constants, and typehash bytes before claiming a slot collision or typehash confusion (the slots in this profile are quoted from src/libs/manager/LibConstants.sol L53-54, src/borrow/MorphoBorrowPosition.sol L63, src/request/MorphoFlashLoanRequest.sol L107, src/libs/facility/LibConstants.sol L19).",
+    "PR numbers in the Cantina report are the fix-regression pivots (PR 183, PR 182, PR 175, PR 181, PR 176, PR 142). Each is a probe site.",
+    "Morpho-blue fork (3FLabs/morpho-blue feat/flexible-pragma f81b659) is OOS as a third-party library but its divergence may shape in-scope behavior — file at the in-scope sink."
+  ]
+}

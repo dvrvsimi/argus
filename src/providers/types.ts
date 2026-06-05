@@ -25,11 +25,42 @@ export interface ToolResult {
   isError?: boolean;
 }
 
+/**
+ * Minimal Anthropic-SDK-shaped client interface. A structural subset of the
+ * real SDK's `messages.create`, used by the PoC generator (and historically the
+ * legacy orchestrator) so callers can inject a mock client in tests. Relocated
+ * here from the now-deleted legacy orchestrator.ts.
+ */
+export interface AnthropicLike {
+  messages: {
+    create(params: {
+      model: string;
+      max_tokens: number;
+      system: string;
+      messages: Array<{ role: string; content: string }>;
+      tools?: Array<{ name: string; description: string; input_schema: Record<string, any> }>;
+      tool_choice?: { type: string; name?: string };
+    }): Promise<{
+      content: Array<{ type: string; text?: string; name?: string; input?: Record<string, any> }>;
+    }>;
+  };
+}
+
 // ─── Model Call Options ─────────────────────────────────────────────────────
 
 export interface ModelCallOptions {
   /** The prompt to send (usually contains code + instructions). */
   prompt: string;
+  /**
+   * Stable cacheable prefix for the user prompt. When supported by the
+   * provider (claude-direct), the prefix is marked with Anthropic
+   * cache_control:ephemeral and the variable tail flows in `prompt`.
+   * Providers that don't expose cache_control on user prompts (e.g.,
+   * anthropic via Claude Agent SDK) MUST join prefix + prompt back into
+   * the single string they pass downstream, preserving total content.
+   * See AgentCallOptions docstring for full provider-support table.
+   */
+  cacheableUserPrefix?: string;
   /** System prompt for this call. */
   systemPrompt: string;
   /** Which model to use (e.g., 'claude-sonnet-4-6', 'gpt-5'). */

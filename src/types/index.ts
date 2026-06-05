@@ -620,6 +620,14 @@ export interface SurfaceContext {
   evidenceClassesPresent: EvidenceClass[];
   scopeSufficiency: 'implementation-bearing' | 'artifact-heavy' | 'mixed';
   notes: string[];
+  /**
+   * True when the caller supplied an explicit scope (--include, --scope,
+   * --immunefi). When set, downstream file-selection and hunter-routing
+   * SHOULD bypass surface-keyword narrowing — the caller has already
+   * curated the file set, and missing a hunter is worse than running an
+   * extra one over a well-defined corpus.
+   */
+  explicitScope?: boolean;
 }
 
 export interface HunterSurfaceIntent {
@@ -738,4 +746,12 @@ export interface AuditContext {
   };
   /** Prior findings context from past audits (cross-audit learning). */
   priorFindingsContext?: string;
+  /**
+   * Pre-computed slot-graph context (Tier 2 static analysis).
+   * Populated only when ARGUS_SLOT_GRAPH_HUNT=1 and slither succeeded.
+   * Consumed by the slot-graph hunter (see src/static-analysis/).
+   */
+  slotGraphContext?: import('../static-analysis/slot-graph-types.js').SlotGraphContext;
+  /** Whether the slot-graph pre-flight produced a usable artifact. */
+  slotGraphAvailable?: boolean;
 }

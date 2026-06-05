@@ -93,7 +93,7 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
 export const DEFAULT_EFFORT: Record<ModelRole, EffortLevel> = {
   recon: 'low',            // fast structural analysis, no deep reasoning needed
   hunter: 'high',          // SDK default — balanced
-  hunter_adversarial: 'xhigh',  // creative attack chains need deeper reasoning
+  hunter_adversarial: 'high',  // 'xhigh' truncated outputs on Opus 4.7 (Polygon run 0faba77d burned $4.20 producing 0 candidates from this hunter); 'high' is the SDK default and produces usable output. Restore xhigh only after confirming the response-token ceiling has been raised.
   validator: 'high',       // SDK default
   falsifier: 'max',        // thoroughness is critical — must exhaust all checks
 } as const;
@@ -200,6 +200,27 @@ export function resolveModelForRole(role: ModelRole): string {
 export interface AgentCallOptions {
   /** The prompt to send (usually contains code + instructions). */
   prompt: string;
+  /**
+   * Optional stable user-prompt prefix that the provider should mark
+   * cacheable with Anthropic prompt-caching. Logically the audit-wide
+   * stable portion of the hunter payload (audit_context, protocol_context,
+   * hunter_surface_intent, evidence corpus, source code). When the same
+   * prefix recurs across calls (e.g., 8 hunters × 3 rounds in one audit
+   * all see identical source under explicit scope), the cache is hit and
+   * only the variable tail at `prompt` is billed at full rate.
+   *
+   * Provider support:
+   *   - claude-direct: applied as a cache_control ephemeral marker on the
+   *     first user-message text block (the prefix), with the variable
+   *     tail in a separate uncached text block.
+   *   - anthropic (Claude Agent SDK): NOT applied. The SDK runs Claude
+   *     Code as a subprocess and constructs the user message internally;
+   *     cache_control is managed by the SDK, not callable from outside.
+   *     The two text blocks are joined back into a single string before
+   *     forwarding so this provider sees the same total prompt content
+   *     it would have received without the split.
+   */
+  cacheableUserPrefix?: string;
   /** Which model to use. */
   model: string;
   /** System prompt for this call. */
@@ -333,6 +354,7 @@ export async function agentCall(
   const result = await provider.call(
     {
       prompt: options.prompt,
+      cacheableUserPrefix: options.cacheableUserPrefix,
       systemPrompt: options.systemPrompt,
       model: options.model,
       callName: options.callName,
@@ -430,6 +452,7 @@ export async function agentCallRouted(
     role,
     {
       prompt: options.prompt,
+      cacheableUserPrefix: options.cacheableUserPrefix,
       systemPrompt: options.systemPrompt,
       model: options.model,
       callName: options.callName,

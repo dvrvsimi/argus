@@ -1,4 +1,4 @@
-import type { HunterType } from '../agents/hunters.js';
+import { VALID_HUNTERS_BY_CHAIN, type HunterType } from '../agents/hunters.js';
 import type { CallGraph } from './deterministic.js';
 import type { StateDependency } from './context-expander.js';
 import type {
@@ -288,16 +288,33 @@ function findFileForFunction(funcName: string, callGraph: CallGraph): string | n
   return null;
 }
 
+// Lending-family surfaces. Added across every hunter that historically
+// indexed only against bridge/staking/messaging keywords — the 2026-06-02
+// Morpho-Midnight run produced 0 findings because lending / liquidation /
+// market / collateral-management / fee-management never matched any
+// trigger or preferred-surface list. Same root cause class as the ENS-v2
+// regression noted in ens-v2.json:1494 (naming-protocol surfaces silently
+// skipped path-hunter + adversarial).
+const LENDING_FAMILY_SURFACES = [
+  'lending',
+  'liquidation',
+  'market',
+  'collateral-management',
+  'fee-management',
+  'authorization',
+  'oracle',
+] as const;
+
 const PREFERRED_SURFACES_BY_HUNTER: Partial<Record<HunterType, string[]>> = {
-  'reentrancy': ['pool', 'native-pool', 'rewarder', 'messaging', 'bridge', 'lightbridge'],
-  'flash-loan': ['pool', 'oracle', 'governance', 'feelib', 'rewarder', 'lightbridge', 'bedrock-core'],
-  'access-control': ['proxy', 'governance', 'lightbridge', 'bedrock-core', 'cgt-mode', 'messaging', 'rewarder', 'staking', 'treasurer', 'config', 'docs', 'subgraph'],
+  'reentrancy': ['pool', 'native-pool', 'rewarder', 'messaging', 'bridge', 'lightbridge', ...LENDING_FAMILY_SURFACES],
+  'flash-loan': ['pool', 'oracle', 'governance', 'feelib', 'rewarder', 'lightbridge', 'bedrock-core', ...LENDING_FAMILY_SURFACES],
+  'access-control': ['proxy', 'governance', 'lightbridge', 'bedrock-core', 'cgt-mode', 'messaging', 'rewarder', 'staking', 'treasurer', 'config', 'docs', 'subgraph', ...LENDING_FAMILY_SURFACES],
   'proxy-upgrade': ['proxy', 'bedrock-core', 'cgt-mode', 'governance', 'config'],
-  'token-behavior': ['token', 'pool', 'native-pool', 'rewarder', 'staking', 'lightbridge', 'messaging', 'subgraph', 'config'],
-  'accounting-invariants': ['accountant', 'settlement', 'vault', 'stablecoin', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'staking', 'bridge'],
-  'precision-boundaries': ['precompile-reader', 'external-reader', 'action-encoding', 'encoding', 'precision', 'bridge', 'accountant', 'settlement', 'oracle', 'vault'],
-  'path-hunter': ['pool', 'native-pool', 'staking', 'rewarder', 'messaging', 'lightbridge', 'bedrock-core', 'treasurer', 'feelib', 'path-credit', 'accountant', 'settlement', 'precompile-reader', 'external-reader', 'action-encoding', 'encoding', 'vault', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'bridge'],
-  'adversarial': ['pool', 'native-pool', 'staking', 'rewarder', 'messaging', 'lightbridge', 'bedrock-core', 'treasurer', 'feelib', 'oracle', 'governance', 'accountant', 'settlement', 'precompile-reader', 'external-reader', 'action-encoding', 'encoding', 'vault', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'bridge', 'stablecoin'],
+  'token-behavior': ['token', 'pool', 'native-pool', 'rewarder', 'staking', 'lightbridge', 'messaging', 'subgraph', 'config', ...LENDING_FAMILY_SURFACES],
+  'accounting-invariants': ['accountant', 'settlement', 'vault', 'stablecoin', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'staking', 'bridge', ...LENDING_FAMILY_SURFACES],
+  'precision-boundaries': ['precompile-reader', 'external-reader', 'action-encoding', 'encoding', 'precision', 'bridge', 'accountant', 'settlement', 'oracle', 'vault', ...LENDING_FAMILY_SURFACES],
+  'path-hunter': ['pool', 'native-pool', 'staking', 'rewarder', 'messaging', 'lightbridge', 'bedrock-core', 'treasurer', 'feelib', 'path-credit', 'accountant', 'settlement', 'precompile-reader', 'external-reader', 'action-encoding', 'encoding', 'vault', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'bridge', ...LENDING_FAMILY_SURFACES],
+  'adversarial': ['pool', 'native-pool', 'staking', 'rewarder', 'messaging', 'lightbridge', 'bedrock-core', 'treasurer', 'feelib', 'oracle', 'governance', 'accountant', 'settlement', 'precompile-reader', 'external-reader', 'action-encoding', 'encoding', 'vault', 'redemption', 'escrow', 'redeem-escrow', 'yield-distribution', 'distribution', 'bridge', 'stablecoin', ...LENDING_FAMILY_SURFACES],
 };
 
 export function routeHuntersBySurface(
@@ -328,13 +345,45 @@ export function routeHuntersBySurface(
     hasCrossStateDependencySignals(files);
   const routed = new Set<string>();
 
+  // EXPLICIT SCOPE BYPASS: when the caller said "audit exactly these files"
+  // (via --include, --scope, or --immunefi), trust the curated scope and
+  // run every hunter that the chain supports. Surface-aware narrowing is
+  // only justified for AUTO-DETECTED scopes where over-coverage burns
+  // tokens on irrelevant code. Explicit scope = the user has already paid
+  // the curation cost; missing a hunter here means missing real bugs.
+  //
+  // Two protocol-agnostic guards still apply:
+  //   - proxy-upgrade only added when the corpus has a concrete upgrade
+  //     surface — running it on a non-upgradeable corpus guarantees zero
+  //     output and wastes tokens.
+  //   - path-hunter NOT added — it is a fallback for barren round-1 runs
+  //     and is auto-injected by the coordinator when chain-hunter is
+  //     present and round 1 produces nothing. Adding both eagerly would
+  //     double-spend the meta budget in the normal flow.
+  //
+  // Hunter list is the canonical VALID_HUNTERS_BY_CHAIN — single source
+  // of truth. If hunters.ts adds a new EVM hunter, it flows here for free.
+  if (hasExplicitScope && implementationBearing) {
+    const validForChain = VALID_HUNTERS_BY_CHAIN[chain] ?? VALID_HUNTERS_BY_CHAIN.evm;
+    for (const h of validForChain) {
+      if (h === 'path-hunter') continue;
+      if (h === 'proxy-upgrade' && !concreteUpgradeSurface) continue;
+      routed.add(h);
+    }
+    const selectionMode: 'guided' | 'strict' =
+      surfaceContext.scopeSufficiency === 'implementation-bearing'
+        ? 'guided'
+        : 'strict';
+    return { hunters: [...routed], selectionMode };
+  }
+
   routed.add('access-control');
 
   if (
     implementationBearing &&
     reentrancyRelevantPrimitive &&
     [...surfaces].some((surface) =>
-      ['pool', 'native-pool', 'rewarder', 'messaging', 'bridge', 'lightbridge'].includes(surface),
+      ['pool', 'native-pool', 'rewarder', 'messaging', 'bridge', 'lightbridge', ...LENDING_FAMILY_SURFACES].includes(surface),
     )
   ) {
     routed.add('reentrancy');
@@ -344,7 +393,7 @@ export function routeHuntersBySurface(
     implementationBearing &&
     flashLoanRelevantPrimitive &&
     [...surfaces].some((surface) =>
-      ['pool', 'oracle', 'governance', 'lightbridge', 'bedrock-core', 'feelib', 'rewarder'].includes(surface),
+      ['pool', 'oracle', 'governance', 'lightbridge', 'bedrock-core', 'feelib', 'rewarder', ...LENDING_FAMILY_SURFACES].includes(surface),
     )
   ) {
     routed.add('flash-loan');
@@ -363,13 +412,13 @@ export function routeHuntersBySurface(
   if (
     implementationBearing ||
     [...surfaces].some((surface) =>
-      ['token', 'pool', 'rewarder', 'staking', 'lightbridge', 'messaging'].includes(surface),
+      ['token', 'pool', 'rewarder', 'staking', 'lightbridge', 'messaging', ...LENDING_FAMILY_SURFACES].includes(surface),
     )
   ) {
     routed.add('token-behavior');
   }
 
-  if (implementationBearing && accountingHeavy) {
+  if (implementationBearing && (accountingHeavy || [...surfaces].some((s) => LENDING_FAMILY_SURFACES.includes(s as typeof LENDING_FAMILY_SURFACES[number])))) {
     routed.add('accounting-invariants');
   }
 
@@ -377,7 +426,7 @@ export function routeHuntersBySurface(
     routed.add('precision-boundaries');
   }
 
-  if (implementationBearing && crossStateHeavy) {
+  if (implementationBearing && (crossStateHeavy || [...surfaces].some((s) => LENDING_FAMILY_SURFACES.includes(s as typeof LENDING_FAMILY_SURFACES[number])))) {
     routed.add('path-hunter');
     routed.add('adversarial');
   }
@@ -402,6 +451,33 @@ export function selectFilesForHunter(
   const scopeSufficiency = surfaceContext?.scopeSufficiency ?? 'implementation-bearing';
   const artifactHeavy = scopeSufficiency === 'artifact-heavy';
   const preferred = new Set(PREFERRED_SURFACES_BY_HUNTER[hunterType] ?? []);
+
+  // EXPLICIT SCOPE BYPASS: when the caller curated the scope via --include /
+  // --scope / --immunefi, surface-keyword narrowing is the wrong tool. The
+  // Midnight 2026-06-02 run was the smoking gun — precision-boundaries
+  // received 1 file (188 chars) because only the IOracle interface matched
+  // the preferred-surface keywords, even though Midnight.sol's actual
+  // oracle-call sites were the targets the hunter needed to see.
+  //
+  // When the caller curated the scope, EVERY hunter sees EVERY implementation
+  // file — surface-keyword narrowing is never applied to explicit scope,
+  // regardless of corpus size. The previous 75-file cap meant any explicit
+  // corpus larger than 75 files silently fell back to keyword narrowing, which
+  // re-introduced the exact starvation bug for the protocols most likely to hit
+  // it (large lending/monorepo scopes). Curated scope is authoritative; trusting
+  // it on eligibility is correct. Token-budget concerns are the BATCHER's job
+  // (batchFilesSemantically), not this eligibility filter — capping eligibility
+  // by file count drops in-scope code the hunter must read while the relational
+  // graph still references it.
+  //
+  // proxy-upgrade is the one guarded exception: running it without a concrete
+  // upgrade surface produces zero output and wastes tokens.
+  if (surfaceContext?.explicitScope) {
+    if (hunterType === 'proxy-upgrade' && !hasConcreteUpgradeSurface(files)) {
+      return [];
+    }
+    return files.filter((file) => isImplementationFile(file.path) || artifactHeavy);
+  }
 
   if (hunterType === 'proxy-upgrade' && !hasConcreteUpgradeSurface(files)) {
     return [];

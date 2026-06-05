@@ -134,12 +134,16 @@ describe('protocol memory integration', () => {
 
     const payload = buildHunterPayload(preamble, context, 'access-control' as never, '');
 
-    expect(payload.match(/<research_context>/g)?.length ?? 0).toBe(1);
-    expect(payload.match(/<fix_regression_checks>/g)?.length ?? 0).toBe(1);
-    expect(payload.match(/<critical_bug_patterns>/g)?.length ?? 0).toBe(1);
-    expect(payload).not.toContain('<research_references>');
-    expect(payload).toContain('<attack_playbook>');
-    expect(payload).toContain('<hunter_assignments>');
+    // buildHunterPayload returns { prompt, cacheablePrefix, variableTail }
+    // after the 2026-06-02 prompt-caching restructure. .prompt holds the
+    // full joined content the model sees — what the original test asserted
+    // against. Switching to .prompt preserves the assertion's intent.
+    expect(payload.prompt.match(/<research_context>/g)?.length ?? 0).toBe(1);
+    expect(payload.prompt.match(/<fix_regression_checks>/g)?.length ?? 0).toBe(1);
+    expect(payload.prompt.match(/<critical_bug_patterns>/g)?.length ?? 0).toBe(1);
+    expect(payload.prompt).not.toContain('<research_references>');
+    expect(payload.prompt).toContain('<attack_playbook>');
+    expect(payload.prompt).toContain('<hunter_assignments>');
   });
 
   it('exposes the same compact protocol memory to validator context', () => {

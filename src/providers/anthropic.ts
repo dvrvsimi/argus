@@ -190,6 +190,13 @@ export class AnthropicProvider implements ModelProvider {
     let successfulAttempt = 0;
     let rateLimitRetries = 0;
     let networkRetries = 0;
+    // Stream-event keepalive counter. When includePartialMessages is
+    // enabled, every API stream event (text_delta, thinking_delta,
+    // input_json_delta, ping) arrives as a `stream_event` message and
+    // resets the idle watchdog. Tracked here so we can surface a
+    // diagnostic on call-end ("keepalive: N partial events received")
+    // and confirm the fix is actually doing its job in trace logs.
+    let partialEventCount = 0;
 
     // Bound attempts by retry budget for each class. Idle-timeout and abort
     // don't get retried at all — see error classification below.
@@ -235,8 +242,22 @@ export class AnthropicProvider implements ModelProvider {
       const isToolUsingCall = hasMcpServers || builtInTools.length > 0;
       const forwardOutputFormat = options.outputSchema && !isToolUsingCall;
 
+      // Claude Agent SDK subprocess path. The SDK constructs the user
+      // message internally and manages its own prompt caching at the
+      // tooluse-loop granularity — we cannot pass cache_control breakpoints
+      // through to it. When the caller provided `cacheableUserPrefix`,
+      // join prefix + tail back into a single string so the SDK sees the
+      // same total prompt content it would have received if no split
+      // happened. The cache benefit (~$3-4/Midnight-run) only realizes on
+      // the claude-direct provider path; this provider just stays
+      // semantically equivalent.
+      const promptForSdk =
+        typeof options.cacheableUserPrefix === 'string' &&
+        options.cacheableUserPrefix.length > 0
+          ? `${options.cacheableUserPrefix}\n\n${options.prompt}`
+          : options.prompt;
       const q: Query = query({
-        prompt: options.prompt,
+        prompt: promptForSdk,
         options: {
           abortController,
           model: options.model,
@@ -246,6 +267,24 @@ export class AnthropicProvider implements ModelProvider {
           allowedTools: allAllowedTools,
           maxTurns: effectiveMaxTurns,
           permissionMode: 'dontAsk',
+          // Heartbeat for the idle watchdog. Without this, extended-
+          // thinking blocks produce ZERO iterator yields — the SDK only
+          // emits `assistant` / `result` messages at content-block
+          // boundaries, so a 5-minute internal think looks identical to
+          // a stuck subprocess. `includePartialMessages: true` forwards
+          // every raw API stream event (text_delta, thinking_delta,
+          // ping, content_block_*) as `SDKPartialAssistantMessage`
+          // events. Every yield resets our idle timer at line 322 →
+          // the watchdog now sees real activity during thinking.
+          //
+          // No extra tokens / billing — partial messages are wire-level
+          // multiplexing of the same API stream, not additional API
+          // calls.
+          //
+          // Opt out via ARGUS_DISABLE_PARTIAL_MESSAGES=1 if a future
+          // SDK release changes the event semantics in a breaking way.
+          includePartialMessages:
+            process.env.ARGUS_DISABLE_PARTIAL_MESSAGES !== '1',
           ...(options.cwd ? { cwd: options.cwd } : {}),
           ...(options.effort ? { effort: options.effort } : {}),
           ...(options.resume ? { resume: options.resume } : {}),
@@ -296,7 +335,14 @@ export class AnthropicProvider implements ModelProvider {
           let idleTimer: ReturnType<typeof setTimeout> | undefined;
           const idle = new Promise<never>((_, reject) => {
             idleTimer = setTimeout(() => {
-              timedOutReason = `idle-timeout: ${options.callName} no streaming activity for ${idleBudgetMs / 1000}s`;
+              timedOutReason =
+                `idle-timeout: ${options.callName} no streaming activity for ${idleBudgetMs / 1000}s ` +
+                `(partial events seen: ${partialEventCount}` +
+                `${
+                  partialEventCount === 0
+                    ? '; includePartialMessages may not be honored by this SDK version'
+                    : ''
+                })`;
               // Abort first so the subprocess actually stops; then reject.
               abortController.abort();
               reject(new Error(timedOutReason));
@@ -317,6 +363,23 @@ export class AnthropicProvider implements ModelProvider {
           const message = step.value as Record<string, any>;
 
           switch (message?.type) {
+            case 'stream_event': {
+              // Raw API-stream event forwarded by includePartialMessages.
+              // We don't extract anything from it (the final `assistant`
+              // message arrives at content-block boundaries and is the
+              // canonical source of text/tool_use). Its job here is to
+              // be a HEARTBEAT — the act of receiving it already reset
+              // the idle timer at line 343. We track the count so a
+              // failed call can prove its watchdog was being fed.
+              partialEventCount++;
+              if (process.env.ARGUS_DEBUG_PARTIAL === '1' && partialEventCount === 1) {
+                console.error(
+                  `[provider] ${options.callName}: first stream_event received — partial-message keepalive is live`,
+                );
+              }
+              break;
+            }
+
             case 'assistant': {
               // Capture session ID for resumable sessions
               sessionId = message.session_id ?? sessionId;

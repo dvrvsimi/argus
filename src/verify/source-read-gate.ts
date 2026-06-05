@@ -404,6 +404,30 @@ function claimTextFor(finding: FindingV2, excludeFields: string[] = []): string 
 }
 
 /**
+ * Public, finding-shape-free helper: detect a "source was not loaded /
+ * could not read the file" self-acknowledgment in arbitrary text. The
+ * candidate-promotion phase calls this BEFORE building a FindingV2 so the
+ * gate kills self-admitted-incomplete candidates before they pollute the
+ * candidate ledger and waste falsifier cycles.
+ *
+ * Returns the (truncated) matched quote, or null if no self-ack is found.
+ */
+export function detectSourceNotLoadedSelfAck(text: string): string | null {
+  if (typeof text !== 'string' || text.length === 0) return null;
+  if (!SOURCE_NOT_READ_CLAIM.test(text)) return null;
+
+  const flag = SOURCE_NOT_READ_CLAIM.flags.includes('g')
+    ? SOURCE_NOT_READ_CLAIM.flags
+    : `${SOURCE_NOT_READ_CLAIM.flags}g`;
+  const claimRe = new RegExp(SOURCE_NOT_READ_CLAIM.source, flag);
+  const m = claimRe.exec(text);
+  if (!m) return null;
+  const start = Math.max(0, m.index - 60);
+  const end = Math.min(text.length, m.index + m[0].length + 60);
+  return text.slice(start, end).replace(/\s+/g, ' ').trim();
+}
+
+/**
  * Scan the candidate's own evidence_against / evidence_for / etc. for a
  * self-acknowledgment that the source was not loaded. Distinct from the
  * other classifiers because the refutation is in the FINDING, not the file.

@@ -785,13 +785,42 @@ export async function prepareImmunefiCodebase(
     scopeFiles,
   }, null, 2), 'utf-8');
 
-  if (stillUnresolved.length > 0) {
-    const summary = stillUnresolved
+  // Soft-skip assets whose source URL points at a bare GitHub repo / off-bundle
+  // surface that the acquisition pipeline cannot fetch as "verified deployed
+  // bytecode" anyway. Programs like Polygon legitimately list separate-repo
+  // assets (POS Bridge & Staking, POL LST: sPOL, POL Token) that live outside
+  // the Instascope bundle. Hard-aborting strands the in-bundle assets the user
+  // intends to audit. Hard abort is preserved when ANY unresolved asset is
+  // not in this off-bundle category (so genuine acquisition regressions still
+  // fail loudly).
+  const isOffBundleGitHubAsset = (asset: ImmunefiUnresolvedAsset): boolean => {
+    if (!asset.source) return false;
+    try {
+      const parsed = new URL(asset.source);
+      // bare github.com URLs; explorer URLs would've fetched
+      return parsed.hostname === 'github.com';
+    } catch {
+      return false;
+    }
+  };
+  const offBundleSkipped = stillUnresolved.filter(isOffBundleGitHubAsset);
+  const hardUnresolved = stillUnresolved.filter((a) => !isOffBundleGitHubAsset(a));
+
+  if (offBundleSkipped.length > 0) {
+    const names = offBundleSkipped.map((a) => a.assetName).join(', ');
+    logger?.(
+      `[ACQUIRE] Soft-skipped ${offBundleSkipped.length} off-bundle GitHub-repo asset(s): ${names}. ` +
+      `These assets live in separate repos (not in this corpus); they remain in-scope per Immunefi but are out of this audit pass.`,
+    );
+  }
+
+  if (hardUnresolved.length > 0) {
+    const summary = hardUnresolved
       .map((asset) => `${asset.assetName}: ${asset.reason}`)
       .slice(0, 3)
       .join(' | ');
     throw new Error(
-      `Immunefi acquisition is incomplete: ${stillUnresolved.length} in-scope smart contract asset(s) could not be resolved. ` +
+      `Immunefi acquisition is incomplete: ${hardUnresolved.length} in-scope smart contract asset(s) could not be resolved. ` +
       `Argus aborts rather than audit a partial corpus. ${summary}${summary ? '. ' : ''}Manifest: ${manifestPath}`,
     );
   }

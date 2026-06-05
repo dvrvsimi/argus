@@ -448,7 +448,32 @@ export class ClaudeDirectProvider implements ModelProvider {
       toolHandlers.set(tool.name, tool.handler);
     }
 
-    const messages: MessageParam[] = [{ role: 'user', content: options.prompt }];
+    // User-message construction.
+    //
+    // When the caller provides `cacheableUserPrefix`, split the initial user
+    // message into two text blocks: a cacheable prefix (marked with
+    // cache_control: ephemeral) followed by the variable tail. Anthropic's
+    // 5-min ephemeral cache then reuses the prefix on subsequent calls
+    // whose prefix bytes match exactly. Otherwise fall back to a single
+    // text string (no caching on the user message).
+    //
+    // Cache minimums: 1024 tokens on Sonnet 4.6 / 4096 on Opus 4.7 / Haiku
+    // 4.5. Below the minimum the breakpoint is silently dropped (no error).
+    // The cacheable hunter prefix carries the audit code corpus and is
+    // virtually always above these floors for an explicit-scope run.
+    const initialUserContent: MessageParam['content'] =
+      typeof options.cacheableUserPrefix === 'string' &&
+      options.cacheableUserPrefix.length > 0
+        ? [
+            {
+              type: 'text',
+              text: options.cacheableUserPrefix,
+              cache_control: PROMPT_CACHE_CONTROL,
+            },
+            { type: 'text', text: options.prompt },
+          ]
+        : options.prompt;
+    const messages: MessageParam[] = [{ role: 'user', content: initialUserContent }];
 
     const anthropicTools = availableTools.length > 0 ? toAnthropicTools(availableTools) : undefined;
     const allToolCalls: ToolCallRecord[] = [];
