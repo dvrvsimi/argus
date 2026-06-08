@@ -58,6 +58,22 @@ describe('scorePair', () => {
     expect(contributions.find((c) => c.rule === 'value-flow-read')).toBeDefined();
   });
 
+  it('awards +2 when the write value is caller-tainted (value-flow), naming the source', () => {
+    const base = scorePair(pair());
+    const { score, contributions } = scorePair(pair({
+      write: site({ function: 'writer', line: 10, tainted: true, taintSources: ['amount'] }),
+    }));
+    const c = contributions.find((x) => x.rule === 'tainted-write');
+    expect(c?.delta).toBe(2);
+    expect(c?.reason).toContain('amount');
+    expect(score - base.score).toBe(2);
+  });
+
+  it('does NOT award the tainted-write bonus when the write is not tainted', () => {
+    const { contributions } = scorePair(pair());
+    expect(contributions.some((c) => c.rule === 'tainted-write')).toBe(false);
+  });
+
   it.each(['transfer', 'withdraw', 'seize', 'claim', 'authorize', 'allowance'])(
     'matches the value-flow regex on "%s"',
     (fnName) => {
@@ -396,6 +412,13 @@ describe('rankPairs', () => {
     expect(s).toContain('reader');
     expect(s).toMatch(/score \d+/);
     expect(s).toContain('reentrant');
+  });
+
+  it('summary surfaces the value-flow taint flag (so the LLM sees it, not just the score)', () => {
+    const ranked = rankPairs([pair({
+      write: site({ function: 'writer', line: 10, tainted: true, taintSources: ['amount'] }),
+    })]);
+    expect(ranked[0].summary).toContain('tainted-write:amount');
   });
 });
 

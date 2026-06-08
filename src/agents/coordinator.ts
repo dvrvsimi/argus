@@ -55,6 +55,7 @@ import {
   pickActiveMatch,
   citesAuthoritativeDocumentation,
 } from '../verify/notabug-matcher.js';
+import { coerceStringArray } from '../utils/coerce.js';
 
 // ─── Chain-hunter prompt-wiring helpers ─────────────────────────────────────
 
@@ -477,13 +478,14 @@ export interface HunterOutputIssue {
 }
 
 // Per-round parallel-call cap for the Anthropic provider. The default was 2,
-// which serialized large audits (e.g. 11 hunters → 2 concurrent) and added
-// hours of wall-clock without lowering cost. The actual SDK-side bottleneck
-// is the per-tier RPM/TPM ceiling; 8 stays well under standard paid tiers
-// while letting hunter dispatch breathe. Override via ARGUS_PARALLEL_LIMIT.
+// then 8 — but polymarket-run1 dispatched 14 hunters and the trace shows the
+// cap throttling "14 requested → 8 actual", serializing the round and adding
+// wall-clock. Raised 8 → 14 so a full hunter slate runs in one wave. The
+// actual ceiling is the user's Anthropic-tier RPM/TPM limit, not this number;
+// lower ARGUS_PARALLEL_LIMIT if you hit 429s on a smaller tier.
 const ANTHROPIC_PARALLEL_LIMIT = Math.max(
   1,
-  Number(process.env.ARGUS_PARALLEL_LIMIT ?? '') || 8,
+  Number(process.env.ARGUS_PARALLEL_LIMIT ?? '') || 14,
 );
 // ─── Prompt Loading ─────────────────────────────────────────────────────────
 
@@ -580,32 +582,30 @@ Keep every string concise. Do not repeat code already present in codeSnippet.
 </direct_output_mode>`;
 }
 
-function hunterMaxTurns(): number {
+export function hunterMaxTurns(): number {
   const configured = Number(process.env.ARGUS_HUNTER_MAX_TURNS);
   if (Number.isFinite(configured) && configured > 0) {
     return Math.max(1, Math.floor(configured));
   }
-  // Default bumped from 3 → 5 after run9 saw accounting-invariants
-  // round-3 (max effort) exit with `error_max_turns / stop_reason:
-  // tool_use` — the model wanted another tool call when it ran out of
-  // turns. 5 gives deep-effort hunters the headroom for Read+Grep
-  // chains without dramatically inflating cost for lower-effort
-  // hunters (which usually finish in 1-2 turns regardless).
-  //
-  // Note: this value is floored at 10 inside the SDK client (engine/
-  // sdk-client.ts:276) for tool-using calls, so the effective minimum
-  // pattern hunters see is 10. Meta hunters use metaHunterMaxTurns()
-  // below to override that floor with explicit headroom.
-  return 5;
+  // Default raised 5 → 40. The polymarket-run1 trace shows EVERY round-2/3
+  // pattern hunter dying with `error_max_turns / Reached maximum number of
+  // turns (10)` — the prior default of 5 was floored to 10 in the SDK client
+  // and a real Read+Grep+trace analysis on a 30+ file multi-contract scope
+  // cannot finish in 10 turns. 40 gives a hunter the headroom to inspect,
+  // refine across several files, and emit structured findings without a
+  // spurious turn-cap death. Lower-effort hunters still finish in 1-3 turns,
+  // so this only raises the CEILING, not typical cost. Override:
+  // ARGUS_HUNTER_MAX_TURNS.
+  return 40;
 }
 
-function metaHunterMaxTurns(): number {
+export function metaHunterMaxTurns(): number {
   const configured = Number(process.env.ARGUS_META_HUNTER_MAX_TURNS);
   if (Number.isFinite(configured) && configured > 0) {
     const requested = Math.max(1, Math.floor(configured));
     // SDK-client floor caveat: engine/sdk-client.ts:276 enforces a minimum
     // of 10 for tool-using calls regardless of what we return here.
-    // Setting the env var to 5 would silently produce 10 at dispatch time.
+    // Setting the env var below 10 would silently produce 10 at dispatch time.
     if (requested < 10) {
       console.warn(
         `[WARN] ARGUS_META_HUNTER_MAX_TURNS=${requested} is below the SDK ` +
@@ -619,11 +619,11 @@ function metaHunterMaxTurns(): number {
   // relational graph with citation discipline; slot-graph judges 15
   // pre-computed hypotheses with one Read per write/read site; adversarial
   // reasons backward from profit over the full prior-finding set.
-  // Run10 saw chain-hunter exit with `Reached maximum number of turns (10)`
-  // — the SDK client floor (engine/sdk-client.ts:276) capped what
-  // hunterMaxTurns() returned. Bumping meta hunters to 20 gives the
-  // composition stages headroom without inflating pattern-hunter cost.
-  return 20;
+  // polymarket-run1 saw slot-graph/chain meta hunters exit with `Reached
+  // maximum number of turns (20)`. Raised 20 → 70 so the composition stages
+  // can finish a deep cross-contract trace. Override:
+  // ARGUS_META_HUNTER_MAX_TURNS.
+  return 70;
 }
 
 const DIRECT_HUNTER_OUTPUT_SCHEMA: Record<string, unknown> = {
@@ -1133,6 +1133,47 @@ export interface HunterPayload {
   variableTail: string;
 }
 
+/**
+ * Render structural guard-asymmetry leads (from static-analysis/guard-asymmetry.ts) into a
+ * compact, name-free block. These are NOT findings — they are "look here" leads: a sibling
+ * guards the same sink, so the under-guarded path is suspicious. The hunter must confirm by
+ * reading both paths. Empty string when there are no leads (no tokens wasted).
+ */
+export function formatGuardAsymmetry(context: AuditContext): string {
+  const leads = context.guardAsymmetryLeads ?? [];
+  if (leads.length === 0) return '';
+  const x = (s: string): string =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const lines = leads.slice(0, 8).map((l) =>
+    `  <lead score="${l.score.toFixed(2)}" kind="${l.sinkKind}" sink="${x(l.sinkName)}">` +
+    `${x(l.weak.name)} (${x(l.weak.visibility)}) ${l.sinkKind === 'slot' ? 'writes' : 'reaches'} the same sink as ` +
+    `${x(l.strong.name)}, which enforces [${l.missingGuards.map(x).join(', ')}] that ${x(l.weak.name)} does not. ` +
+    `Confirm whether the unguarded path is an intended exception or a missing guard.</lead>`);
+  return `<guard_asymmetry note="Structural leads — NOT findings. A sibling guards the same sink, so the guard is likely required. Verify by reading both paths; an intended public/permissionless path is a valid explanation.">
+${lines.join('\n')}
+</guard_asymmetry>`;
+}
+
+/**
+ * Render liability-omission leads (static-analysis/liability-omission.ts) — the NAV/share-price
+ * misprice class. Leads, not findings: confirm the omitted slot is a real liability (not fee
+ * dust) and that it is never netted into the valuation. Empty string when there are no leads.
+ */
+export function formatLiabilityOmission(context: AuditContext): string {
+  const leads = context.liabilityOmissionLeads ?? [];
+  if (leads.length === 0) return '';
+  const x = (s: string): string =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const lines = leads.slice(0, 6).map((l) =>
+    `  <lead score="${l.score.toFixed(2)}" valuation="${x(l.valuationFn.name)}">` +
+    `reads asset slot "${x(l.assetSlot)}" but OMITS sibling "${x(l.liabilitySlot)}" (co-written by ${x(l.mintFn.name)}, ` +
+    `written by ${l.liabilityWriters} fns, read by no valuation). If "${x(l.liabilitySlot)}" is a redeemable liability, ` +
+    `the price/NAV overstates equity → mint/redeem at a wrong ratio.</lead>`);
+  return `<liability_omission note="Structural leads — NOT findings. A valuation sums assets but may drop a liability term. Confirm the omitted slot is a real liability (not fee dust) and is never netted.">
+${lines.join('\n')}
+</liability_omission>`;
+}
+
 export function buildHunterPayload(
   priorContext: string,
   context: AuditContext,
@@ -1193,6 +1234,8 @@ export function buildHunterPayload(
 </protocol_context>`
       : '',
     invariantTargets || '',
+    formatGuardAsymmetry(context),
+    formatLiabilityOmission(context),
     context.testGapHints && context.testGapHints.length > 0
       ? `<test_gap_hints>
   ${context.testGapHints.join('\n  ')}
@@ -1326,6 +1369,8 @@ function formatInvariantTargets(context: AuditContext): string {
       target.entrypoints.length > 0 ? `    <entrypoints>${escapeXml(target.entrypoints.join(' | '))}</entrypoints>` : '',
       `    <probe>${escapeXml(target.expectedProbeType)}</probe>`,
       target.breakSignals.length > 0 ? `    <break_signals>${escapeXml(target.breakSignals.join(' | '))}</break_signals>` : '',
+      target.predicate ? `    <invariant_shape>${escapeXml(truncateText(target.predicate.shape, 300))}</invariant_shape>` : '',
+      target.predicate && target.predicate.expectedGuard.length > 0 ? `    <expected_guard>${escapeXml(target.predicate.expectedGuard.join(' | '))}</expected_guard>` : '',
       `  </target>`,
     );
   }
@@ -1360,11 +1405,14 @@ function formatPostMortemAttackMemory(context: AuditContext, hunterType: HunterT
         `    <assignment hunter="${escapeXml(assignment.hunter)}">`,
         `      <goal>${escapeXml(assignment.goal)}</goal>`,
       ];
-      if (assignment.playbookInputs && assignment.playbookInputs.length > 0) {
-        lines.push(`      <inputs>${assignment.playbookInputs.map(escapeXml).join(' | ')}</inputs>`);
+      // Profiles author these as string[] OR a single delimited string — coerce.
+      const playbookInputs = coerceStringArray(assignment.playbookInputs);
+      const passes = coerceStringArray(assignment.passes);
+      if (playbookInputs.length > 0) {
+        lines.push(`      <inputs>${playbookInputs.map(escapeXml).join(' | ')}</inputs>`);
       }
-      if (assignment.passes && assignment.passes.length > 0) {
-        lines.push(`      <passes>${assignment.passes.map(escapeXml).join(' | ')}</passes>`);
+      if (passes.length > 0) {
+        lines.push(`      <passes>${passes.map(escapeXml).join(' | ')}</passes>`);
       }
       lines.push('    </assignment>');
       return lines.join('\n');
@@ -1373,8 +1421,9 @@ function formatPostMortemAttackMemory(context: AuditContext, hunterType: HunterT
 
   const renderedPlaybook = playbook
     .map(item => {
-      const waysToBreak = [...(item.waysToBreak ?? []), ...(item.waysToBreakSSV ?? [])];
-      const entryPoints = [...(item.entryPoints ?? []), ...(item.ssvEntryPoints ?? [])];
+      // Profiles author these as string[] OR a single delimited string — coerce.
+      const waysToBreak = [...coerceStringArray(item.waysToBreak), ...coerceStringArray(item.waysToBreakSSV)];
+      const entryPoints = [...coerceStringArray(item.entryPoints), ...coerceStringArray(item.ssvEntryPoints)];
       const lines = [
         `    <incident name="${escapeXml(item.incident)}">`,
         item.source ? `      <source>${escapeXml(item.source)}</source>` : '',

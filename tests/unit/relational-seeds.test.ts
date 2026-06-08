@@ -239,4 +239,25 @@ describe('buildRelationalSeeds', () => {
     expect(result.stats.confirmedRecords).toBe(2);
     expect(result.stats.suppressedRecords).toBe(1);
   });
+
+  // Behavioral guard for the orchestrator-wiring fix: reports persist
+  // `target: repoPath`, but acquired-code/Immunefi audits reassign
+  // effectiveRepoPath to `${repoPath}/corpus`. Keying seeds on effectiveRepoPath
+  // (the old bug) made findingsForTarget return [] and silently no-op the whole
+  // memory→PageRank personalization. The seeds target MUST equal the persisted
+  // repoPath. This proves the contract behaviorally (not via source-grep).
+  it('resolves only when queried with the persisted repoPath, not the acquired-corpus path', async () => {
+    const records = [makeRecord({
+      target: '/abs/myrepo',
+      verdict_status: 'true_positive',
+      root_cause_key: 'x::packages/contracts/Vault.sol::deposit::y',
+    })];
+    const store = makeStore(records);
+
+    const resolved = await buildRelationalSeeds(store, makeGraph(), { target: '/abs/myrepo' });
+    expect(resolved.seeds.confirmedFindings.size).toBe(1);
+
+    const mismatched = await buildRelationalSeeds(store, makeGraph(), { target: '/abs/myrepo/corpus' });
+    expect(mismatched.seeds.confirmedFindings.size).toBe(0);
+  });
 });

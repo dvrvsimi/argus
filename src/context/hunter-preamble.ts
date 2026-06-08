@@ -15,6 +15,7 @@
  * bricking/censorship/griefing bugs by construction.
  */
 import type { ProtocolMatch, SpecificCheckEntry } from './protocol-context.js';
+import { coerceStringArray } from '../utils/coerce.js';
 import type { CallGraph } from './deterministic.js';
 import type { VulnerabilityHypothesis } from './semantic-detector.js';
 import type { StateDependency, UnresolvedDependency } from './context-expander.js';
@@ -89,14 +90,18 @@ ${patterns.map((pattern, i) => {
     `${indent}    <why_critical>${esc(pattern.whyCritical)}</why_critical>`,
     `${indent}    <attacker_goal>${esc(pattern.attackerGoal)}</attacker_goal>`,
   ];
-  if (pattern.mustTrace.length > 0) {
-    lines.push(`${indent}    <must_trace>${pattern.mustTrace.map(esc).join(' | ')}</must_trace>`);
+  // Profiles author these as string[] OR a single delimited string — coerce.
+  const mustTrace = coerceStringArray(pattern.mustTrace);
+  const invariantsToBreak = coerceStringArray(pattern.invariantsToBreak);
+  const skepticalChecks = coerceStringArray(pattern.skepticalChecks);
+  if (mustTrace.length > 0) {
+    lines.push(`${indent}    <must_trace>${mustTrace.map(esc).join(' | ')}</must_trace>`);
   }
-  if (pattern.invariantsToBreak.length > 0) {
-    lines.push(`${indent}    <invariants_to_break>${pattern.invariantsToBreak.map(esc).join(' | ')}</invariants_to_break>`);
+  if (invariantsToBreak.length > 0) {
+    lines.push(`${indent}    <invariants_to_break>${invariantsToBreak.map(esc).join(' | ')}</invariants_to_break>`);
   }
-  if (pattern.skepticalChecks.length > 0) {
-    lines.push(`${indent}    <skeptical_checks>${pattern.skepticalChecks.map(esc).join(' | ')}</skeptical_checks>`);
+  if (skepticalChecks.length > 0) {
+    lines.push(`${indent}    <skeptical_checks>${skepticalChecks.map(esc).join(' | ')}</skeptical_checks>`);
   }
   lines.push(`${indent}  </pattern>`);
   return lines.join('\n');
@@ -117,14 +122,18 @@ ${checks.map((check, i) => {
     `${indent}    <lesson>${esc(check.lesson)}</lesson>`,
     `${indent}    <attacker_objective>${esc(check.attackerObjective)}</attacker_objective>`,
   ];
-  if (check.targets && check.targets.length > 0) {
-    lines.push(`${indent}    <targets>${check.targets.map(esc).join(' | ')}</targets>`);
+  // Profiles author these as string[] OR a single delimited string — coerce.
+  const targets = coerceStringArray(check.targets);
+  const probeIdeas = coerceStringArray(check.probeIdeas);
+  const falsifiesIf = coerceStringArray(check.falsifiesIf);
+  if (targets.length > 0) {
+    lines.push(`${indent}    <targets>${targets.map(esc).join(' | ')}</targets>`);
   }
-  if (check.probeIdeas.length > 0) {
-    lines.push(`${indent}    <probe_ideas>${check.probeIdeas.map(esc).join(' | ')}</probe_ideas>`);
+  if (probeIdeas.length > 0) {
+    lines.push(`${indent}    <probe_ideas>${probeIdeas.map(esc).join(' | ')}</probe_ideas>`);
   }
-  if (check.falsifiesIf.length > 0) {
-    lines.push(`${indent}    <falsifies_if>${check.falsifiesIf.map(esc).join(' | ')}</falsifies_if>`);
+  if (falsifiesIf.length > 0) {
+    lines.push(`${indent}    <falsifies_if>${falsifiesIf.map(esc).join(' | ')}</falsifies_if>`);
   }
   lines.push(`${indent}  </regression>`);
   return lines.join('\n');

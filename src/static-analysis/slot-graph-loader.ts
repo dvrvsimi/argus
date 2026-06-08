@@ -13,8 +13,9 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { mkdir, readFile, writeFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -23,6 +24,7 @@ import {
   isSupportedSchemaVersion,
   type SlotGraphArtifact,
 } from './slot-graph-types.js';
+import { mergeSlotGraphs, type CrossTreeOptions } from './cross-tree-slot-graph.js';
 
 const SCRIPT_REL_PATH = 'scripts/slither-slot-graph.py';
 const PROBE_REL_PATH = 'scripts/slither-api-probe.py';
@@ -83,6 +85,98 @@ async function detectSolcVersion(): Promise<string> {
   } catch {
     return 'unknown';
   }
+}
+
+/** Cached host-compatible SOLC_VERSION (or '' when none can be resolved).
+ * Module-scoped so we probe solc-select once per process. */
+let hostSolcVersionCache: string | null = null;
+
+/** Test-only: reset the process-level solc-version cache so a test can
+ * exercise resolveHostSolcVersion under different env/host conditions. */
+export function __resetHostSolcVersionCacheForTests(): void {
+  hostSolcVersionCache = null;
+}
+
+/** Parse a semver-ish "X.Y.Z" string into a comparable tuple. */
+function parseSolcVersion(v: string): [number, number, number] | null {
+  const m = v.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+/**
+ * Resolve a solc version that is RUNNABLE on this host and inject it via
+ * SOLC_VERSION so crytic-compile doesn't fall back to an incompatible
+ * active solc-select global.
+ *
+ * Root cause this guards (Polymarket run, macOS arm64): the solc-select
+ * global was 0.5.10. crytic-compile shells out to the `solc` shim, which
+ * calls solc-select's `halt_incompatible_system` — "solc binaries previous
+ * to 0.8.5 for macOS are Intel-only. Please install Rosetta." — and dies
+ * before any version switch, killing both the API probe and the extractor.
+ *
+ * Fix: enumerate installed solc-select versions, drop the ones this host
+ * can't execute (macOS arm64 ⇒ require >= 0.8.5), and pin SOLC_VERSION to
+ * the highest survivor. Fully protocol-agnostic — it's about the host
+ * toolchain, not any protocol's pragma. Honors an explicit operator
+ * SOLC_VERSION / ARGUS_SLOT_GRAPH_SOLC override.
+ *
+ * Returns '' when nothing usable is found (callers then leave the env
+ * untouched and let crytic-compile auto-resolve / fail as before).
+ */
+export async function resolveHostSolcVersion(): Promise<string> {
+  if (hostSolcVersionCache !== null) return hostSolcVersionCache;
+  const override = process.env.ARGUS_SLOT_GRAPH_SOLC || process.env.SOLC_VERSION;
+  if (override) {
+    hostSolcVersionCache = override;
+    return override;
+  }
+
+  // macOS on Apple Silicon can't run solc < 0.8.5 (Intel-only, needs
+  // Rosetta). Everywhere else, assume every installed version runs.
+  const isMacArm = process.platform === 'darwin' && process.arch === 'arm64';
+  const minRunnable: [number, number, number] | null = isMacArm ? [0, 8, 5] : null;
+
+  let installed: string[] = [];
+  try {
+    const { stdout } = await execFileAsync('solc-select', ['versions'], { timeout: 10_000 });
+    installed = stdout
+      .split('\n')
+      .map((line) => line.trim())
+      // Lines look like "0.8.34 (current, set by ...)" or just "0.8.0".
+      .map((line) => line.replace(/\s*\(.*\)\s*$/, '').trim())
+      .filter(Boolean);
+  } catch {
+    hostSolcVersionCache = '';
+    return '';
+  }
+
+  const runnable = installed
+    .map((v) => ({ raw: v, parsed: parseSolcVersion(v) }))
+    .filter((e): e is { raw: string; parsed: [number, number, number] } => e.parsed !== null)
+    .filter((e) => {
+      if (!minRunnable) return true;
+      const [a, b, c] = e.parsed;
+      const [x, y, z] = minRunnable;
+      return a > x || (a === x && (b > y || (b === y && c >= z)));
+    })
+    .sort((p, q) => {
+      for (let i = 0; i < 3; i++) {
+        if (p.parsed[i] !== q.parsed[i]) return q.parsed[i] - p.parsed[i];
+      }
+      return 0;
+    });
+
+  hostSolcVersionCache = runnable.length > 0 ? runnable[0].raw : '';
+  return hostSolcVersionCache;
+}
+
+/** Build the child-process env with a host-compatible SOLC_VERSION pinned
+ * when one is resolvable. Leaves the env untouched otherwise. */
+async function buildSlitherEnv(): Promise<NodeJS.ProcessEnv> {
+  const solc = await resolveHostSolcVersion();
+  if (!solc) return process.env;
+  return { ...process.env, SOLC_VERSION: solc };
 }
 
 /** Best-effort slither version via `slither --version`. */
@@ -151,9 +245,11 @@ export async function runApiProbe(pythonBin: string): Promise<ApiProbeReport> {
     return report;
   }
 
+  const probeEnv = await buildSlitherEnv();
   return new Promise<ApiProbeReport>((resolvePromise) => {
     const child = spawn(pythonBin, [probePath, '--json'], {
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: probeEnv,
     });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
@@ -372,10 +468,11 @@ async function runExtractor(
   }
   const pythonBin = pythonBinOverride ?? await detectPythonBin(opts.pythonBin);
   const timeoutMs = opts.timeoutMs ?? 10 * 60 * 1000;
+  const extractorEnv = await buildSlitherEnv();
 
   return new Promise<LoaderOutcome>((resolvePromise) => {
     const startedAt = Date.now();
-    const child = spawn(pythonBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(pythonBin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: extractorEnv });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let timedOut = false;
@@ -547,4 +644,264 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
     });
   }
   return outcome;
+}
+
+// ─── Multi-tree (per-framework-subtree) extraction ───────────────────────────
+
+/** Framework-root config files. A directory containing any of these is a
+ * compilable framework project crytic-compile can target directly. */
+const FRAMEWORK_CONFIG_FILES = [
+  'foundry.toml',
+  'hardhat.config.ts',
+  'hardhat.config.js',
+];
+
+/** True when `dirAbs` is a compilable framework root (foundry/hardhat). */
+export function isFrameworkRoot(dirAbs: string): boolean {
+  return FRAMEWORK_CONFIG_FILES.some((f) => existsSync(resolve(dirAbs, f)));
+}
+
+/**
+ * Directory names that are NEVER source subtrees: build output, dependencies,
+ * and our own cache. A stray `foundry.toml` left inside one of these (e.g. by
+ * a `forge build` that writes `out/` + config, or a vendored dependency) would
+ * otherwise make the dir look like a framework root and get analyzed — wasting
+ * minutes on compiled artifacts. The Polymarket run saw `satellite-deployed`
+ * re-acquire a `foundry.toml`/`out` and fail extraction repeatedly. Excluding
+ * these dirs is purely mechanical and protocol-agnostic.
+ */
+const NON_SOURCE_SUBTREE_DIRS = new Set([
+  'out',
+  'cache',
+  'node_modules',
+  'lib',
+  'artifacts',
+  'broadcast',
+  'typechain',
+  'typechain-types',
+  '.argus-cache',
+  '.git',
+]);
+
+/** Normalize a path to POSIX separators for stable comparison. */
+function toPosix(p: string): string {
+  return p.split('\\').join('/');
+}
+
+/**
+ * Discover framework subtrees under `rootPath` that intersect the scope.
+ *
+ * Root-cause this serves (Polymarket parent run): the audit was pointed at a
+ * PARENT dir that holds several `*-deployed/` trees, each its own foundry
+ * project, but the parent itself has no foundry.toml. crytic-compile's
+ * standalone-solc platform then rejects the directory target —
+ * "Expected a Solidity file when not using a compilation framework" — and the
+ * whole slot-graph dies. Each subtree IS a framework project, so we detect
+ * them and analyze each individually.
+ *
+ * Returns immediate subdirectories that (a) are framework roots and (b)
+ * contain at least one in-scope file. When `scopeFiles` is empty, every
+ * framework subtree is returned (scope is the whole repo).
+ */
+export async function discoverFrameworkSubtrees(
+  rootPath: string,
+  scopeFiles: string[],
+): Promise<string[]> {
+  let entries;
+  try {
+    entries = await readdir(rootPath, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const scopeByTopDir = new Map<string, number>();
+  for (const f of scopeFiles) {
+    const top = toPosix(f).split('/')[0];
+    scopeByTopDir.set(top, (scopeByTopDir.get(top) ?? 0) + 1);
+  }
+  const subtrees: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith('.')) continue;
+    // Skip build-output / dependency / cache dirs — never source subtrees,
+    // even if a stray foundry.toml/out makes them look like a framework root.
+    if (NON_SOURCE_SUBTREE_DIRS.has(entry.name)) continue;
+    const abs = resolve(rootPath, entry.name);
+    if (!isFrameworkRoot(abs)) continue;
+    // When a scope is given, only analyze subtrees that hold in-scope files.
+    if (scopeFiles.length > 0 && !(scopeByTopDir.get(entry.name) ?? 0)) continue;
+    subtrees.push(entry.name);
+  }
+  return subtrees.sort();
+}
+
+/** Rewrite a parent-relative scope path to a subtree-relative one, or null
+ * when the path doesn't fall under the subtree. */
+function reanchorScopeFile(scopeFile: string, subtreeRel: string): string | null {
+  const f = toPosix(scopeFile);
+  const prefix = toPosix(subtreeRel) + '/';
+  if (!f.startsWith(prefix)) return null;
+  return f.slice(prefix.length);
+}
+
+/**
+ * Combine N per-tree artifacts into a single SlotGraphArtifact whose
+ * slots/writes/reads/pairs/diagnostics are the UNION across trees. The
+ * existing `rankPairs` consumer reads `pairs`, so the combined artifact keeps
+ * the downstream pipeline unchanged. Cross-tree seams (computed via
+ * `mergeSlotGraphs`) are surfaced as diagnostics so they're visible without
+ * a new consumer.
+ */
+export function combineArtifacts(
+  rootPath: string,
+  artifacts: SlotGraphArtifact[],
+  crossTreeOptions: CrossTreeOptions = {},
+): SlotGraphArtifact {
+  const combined: SlotGraphArtifact = {
+    schemaVersion: '2.0',
+    generatedAt: new Date().toISOString(),
+    repoPath: rootPath,
+    scopeGlobs: [...new Set(artifacts.flatMap((a) => a.scopeGlobs))],
+    slitherVersion: artifacts.find((a) => a.slitherVersion && a.slitherVersion !== 'unknown')?.slitherVersion ?? 'unknown',
+    slots: artifacts.flatMap((a) => a.slots),
+    writes: artifacts.flatMap((a) => a.writes),
+    reads: artifacts.flatMap((a) => a.reads),
+    pairs: artifacts.flatMap((a) => a.pairs),
+    diagnostics: artifacts.flatMap((a) => a.diagnostics),
+  };
+
+  // Cross-tree seams: a write in one tree read in another. Mechanical, no
+  // wiring needed. Surface the stats + top chains as diagnostics.
+  try {
+    const cross = mergeSlotGraphs(artifacts, crossTreeOptions);
+    if (cross.chains.length > 0) {
+      combined.diagnostics.push({
+        level: 'info',
+        message: `cross-tree: ${cross.stats.edges} cross-contract edge(s), ${cross.stats.chains} chain(s) across ${cross.stats.artifacts} tree(s)`,
+      });
+      for (const chain of cross.chains.slice(0, 10)) {
+        combined.diagnostics.push({ level: 'info', message: `cross-tree chain: ${chain.summary}` });
+      }
+    }
+  } catch {
+    // Merge is best-effort decoration over the union artifact.
+  }
+
+  return combined;
+}
+
+/**
+ * Load a slot-graph for a repo that is NOT a single compilable framework
+ * project but contains framework SUBTREES (each `*-deployed/` is its own
+ * foundry project). Runs the extractor PER subtree that intersects the scope
+ * and merges the per-tree artifacts.
+ *
+ * Behavior:
+ *   - If `rootPath` is itself a framework root, defers to `loadSlotGraph`
+ *     (single-tree) — no behavior change for ordinary repos.
+ *   - Otherwise detects framework subtrees, re-anchors the scope-file list to
+ *     each subtree, runs `loadSlotGraph` per subtree, and returns the
+ *     combined artifact. Degrades gracefully: a subtree that fails is logged
+ *     and skipped; the run continues as long as at least one tree succeeds.
+ *
+ * `onLog` receives progress lines so the orchestrator can surface which
+ * subtrees were analyzed.
+ */
+export async function loadSlotGraphMultiTree(
+  opts: LoadOptions & { onLog?: (msg: string) => void; crossTreeOptions?: CrossTreeOptions },
+): Promise<LoaderOutcome> {
+  const onLog = opts.onLog ?? (() => {});
+  const scopeFiles = opts.scopeFiles ?? [];
+
+  // Ordinary single-project repo (root has foundry.toml/hardhat.config):
+  // unchanged single-tree path.
+  if (isFrameworkRoot(opts.repoPath)) {
+    return loadSlotGraph(opts);
+  }
+
+  const subtrees = await discoverFrameworkSubtrees(opts.repoPath, scopeFiles);
+  if (subtrees.length === 0) {
+    // No framework subtree to target. Fall back to single-tree on the root
+    // (which will surface the standalone-solc directory error structurally,
+    // letting the caller degrade) — preserves the prior behavior for repos
+    // that are neither a framework root nor a parent of framework trees.
+    onLog('[SLOT-GRAPH] No framework root or subtree detected — attempting single-tree extraction on the root');
+    return loadSlotGraph(opts);
+  }
+
+  onLog(`[SLOT-GRAPH] Parent dir is not a framework project; analyzing ${subtrees.length} framework subtree(s): ${subtrees.join(', ')}`);
+
+  // Per-subtree timeout. Without it, ONE slow/broken tree can consume the full
+  // 10-min global extraction budget, dominating the run — polymarket-run1 spent
+  // 644s (10.7 min) across 8 subtrees because each inherited the global
+  // timeout. Cap each subtree so a single bad tree degrades to a skip instead
+  // of starving the rest. Default 180s, override via
+  // ARGUS_SLOT_GRAPH_SUBTREE_TIMEOUT_MS; never exceeds the global timeoutMs.
+  const globalTimeoutMs = opts.timeoutMs ?? 10 * 60 * 1000;
+  const envSubtreeTimeout = Number(process.env.ARGUS_SLOT_GRAPH_SUBTREE_TIMEOUT_MS);
+  const perSubtreeTimeoutMs = Math.min(
+    globalTimeoutMs,
+    Number.isFinite(envSubtreeTimeout) && envSubtreeTimeout > 0
+      ? Math.floor(envSubtreeTimeout)
+      : 180_000,
+  );
+
+  const artifacts: SlotGraphArtifact[] = [];
+  const failures: string[] = [];
+  for (const subtree of subtrees) {
+    const subtreeAbs = resolve(opts.repoPath, subtree);
+    // Re-anchor scope files to this subtree (drop those outside it).
+    const subtreeScopeFiles =
+      scopeFiles.length > 0
+        ? scopeFiles
+            .map((f) => reanchorScopeFile(f, subtree))
+            .filter((f): f is string => f !== null)
+        : undefined;
+    if (scopeFiles.length > 0 && (!subtreeScopeFiles || subtreeScopeFiles.length === 0)) {
+      continue;
+    }
+    // Per-subtree LoadOptions — strip the multi-tree-only fields (onLog,
+    // crossTreeOptions) so we don't smuggle them into loadSlotGraph.
+    const subtreeOpts: LoadOptions = {
+      repoPath: subtreeAbs,
+      scopeFiles: subtreeScopeFiles,
+      scopeGlobs: opts.scopeGlobs,
+      cacheDir: opts.cacheDir,
+      forceRefresh: opts.forceRefresh,
+      pythonBin: opts.pythonBin,
+      timeoutMs: perSubtreeTimeoutMs,
+      skipApiProbe: opts.skipApiProbe,
+    };
+    const outcome = await loadSlotGraph(subtreeOpts);
+    if (outcome.ok) {
+      artifacts.push(outcome.result.artifact);
+      onLog(`[SLOT-GRAPH]   ✓ ${subtree}: ${outcome.result.artifact.pairs.length} pairs${outcome.result.cacheHit ? ' (cache hit)' : ''}`);
+    } else {
+      failures.push(`${subtree}: ${outcome.failure.reason} — ${outcome.failure.detail}`);
+      onLog(`[SLOT-GRAPH]   ✗ ${subtree}: ${outcome.failure.reason} — ${outcome.failure.detail.slice(0, 160)}`);
+    }
+  }
+
+  if (artifacts.length === 0) {
+    return {
+      ok: false,
+      failure: {
+        reason: 'extractor-failed',
+        detail:
+          `All ${subtrees.length} framework subtree(s) failed slot-graph extraction. ` +
+          failures.slice(0, 3).join(' | '),
+      },
+    };
+  }
+
+  const combined = combineArtifacts(opts.repoPath, artifacts, opts.crossTreeOptions ?? {});
+  if (failures.length > 0) {
+    combined.diagnostics.push({
+      level: 'warn',
+      message: `${failures.length}/${subtrees.length} subtree(s) failed extraction: ${failures.slice(0, 3).join(' | ')}`,
+    });
+  }
+  return {
+    ok: true,
+    result: { artifact: combined, cacheHit: false, extractionMs: 0 },
+  };
 }

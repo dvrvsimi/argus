@@ -59,6 +59,8 @@ import { buildFalsificationContext } from './phases/falsification-prep.js';
 // Kept from v1
 import { extractDeterministic } from './context/deterministic.js';
 import { runRelationalPipeline } from './context/relational-pipeline.js';
+import { findGuardAsymmetries } from './static-analysis/guard-asymmetry.js';
+import { findLiabilityOmissions } from './static-analysis/liability-omission.js';
 import { buildRelationalSeeds } from './memory/relational-seeds.js';
 import type { RankableHunter } from './context/relational-rank.js';
 import { augmentMatchWithPublicSources, matchProtocol, type ProtocolEntry, type ProtocolMatch, type SpecificCheckEntry } from './context/protocol-context.js';
@@ -72,6 +74,7 @@ import { expandContext } from './context/context-expander.js';
 import { detectSemantics, generateHypotheses } from './context/semantic-detector.js';
 import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, type DetectedScope } from './context/scope-detector.js';
 import { prepareImmunefiCodebase } from './acquisition/immunefi.js';
+import { resolveManifestScope, describeManifestScope } from './acquisition/acquisition-manifest.js';
 import { filterScope } from './scope-filter.js';
 import {
   buildInvariantTargets,
@@ -105,6 +108,87 @@ const CONTRACT_EXTENSIONS = ['.sol', '.rs', '.vy'];
 
 function isContractFile(path: string): boolean {
   return CONTRACT_EXTENSIONS.some(ext => path.endsWith(ext));
+}
+
+export interface ReconNarrowDecision {
+  /** Whether to apply recon's selection as a narrowing filter. */
+  narrow: boolean;
+  /** How many files survive when narrowing (for logging). */
+  keptCount: number;
+  /** The computed minimum-survivor floor (for logging). */
+  floor: number;
+}
+
+/**
+ * Decide whether recon's validated file selection should NARROW the loaded
+ * set (vs. just being additive). Pure so it's unit-testable.
+ *
+ * Applies to BOTH scope paths now:
+ *   - no explicit scope: narrows the broad-glob "all contract files" set.
+ *   - explicit scope: narrows the curated set to (recon ∩ scope), but ONLY
+ *     when that intersection is a STRICT SUBSET of the scope (it actually
+ *     shrinks) — recon can never WIDEN an explicit scope. See
+ *     `decideReconNarrowUnderScope` for the explicit-path gate.
+ *
+ * Guardrails keep a degenerate recon (1-2 picks, hallucinated set) from
+ * wiping the audit: require a minimum number of valid picks, require the
+ * result to actually shrink the corpus, and never drop below a floor ratio
+ * of the original set.
+ */
+export function decideReconNarrow(opts: {
+  loadedCount: number;
+  reconValidCount: number;
+  narrowMin?: number;
+  floorRatio?: number;
+}): ReconNarrowDecision {
+  const narrowMin = Math.max(1, opts.narrowMin ?? 3);
+  const floorRatio = opts.floorRatio ?? 0.02;
+  const floor = Math.max(narrowMin, Math.ceil(opts.loadedCount * floorRatio));
+  // recon picks may exceed the loaded set (it can name non-loaded files);
+  // the actual kept count is bounded by the loaded set, so callers compute
+  // the true survivor count by intersection. For the decision we use the
+  // caller-provided survivor count via reconValidCount as an upper bound,
+  // but the real shrink/floor checks happen against the intersection in
+  // the orchestrator. Here we model the common case where reconValidCount
+  // is the survivor count.
+  const kept = Math.min(opts.reconValidCount, opts.loadedCount);
+  const wouldShrink = kept < opts.loadedCount;
+  const enoughPicks = opts.reconValidCount >= narrowMin;
+  const aboveFloor = kept >= floor;
+  return { narrow: enoughPicks && wouldShrink && aboveFloor, keptCount: kept, floor };
+}
+
+/**
+ * Gate for narrowing under EXPLICIT scope (FIX 3). Pure so it's unit-testable.
+ *
+ * The operator-facing case: recon found the right N files INSIDE a curated
+ * scope of M (N < M). Previously the explicit-scope path discarded recon
+ * entirely ("Explicit scope active — ignored N recon-selected file(s)"). Now
+ * we narrow the primary hunt set to the in-scope intersection — but only when
+ * it's a STRICT SUBSET (it shrinks the scope, never widens it) and passes the
+ * same guardrails as the no-scope path. Files dropped from PRIMARY are kept
+ * as EVIDENCE by the caller.
+ *
+ * @param scopeCount        size of the resolved explicit scope (loaded set).
+ * @param reconInScopeCount recon picks that fall WITHIN the scope (intersection).
+ */
+export function decideReconNarrowUnderScope(opts: {
+  scopeCount: number;
+  reconInScopeCount: number;
+  narrowMin?: number;
+  floorRatio?: number;
+}): ReconNarrowDecision {
+  const base = decideReconNarrow({
+    loadedCount: opts.scopeCount,
+    reconValidCount: opts.reconInScopeCount,
+    narrowMin: opts.narrowMin,
+    floorRatio: opts.floorRatio,
+  });
+  // Strict-subset requirement: must shrink AND keep at least one file. (A
+  // recon that matches every scoped file, or none, leaves the scope as-is.)
+  const isStrictSubset =
+    opts.reconInScopeCount > 0 && opts.reconInScopeCount < opts.scopeCount;
+  return { ...base, narrow: base.narrow && isStrictSubset };
 }
 
 function isImplementationFile(path: string): boolean {
@@ -157,6 +241,7 @@ export function selectEvidencePaths(allRepoFiles: string[], loadedPaths: Set<str
 const SKIP_DIRS = new Set([
   'node_modules', 'target', '.git', 'build', 'dist',
   'forge-std', 'lib',              // vendored dependencies
+  'out', 'artifacts', 'cache',     // forge/hardhat build artifacts
 ]);
 
 async function getAllFiles(dir: string, base: string = dir): Promise<string[]> {
@@ -539,6 +624,8 @@ interface FindingPartitions {
   validatorParseError: FindingV2[];
   validatorInconclusive: FindingV2[];
   disproved: FindingV2[];
+  /** Auto-demoted by a high-confidence typed notABugRule (verdict=kill). Terminal, not survived. */
+  excludedNotABug: FindingV2[];
   excludedConfirmed: FindingV2[];
   excludedTriage: FindingV2[];
   excludedNeedsPoc: FindingV2[];
@@ -581,6 +668,11 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const validatorParseError = findings.filter((f) => f.falsification?.status === 'validator-parse-error' && !f.excluded);
   const validatorInconclusive = findings.filter((f) => f.falsification?.status === 'validator-inconclusive' && !f.excluded);
   const disproved = findings.filter((f) => f.falsification?.status === 'disproved' && !f.excluded);
+  // Auto-demoted by a high-confidence typed notABugRule (verdict=kill). Terminal
+  // OOS/already-refuted bucket — counted separately from generic `disproved` so
+  // the OOS net's effect is honest at a glance. Includes both `excluded`-flagged
+  // and not, since the demotion itself is the exclusion signal.
+  const excludedNotABug = findings.filter((f) => f.falsification?.status === 'excluded_notabug');
 
   const excludedConfirmed = findings.filter((f) => f.falsification?.status === 'confirmed' && f.excluded);
   const excludedTriage = findings.filter((f) => f.falsification?.status === 'triage' && f.excluded);
@@ -639,6 +731,7 @@ function partitionFindings(findings: FindingV2[]): FindingPartitions {
     validatorParseError,
     validatorInconclusive,
     disproved,
+    excludedNotABug,
     excludedConfirmed,
     excludedTriage,
     excludedNeedsPoc,
@@ -1171,6 +1264,7 @@ function generateMarkdownReport(
     validatorParseError,
     validatorInconclusive,
     disproved,
+    excludedNotABug,
     excludedArtifact,
     excludedBreaker,
     survivedTotal,
@@ -1197,7 +1291,7 @@ function generateMarkdownReport(
     }
   }
   lines.push('');
-  lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${disproved.length + partitions.excludedDisproved.length} disproved`);
+  lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${disproved.length + partitions.excludedDisproved.length} disproved, ${excludedNotABug.length} excluded (known-OOS / already-refuted — typed not_a_bug rule)`);
   // Deployment-status counters. "Immediately submittable" intersects
   // deployment status with validation status — a failed-validation finding
   // is NOT submittable even on a deployed contract. local-only = real bug
@@ -1828,6 +1922,42 @@ function scanSiblingPatternCandidates(
   });
 }
 
+/**
+ * Path segments that mark a build artifact or a vendored/embedded dependency
+ * tree. Anything under these is never a PRIMARY hunt target — forge writes
+ * `out/`/`cache/`, foundry vendors deps under `lib/`, hardhat/JS emit
+ * `artifacts/`, and verified-source snapshots embed solady/openzeppelin/
+ * forge-std/uma sub-trees. These pollute the scope (the Polymarket parent:
+ * 1323 .sol, only ~30-80 in-scope) and break the slot-graph compile.
+ *
+ * Used both as glob `ignore` patterns and as a path predicate so an explicit
+ * file list can be reduced to its in-scope subset. NOT applied to a caller's
+ * explicit `--exclude` (the caller's intent is authoritative there).
+ */
+const BUILD_ARTIFACT_GLOBS = [
+  '**/node_modules/**', '**/.git/**', '**/dist/**', '**/build/**', '**/target/**',
+  '**/out/**', '**/lib/**', '**/artifacts/**', '**/cache/**',
+];
+
+/** Embedded-dependency path markers — a `.sol` whose path contains any of
+ * these is a vendored copy (e.g. inside a verified-source tree) and belongs
+ * in evidence, not the primary hunt set. */
+const EMBEDDED_DEPENDENCY_MARKERS = [
+  '/solady/', '/openzeppelin/', '/openzeppelin-contracts/', '/forge-std/',
+  '/solmate/', '/uma/', '/@openzeppelin/', '/@solady/',
+];
+
+/** True when a repo-relative path is a build artifact, vendored dep, or an
+ * embedded-dependency tree — i.e. not a primary in-scope source file. */
+export function isBuildArtifactOrDependencyPath(path: string): boolean {
+  const norm = '/' + path.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (/\/(node_modules|out|lib|artifacts|cache|dist|build|target)\//.test(norm)) return true;
+  if (EMBEDDED_DEPENDENCY_MARKERS.some((m) => norm.includes(m))) return true;
+  // import-prefix dirs like `@openzeppelin/...` at any depth.
+  if (/\/@[^/]+\//.test(norm)) return true;
+  return false;
+}
+
 async function resolveGlobs(repoPath: string, patterns: string[]): Promise<string[]> {
   if (patterns.length === 0) return [];
 
@@ -1835,7 +1965,7 @@ async function resolveGlobs(repoPath: string, patterns: string[]): Promise<strin
     cwd: repoPath,
     nodir: true,
     dot: false,
-    ignore: ['**/node_modules/**', '**/.git/**', '**/dist/**', '**/build/**', '**/target/**'],
+    ignore: BUILD_ARTIFACT_GLOBS,
     posix: true,
   });
 
@@ -1973,11 +2103,50 @@ export async function audit(
     let detectedScope: DetectedScope | null = null;
     let excludedPaths = new Set<string>();
     let effectiveRepoPath = repoPath;
+    // Acquisition-manifest evidence (import closure of in-scope entries),
+    // captured here when a manifest drives scope and merged into the
+    // evidence corpus below. Empty unless a manifest scoped the audit.
+    let manifestEvidencePaths: string[] = [];
 
     if (_options?.exclude && _options.exclude.length > 0) {
       const resolvedExcludes = await resolveGlobs(effectiveRepoPath, _options.exclude);
       excludedPaths = new Set(resolvedExcludes);
       log(`\n[SCOPE] Applying ${resolvedExcludes.length} caller-specified exclusions`);
+    }
+
+    // ─── Acquisition-manifest scoping (primary scope fix) ─────────────────
+    // A verified-source acquisition writes `argus-acquisition.json` next to
+    // each materialized tree, mapping in-scope addresses → entry source.
+    // When present, it is the authoritative address→source map: scope the
+    // PRIMARY hunt set to the union of `entry` files and load each entry's
+    // import closure as evidence/context (NOT primary targets). This OVERRIDES
+    // the broad-glob fallback that otherwise pulls in forge `out/` artifacts,
+    // vendored `lib/` deps, tests, and embedded solady/openzeppelin/uma trees.
+    //
+    // Gated behind the manifest's presence (no manifest ⇒ current behavior)
+    // and behind the caller NOT having asserted a stronger explicit intent
+    // (--scope globs, --scope-file, or --immunefi-url). Respects --exclude.
+    const callerAssertedScope = Boolean(
+      (_options?.scope && _options.scope.length > 0) ||
+      _options?.scopeFile ||
+      _options?.immunefiUrl,
+    );
+    if (!callerAssertedScope) {
+      const manifestScope = await resolveManifestScope(effectiveRepoPath, excludedPaths);
+      if (manifestScope.found && manifestScope.primaryFiles.length > 0) {
+        detectedScope = {
+          platform: 'unknown',
+          source: 'argus-acquisition.json',
+          inScope: manifestScope.primaryFiles,
+          outOfScope: [...excludedPaths],
+          explicit: true,
+        };
+        manifestEvidencePaths = manifestScope.evidenceFiles;
+        const dirs = manifestScope.manifests
+          .map((m) => m.dirRel || '<root>')
+          .join(', ');
+        log(`\n[SCOPE] ${describeManifestScope(manifestScope)} [${dirs}]`);
+      }
     }
 
     if (_options?.immunefiUrl) {
@@ -2024,11 +2193,65 @@ export async function audit(
 
     // Priority: CLI flags > auto-detection
     if (_options?.scope && _options.scope.length > 0) {
-      const inScope = await resolveGlobs(effectiveRepoPath, _options.scope);
+      let inScope = await resolveGlobs(effectiveRepoPath, _options.scope);
+
+      // Anchor-mismatch recovery: a caller glob like `src/**/*.sol` matches 0
+      // when src/ lives one level down in each subtree (monorepo, or a
+      // repo dir holding several cloned trees — the Polymarket run was the
+      // smoking gun: 522 .sol existed but `src/**/*.sol` anchored at the
+      // parent matched none). Before failing, retry each unanchored
+      // pattern with a `**/` prefix so it can match at any depth. Patterns
+      // that are already absolute-anchored (`/...`) or already start with
+      // `**/` are left as-is.
+      if (inScope.length === 0) {
+        const reanchored = _options.scope
+          .filter((p) => !p.startsWith('**/') && !p.startsWith('/'))
+          .map((p) => `**/${p}`);
+        if (reanchored.length > 0) {
+          const retry = await resolveGlobs(effectiveRepoPath, reanchored);
+          if (retry.length > 0) {
+            log(`\n[SCOPE] Caller glob matched 0 files as written; recovered ${retry.length} via depth-anchored retry (${reanchored.join(', ')})`);
+            inScope = retry;
+          }
+        }
+      }
+
+      const inScopeFiltered = inScope.filter((file) => !excludedPaths.has(file));
+
+      // Hard-fail on a 0-match caller scope. Silently auditing the whole
+      // repo (the previous behavior) is the worst outcome: it burns the
+      // full token budget on out-of-scope code AND hides the operator's
+      // glob typo behind a green-looking run. A caller who passes --include
+      // is asserting intent; honor it or stop. Surface where .sol actually
+      // lives so the fix is a copy-paste away.
+      if (inScopeFiltered.length === 0) {
+        const allContractFiles = (await getAllFiles(effectiveRepoPath)).filter(isContractFile);
+        const dirCounts = new Map<string, number>();
+        for (const f of allContractFiles) {
+          const dir = f.includes('/') ? f.slice(0, f.indexOf('/')) : '.';
+          dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);
+        }
+        const topDirs = [...dirCounts.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 8)
+          .map(([dir, n]) => `  ${dir}/  (${n} files)`)
+          .join('\n');
+        throw new Error(
+          `Caller scope glob(s) matched 0 files in ${effectiveRepoPath}.\n` +
+          `Patterns tried: ${_options.scope.join(', ')}\n` +
+          (allContractFiles.length > 0
+            ? `The repo has ${allContractFiles.length} contract file(s). Top-level dirs containing them:\n${topDirs}\n` +
+              `Globs are anchored at the target path. If your sources live one level down ` +
+              `(e.g. a monorepo or a dir holding several cloned trees), use a depth-anchored glob ` +
+              `like '**/*.sol' or '**/src/**/*.sol', or point the audit at the specific subtree.`
+            : `No contract files (${CONTRACT_EXTENSIONS.join(', ')}) were found anywhere in the repo.`)
+        );
+      }
+
       detectedScope = {
         platform: 'unknown',
         source: 'caller scope globs',
-        inScope: inScope.filter((file) => !excludedPaths.has(file)),
+        inScope: inScopeFiltered,
         outOfScope: [...excludedPaths],
         explicit: true,
       };
@@ -2125,8 +2348,27 @@ export async function audit(
       // This is the deterministic fallback — monorepo or not, we grab every
       // .sol/.rs/.vy file so that downstream phases (protocol match, context
       // expansion, scope filter) can refine from a complete set.
-      selectedPaths = allRepoFiles.filter(isContractFile);
-      log(`[FILES] No explicit scope — selecting all ${selectedPaths.length} contract files from repo`);
+      //
+      // Build artifacts and vendored/embedded deps are NEVER primary hunt
+      // targets (forge `out/`, vendored `lib/`, embedded solady/oz/forge-std
+      // sub-trees inside verified-source snapshots). getAllFiles already skips
+      // the artifact/dep DIRS; this predicate additionally catches embedded
+      // dep sub-trees living under `src/` (e.g. `src/.../solady/...`). The
+      // excluded matches are routed to the evidence corpus below.
+      const allContractFiles = allRepoFiles.filter(isContractFile);
+      selectedPaths = allContractFiles.filter((p) => !isBuildArtifactOrDependencyPath(p));
+      const demotedToEvidence = allContractFiles.length - selectedPaths.length;
+      if (demotedToEvidence > 0) {
+        // Surface the embedded-dep contract files as evidence (capped) so the
+        // dependency surface stays available as context, not hunt targets.
+        manifestEvidencePaths = [
+          ...manifestEvidencePaths,
+          ...allContractFiles.filter((p) => isBuildArtifactOrDependencyPath(p)).slice(0, 160),
+        ];
+        log(`[FILES] No explicit scope — selecting ${selectedPaths.length} contract files (demoted ${demotedToEvidence} build-artifact/vendored-dep file(s) to evidence)`);
+      } else {
+        log(`[FILES] No explicit scope — selecting all ${selectedPaths.length} contract files from repo`);
+      }
     }
 
     // Apply caller exclusions (--exclude flag)
@@ -2288,11 +2530,97 @@ export async function audit(
       log(`[SCOPE] Explicit scope active — ignored ${reconValid.length} recon-selected file(s) outside the resolved asset set`);
     }
 
+    // ─── Recon narrowing (both scope paths) ──────────────────────────────
+    // Previously recon's fileSelection was purely ADDITIVE: a recon that
+    // narrowed 522 → 24 implementation-bearing files still left all 522 in
+    // the hunted set, so every hunter saw the whole repo (the Polymarket
+    // run: recon "Selected 24", final set "522"). That is the context-bloat
+    // root cause — hunters hit error_max_turns drowning in out-of-scope code.
+    //
+    // recon's validated selection becomes a STRONG filter on the loaded set,
+    // bounded to the resolved scope:
+    //   - NO explicit scope: recon ∩ loaded set narrows the broad-glob set.
+    //   - explicit scope: recon ∩ explicit-scope narrows the curated set,
+    //     but ONLY when recon's intersection is a STRICT SUBSET of the scope
+    //     (recon can never widen an explicit scope — picks outside it are
+    //     ignored, logged above). This is the case the operator actually
+    //     uses: recon found the right 68 of 774 inside the resolved scope.
+    // Files dropped from the PRIMARY set are demoted to EVIDENCE (kept as
+    // context, never discarded). Guardrails keep a degenerate recon from
+    // wiping the audit:
+    //   - require >= ARGUS_RECON_NARROW_MIN valid picks (default 3),
+    //   - require the narrowed set to actually shrink the corpus, and
+    //   - never drop below ARGUS_RECON_NARROW_FLOOR_RATIO of the original
+    //     (default 0.02) — if recon picked implausibly few, keep everything.
+    // Set ARGUS_RECON_NARROW=0 to restore the old additive-only behavior.
+    const reconNarrowEnabled = process.env.ARGUS_RECON_NARROW !== '0';
+    if (reconNarrowEnabled && reconValid.length > 0) {
+      const narrowMin = Math.max(1, Number(process.env.ARGUS_RECON_NARROW_MIN ?? '') || 3);
+      const floorRatio = Number(process.env.ARGUS_RECON_NARROW_FLOOR_RATIO ?? '') || 0.02;
+      // Under explicit scope, recon's effective picks are intersected with
+      // the scope (recon can't widen it). Under no scope, recon ∩ loaded.
+      const reconKeepSet = new Set(reconValid);
+      const narrowed = loadedFiles.filter((f) => reconKeepSet.has(f.path));
+      const beforeCount = loadedFiles.length;
+      // The true survivor count is the intersection of recon's picks with the
+      // loaded/scoped set, not reconValid.length (recon can name files that
+      // were filtered out by the scope filter or never loaded).
+      const decision = hasExplicitScope
+        ? decideReconNarrowUnderScope({
+            scopeCount: beforeCount,
+            reconInScopeCount: narrowed.length,
+            narrowMin,
+            floorRatio,
+          })
+        : decideReconNarrow({
+            loadedCount: beforeCount,
+            reconValidCount: narrowed.length,
+            narrowMin,
+            floorRatio,
+          });
+      const okToNarrow = decision.narrow && narrowed.length >= narrowMin;
+      if (okToNarrow) {
+        // Demote dropped primaries to evidence — context, not hunt targets.
+        const keptPaths = new Set(narrowed.map((f) => f.path));
+        const demoted = loadedFiles
+          .filter((f) => !keptPaths.has(f.path))
+          .map((f) => f.path);
+        if (demoted.length > 0) {
+          manifestEvidencePaths = [...manifestEvidencePaths, ...demoted];
+        }
+        loadedFiles = narrowed;
+        // Keep loadedPathSet in sync — downstream phases (evidence
+        // selection, context expansion) gate on it, so a stale set would
+        // re-admit the files we just dropped.
+        loadedPathSet.clear();
+        for (const f of loadedFiles) loadedPathSet.add(f.path);
+        log(
+          `[RECON] Narrowed hunt set ${beforeCount} → ${loadedFiles.length} files via recon selection` +
+            `${hasExplicitScope ? ' (within explicit scope; rest kept as evidence)' : ' (no explicit scope)'}`,
+        );
+      } else if (narrowed.length < beforeCount && narrowed.length > 0) {
+        log(`[RECON] Skipped narrowing (recon kept ${narrowed.length} valid / floor ${decision.floor} of ${beforeCount}) — auditing full set`);
+      }
+    }
+
     let totalChars = loadedFiles.reduce((sum, f) => sum + f.chars, 0);
     log(`[FILES] Final file set: ${loadedFiles.length} files (${totalChars.toLocaleString()} chars)`);
 
     const evidenceFiles: Array<FileContent & { evidenceClass?: EvidenceClass }> = [];
-    for (const evidencePath of selectEvidencePaths(allRepoFiles, loadedPathSet, excludedPaths)) {
+    const evidenceSeen = new Set<string>();
+    // Acquisition-manifest import-closure files come first — they are the
+    // direct dependency surface of the in-scope entries (deps as context),
+    // already capped by resolveManifestScope. They're loaded as evidence
+    // (not primary hunt targets) mirroring the evidence-corpus handling.
+    const manifestEvidenceToLoad = manifestEvidencePaths.filter(
+      (p) => !loadedPathSet.has(p) && !excludedPaths.has(p),
+    );
+    for (const evidencePath of [
+      ...manifestEvidenceToLoad,
+      ...selectEvidencePaths(allRepoFiles, loadedPathSet, excludedPaths),
+    ]) {
+      if (evidenceSeen.has(evidencePath)) continue;
+      evidenceSeen.add(evidencePath);
       try {
         const content = await readFile(join(effectiveRepoPath, evidencePath), 'utf-8');
         evidenceFiles.push({
@@ -2464,21 +2792,39 @@ export async function audit(
         activeSurfaces,
         excludedPaths,
       );
+      // Interfaces are small, real implementation context — keep them in the
+      // audit set. Test files are reference only: route them to the capped
+      // evidence corpus, NOT the code-to-audit set. Run11 fed 22 aux files
+      // (~155KB, mostly tests) to every hunter as full-size audit surface —
+      // test/MidnightBundlesTest.sol (55KB) outweighed src/Midnight.sol in
+      // every hunter's batch, burning Sonnet/Opus tokens on test code.
+      const auxEvidencePathSet = new Set(evidenceFiles.map((file) => file.path));
       let auxiliaryInjected = 0;
+      let auxiliaryEvidence = 0;
       for (const auxiliaryPath of auxiliaryPaths) {
         if (loadedPathSet.has(auxiliaryPath) || excludedPaths.has(auxiliaryPath)) continue;
         try {
           const content = await readFile(join(effectiveRepoPath, auxiliaryPath), 'utf-8');
-          loadedFiles.push({ path: auxiliaryPath, content, chars: content.length });
-          loadedPathSet.add(auxiliaryPath);
-          auxiliaryInjected++;
-          log(`  + ${auxiliaryPath} [explicit-scope-aux] — supporting test/interface evidence`);
+          if (classifyEvidenceClass(auxiliaryPath) === 'tests') {
+            if (!auxEvidencePathSet.has(auxiliaryPath)) {
+              evidenceFiles.push({ path: auxiliaryPath, content, chars: content.length, evidenceClass: 'tests' });
+              auxEvidencePathSet.add(auxiliaryPath);
+              auxiliaryEvidence++;
+            }
+            loadedPathSet.add(auxiliaryPath);
+            log(`  + ${auxiliaryPath} [explicit-scope-aux → evidence] — test reference (capped corpus)`);
+          } else {
+            loadedFiles.push({ path: auxiliaryPath, content, chars: content.length });
+            loadedPathSet.add(auxiliaryPath);
+            auxiliaryInjected++;
+            log(`  + ${auxiliaryPath} [explicit-scope-aux] — interface evidence`);
+          }
         } catch {
           log(`  Warning: Could not load auxiliary scoped evidence ${auxiliaryPath}`);
         }
       }
-      if (auxiliaryInjected > 0) {
-        log(`[SCOPE] Explicit scope auxiliary injection added ${auxiliaryInjected} same-surface test/interface file(s)`);
+      if (auxiliaryInjected > 0 || auxiliaryEvidence > 0) {
+        log(`[SCOPE] Explicit scope auxiliary injection: ${auxiliaryInjected} interface file(s) → scope, ${auxiliaryEvidence} test file(s) → evidence corpus`);
         totalChars = loadedFiles.reduce((sum, f) => sum + f.chars, 0);
         log(`[FILES] Post-auxiliary file set: ${loadedFiles.length} files (${totalChars.toLocaleString()} chars)`);
         scopeSufficiency = assessScopeSufficiency(loadedFiles);
@@ -2635,6 +2981,8 @@ export async function audit(
     // legacy preamble path is the only relational context.
     let relationalGraph: AuditContext['relationalGraph'];
     let relationalContextByHunter: AuditContext['relationalContextByHunter'];
+    let guardAsymmetryLeads: AuditContext['guardAsymmetryLeads'];
+    let liabilityOmissionLeads: AuditContext['liabilityOmissionLeads'];
     let relationalAvailable = false;
     let relationalStats: AuditContext['relationalStats'];
     try {
@@ -2694,6 +3042,25 @@ export async function audit(
       });
       relationalGraph = pipelineResult.graph;
       relationalContextByHunter = pipelineResult.contextByHunter;
+      // Structural guard-asymmetry leads (name-free): same sink reached by a guarded AND an
+      // under-guarded attacker-reachable path. Derived from the merged graph; injected to hunters.
+      try {
+        guardAsymmetryLeads = findGuardAsymmetries(relationalGraph);
+        if (guardAsymmetryLeads.length > 0) {
+          log(`[RELATIONAL] guard-asymmetry: ${guardAsymmetryLeads.length} structural lead(s)`);
+        }
+      } catch (err) {
+        log(`[RELATIONAL] guard-asymmetry analysis skipped: ${(err as Error).message}`);
+      }
+      // Liability-omission (NAV-misprice) leads — vault/lending class; name-free, additive.
+      try {
+        liabilityOmissionLeads = findLiabilityOmissions(relationalGraph);
+        if (liabilityOmissionLeads.length > 0) {
+          log(`[RELATIONAL] liability-omission: ${liabilityOmissionLeads.length} structural lead(s)`);
+        }
+      } catch (err) {
+        log(`[RELATIONAL] liability-omission analysis skipped: ${(err as Error).message}`);
+      }
       relationalStats = {
         totalNodes: pipelineResult.stats.totalNodes,
         totalEdges: pipelineResult.stats.totalEdges,
@@ -2732,7 +3099,7 @@ export async function audit(
       process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true';
     if (!slotGraphDisabled) {
       try {
-        const { loadSlotGraph } = await import('./static-analysis/slot-graph-loader.js');
+        const { loadSlotGraphMultiTree } = await import('./static-analysis/slot-graph-loader.js');
         const { rankPairs } = await import('./static-analysis/slot-graph-ranker.js');
         const sgT0 = Date.now();
         // Pass the EXACT loaded-file set as the slither scope. This
@@ -2743,13 +3110,23 @@ export async function audit(
         const scopeFiles = loadedFiles
           .map((f) => f.path)
           .filter((p) => p.endsWith('.sol'));
-        const outcome = await loadSlotGraph({
+        // Multi-tree aware: when the audit root is NOT a compilable framework
+        // project (no foundry.toml/hardhat.config) but holds framework
+        // SUBTREES (each `*-deployed/` is its own foundry project), run the
+        // extractor PER subtree and merge — crytic-compile rejects a bare
+        // parent-dir target ("Expected a Solidity file ..."). For an ordinary
+        // single-project repo this is a no-op (defers to single-tree).
+        const outcome = await loadSlotGraphMultiTree({
           repoPath: effectiveRepoPath,
           scopeFiles,
           // Fallback globs apply only when scopeFiles is empty (e.g. a
           // non-Solidity audit where the orchestrator didn't load .sol).
           scopeGlobs: scopeFiles.length === 0 ? ['src/**/*.sol', '**/*.sol'] : undefined,
           forceRefresh: process.env.ARGUS_SLOT_GRAPH_REFRESH === '1',
+          onLog: (msg) => log(msg),
+          crossTreeOptions: {
+            profile: protocolMatch?.entry?.compositeAttackProfile,
+          },
         });
         if (outcome.ok) {
           // Default cap aligns with the slot-graph hunter's "5-15
@@ -2829,6 +3206,8 @@ export async function audit(
       },
       relationalGraph,
       relationalContextByHunter,
+      guardAsymmetryLeads,
+      liabilityOmissionLeads,
       relationalAvailable,
       relationalStats,
       slotGraphContext,

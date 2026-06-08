@@ -213,6 +213,21 @@ export function scorePair(
     });
   }
 
+  // +2: value-flow taint. The written value data-depends on caller-supplied
+  // input (slither `is_dependent`). A tainted write to a value-bearing or
+  // reachable slot is the canonical "attacker input reaches a storage write"
+  // composite — the one the value-flow extractor exists to surface. Absent on
+  // legacy artifacts (treated as false), so this never penalizes old caches.
+  if (pair.write.tainted) {
+    contributions.push({
+      rule: 'tainted-write',
+      delta: 2,
+      reason: `write value flows from caller input${
+        pair.write.taintSources?.length ? ` (${pair.write.taintSources.join(', ')})` : ''
+      }`,
+    });
+  }
+
   // +2: transient slots crossed by reentry are the rarest and highest-
   // leverage class (locks, reentry guards, atomicity primitives). Only
   // fires when the pair is reentrant — a transient slot read/written
@@ -345,6 +360,14 @@ export function summarizePair(pair: ReachPair, score: number): string {
   const flags: string[] = [];
   if (pair.reentrant) flags.push('reentrant');
   if (pair.viaCallback) flags.push('callback');
+  // Surface value-flow taint in the hunter-facing text so the LLM reasons
+  // about it, not just the ranker. "tainted-write:src" = the stored value
+  // flows from caller-supplied input.
+  if (pair.write.tainted) {
+    flags.push(
+      `tainted-write${pair.write.taintSources?.length ? `:${pair.write.taintSources.join('/')}` : ''}`,
+    );
+  }
   const flagPart = flags.length ? ` [${flags.join(', ')}]` : '';
   return [
     `Slot ${pair.slotId} written at ${pair.write.contract}.${pair.write.function}`,

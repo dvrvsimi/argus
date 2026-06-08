@@ -148,6 +148,60 @@ export interface RelationalGraph {
   fileExtractors?: Record<string, 'slither' | 'fallback'>;
 }
 
+/**
+ * A structural "guard-asymmetry" lead: the same sink (a storage slot or a callee) is reached
+ * by ≥2 attacker-reachable paths whose guard-sets differ, and the weaker path's guards are a
+ * strict SUBSET of a sibling's. The sibling is the evidence the guard is required. Name-free,
+ * self-validating. Produced by static-analysis/guard-asymmetry.ts.
+ */
+export interface GuardAsymmetryLead {
+  sinkKind: 'callee' | 'slot';
+  sinkId: string;
+  sinkName: string;
+  weak: { id: string; name: string; file: string; visibility: string; guards: string[] };
+  strong: { id: string; name: string; guards: string[] };
+  missingGuards: string[];
+  score: number;
+  rationale: string;
+}
+
+/**
+ * A "liability-omission" lead: a valuation function (view, combines ≥2 storage reads) reads an
+ * asset slot but omits a sibling slot that a mint co-writes and that ≥2 functions write
+ * (claim-like) yet no valuation reads — so the price/NAV overstates equity. The TMX/Makina
+ * class. Produced by static-analysis/liability-omission.ts. Name-free.
+ */
+export interface LiabilityOmissionLead {
+  valuationFn: { id: string; name: string; file: string };
+  assetSlot: string;
+  liabilitySlot: string;
+  mintFn: { id: string; name: string };
+  liabilityWriters: number;
+  score: number;
+  rationale: string;
+}
+
+/**
+ * An "approval-drain" lead (the dominant 2026 EVM class: SwapNet/Aperture/ZetaChain): a
+ * public/external function dispatches an external call to an ATTACKER-CONTROLLED target with no
+ * privilege gate. If the contract holds users' standing ERC-20 approvals, the attacker makes it
+ * call transferFrom(victim, attacker). Built over the slot-graph's `hasAttackerControlledDispatch`
+ * + `isPrivileged` flags (static-analysis/approval-drain.ts). Name-free.
+ */
+export interface ApprovalDrainLead {
+  contract: string;
+  function: string;
+  file: string;
+  line: number;
+  visibility: string;
+  slotId: string;
+  valueBearing: boolean;
+  viaDelegatecall: boolean;
+  alsoTaintedWrite: boolean;
+  score: number;
+  rationale: string;
+}
+
 /** Personalized slice of the graph injected into a hunter prompt. */
 export interface RelationalContext {
   /** Pre-formatted XML-wrapped injection string ready to splice into a hunter prompt. */
@@ -486,6 +540,19 @@ export type FalsificationStatus =
   | 'confirmed'
   | 'triage'
   | 'disproved'
+  /**
+   * Terminal demotion by a HIGH-CONFIDENCE TYPED notABugRule (verdict='kill',
+   * confidence='high', score >= active threshold). Distinct from `disproved`
+   * (which is the validator/source-gate rejecting a claim on its merits): an
+   * `excluded_notabug` finding was auto-demoted because it re-discovers a
+   * surface the protocol profile encodes as known-OOS / already-refuted. Like
+   * `disproved`, it does NOT count as survived/triage/needs-context — it gets
+   * its own honest bucket in the report so the OOS net is visible at a glance.
+   * Only TYPED rules above threshold reach here; prose fuzzy matches ANNOTATE
+   * (needs-context/triage) but never land here, so a real bug is never hidden
+   * on a phrase overlap.
+   */
+  | 'excluded_notabug'
   | 'needs-poc'
   | 'needs-context'
   | 'pre-deployment-regression'
@@ -713,6 +780,10 @@ export interface AuditContext {
   relationalGraph?: RelationalGraph;
   /** Per-hunter pre-built injection slices keyed by hunter type. */
   relationalContextByHunter?: Record<string, RelationalContext>;
+  /** Structural guard-asymmetry leads derived from the merged relational graph. */
+  guardAsymmetryLeads?: GuardAsymmetryLead[];
+  /** Structural liability-omission (NAV-misprice) leads derived from the relational graph. */
+  liabilityOmissionLeads?: LiabilityOmissionLead[];
   /**
    * Whether the relational pre-flight produced a usable graph. True only when
    * the pipeline succeeded AND the resulting graph contained at least one

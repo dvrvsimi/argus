@@ -98,6 +98,46 @@ describe('invariant targets', () => {
     expect(targets[0].expectedProbeType).toBe('invariant');
   });
 
+  it('tolerates fixRegressionChecks lacking probeIdeas/falsifiesIf/targets (regression: pipeline crash on polymarket profile)', () => {
+    const run = () =>
+      buildInvariantTargets({
+        profile,
+        protocolMatch: {
+          entry: {
+            id: 'regression-min',
+            displayName: 'Regression Min',
+            type: 'vault',
+            fingerprint: {},
+            trustModel: 'x',
+            invariants: [],
+            historicalExploitClasses: [],
+            notABug: [],
+            auditorHeuristics: [],
+            // Only the required fields — no probeIdeas, falsifiesIf, or targets.
+            fixRegressionChecks: [
+              { issue: 'Issue A', lesson: 'Lesson A', attackerObjective: 'Drain backing' },
+            ],
+          },
+          genericEntry: null,
+          confidence: 0.25,
+          matchReason: 'test',
+          relevantExploits: [],
+          overflowChecksEnabled: true,
+          readmeSnippet: '',
+        },
+        reconInvariants: [],
+        hypotheses: [],
+      });
+
+    expect(run).not.toThrow();
+    const targets = run();
+    const regression = targets.find((t) => t.source === 'regression');
+    expect(regression).toBeDefined();
+    expect(regression!.property).toContain('Issue A');
+    // The optional fields must not leak the string "undefined" into the property.
+    expect(regression!.property).not.toContain('undefined');
+  });
+
   it('links high-evidence candidates to invariant targets and assigns harness lifecycle', () => {
     const targets = buildInvariantTargets({
       profile,
@@ -118,5 +158,54 @@ describe('invariant targets', () => {
     expect(link.lifecycleStage).toBe('harness-ready');
     expect(enriched.invariantTargetId).toBe(targets[0].id);
     expect(enriched.nextAction).toContain('harness');
+  });
+
+  it('attaches a structured predicate (shape + expected guard) from the recipe library', () => {
+    const targets = buildInvariantTargets({
+      profile,
+      valueLocations: ['native ETH'],
+      reconInvariants: [{
+        property: 'User withdrawals must reduce recorded balance before any attacker-controlled external call.',
+        type: 'reentrancy',
+        components: ['VulnerableVault.withdraw'],
+        critical: true,
+      }],
+      hypotheses: [],
+    });
+    const t = targets[0];
+    expect(t.predicate).toBeDefined();
+    // External-call-before-effects text → external-call-ordering recipe.
+    expect(t.predicate!.recipeId).toBe('external-call-ordering');
+    expect(t.predicate!.shape.length).toBeGreaterThan(10);
+    expect(t.predicate!.expectedGuard.join(' ').toLowerCase()).toContain('reentrancy');
+    expect(t.predicate!.stateVars).toEqual(t.accountingVariables);
+    expect(t.predicate!.breakCondition).toContain(t.predicate!.shape);
+  });
+
+  it('never attaches the oracle predicate to a naming-protocol invariant', () => {
+    const targets = buildInvariantTargets({
+      profile,
+      protocolMatch: {
+        entry: {
+          id: 'ens',
+          displayName: 'ENS',
+          type: 'naming',
+          fingerprint: {},
+          trustModel: 'Registrants are untrusted.',
+          invariants: ['Resolver price oracle staleness round proof must not corrupt name pricing.'],
+          historicalExploitClasses: [],
+          notABug: [],
+          auditorHeuristics: [],
+        },
+        genericEntry: null,
+        confidence: 1,
+        matchReason: 'test',
+        relevantExploits: [],
+        overflowChecksEnabled: true,
+        readmeSnippet: '',
+      },
+      hypotheses: [],
+    });
+    expect(targets[0].predicate?.recipeId).not.toBe('oracle-freshness');
   });
 });

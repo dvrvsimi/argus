@@ -48,8 +48,26 @@ import type { Tracer } from '../trace/tracer.js';
 // per-token, so there's no prompt-cache TTL to preserve across retries.
 // Faster recovery beats slower.
 
-const IDLE_TIMEOUT_MS = Number(process.env.ARGUS_IDLE_TIMEOUT_MS) || 180_000; // 3 min baseline (low/medium effort)
+const IDLE_TIMEOUT_MS = Number(process.env.ARGUS_IDLE_TIMEOUT_MS) || 300_000; // 5 min baseline (low/medium effort)
 const HARD_CEILING_MS = Number(process.env.ARGUS_HARD_CEILING_MS) || 2_700_000; // 45 min absolute
+// Meta-hunters (chain-hunter / path-hunter / slot-graph / adversarial) run at
+// max effort with generous turn headroom (metaHunterMaxTurns ≈ 70). A thrashing
+// chain-hunter can otherwise burn the full 45-min global ceiling for zero
+// output — run11 saw hunter_chain-hunter_meta_b0 hit 2700s with $0 and 0
+// candidates. Cap any `_meta_` call at a shorter wall-clock budget (still
+// generous for legit deep composition). This ALSO serves as the wall-clock
+// watchdog when partial-message heartbeats are unavailable (blind-mode idle
+// fallback). Tunable via ARGUS_META_HARD_CEILING_MS.
+//
+// Raised 25 min → 40 min (polymarket-run2): the slot-graph batch-0 call hit the
+// 1500s (25 min) ceiling and was killed mid-extraction, and chain-hunter
+// batch-1 ran long while STILL streaming partials (668 partial events) — i.e.
+// it was making real progress, not stuck, but the 25-min meta ceiling capped
+// it anyway, leaving ~half the chain surface uncovered. 40 min gives a
+// genuinely-long-but-progressing meta call room to finish while staying below
+// the 45-min global net (a meta call that needs >40 min is almost certainly
+// stuck and the global ceiling still catches it).
+const META_HARD_CEILING_MS = Number(process.env.ARGUS_META_HARD_CEILING_MS) || 2_400_000; // 40 min
 const MAX_RATE_LIMIT_RETRIES = Number(process.env.ARGUS_RATE_LIMIT_RETRIES) || 3;
 const MAX_NETWORK_RETRIES = Number(process.env.ARGUS_NETWORK_RETRIES) || 1;
 const INITIAL_BACKOFF_MS = Number(process.env.ARGUS_INITIAL_BACKOFF_MS) || 5_000;
@@ -197,6 +215,11 @@ export class AnthropicProvider implements ModelProvider {
     // diagnostic on call-end ("keepalive: N partial events received")
     // and confirm the fix is actually doing its job in trace logs.
     let partialEventCount = 0;
+    // Total iterator messages consumed (assistant/tool_result/result/etc.,
+    // excluding partial stream_events). Used by the blind-mode idle fallback:
+    // if we've seen messages but zero partials, heartbeats aren't being
+    // honored and the idle watchdog must defer to the wall-clock ceiling.
+    let messageCount = 0;
 
     // Bound attempts by retry budget for each class. Idle-timeout and abort
     // don't get retried at all — see error classification below.
@@ -312,13 +335,19 @@ export class AnthropicProvider implements ModelProvider {
       const iterator = q[Symbol.asyncIterator]();
       const callStartMs = Date.now();
       let timedOutReason: string | null = null;
+      // Meta-hunter calls get a tighter ceiling than the global safety net so a
+      // thrashing chain-hunter can't burn 45 min for zero output (run11).
+      const isMetaCall = options.callName.includes('_meta_');
+      const effectiveCeilingMs = isMetaCall
+        ? Math.min(HARD_CEILING_MS, META_HARD_CEILING_MS)
+        : HARD_CEILING_MS;
 
       try {
         while (true) {
           const elapsedMs = Date.now() - callStartMs;
-          const remainingCeilingMs = HARD_CEILING_MS - elapsedMs;
+          const remainingCeilingMs = effectiveCeilingMs - elapsedMs;
           if (remainingCeilingMs <= 0) {
-            timedOutReason = `hard-ceiling: ${options.callName} exceeded ${HARD_CEILING_MS / 1000}s total`;
+            timedOutReason = `hard-ceiling: ${options.callName} exceeded ${effectiveCeilingMs / 1000}s total`;
             abortController.abort();
             throw new Error(timedOutReason);
           }
@@ -326,23 +355,42 @@ export class AnthropicProvider implements ModelProvider {
           // window or the remaining hard-ceiling budget. The ceiling is
           // the absolute safety net; the idle window catches real stalls.
           // Scaling avoids killing deep-thinking xhigh/max hunters whose
-          // legitimate streaming gaps exceed the 3-min baseline.
-          const idleBudgetMs = Math.min(
-            idleTimeoutForEffort(options.effort),
-            remainingCeilingMs,
-          );
+          // legitimate streaming gaps exceed the baseline.
+          //
+          // BLIND-MODE FALLBACK (polymarket-run1): when the SDK does NOT
+          // honor includePartialMessages, ZERO stream_event heartbeats arrive
+          // during extended thinking, so the idle watchdog can't tell a
+          // deep-thinking call from a stuck one — it killed legitimate hunters
+          // at 360s/540s ("partial events seen: 0"). Once we've consumed at
+          // least one message AND still seen zero partials, we KNOW heartbeats
+          // aren't flowing on this SDK version, so the idle window is
+          // meaningless: fall back to a wall-clock-only watchdog (idle budget =
+          // remaining hard-ceiling) so long legitimate calls survive. When
+          // partials ARE flowing, a gap really is a stall and we keep the
+          // effort-scaled idle window. Override the fallback with
+          // ARGUS_FORCE_IDLE_WATCHDOG=1 (always honor the idle window).
+          const heartbeatsUnavailable =
+            process.env.ARGUS_FORCE_IDLE_WATCHDOG !== '1' &&
+            messageCount > 0 &&
+            partialEventCount === 0;
+          const idleBudgetMs = heartbeatsUnavailable
+            ? remainingCeilingMs
+            : Math.min(idleTimeoutForEffort(options.effort), remainingCeilingMs);
 
           let idleTimer: ReturnType<typeof setTimeout> | undefined;
           const idle = new Promise<never>((_, reject) => {
             idleTimer = setTimeout(() => {
-              timedOutReason =
-                `idle-timeout: ${options.callName} no streaming activity for ${idleBudgetMs / 1000}s ` +
-                `(partial events seen: ${partialEventCount}` +
-                `${
-                  partialEventCount === 0
-                    ? '; includePartialMessages may not be honored by this SDK version'
-                    : ''
-                })`;
+              timedOutReason = heartbeatsUnavailable
+                ? `hard-ceiling: ${options.callName} no activity for ${idleBudgetMs / 1000}s with ` +
+                  `partial-message heartbeats unavailable (wall-clock watchdog; raise ` +
+                  `ARGUS_HARD_CEILING_MS / ARGUS_META_HARD_CEILING_MS if legitimate)`
+                : `idle-timeout: ${options.callName} no streaming activity for ${idleBudgetMs / 1000}s ` +
+                  `(partial events seen: ${partialEventCount}` +
+                  `${
+                    partialEventCount === 0
+                      ? '; includePartialMessages may not be honored by this SDK version'
+                      : ''
+                  })`;
               // Abort first so the subprocess actually stops; then reject.
               abortController.abort();
               reject(new Error(timedOutReason));
@@ -361,6 +409,11 @@ export class AnthropicProvider implements ModelProvider {
 
           if (step.done) break;
           const message = step.value as Record<string, any>;
+
+          // Count every non-partial message. Drives the blind-mode idle
+          // fallback: messages flowing but zero partials ⇒ heartbeats not
+          // honored ⇒ defer the idle window to the wall-clock ceiling.
+          if (message?.type !== 'stream_event') messageCount++;
 
           switch (message?.type) {
             case 'stream_event': {

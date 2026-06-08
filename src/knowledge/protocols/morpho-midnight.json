@@ -106,8 +106,6 @@
       "maxLif"
     ],
     "functions": [
-      "bridgeAsset",
-      "claimAsset",
       "take",
       "withdraw",
       "repay",
@@ -2577,5 +2575,66 @@
     "Three lessons enforced (from prior Optimism cycle): (1) don't pattern-match without tracing upstream guards; (2) don't stop at inconsistency, trace downstream propagation; (3) don't assume off-chain reference matches the spec.",
     "Cantina submission requirements: each High/Medium finding MUST include a coded POC. Foundry tests against test/BaseTest.sol scaffold are standard. The test scaffold already includes adversarial ERC20 variants (USDT-style, no-revert, no-return, revert-to-zero) — leverage these for token-misbehavior tests.",
     "Profile lookup falls back to fingerprint-match when no Immunefi slug. Fingerprint includes symbols 'Midnight', 'IMidnight', 'EcrecoverRatifier', 'MidnightBundles' — strong distinguishing signals."
-  ]
+  ],
+  "_compositeAttackProfile_provenance": "Authored 2026-06-05 from the live slot-graph artifact (slither over src/ @ commit 7538c438) + source sweep. Slot IDs are verbatim extractor output; dispatcher/snapshot/callback names are verbatim from src/ (MidnightBundles.multicall delegatecall, ICallbacks.sol, ratifiers). No fabricated values.",
+  "compositeAttackProfile": {
+    "valueBearingSlots": [
+      "Midnight::marketState",
+      "Midnight::position",
+      "Midnight::claimableSettlementFee",
+      "Midnight::consumed",
+      "Midnight::isAuthorized"
+    ],
+    "falsePositiveSlots": [
+      "Midnight::INITIAL_CHAIN_ID",
+      "IdLib::SSTORE2_PREFIX",
+      "EcrecoverAuthorizer::MIDNIGHT",
+      "MidnightBundles::PERMIT2",
+      "MidnightBundles::MIDNIGHT",
+      "EcrecoverRatifier::MIDNIGHT",
+      "SetterRatifier::MIDNIGHT"
+    ],
+    "transientLockSlots": [
+      "transient::slot::LIQUIDATION_LOCK_SLOT",
+      "transient::asm-tstore::UtilsLib::tExchange",
+      "transient::asm-tstore::UtilsLib::tGet"
+    ],
+    "callbackInterfaceMethods": [
+      "onBuy",
+      "onSell",
+      "onLiquidate",
+      "onRepay",
+      "onFlashLoan"
+    ],
+    "dispatcherFunctions": [
+      "MidnightBundles::multicall"
+    ],
+    "snapshotBoundFunctions": [
+      "EcrecoverRatifier::isRatified",
+      "SetterRatifier::isRatified",
+      "EcrecoverAuthorizer::setIsAuthorized"
+    ],
+    "highLeverageInvariants": [
+      {
+        "slot": "Midnight::marketState",
+        "claim": "Market unit/asset accounting stays conserved across take/repay/liquidate; the state-update-before-callback reentry window (take, repay, liquidate are state-updated before the user callback) must not let a callback inflate units vs assets or corrupt another market's state."
+      },
+      {
+        "slot": "Midnight::position",
+        "claim": "A position never simultaneously holds both credit and debt (credit/debt mutual exclusion); debt cannot decrease without an equivalent asset inflow on every path."
+      },
+      {
+        "slot": "transient::slot::LIQUIDATION_LOCK_SLOT",
+        "claim": "Liquidation is atomic: the transient liquidation lock blocks a reentrant liquidate/take on the same (id, seller) within one liquidation."
+      },
+      {
+        "slot": "Midnight::consumed",
+        "claim": "A consumed (account, id) authorization cannot be replayed or executed more than once."
+      },
+      {
+        "slot": "Midnight::claimableSettlementFee",
+        "claim": "Settlement fees claimed never exceed settlement fees actually accrued to the claimer."
+      }
+    ]
+  }
 }

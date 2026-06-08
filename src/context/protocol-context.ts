@@ -87,14 +87,24 @@ export interface PostMortemAttackPlaybookEntry {
   incident: string;
   source?: string;
   attackLesson: string;
-  waysToBreak?: string[];
+  /** Authored as string[] OR a single delimited string — coerce on read. */
+  waysToBreak?: ProfileStringList;
   /** Protocol-specific alias used by curated profiles, e.g. waysToBreakSSV. */
-  waysToBreakSSV?: string[];
-  entryPoints?: string[];
+  waysToBreakSSV?: ProfileStringList;
+  entryPoints?: ProfileStringList;
   /** Protocol-specific alias used by curated profiles, e.g. ssvEntryPoints. */
-  ssvEntryPoints?: string[];
+  ssvEntryPoints?: ProfileStringList;
   validImpactShape?: string;
 }
+
+/**
+ * Profiles are hand-authored JSON: list-shaped fields are frequently written
+ * as a single comma/newline-delimited string instead of an array. Consumers
+ * normalize via `coerceStringArray` at the use site, so the type accepts both
+ * shapes (TS can't catch the mismatch post-parse; declaring `string[]` led to
+ * `.map is not a function` / "not iterable" crashes in real runs).
+ */
+type ProfileStringList = string[] | string;
 
 export interface ResearchReferenceEntry {
   title: string;
@@ -107,25 +117,26 @@ export interface FixRegressionCheckEntry {
   issue: string;
   lesson: string;
   attackerObjective: string;
-  targets?: string[];
-  probeIdeas: string[];
-  falsifiesIf: string[];
+  targets?: ProfileStringList;
+  probeIdeas?: ProfileStringList;
+  falsifiesIf?: ProfileStringList;
 }
 
 export interface CriticalBugPatternEntry {
   pattern: string;
   whyCritical: string;
   attackerGoal: string;
-  mustTrace: string[];
-  invariantsToBreak: string[];
-  skepticalChecks: string[];
+  mustTrace?: ProfileStringList;
+  invariantsToBreak?: ProfileStringList;
+  skepticalChecks?: ProfileStringList;
 }
 
 export interface HunterAssignmentEntry {
   hunter: string;
   goal: string;
-  playbookInputs?: string[];
-  passes?: string[];
+  /** Authored as string[] OR a single delimited string — coerce on read. */
+  playbookInputs?: ProfileStringList;
+  passes?: ProfileStringList;
 }
 
 export interface ExecutableProbeEntry {

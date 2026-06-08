@@ -1,0 +1,183 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  enforceProofFirstStatus,
+  isFindingSpecificInvariantProbe,
+  isResurrectablePendingStatus,
+  isInvariantProbeRelevantToFinding,
+  type FalsificationContext,
+} from '../../src/verify/falsifier.js';
+import type { FindingV2, FalsificationStatus, FalsificationResult } from '../../src/types/index.js';
+import type { InvariantExecutionProbeResult } from '../../src/verify/execution.js';
+
+/**
+ * Guards for the §1a falsifier-inversion fix (enforceProofFirstStatus). The
+ * resurrection branch — a failing invariant probe promoting a finding to
+ * `confirmed` — must NOT (a) override an explicit validator disproval, or
+ * (b) fire on a probe bound to the finding only by generic token overlap.
+ *
+ * The first block tests the GATE end-to-end (it executes enforceProofFirstStatus,
+ * not just its helpers) — this is what catches a mis-wired branch. The second
+ * block keeps the helper-level unit tests.
+ */
+
+function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
+  return {
+    id: 'cand-x',
+    type: 'accounting-invariant-break',
+    severity: 'high',
+    confidence: 0,
+    chain: 'evm',
+    file: 'src/staking/HorizonStaking.sol',
+    lines: [88, 120],
+    function: 'delegatePool',
+    codeSnippet: 'pool.shares += amount;',
+    description: 'delegation pool share inflation rounding lets an attacker mint excess shares',
+    brokenAssumption: 'share accounting conserves value across delegate/undelegate',
+    exploitScenario: ['attacker inflates pool shares via rounding'],
+    prerequisites: [],
+    recommendation: '',
+    references: [],
+    validated: false,
+    excluded: false,
+    trace_id: '',
+    audit_id: 'audit',
+    invariantTargetId: 'horizon-staking-conservation-3',
+    ...overrides,
+  } as FindingV2;
+}
+
+function proofProbe(opts: {
+  targetIds: string[];
+  command: string[];
+  reason?: string;
+}): InvariantExecutionProbeResult {
+  // A FAILING probe classified as proof-failure (isProofBackedInvariantFailure).
+  const reason =
+    opts.reason ??
+    'delegation pool share inflation rounding conservation invariant for staking';
+  return {
+    tool: 'forge',
+    command: opts.command,
+    status: 'failed',
+    failureKind: 'proof-failure',
+    durationMs: 1,
+    stdout: 'Ran 1 test ... test result: FAILED. 1 failed',
+    stderr: '',
+    name: 'p',
+    reason,
+    targetIds: opts.targetIds,
+    plan: {
+      id: 'p',
+      kind: 'profile-provided',
+      runner: 'foundry',
+      command: opts.command,
+      targetIds: opts.targetIds,
+      confidence: 0.9,
+      reason,
+      source: 'profile',
+      executable: true,
+    },
+  };
+}
+
+function parsed(status: FalsificationStatus): FalsificationResult {
+  return {
+    finding_id: 'cand-x',
+    trace_id: '',
+    survived: status !== 'disproved',
+    status,
+    attempts: [],
+  };
+}
+
+function ctx(probes: InvariantExecutionProbeResult[]): FalsificationContext {
+  return {
+    fileContentMap: new Map(),
+    invariantProbeResults: probes,
+    invariantTargets: [],
+  };
+}
+
+describe('enforceProofFirstStatus — resurrection gate (end-to-end)', () => {
+  // Finding-specific (target-matched) AND proof-backed.
+  const specificProbe = proofProbe({
+    targetIds: ['horizon-staking-conservation-3'],
+    command: ['forge', 'test', '--match-contract', 'HorizonStaking'],
+  });
+
+  it('NEVER resurrects a validator-DISPROVED finding, even with a finding-specific proof-backed probe', () => {
+    const out = enforceProofFirstStatus(finding(), parsed('disproved'), ctx([specificProbe]), null);
+    expect(out.status).toBe('disproved');
+    expect(out.survived).not.toBe(true);
+  });
+
+  it('DOES resurrect a genuinely-pending finding when the probe is finding-specific + proof-backed', () => {
+    const out = enforceProofFirstStatus(finding(), parsed('needs-poc'), ctx([specificProbe]), null);
+    expect(out.status).toBe('confirmed');
+    expect(out.survived).toBe(true);
+  });
+
+  it('does NOT resurrect a pending finding from a GENERIC overlap-only probe (finding-specific gate fires inside the branch)', () => {
+    // Loosely relevant (shares >=4 tokens → in relevantProbeResults, so
+    // proofLevel reaches 'invariant' and canConfirmWithProof is true) but NOT
+    // finding-specific (no target/path/function match). The branch must reject it.
+    const genericProbe = proofProbe({
+      targetIds: ['rewards-manager-mutex-1'],
+      command: ['forge', 'test', '--match-contract', 'RewardsManager'],
+      reason: 'delegation pool share inflation rounding generic regression suite',
+    });
+    const out = enforceProofFirstStatus(finding(), parsed('needs-poc'), ctx([genericProbe]), null);
+    expect(out.status).toBe('needs-poc');
+  });
+});
+
+describe('isResurrectablePendingStatus (helper)', () => {
+  it('allows only genuinely-pending statuses', () => {
+    for (const s of ['triage', 'needs-poc', 'needs-context'] as FalsificationStatus[]) {
+      expect(isResurrectablePendingStatus(s)).toBe(true);
+    }
+  });
+
+  it('NEVER allows a validator rejection or an already-confirmed/regression status', () => {
+    for (const s of [
+      'disproved',
+      'failed-validation',
+      'validator-error',
+      'validator-parse-error',
+      'validator-inconclusive',
+      'confirmed',
+      'pre-deployment-regression',
+    ] as FalsificationStatus[]) {
+      expect(isResurrectablePendingStatus(s)).toBe(false);
+    }
+  });
+});
+
+describe('isFindingSpecificInvariantProbe (helper)', () => {
+  it('accepts a probe sharing the finding invariant target id', () => {
+    const p = proofProbe({
+      targetIds: ['horizon-staking-conservation-3'],
+      command: ['forge', 'test', '--match-contract', 'SomethingElse'],
+    });
+    expect(isFindingSpecificInvariantProbe(finding(), p)).toBe(true);
+  });
+
+  it('accepts a probe whose command references the finding function', () => {
+    const p = proofProbe({
+      targetIds: ['unrelated-target'],
+      command: ['forge', 'test', '--match-test', 'test_delegatePool_rounding'],
+    });
+    expect(isFindingSpecificInvariantProbe(finding(), p)).toBe(true);
+  });
+
+  it('REJECTS a probe bound only by generic token overlap — while the loose relevance check accepts it', () => {
+    const p = proofProbe({
+      targetIds: ['rewards-manager-mutex-1'],
+      command: ['forge', 'test', '--match-contract', 'RewardsManager'],
+    });
+    expect(isFindingSpecificInvariantProbe(finding({ invariantTargetId: undefined }), p)).toBe(false);
+    // Divergence proof: the OLD loose check would have attached this same probe.
+    expect(isInvariantProbeRelevantToFinding(finding({ invariantTargetId: undefined }), p)).toBe(true);
+  });
+});

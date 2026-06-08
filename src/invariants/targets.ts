@@ -2,6 +2,8 @@ import type { CandidateV2 } from '../agents/coordinator.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { CodebaseProfile } from '../types/index.js';
 import type { VulnerabilityHypothesis } from '../context/semantic-detector.js';
+import { coerceStringArray } from '../utils/coerce.js';
+import { selectGenericProbeRecipe } from './probe-recipes.js';
 
 export type InvariantSource = 'protocol' | 'generic-protocol' | 'recon' | 'semantic' | 'regression';
 export type InvariantProbeType = 'static' | 'unit' | 'fuzz' | 'invariant' | 'fork' | 'manual';
@@ -18,6 +20,31 @@ export interface InvariantTarget {
   entrypoints: string[];
   expectedProbeType: InvariantProbeType;
   breakSignals: string[];
+  /**
+   * Structured, machine-derived predicate selected from the generic recipe
+   * library. Turns the target from prose into a triage-ready work item: the
+   * hunt becomes "find a reachable in-scope sequence that breaks `shape`
+   * because `expectedGuard` is missing/bypassable on that path."
+   */
+  predicate?: InvariantPredicate;
+}
+
+export interface InvariantPredicate {
+  /** The recipe/template this predicate was derived from. */
+  recipeId: string;
+  /** Coarse invariant class (the recipe id doubles as the class label). */
+  class: string;
+  /** The concrete relation that must hold (trace2inv / Daikon shape). */
+  shape: string;
+  /** The guard whose ABSENCE on a reachable path is the bug. */
+  expectedGuard: string[];
+  /** Accounting/state variables this invariant ranges over (from the
+   * target's extracted accountingVariables). */
+  stateVars: string[];
+  /** Hunter-facing negation — what to search for. */
+  breakCondition: string;
+  /** crytic standard-conformance property ids, when applicable. */
+  standardProperties?: string[];
 }
 
 export type CandidateLifecycleStage =
@@ -142,7 +169,15 @@ function inferBreakSignals(text: string): string[] {
   add(/owner|role|admin|authority|signer|permission/, 'authority-boundary');
   add(/rounding|precision|decimal|truncat/, 'precision-boundary');
   add(/debt|collateral|liquidat|solvency/, 'solvency-boundary');
-  return [...signals].slice(0, 10);
+  // Recent-hack classes (2026) — see knowledge/exploit-classes.ts. Patterns kept specific so
+  // they fire on the class, not generic prose, and only tip recipe selection when the
+  // distinctive shape is present (the new recipes carry only these unique signals).
+  add(/\.call\(|delegatecall|arbitrary (external )?call|unvalidated (call )?target|call target|approval drain/, 'arbitrary-call-target');
+  add(/burn.{0,20}sync|\bsync\(\)|\bskim\(|reserve desync|getreserves|reserve manipulat/, 'reserve-desync');
+  add(/cross-chain|bridge message|\bgmp\b|express ?execute|verifyproof|forged (proof|message)|spoofed message|in *== *out|inputs?\s*(!=|≠|<>)\s*outputs?/, 'unvalidated-cross-chain-message');
+  add(/uninitiali|frontrun.{0,20}init|\binitializer\b|reinitiali|_disableinitializers|diamondcut/, 'uninitialized-proxy');
+  add(/signature[- ]only|ecrecover|eip-?712|verifying key|delta2|forged (proof|signature)|domain separator/, 'signature-only-authorization');
+  return [...signals].slice(0, 12);
 }
 
 function makeTarget(
@@ -156,6 +191,11 @@ function makeTarget(
   valueLocations: string[],
 ): InvariantTarget {
   const text = [property, type, components.join(' ')].join(' ');
+  const breakSignals = inferBreakSignals(text);
+  const accountingVariables = inferAccountingVariables(text);
+  // Bind a structured predicate from the recipe library, gated by protocol
+  // type (e.g. oracle templates never attach to a `naming` protocol).
+  const recipe = selectGenericProbeRecipe(text, breakSignals, type);
   return {
     id: `${source}-${slugify(type || property).slice(0, 28)}-${index + 1}`,
     source,
@@ -164,10 +204,19 @@ function makeTarget(
     critical,
     components: [...new Set(components.filter(Boolean))].slice(0, 12),
     assets: inferAssets(text, valueLocations),
-    accountingVariables: inferAccountingVariables(text),
+    accountingVariables,
     entrypoints: inferEntryPoints(text, profile),
     expectedProbeType: inferProbeType(text, critical),
-    breakSignals: inferBreakSignals(text),
+    breakSignals,
+    predicate: {
+      recipeId: recipe.id,
+      class: recipe.id,
+      shape: recipe.predicateShape,
+      expectedGuard: recipe.expectedGuard,
+      stateVars: accountingVariables,
+      breakCondition: `Find a reachable in-scope call sequence where this does NOT hold: ${recipe.predicateShape}`,
+      standardProperties: recipe.standardProperties,
+    },
   };
 }
 
@@ -205,18 +254,25 @@ export function buildInvariantTargets(input: BuildInvariantTargetsInput): Invari
     }
   }
   for (const regression of input.protocolMatch?.entry.fixRegressionChecks ?? []) {
+    // probeIdeas / targets are authored as string[] OR a single delimited
+    // string. A bare string spread (`...regression.probeIdeas`) either splits
+    // into characters or — for a non-string-non-array value — throws
+    // "probeIdeas is not iterable", which aborted the whole audit
+    // (polymarket-run1). Coerce to a real array first.
+    const probeIdeas = coerceStringArray(regression.probeIdeas);
+    const regTargets = coerceStringArray(regression.targets);
     const property = [
       regression.issue,
       regression.lesson,
       regression.attackerObjective,
-      ...regression.probeIdeas,
-    ].join('. ');
+      ...probeIdeas,
+    ].filter(Boolean).join('. ');
     push(
       'regression',
       property,
       'regression-check',
       true,
-      [...(regression.targets ?? []), regression.issue],
+      [...regTargets, regression.issue],
     );
   }
 

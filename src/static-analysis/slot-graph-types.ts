@@ -72,6 +72,23 @@ export interface SiteDescriptor {
    * Midnight-specific CALLBACK_INTERFACE_METHODS name list. Absent
    * means "no user-supplied dispatch detected." */
   hasAttackerControlledDispatch?: boolean;
+  /** Tier 2 (structural): param-only arm of attacker-controlled dispatch —
+   * the call target depends on a function PARAMETER (not a state slot). The
+   * precise approval-drain signal. The state-slot arm of
+   * `hasAttackerControlledDispatch` over-fires on dispatch to trusted
+   * immutables (e.g. COLLATERAL_TOKEN set once in initialize()); this arm
+   * fires only when the caller supplies the call target on a single call.
+   * Absent ⇒ no param-controlled dispatch detected (treated as false). */
+  dispatchTargetIsParam?: boolean;
+  /** Tier 2 (value-flow): the value stored/read at this site data-depends
+   * (SSA) on one or more caller-supplied function parameters, per slither's
+   * `is_dependent` (the same primitive used for dispatch detection). Set on
+   * WRITE sites only. `tainted: true` ⇔ `taintSources` non-empty. This is the
+   * "attacker input reaches this storage write" signal. Absent ⇒ no
+   * caller-controlled taint detected (treated as false). */
+  tainted?: boolean;
+  /** Names of the caller-supplied parameters the written value flows from. */
+  taintSources?: string[];
 }
 
 /** An interesting pairing of a write-site and a read-site on the same
@@ -280,7 +297,83 @@ export interface CompositeAttackProfile {
   /** High-leverage invariants tied to specific slots. Hunter prompt
    * surfaces these per-pair. */
   highLeverageInvariants?: ProfileInvariant[];
+  /** Declarative composite-chain templates: dispatcher × callback/
+   * permissionless-lever × cross-contract slot read. The cross-tree
+   * merger (mergeSlotGraphs) binds each template to concrete sites
+   * ACROSS separately-compiled trees, and the chain-hunter consumes the
+   * bound instances instead of single-surface intra-contract pairs.
+   * ABSENT means "no declared chains" — the merger still discovers
+   * cross-contract edges mechanically from the wiring map. */
+  compositeChains?: CompositeChainTemplate[];
   /** Per-protocol score tuning. ABSENT defaults to
    * DEFAULT_PROFILE_WEIGHTS in the ranker. */
   ranking?: ProfileRankingWeights;
+}
+
+// ─── compositeChains — cross-tree chain dimension ──────────────────────
+//
+// Single-contract slot-graphs find intra-tree W→R pairs. Multi-contract
+// protocols (separate audits per subsystem, separate compilation trees)
+// hide their bugs in the SEAMS — a write in tree A reached, via a
+// cross-contract call, by a read in tree B that no single audit and no
+// single-tree slot-graph ever paired. The cross-tree merger computes
+// those seams as CrossContractEdges + CompositeChainInstances.
+
+/** A cross-contract call edge: a HighLevelCall/callback site in
+ * `fromContract` whose target interface resolves to a function in
+ * `toContract` — possibly in a DIFFERENT slither compilation tree. */
+export interface CrossContractEdge {
+  fromContract: string;
+  fromFunction: string;
+  /** Interface/contract type expression at the call site (e.g. `IConditionalTokens`). */
+  viaInterface: string;
+  toContract: string;
+  /** Best-effort resolved callee function in `toContract`. */
+  toFunction?: string;
+  callKind: 'external' | 'callback' | 'delegatecall';
+  /** True when the edge is a callback the protocol invokes on a
+   * user-supplied / cross-trust-boundary address (the high-leverage lever). */
+  isLever: boolean;
+}
+
+/** A declarative composite-chain template (lives in the profile). The
+ * three-part structure the user named: dispatcher × lever × cross-contract
+ * slot read. */
+export interface CompositeChainTemplate {
+  id: string;
+  description: string;
+  /** Qualified function(s) `Contract::function` that OPEN the chain
+   * (the dispatcher / multicall / public entrypoint).
+   *
+   * Authored in profile JSON as string[] OR a single comma/newline
+   * delimited string — consumers MUST normalize via coerceStringArray
+   * (a bare string fed to `new Set(...)` iterates characters, silently
+   * breaking the chain binding). Same for `levers` / `crossContractSlots`. */
+  dispatchers: string[] | string;
+  /** The boundary-crossing LEVER: a callback the protocol invokes on a
+   * user/cross-trust address, OR a permissionless state-moving function
+   * (`Contract::function`). */
+  levers: string[] | string;
+  /** Cross-contract slot IDs the chain must read or write (the seam). */
+  crossContractSlots: string[] | string;
+  /** The protocol invariant the chain attempts to break. */
+  breaksInvariant: string;
+}
+
+/** A concrete chain the merger produced by binding a template (or by free
+ * discovery) to real sites across artifacts. Fed to the chain-hunter. */
+export interface CompositeChainInstance {
+  /** Template that produced this instance, or `discovered` for mechanical finds. */
+  templateId: string;
+  /** Ordered cross-contract edges traversed. */
+  edges: CrossContractEdge[];
+  /** The slot write that seeds the chain. */
+  seedWrite: SiteDescriptor;
+  /** Cross-tree slot reads/writes the chain reaches through the edges. */
+  crossSites: SiteDescriptor[];
+  /** Any edge crosses a callback/lever boundary (re-entry / ordering candidate). */
+  reentrant: boolean;
+  /** Heuristic score (higher = more interesting). */
+  score: number;
+  summary: string;
 }

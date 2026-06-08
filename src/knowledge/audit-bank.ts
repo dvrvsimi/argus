@@ -40,7 +40,7 @@ export interface AuditBankRetrieval {
   falsePositiveFilters: AuditBankCase[];
 }
 
-const BUILTIN_CASES: AuditBankCase[] = [
+export const BUILTIN_CASES: AuditBankCase[] = [
   {
     case_id: 'builtin-accounting-delta',
     title: 'Balance-delta accounting is required for non-standard token flows',
@@ -206,6 +206,151 @@ const BUILTIN_CASES: AuditBankCase[] = [
     ],
     sources: ['builtin'],
     weight: 0.55,
+  },
+  // ── Recent-hack classes (2026, last ~6 months). Mined from docs/wip.txt +
+  //    docs/postmortems/; catalog of record is src/knowledge/exploit-classes.ts. ──
+  {
+    case_id: 'recent-approval-drain-unvalidated-call',
+    title: 'A contract holding user approvals + an unvalidated call/callback drains via transferFrom',
+    summary: 'Routers/gateways/modules that hold standing ERC-20 approvals can be made to call transferFrom(victim) when the call target/selector or callback origin is attacker-influenced and unvalidated.',
+    hunters: ['access-control', 'reentrancy', 'adversarial'],
+    chain: 'evm',
+    // protocol_type + surface_family omitted on purpose: this is a cross-cutting class (any
+    // contract holding approvals), so it must stay in the candidate pool for every evm hunt.
+    // (matchesCase only filters surface/protocolType when the entry sets them.) See
+    // exploit-classes.ts; surface_family must use the inferFileSurfaceFamilies vocab when set.
+    finding_type: 'access-control',
+    root_cause_family: 'unvalidated external call/callback over standing approvals',
+    root_cause: 'A low-level call or settlement callback uses an attacker-influenced target/selector/payer without validating it, executing transferFrom against approvals the contract holds.',
+    exploit_shape: 'Attacker passes a token as the call target with transferFrom(victim,attacker) calldata, or spoofs payer/delegate in a callback, draining everyone who approved the contract.',
+    false_positive_shape: 'The call target is allowlisted / equals a trusted pool, or the callback verifies msg.sender==pool / payer==lock-initiator. NOT a bug when victims approved an ATTACKER contract routed through the protocol (Ekubo) — that is wallet hygiene.',
+    validation_hint: 'Show the CONTRACT (not the attacker) holds the approval AND the call target/origin is attacker-controlled and unchecked; trace to the transferFrom sink.',
+    skeptical_checks: [
+      'Does the vulnerable contract itself hold the victims’ approvals, or did victims approve an attacker-deployed contract (then it is not a protocol bug)?',
+      'Is the call target / selector / callback origin constrained by an allowlist or equality check on every path?',
+    ],
+    sources: ['builtin', 'recent-hacks-2026:SwapNet,Aperture,ZetaChain,SquidRouterModule'],
+    weight: 0.8,
+  },
+  {
+    case_id: 'recent-reserve-desync-burn-before-sync',
+    title: 'AMM reserve desync via custom transfer hook or unauthorized burn then sync',
+    summary: 'A token transfer/burn hook moves or burns tokens out of the AMM pair balance (or an unauthorized burnFrom does) and sync()s, storing reserves that diverge from real balances.',
+    hunters: ['token-behavior', 'accounting-invariants', 'adversarial'],
+    chain: 'evm',
+    surface_family: 'pool',
+    finding_type: 'token-behavior',
+    root_cause_family: 'stored AMM reserves diverge from real balances',
+    root_cause: 'The pool prices off stored reserves that are not reconciled to the real token balance after an external transfer/burn of the pair’s tokens.',
+    exploit_shape: 'Attacker flash-loans, burns/moves the pair’s token to skew the reserve ratio, then swaps the gap out before any reconciliation.',
+    false_positive_shape: 'The pool reconciles reserves to real balances at swap time (e.g. measures balanceOf at swap), or the token has no pair-touching transfer hook and burnFrom is access-controlled.',
+    validation_hint: 'Show the transfer/burn path that desyncs the pair reserve and the swap that monetizes it within one transaction.',
+    skeptical_checks: [
+      'Does the swap path read live balances, or trust stored reserves that a transfer hook can desync?',
+      'Is burnFrom / pair-supply mutation reachable by an unprivileged caller?',
+    ],
+    sources: ['builtin', 'recent-hacks-2026:TMM,JUDAO,LAXO,SOF,WDGG'],
+    weight: 0.66,
+  },
+  {
+    case_id: 'recent-bridge-message-conservation',
+    title: 'Bridge authenticates the message but not value/origin/proof conservation',
+    summary: 'Cross-chain handlers verify signatures/Merkle/MMR proofs but skip value conservation (in==out), gateway-origin on fast paths, proof-to-request binding, or the collateral lock behind a mint.',
+    hunters: ['accounting-invariants', 'access-control', 'adversarial'],
+    chain: 'evm',
+    surface_family: 'bridge',
+    finding_type: 'accounting-invariants',
+    root_cause_family: 'authenticated-but-unvalidated cross-chain message',
+    root_cause: 'A validly-signed/proven message releases or mints funds without checking that the destination amount equals the verified source deposit/burn, or a fast path skips the origin/proof checks the normal path enforces.',
+    exploit_shape: 'Attacker submits a structurally-valid message declaring ~0 source value but large destination payout, or replays an unbound proof, or calls an express path that skips gateway-origin validation.',
+    false_positive_shape: 'Destination release/mint is checked == verified source deposit/burn, every fast/express path re-runs origin/proof checks, proofs are bound to a unique request and consumed, and challengePeriod>0.',
+    validation_hint: 'Show a message that passes authenticity checks yet violates value conservation or skips origin/proof binding on a reachable path.',
+    skeptical_checks: [
+      'Is there a value-conservation (in==out) check, or only signature/proof authenticity?',
+      'Do express/fast paths enforce the same origin and proof-consumption checks as the normal execute path?',
+    ],
+    sources: ['builtin', 'recent-hacks-2026:Verus,CrossCurve,Hyperbridge,SagaEVM'],
+    weight: 0.78,
+  },
+  {
+    case_id: 'recent-proxy-initializer-takeover',
+    title: 'Uninitialized or frontrunnable proxy/facet initializer enables ownership takeover',
+    summary: 'A proxy/impl/diamond-facet initializer is unprotected or frontrunnable, or a newly cut facet’s initializer is never called, leaving _initialized at zero and initialize() callable by anyone.',
+    hunters: ['proxy-upgrade', 'access-control', 'adversarial'],
+    chain: 'evm',
+    surface_family: 'proxy',
+    finding_type: 'proxy-upgrade',
+    root_cause_family: 'uninitialized / frontrunnable initializer',
+    root_cause: 'An initializer can be called by an attacker (frontrun at deploy, or a cut facet whose init was skipped), letting them seize ownership and then upgrade/diamondCut to malicious logic.',
+    exploit_shape: 'Attacker calls initialize() to become owner, then upgradeToAndCall / diamondCut a malicious implementation/facet and drains.',
+    false_positive_shape: 'Implementations call _disableInitializers() in the constructor, the initializer carries the initializer modifier, and facets are initialized atomically with the diamondCut.',
+    validation_hint: 'Show initialize()/the facet init is reachable post-deploy (no initializer modifier / _initialized==0) and leads to an owner-only upgrade sink.',
+    skeptical_checks: [
+      'Does the implementation _disableInitializers in its constructor and does initialize carry the initializer modifier?',
+      'For a newly added facet, was its initializer called in the same tx as the cut (is _initialized != 0)?',
+    ],
+    sources: ['builtin', 'recent-hacks-2026:USPD,Aurellion'],
+    weight: 0.74,
+  },
+  {
+    case_id: 'recent-signature-or-proof-unbound',
+    title: 'Signature-only authorization, EIP-712 replay, or zk verifying-key misconfig',
+    summary: 'A value-moving action trusts that a valid signature/proof exists without binding amount/ratio/cap, a complete EIP-712 domain, or a well-formed zk verifying key.',
+    hunters: ['access-control', 'adversarial'],
+    chain: 'evm',
+    // cross-cutting (signed actions span surfaces) — keep in the pool; no surface/protocol filter.
+    finding_type: 'access-control',
+    root_cause_family: 'unbound signed/proven action',
+    root_cause: 'mint/withdraw is gated only by signature recovery with no cap/oracle (Resolv), the EIP-712 domain omits chainId/verifyingContract or the struct misses params allowing replay with altered args (Giddy), or a Groth16 vk has delta2==gamma2 enabling forged proofs (Foom/Veil).',
+    exploit_shape: 'With a single valid signature/proof (or a stolen signer key) the attacker mints far beyond any deposit, or replays a legit signed tx with substituted params, or forges proofs for arbitrary inputs.',
+    false_positive_shape: 'The signed action is bound to amount/ratio caps + nonce + chainId + verifyingContract + full param coverage; the zk vk is well-formed (delta2 != gamma2) and verified.',
+    validation_hint: 'Show the signed/proven action lacks a cap/nonce/domain-binding (or vk is malformed) and the resulting over-mint or replay.',
+    skeptical_checks: [
+      'Is there an on-chain amount/ratio/oracle cap independent of the signature?',
+      'Does the EIP-712 domain include chainId + verifyingContract and a nonce, and does the struct cover every execution param?',
+    ],
+    sources: ['builtin', 'recent-hacks-2026:Resolv,GiddyDeFi,FoomCash,VeilCash'],
+    weight: 0.7,
+  },
+  {
+    case_id: 'recent-nav-liability-omission',
+    title: 'Share/NAV pricing drops a liability term or trusts unbounded external reserves',
+    summary: 'AUM/NAV aggregates assets but omits a liability (GMX-fork usdgAmounts), reads unvalidated external pool reserves, or lets a zero/stale oracle price through instead of reverting.',
+    hunters: ['accounting-invariants', 'oracle-manipulation', 'adversarial'],
+    chain: 'evm',
+    surface_family: 'vault',
+    finding_type: 'accounting-invariants',
+    root_cause_family: 'mispriced share via incomplete NAV / unbounded oracle',
+    root_cause: 'Share price = NAV is computed without netting all liabilities, or from manipulable external reserves, or an oracle returns 0 (e.g. wrong fee tier → address(0) pool) instead of reverting.',
+    exploit_shape: 'Attacker flash-loans to distort reserves or exploits the dropped-liability/zero-price to mint or redeem shares at a wrong ratio.',
+    false_positive_shape: 'NAV = assets − all liabilities, external reserve/price inputs are bounded/TWAP’d, and a zero/stale price reverts.',
+    validation_hint: 'Trace the exact NAV/sharePrice formula and show the omitted liability term or the unbounded/zero-returning oracle input feeding a mint/redeem.',
+    skeptical_checks: [
+      'Does the NAV subtract every liability (e.g. minted stable, debt), or only sum assets?',
+      'Are external reserve/oracle inputs bounded, and does a zero/stale read revert rather than price to 0?',
+    ],
+    sources: ['builtin', 'recent-hacks-2026:TMX,Makina,Singularity'],
+    weight: 0.72,
+  },
+  {
+    case_id: 'recent-token-callback-reentrancy',
+    title: 'Reentrancy guard on the entry function but not on the token receiver callback',
+    summary: 'mint/redeem carries nonReentrant but the receiver callback (onERC721Received / ERC-3525 hook) does not, so the attacker re-enters before effects are written.',
+    hunters: ['reentrancy', 'adversarial'],
+    chain: 'evm',
+    // cross-cutting (reentrancy spans surfaces) — keep in the pool; no surface/protocol filter.
+    finding_type: 'reentrancy',
+    root_cause_family: 'reentrancy via unguarded receiver callback',
+    root_cause: 'A safe-transfer fires a receiver callback before state effects are committed, and the callback path is not covered by the reentrancy guard that protects the entry function.',
+    exploit_shape: 'Attacker’s onERC721Received/onERC1155Received re-enters the mint/redeem path and double-mints before the first call updates state.',
+    false_positive_shape: 'Effects are written before the external transfer (CEI), or the reentrancy guard spans the callback path.',
+    validation_hint: 'Show the external safe-transfer precedes the state effect and the callback can re-enter an unguarded value-moving path.',
+    skeptical_checks: [
+      'Is state updated before the safe-transfer (CEI), or after the callback can fire?',
+      'Does the nonReentrant guard actually cover the callback, or only the entry function?',
+    ],
+    sources: ['builtin', 'recent-hacks-2026:Solv'],
+    weight: 0.68,
   },
 ];
 

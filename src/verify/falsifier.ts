@@ -641,7 +641,7 @@ function canConfirmWithProof(proofLevel: ProofLevel | undefined): boolean {
  * disproval. Only findings the validator left genuinely OPEN pending proof are
  * resurrectable.
  */
-function isResurrectablePendingStatus(status: ValidatorLikeResult['status']): boolean {
+export function isResurrectablePendingStatus(status: ValidatorLikeResult['status']): boolean {
   return status === 'triage' || status === 'needs-poc' || status === 'needs-context';
 }
 
@@ -706,7 +706,7 @@ function applyDeploymentStatusToResult(
   };
 }
 
-function enforceProofFirstStatus(
+export function enforceProofFirstStatus(
   finding: FindingV2,
   parsed: ValidatorLikeResult,
   ctx: FalsificationContext,
@@ -845,6 +845,21 @@ export function canAutoDisproveNotABug(finding: FindingV2, matchedRule: string):
 }
 
 // ─── Falsification Runner ────────────────────────────────────────────────────
+
+/**
+ * Turn budget for the validator (falsifier) LLM call. The call has tool
+ * access (cwd=repoPath) so it Reads source to disprove a finding — the SDK
+ * client floors tool-using calls at 10 turns regardless of what we request,
+ * but a deep source-trace disproval can want more. Default 30, env-overridable
+ * via ARGUS_VALIDATOR_MAX_TURNS.
+ */
+export function validatorMaxTurns(): number {
+  const configured = Number(process.env.ARGUS_VALIDATOR_MAX_TURNS);
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.max(1, Math.floor(configured));
+  }
+  return 30;
+}
 
 /**
  * Run falsification on a single finding.
@@ -1112,23 +1127,106 @@ export async function falsifyFinding(
     };
   }
 
-  // Pre-filter: check typed notABug rules FIRST (structural match), then
-  // fall through to the prose matcher. If a typed rule matches with
-  // confidence>=medium and score>=0.6 we use its killReason as the
-  // matched-rule text. Severity-aware downgrade semantics from the
-  // existing logic are preserved — typed rules do NOT auto-kill
-  // high/critical findings; they supply cleaner provenance only.
+  // TWO-TIER notABug DEMOTION.
+  //
+  // TIER 1 (TYPED, structural, can HARD-EXCLUDE): typed `notABugRules` are
+  // matched structurally against explicit `appliesTo` criteria (protocol /
+  // file / attack-class / function / keywords). A match that is
+  //   - confidence === 'high'
+  //   - score >= the active threshold (0.6)
+  //   - verdict === 'kill' (the rule author asserts "this re-discovers a
+  //     known-OOS / already-refuted surface; demote it")
+  // is TERMINALLY DEMOTED to `excluded_notabug` (survived=false). It no longer
+  // counts as survived/triage/needs-context and gets an honest report bucket.
+  // This is SAFE precisely because the gate is structural and tight: it only
+  // fires when the finding's own file/type/keywords land inside the rule's
+  // encoded surface, so a genuinely-new bug elsewhere can't be masked.
+  //
+  // Typed rules that match but are NOT verdict='kill' (e.g.
+  // 'downgrade-to-context') fall through to TIER 2 below — they only supply a
+  // cleaner killReason for the severity-aware downgrade, never a hard exclude.
+  //
+  // TIER 2 (PROSE, fuzzy, ANNOTATE-ONLY): the prose `notABug` corpus is matched
+  // by phrase-hit + token-overlap. Because the match is fuzzy, it must NEVER
+  // hard-exclude — a real bug could share vocabulary with a by-design note.
+  // It ANNOTATES the finding (needs-context for high-impact, triage otherwise)
+  // unless the rule cites authoritative documentation AND the match is tight
+  // (the existing documented-design carve-out below).
   const typedRules = protocolEntry?.notABugRules ?? [];
   const typedMatches = typedRules.length > 0
     ? matchNotABugRules(finding, typedRules, { protocolId: protocolEntry?.id ?? 'unknown' })
     : [];
   const activeTypedMatch = pickActiveMatch(typedMatches.filter((m) => m.score >= 0.6), 'medium');
 
+  // TIER 1: high-confidence typed `kill` rule above threshold → terminal demote.
+  const killTypedMatch =
+    activeTypedMatch &&
+    activeTypedMatch.rule.confidence === 'high' &&
+    activeTypedMatch.rule.verdict === 'kill' &&
+    activeTypedMatch.score >= 0.6
+      ? activeTypedMatch
+      : null;
+  if (killTypedMatch) {
+    const ruleRef = `[typed-rule:${killTypedMatch.rule.id}] ${killTypedMatch.rule.killReason}`;
+    const evidence =
+      `Typed notABugRule '${killTypedMatch.rule.id}' matched structurally ` +
+      `(score=${killTypedMatch.score.toFixed(2)}, fields=${killTypedMatch.matchedFields.join('+')}` +
+      `${killTypedMatch.matchedKeywords.length > 0 ? `, keywords=${killTypedMatch.matchedKeywords.join('/')}` : ''}). ` +
+      `verdict=kill, confidence=high. Known-OOS / already-refuted surface per protocol profile: ${killTypedMatch.rule.killReason}`;
+    tracer.endSpan(spanId, {
+      finding_id: finding.id,
+      survived: false,
+      status: 'excluded_notabug',
+      method: 'typed_notabug_rule_hard_demote',
+      matched_rule: preserveForTrace(killTypedMatch.rule.id),
+      score: killTypedMatch.score,
+      matched_fields: killTypedMatch.matchedFields,
+      deployment_status: deployment.status,
+    });
+    return {
+      ...finding,
+      falsification: {
+        finding_id: finding.id,
+        trace_id: spanId,
+        survived: false,
+        status: 'excluded_notabug',
+        proofLevel: 'static',
+        deploymentStatus: deployment.status,
+        deploymentEvidence: deployment.evidence,
+        reportabilityBlocker: `EXCLUDED-NOTABUG: ${preserveForTrace(ruleRef)}`,
+        attempts: [{
+          method: 'invariant_check',
+          description: `Auto-demoted by high-confidence typed not_a_bug rule (verdict=kill): ${preserveForTrace(ruleRef)}`,
+          result: 'disproved',
+          evidence,
+        }],
+      },
+      proofStatus: 'excluded_notabug',
+      proofLevel: 'static',
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
+      reportabilityBlocker: `EXCLUDED-NOTABUG: ${preserveForTrace(ruleRef)}`,
+      reasoning: finding.reasoning
+        ? {
+            ...finding.reasoning,
+            evidence_against: [
+              ...finding.reasoning.evidence_against,
+              evidence,
+            ],
+            resolution: 'rejected_by_falsifier',
+            resolution_reason: `Auto-demoted: typed not_a_bug rule '${killTypedMatch.rule.id}' (verdict=kill)`,
+          }
+        : undefined,
+    };
+  }
+
   const proseRules = protocolEntry?.notABug ?? [];
   const matchedProseRule = matchesNotABug(finding, proseRules);
 
   // The matched-rule text fed into the severity-aware downgrade logic
-  // below. Prefer typed-rule killReason (precise) over prose (fuzzy).
+  // below. Prefer typed-rule killReason (precise) over prose (fuzzy). At this
+  // point any typed match is NON-kill (kill was handled in TIER 1 above), so
+  // it can only annotate/downgrade — never hard-exclude.
   const matchedRule = activeTypedMatch
     ? `[typed-rule:${activeTypedMatch.rule.id}] ${activeTypedMatch.rule.killReason}`
     : matchedProseRule;
@@ -1301,7 +1399,7 @@ export async function falsifyFinding(
         model: resolveModelForRole('validator'),
         systemPrompt: validatorPrompt,
         callName: `falsify_${finding.id}`,
-        maxTurns: 1,
+        maxTurns: validatorMaxTurns(),
         effort: DEFAULT_EFFORT.validator,
         cwd: ctx.repoPath,
         outputSchema: VALIDATOR_OUTPUT_SCHEMA,
@@ -1427,9 +1525,12 @@ export async function falsifyAll(
   parentSpanId: string,
 ): Promise<FindingV2[]> {
   const phaseSpanId = tracer.startSpan('phase', 'falsify', parentSpanId);
+  // Default raised 3 → 6. Falsification calls are independent per finding; the
+  // real ceiling is the Anthropic-tier rate limit, not this number. Override:
+  // ARGUS_FALSIFIER_CONCURRENCY.
   const concurrency = Math.max(
     1,
-    Math.floor(Number(process.env.ARGUS_FALSIFIER_CONCURRENCY) || 3),
+    Math.floor(Number(process.env.ARGUS_FALSIFIER_CONCURRENCY) || 6),
   );
 
   const settled: PromiseSettledResult<FindingV2>[] = new Array(findings.length);
