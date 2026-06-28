@@ -70,10 +70,10 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
   },
   codex: {
     recon: 'gpt-5.4-mini',
-    hunter: 'gpt-5.4',
-    hunter_adversarial: 'gpt-5.4',
-    validator: 'gpt-5.4',
-    falsifier: 'gpt-5.4',
+    hunter: 'gpt-5.5',
+    hunter_adversarial: 'gpt-5.5',
+    validator: 'gpt-5.5',
+    falsifier: 'gpt-5.5',
   },
   'claude-direct': {
     recon: 'claude-haiku-4-5-20251001',
@@ -133,11 +133,11 @@ function getAvailableCodexModels(): Set<string> {
 function pickSupportedCodexModel(role: ModelRole): string {
   const available = getAvailableCodexModels();
   const preferredByRole: Record<ModelRole, string[]> = {
-    recon: ['gpt-5.4-mini', 'gpt-5.4', 'gpt-5.3-codex-spark', 'gpt-5.3-codex', 'gpt-5.2'],
-    hunter: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.3-codex-spark', 'gpt-5.4-mini'],
-    hunter_adversarial: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.3-codex-spark', 'gpt-5.4-mini'],
-    validator: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.3-codex-spark', 'gpt-5.4-mini'],
-    falsifier: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.3-codex-spark', 'gpt-5.4-mini'],
+    recon: ['gpt-5.4-mini', 'gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
+    hunter: ['gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
+    hunter_adversarial: ['gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
+    validator: ['gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
+    falsifier: ['gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
   };
 
   for (const candidate of preferredByRole[role]) {

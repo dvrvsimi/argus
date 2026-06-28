@@ -25,6 +25,10 @@ import type {
   ToolResult,
   EffortLevel,
 } from './types.js';
+import {
+  joinCacheableUserPrompt,
+  normalizeJsonSchemaForOpenAI,
+} from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
 import { createFileTools } from '../utils/file-tools.js';
 
@@ -261,6 +265,7 @@ export class OpenAIProvider implements ModelProvider {
 
   private async callResponsesWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {
     const startMs = Date.now();
+    const userPrompt = joinCacheableUserPrompt(options);
     const allTools = this.buildTools(options);
     const toolHandlers = new Map<string, ToolDefinition['handler']>();
     for (const t of allTools) {
@@ -298,7 +303,7 @@ export class OpenAIProvider implements ModelProvider {
     let nextInput: unknown = [
       {
         role: 'user',
-        content: options.prompt,
+        content: userPrompt,
       },
     ];
 
@@ -416,6 +421,7 @@ export class OpenAIProvider implements ModelProvider {
 
   private async callChatCompletionsWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {
     const startMs = Date.now();
+    const userPrompt = joinCacheableUserPrompt(options);
 
     // Collect all available tools: user-provided + file tools if cwd is set
     const allTools = this.buildTools(options);
@@ -439,7 +445,7 @@ export class OpenAIProvider implements ModelProvider {
     // Build initial messages
     const messages: ChatMessage[] = [
       { role: 'system', content: options.systemPrompt },
-      { role: 'user', content: options.prompt },
+      { role: 'user', content: userPrompt },
     ];
 
     // Build request body
@@ -649,38 +655,6 @@ function extractResponsesText(response: ResponsesCreateResponse): string {
     }
   }
   return parts.join('\n');
-}
-
-function normalizeJsonSchemaForOpenAI(schema: Record<string, unknown>): Record<string, unknown> {
-  const normalized: Record<string, unknown> = { ...schema };
-
-  if (normalized.properties && typeof normalized.properties === 'object' && !Array.isArray(normalized.properties)) {
-    const properties = normalized.properties as Record<string, unknown>;
-    normalized.properties = Object.fromEntries(
-      Object.entries(properties).map(([key, value]) => [
-        key,
-        value && typeof value === 'object' && !Array.isArray(value)
-          ? normalizeJsonSchemaForOpenAI(value as Record<string, unknown>)
-          : value,
-      ]),
-    );
-  }
-
-  if (normalized.items && typeof normalized.items === 'object' && !Array.isArray(normalized.items)) {
-    normalized.items = normalizeJsonSchemaForOpenAI(normalized.items as Record<string, unknown>);
-  }
-
-  if (
-    normalized.additionalProperties &&
-    typeof normalized.additionalProperties === 'object' &&
-    !Array.isArray(normalized.additionalProperties)
-  ) {
-    normalized.additionalProperties = normalizeJsonSchemaForOpenAI(
-      normalized.additionalProperties as Record<string, unknown>,
-    );
-  }
-
-  return normalized;
 }
 
 // ─── Cost Estimation ───────────────────────────────────────────────────────

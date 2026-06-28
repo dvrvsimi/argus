@@ -42,8 +42,16 @@ import { graphFromJSON, graphToJSON } from './relational-extract.js';
  *       set to 4 universal entries (paused, _status, _initialized,
  *       _initializing); reduces fallback false-positives for non-DeFi
  *       protocols whose state names aren't in any hint list.
+ *   4 — 2026-06-20: qualified call edges preserve full receiver paths and
+ *       fallback extraction expands struct-field receiver types for params,
+ *       locals, and state vars.
+ *   5 — 2026-06-20: fallback extraction records `using Library for Type`
+ *       rules and receiver type keys so extension-method dispatch resolves.
+ *   6 — 2026-06-20: contract nodes record Solidity container type and
+ *       call resolution expands interface-typed dispatch to concrete
+ *       in-scope implementers.
  */
-export const EXTRACTOR_SCHEMA_VERSION = 3;
+export const EXTRACTOR_SCHEMA_VERSION = 6;
 
 export interface CacheKey {
   repoHashPrefix: string;

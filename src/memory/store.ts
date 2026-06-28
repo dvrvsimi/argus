@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, writeFile } from 'fs/promises';
+import { mkdir, readFile, writeFile } from 'fs/promises';
 import { existsSync } from 'fs';
 import { basename, join } from 'path';
 
@@ -11,7 +11,8 @@ import type { MemoryPolicy, Severity } from '../types/index.js';
 import type { AuditBankCase } from '../knowledge/audit-bank.js';
 import { retrieveAuditBankCases } from '../knowledge/audit-bank.js';
 import { AttackMemoryStore } from './attack-memory.js';
-import { memoryDir, repoRoot, reportsDir } from '../runtime/paths.js';
+import { listKnownReportJsonPaths } from '../report/registry.js';
+import { memoryDir, repoRoot } from '../runtime/paths.js';
 
 export interface MemoryFindingRecord {
   record_id: string;
@@ -347,10 +348,6 @@ function latestTimestamp(records: Array<{ timestamp?: string; last_seen_at?: str
 
 function verdictMapKey(auditId: string, findingId: string): string {
   return `${auditId}::${findingId}`;
-}
-
-function isReportJson(name: string): boolean {
-  return name.endsWith('.json') && !name.endsWith('.trace.json') && !name.endsWith('.metrics.json') && !name.includes('crash');
 }
 
 function inferProtocolType(data: Record<string, unknown>): string {
@@ -876,22 +873,17 @@ export class MemoryStore {
     }
 
     const findings: MemoryFindingRecord[] = [];
-    const dir = reportsDir();
-    if (existsSync(dir)) {
-      const files = await readdir(dir);
-      for (const file of files) {
-        if (!isReportJson(file)) continue;
-        try {
-          const report = JSON.parse(await readFile(join(dir, file), 'utf-8')) as Record<string, unknown>;
-          if (!Array.isArray(report.findings)) continue;
-          for (const finding of report.findings) {
-            if (!finding || typeof finding !== 'object') continue;
-            const normalized = normalizeFindingRecord(report, finding as Record<string, unknown>, verdicts);
-            if (normalized) findings.push(normalized);
-          }
-        } catch {
-          continue;
+    for (const jsonPath of await listKnownReportJsonPaths()) {
+      try {
+        const report = JSON.parse(await readFile(jsonPath, 'utf-8')) as Record<string, unknown>;
+        if (!Array.isArray(report.findings)) continue;
+        for (const finding of report.findings) {
+          if (!finding || typeof finding !== 'object') continue;
+          const normalized = normalizeFindingRecord(report, finding as Record<string, unknown>, verdicts);
+          if (normalized) findings.push(normalized);
         }
+      } catch {
+        continue;
       }
     }
 

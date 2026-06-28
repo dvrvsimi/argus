@@ -391,10 +391,13 @@ ${renderResearchContextBlock(e.researchReferences)}`;
          4. Report any confirmed vulnerability as a finding
          ════════════════════════════════════════════════════════════════ -->`;
     for (const area of e.aggressiveSearchAreas) {
-      const vulns = area.vulnerabilities.map(v => `        <vulnerability>${esc(v)}</vulnerability>`).join('\n');
+      // Defensive: a profile with a malformed aggressiveSearchArea entry (missing
+      // functions/vulnerabilities) must not crash the whole hunter dispatch.
+      const vulns = (area.vulnerabilities || []).map(v => `        <vulnerability>${esc(v)}</vulnerability>`).join('\n');
       const patterns = (area.searchPatterns || []).map(p => esc(p)).join(', ');
+      const fns = (area.functions || []).map(f => esc(f)).join(', ');
       contextBlock += `
-    <target file="${esc(area.file)}" functions="${area.functions.map(f => esc(f)).join(', ')}">
+    <target file="${esc(area.file ?? (area as { area?: string }).area ?? '?')}" functions="${fns}">
 ${vulns}${patterns ? `\n        <search_for>${patterns}</search_for>` : ''}
     </target>`;
     }

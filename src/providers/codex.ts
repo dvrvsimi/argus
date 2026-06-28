@@ -18,6 +18,10 @@ import type {
   ModelCallResult,
   ToolCallRecord,
 } from './types.js';
+import {
+  joinCacheableUserPrompt,
+  normalizeSchemaForCodex as normalizeSchemaForCodexShared,
+} from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
 
 interface WrappedToolCall {
@@ -75,6 +79,10 @@ interface CodexExecutionMetadata {
   numTurns: number;
   providerStatus: string | null;
   progressEvents: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
   stdoutBytes: number;
   stderrBytes: number;
   nativeRepoInspection: boolean;
@@ -101,6 +109,11 @@ interface CodexProgressState {
   lastHeartbeatMs: number;
   lastProgressKey: string;
   lastActivityMs: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+  lastAgentMessageText: string | null;
 }
 
 /** Cache the binary check — only run once per process. */
@@ -175,6 +188,7 @@ function shouldWrapWithToolProtocol(options: ModelCallOptions): boolean {
 }
 
 function buildToolProtocolPrompt(options: ModelCallOptions): string {
+  const userPrompt = joinCacheableUserPrompt(options);
   const tools = options.tools ?? [];
   const toolSpecs = tools.map((tool) => ({
     name: tool.name,
@@ -188,7 +202,7 @@ function buildToolProtocolPrompt(options: ModelCallOptions): string {
     '</system_instructions>',
     '',
     '<user_request>',
-    options.prompt,
+    userPrompt,
     '</user_request>',
     '',
     'You must answer ONLY with a JSON object matching this structure:',
@@ -214,13 +228,14 @@ function buildToolProtocolPrompt(options: ModelCallOptions): string {
 }
 
 function buildPlainPrompt(options: ModelCallOptions): string {
+  const userPrompt = joinCacheableUserPrompt(options);
   return [
     '<system_instructions>',
     options.systemPrompt,
     '</system_instructions>',
     '',
     '<user_request>',
-    options.prompt,
+    userPrompt,
     '</user_request>',
     '',
     'Return only the final answer requested by the user request.',
@@ -251,66 +266,60 @@ function buildToolProtocolSchema(options: ModelCallOptions): Record<string, unkn
   };
 }
 
-function normalizeSchemaForCodex(schema: Record<string, unknown>): Record<string, unknown> {
-  const normalized: Record<string, unknown> = { ...schema };
-  const schemaType = normalized.type;
-
-  if (normalized.properties && typeof normalized.properties === 'object' && !Array.isArray(normalized.properties)) {
-    const properties = normalized.properties as Record<string, unknown>;
-    const normalizedProperties = Object.fromEntries(
-      Object.entries(properties).map(([key, value]) => {
-        if (value && typeof value === 'object' && !Array.isArray(value)) {
-          return [key, normalizeSchemaForCodex(value as Record<string, unknown>)];
-        }
-        return [key, value];
-      }),
-    );
-    normalized.properties = normalizedProperties;
-    normalized.additionalProperties = false;
-    normalized.required = Object.keys(normalizedProperties);
-  }
-
-  if (normalized.items && typeof normalized.items === 'object' && !Array.isArray(normalized.items)) {
-    normalized.items = normalizeSchemaForCodex(normalized.items as Record<string, unknown>);
-  }
-
-  if (normalized.additionalProperties && typeof normalized.additionalProperties === 'object' && !Array.isArray(normalized.additionalProperties)) {
-    normalized.additionalProperties = normalizeSchemaForCodex(normalized.additionalProperties as Record<string, unknown>);
-  }
-
-  if (Array.isArray(schemaType)) {
-    normalized.type = schemaType;
-  }
-
-  return normalized;
+export function normalizeSchemaForCodex(schema: Record<string, unknown>): Record<string, unknown> {
+  return normalizeSchemaForCodexShared(schema);
 }
 
 function getTimeoutMs(callName: string): number {
   const envOverride = Number(process.env.ARGUS_CODEX_TIMEOUT_MS);
-  if (Number.isFinite(envOverride) && envOverride > 0) return envOverride;
+  if (Number.isFinite(envOverride) && envOverride >= 0) return envOverride;
 
-  const lower = callName.toLowerCase();
-  if (lower === 'recon' || lower.includes('protocol-synthesis')) return 600_000;
-  if (lower.includes('meta') || lower.includes('hunter')) return 480_000;
-  if (lower.includes('falsif') || lower.includes('valid')) return 360_000;
-  return 300_000;
+  void callName;
+  return 0;
 }
 
 function getIdleTimeoutMs(callName: string): number {
   const envOverride = Number(process.env.ARGUS_CODEX_IDLE_TIMEOUT_MS);
-  if (Number.isFinite(envOverride) && envOverride > 0) return envOverride;
+  if (Number.isFinite(envOverride) && envOverride >= 0) return envOverride;
 
-  const lower = callName.toLowerCase();
-  if (lower === 'recon' || lower.includes('protocol-synthesis')) return 240_000;
-  if (lower.includes('meta') || lower.includes('hunter')) return 180_000;
-  if (lower.includes('falsif') || lower.includes('valid')) return 120_000;
-  return 120_000;
+  void callName;
+  return 0;
+}
+
+export function shouldTerminateCodexForIdle(
+  state: Pick<CodexProgressState, 'lastActivityMs' | 'progressEvents' | 'startedItems' | 'completedItems'>,
+  idleTimeoutMs: number,
+  nowMs = Date.now(),
+): boolean {
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return false;
+  if (nowMs - state.lastActivityMs < idleTimeoutMs) return false;
+
+  // `codex exec --json` can legitimately go silent for several minutes while
+  // the model is reasoning or finalizing after repository inspection. Treat the
+  // idle timeout as a startup/no-output guard when explicitly configured.
+  return state.progressEvents === 0 && state.startedItems === 0 && state.completedItems === 0;
 }
 
 function getRetryLimit(): number {
   const envOverride = Number(process.env.ARGUS_CODEX_RETRY_LIMIT);
   if (Number.isFinite(envOverride) && envOverride >= 0) return Math.floor(envOverride);
   return 2;
+}
+
+function mapEffortForCodex(effort: ModelCallOptions['effort']): 'low' | 'medium' | 'high' | 'xhigh' | null {
+  switch (effort) {
+    case 'low':
+      return 'low';
+    case 'medium':
+      return 'medium';
+    case 'high':
+      return 'high';
+    case 'xhigh':
+    case 'max':
+      return 'xhigh';
+    default:
+      return null;
+  }
 }
 
 function shouldUseNativeRepoInspection(options: ModelCallOptions, prompt: string): boolean {
@@ -343,8 +352,9 @@ function extractTargetFilesFromPrompt(prompt: string): string[] {
 }
 
 function compactPromptForNativeMode(options: ModelCallOptions): string {
-  const targetFiles = extractTargetFilesFromPrompt(options.prompt);
-  const compactUserRequest = options.prompt
+  const userPrompt = joinCacheableUserPrompt(options);
+  const targetFiles = extractTargetFilesFromPrompt(userPrompt);
+  const compactUserRequest = userPrompt
     .replace(/```[\s\S]*?```/g, '[inline code omitted; inspect the repository directly]')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -469,6 +479,54 @@ function matchesBasicJsonSchema(value: unknown, schema: Record<string, unknown>)
   return true;
 }
 
+export function salvageCodexStructuredOutput(
+  rawText: string,
+  schema: Record<string, unknown> | undefined,
+): { rawText: string; parsedJson: unknown } | null {
+  if (!schema) return null;
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const parsedJson = extractStructuredJson(trimmed);
+  if (!matchesBasicJsonSchema(parsedJson, schema)) return null;
+  return {
+    rawText: JSON.stringify(parsedJson),
+    parsedJson,
+  };
+}
+
+export function salvageCodexStructuredOutputFromJsonl(
+  stdout: string,
+  schema: Record<string, unknown> | undefined,
+): { rawText: string; parsedJson: unknown } | null {
+  if (!schema) return null;
+  const lines = stdout.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+
+    let event: Record<string, unknown>;
+    try {
+      event = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    if (event.type !== 'item.completed') continue;
+    const item = event.item;
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const text = (item as Record<string, unknown>).text;
+    if (typeof text !== 'string') continue;
+
+    try {
+      const salvaged = salvageCodexStructuredOutput(text, schema);
+      if (salvaged) return salvaged;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 function extractAndParseJson(raw: string): WrappedToolResponse | null {
   let text = raw.trim();
 
@@ -583,8 +641,9 @@ function maybeParseProgressLine(
     emitPhase = 'starting';
     emitMessage = 'thread created';
   } else if (type === 'turn.started') {
+    state.numTurns += 1;
     emitPhase = 'reasoning';
-    emitMessage = `turn ${state.numTurns + 1} started`;
+    emitMessage = `turn ${state.numTurns} started`;
   } else if (type === 'item.started') {
     state.startedItems += 1;
     if (state.startedItems === 1 || now - state.lastHeartbeatMs >= 15_000) {
@@ -595,6 +654,11 @@ function maybeParseProgressLine(
     }
   } else if (type === 'item.completed') {
     state.completedItems += 1;
+    const item = parsed.item;
+    if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
+      const text = (item as Record<string, unknown>).text;
+      if (typeof text === 'string') state.lastAgentMessageText = text;
+    }
     if (
       state.completedItems <= 3 ||
       state.completedItems % 5 === 0 ||
@@ -610,6 +674,15 @@ function maybeParseProgressLine(
     emitPhase = 'finalizing';
     emitMessage = rawMessage ?? 'turn completed';
     emitProgress = emitProgress || 1;
+    if (parsed.usage && typeof parsed.usage === 'object' && !Array.isArray(parsed.usage)) {
+      const usage = parsed.usage as Record<string, unknown>;
+      if (typeof usage.input_tokens === 'number') state.inputTokens += usage.input_tokens;
+      if (typeof usage.cached_input_tokens === 'number') state.cachedInputTokens += usage.cached_input_tokens;
+      if (typeof usage.output_tokens === 'number') state.outputTokens += usage.output_tokens;
+      if (typeof usage.reasoning_output_tokens === 'number') {
+        state.reasoningOutputTokens += usage.reasoning_output_tokens;
+      }
+    }
   } else if (type === 'error') {
     emitPhase = 'error';
     if (rawMessage && rawMessage.startsWith('Reconnecting...')) {
@@ -693,6 +766,10 @@ async function invokeCodexAttempt(
     if (options.model) {
       args.push('--model', options.model);
     }
+    const reasoningEffort = mapEffortForCodex(options.effort);
+    if (reasoningEffort) {
+      args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
+    }
     if (schemaPath) {
       args.push('--output-schema', schemaPath);
     }
@@ -719,23 +796,32 @@ async function invokeCodexAttempt(
       lastHeartbeatMs: 0,
       lastProgressKey: '',
       lastActivityMs: Date.now(),
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      lastAgentMessageText: null,
     };
 
     const timeoutMs = getTimeoutMs(options.callName);
     const idleTimeoutMs = getIdleTimeoutMs(options.callName);
-    const timeoutHandle = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 1_500).unref();
-    }, timeoutMs);
-    const idleTimeoutHandle = setInterval(() => {
-      if (Date.now() - progressState.lastActivityMs < idleTimeoutMs) return;
-      timedOut = true;
-      timedOutForIdle = true;
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 1_500).unref();
-    }, Math.min(5_000, Math.max(1_000, Math.floor(idleTimeoutMs / 6))));
-    idleTimeoutHandle.unref();
+    const timeoutHandle = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGTERM');
+          setTimeout(() => child.kill('SIGKILL'), 1_500).unref();
+        }, timeoutMs)
+      : null;
+    const idleTimeoutHandle = idleTimeoutMs > 0
+      ? setInterval(() => {
+          if (!shouldTerminateCodexForIdle(progressState, idleTimeoutMs)) return;
+          timedOut = true;
+          timedOutForIdle = true;
+          child.kill('SIGTERM');
+          setTimeout(() => child.kill('SIGKILL'), 1_500).unref();
+        }, Math.min(5_000, Math.max(1_000, Math.floor(idleTimeoutMs / 6))))
+      : null;
+    idleTimeoutHandle?.unref();
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -763,8 +849,8 @@ async function invokeCodexAttempt(
 
     const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
       child.once('error', (error) => {
-        clearTimeout(timeoutHandle);
-        clearInterval(idleTimeoutHandle);
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (idleTimeoutHandle) clearInterval(idleTimeoutHandle);
         reject(new CodexInvocationError(
           `[Codex] Transport failure during ${options.callName}: ${error.message}`,
           {
@@ -779,8 +865,8 @@ async function invokeCodexAttempt(
       });
 
       child.once('close', (code, signal) => {
-        clearTimeout(timeoutHandle);
-        clearInterval(idleTimeoutHandle);
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (idleTimeoutHandle) clearInterval(idleTimeoutHandle);
         resolve({ code, signal });
       });
 
@@ -816,7 +902,58 @@ async function invokeCodexAttempt(
       );
     }
 
+    const buildMetadata = (): Omit<CodexExecutionMetadata, 'retries' | 'attempts' | 'timeoutOccurred' | 'retriedKinds'> => ({
+      stopReason: progressState.stopReason,
+      numTurns: progressState.numTurns,
+      providerStatus: progressState.providerStatus,
+      progressEvents: progressState.progressEvents,
+      inputTokens: progressState.inputTokens,
+      cachedInputTokens: progressState.cachedInputTokens,
+      outputTokens: progressState.outputTokens,
+      reasoningOutputTokens: progressState.reasoningOutputTokens,
+      stdoutBytes: Buffer.byteLength(stdout),
+      stderrBytes: Buffer.byteLength(stderr),
+      nativeRepoInspection,
+      schemaMode: Boolean(schema),
+    });
+
     if (exit.code !== 0) {
+      const stdoutTail = stdout.trim().slice(-4_000);
+      const stderrTail = stderr.trim().slice(-4_000);
+      let salvageError: string | undefined;
+
+      if (schema) {
+        try {
+          const rawText = (await readFile(outputPath, 'utf-8')).trim();
+          const salvaged = salvageCodexStructuredOutput(rawText, schema);
+          if (salvaged) {
+            return {
+              ...salvaged,
+              metadata: buildMetadata(),
+            };
+          }
+          salvageError = 'final output did not satisfy schema';
+        } catch (error) {
+          salvageError = error instanceof Error ? error.message : String(error);
+        }
+
+        try {
+          const salvaged = progressState.lastAgentMessageText
+            ? salvageCodexStructuredOutput(progressState.lastAgentMessageText, schema)
+            : salvageCodexStructuredOutputFromJsonl(stdout, schema);
+          if (salvaged) {
+            return {
+              ...salvaged,
+              metadata: buildMetadata(),
+            };
+          }
+        } catch (error) {
+          salvageError = `stdout agent-message salvage failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`;
+        }
+      }
+
       throw new CodexInvocationError(
         `[Codex] ${options.callName} exited with code ${exit.code ?? 'null'}${exit.signal ? ` signal ${exit.signal}` : ''}`,
         {
@@ -826,7 +963,16 @@ async function invokeCodexAttempt(
           exitCode: exit.code,
           signal: exit.signal,
           stderr,
-          diagnostics: { nativeRepoInspection, schemaMode: Boolean(schema) },
+          diagnostics: {
+            args,
+            nativeRepoInspection,
+            schemaMode: Boolean(schema),
+            stdoutTail,
+            stderrTail,
+            progressEvents: progressState.progressEvents,
+            providerStatus: progressState.providerStatus,
+            ...(salvageError ? { salvageError } : {}),
+          },
         },
       );
     }
@@ -891,16 +1037,7 @@ async function invokeCodexAttempt(
     return {
       rawText,
       parsedJson,
-      metadata: {
-        stopReason: progressState.stopReason,
-        numTurns: progressState.numTurns,
-        providerStatus: progressState.providerStatus,
-        progressEvents: progressState.progressEvents,
-        stdoutBytes: Buffer.byteLength(stdout),
-        stderrBytes: Buffer.byteLength(stderr),
-        nativeRepoInspection,
-        schemaMode: Boolean(schema),
-      },
+      metadata: buildMetadata(),
     };
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -919,7 +1056,12 @@ export class CodexProvider implements ModelProvider {
   }
 
   static hasCredentialSignal(): boolean {
-    return !!process.env.CODEX_THREAD_ID || CodexProvider.hasValidAuthFileSync();
+    return (
+      !!process.env.CODEX_THREAD_ID ||
+      !!process.env.CODEX_API_KEY ||
+      !!process.env.CODEX_ACCESS_TOKEN ||
+      CodexProvider.hasValidAuthFileSync()
+    );
   }
 
   static hasValidAuthFileSync(): boolean {
@@ -943,7 +1085,7 @@ export class CodexProvider implements ModelProvider {
   }
 
   supportsEffort(): boolean {
-    return false;
+    return true;
   }
 
   supportsBuiltInTools(): boolean {
@@ -1050,8 +1192,9 @@ export class CodexProvider implements ModelProvider {
         toolCalls,
         costUsd: 0,
         usage: {
-          input_tokens: 0,
-          output_tokens: 0,
+          input_tokens: metadata.inputTokens,
+          output_tokens: metadata.outputTokens,
+          cache_read_input_tokens: metadata.cachedInputTokens,
         },
         durationMs,
         stopReason: metadata.stopReason,

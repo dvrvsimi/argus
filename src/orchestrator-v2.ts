@@ -22,7 +22,6 @@ import { resolve, join, relative, dirname, basename } from 'path';
 import { existsSync } from 'fs';
 import { randomUUID } from 'crypto';
 import chalk from 'chalk';
-import { jsonrepair } from 'jsonrepair';
 import { glob } from 'glob';
 
 // Engine
@@ -37,8 +36,6 @@ import { ensureRuntimeScaffold, reportsDir } from './runtime/paths.js';
 import { VerdictStore } from './feedback/store.js';
 import type { Verdict, VerdictStatus } from './feedback/verdicts.js';
 
-// Falsification (Phase 3)
-import { falsifyAll } from './verify/falsifier.js';
 import type { InvariantExecutionProbeResult } from './verify/execution.js';
 
 // Coordinator (Phase 5)
@@ -52,15 +49,27 @@ import { buildAuditMetrics } from './metrics/tracker.js';
 import { MemoryStore, formatHuntMemoryContext } from './memory/store.js';
 import { AttackMemoryStore, formatAttackMemoryContext } from './memory/attack-memory.js';
 import { writeAuditOutputs } from './report/output.js';
-import { runVerificationPreflight } from './phases/verification-preflight.js';
 import { promoteHighEvidenceCandidates } from './phases/candidate-promotion.js';
-import { buildFalsificationContext } from './phases/falsification-prep.js';
+import {
+  executePostHuntPhases,
+  partitionFindings as partitionFindingsShared,
+  type FindingPartitions,
+} from './phases/post-hunt.js';
+import {
+  buildProtocolSynthesisPrompt,
+  buildProtocolSynthesisSystemPrompt,
+  buildReconPrompt,
+  extractAndRepairJSON as extractAndRepairJSONShared,
+  loadPrompt as loadSharedPrompt,
+  loadSynthesisExamples as loadSynthesisExamplesShared,
+} from './orchestrator/prompt-builders.js';
 
 // Kept from v1
 import { extractDeterministic } from './context/deterministic.js';
 import { runRelationalPipeline } from './context/relational-pipeline.js';
 import { findGuardAsymmetries } from './static-analysis/guard-asymmetry.js';
 import { findLiabilityOmissions } from './static-analysis/liability-omission.js';
+import { findApprovalDrains } from './static-analysis/approval-drain.js';
 import { buildRelationalSeeds } from './memory/relational-seeds.js';
 import type { RankableHunter } from './context/relational-rank.js';
 import { augmentMatchWithPublicSources, matchProtocol, type ProtocolEntry, type ProtocolMatch, type SpecificCheckEntry } from './context/protocol-context.js';
@@ -84,16 +93,13 @@ import {
 import type { InvariantProbePlan } from './invariants/probe-planner.js';
 import type { MaterializedProbeSet } from './invariants/probe-materializer.js';
 import {
-  generateAllPoCs,
-  type PoCConfig,
-  type PoCFinding,
   type PoCResult,
 } from './poc/poc-generator.js';
 
 // Types
 import type {
   FileContent,
-  CodebaseProfile, FindingV2, AuditContext, FalsificationAttempt,
+  CodebaseProfile, FindingV2, AuditContext,
   ChainType, Language, Framework, SurfaceContext, EvidenceClass,
 } from './types/index.js';
 
@@ -262,112 +268,11 @@ async function getAllFiles(dir: string, base: string = dir): Promise<string[]> {
 // FileContent imported from types/index.ts
 
 async function loadPrompt(name: string): Promise<string> {
-  let baseDir = import.meta.dirname;
-  if (baseDir.includes('/dist/')) {
-    baseDir = baseDir.replace(/\/dist\/src\b/, '/src');
-  }
-  const promptPath = resolve(baseDir, `prompts/${name}.md`);
-  return readFile(promptPath, 'utf-8');
+  return loadSharedPrompt(name);
 }
 
 function extractAndRepairJSON(text: string): string {
-  // Strip markdown code fences
-  let cleaned = text.trim();
-  if (cleaned.startsWith('```')) {
-    const lines = cleaned.split('\n');
-    lines.shift();
-    while (lines.length && lines[lines.length - 1].trim().startsWith('```')) lines.pop();
-    cleaned = lines.join('\n');
-  }
-  // Strip leading prose / quotes / banners until we hit the first JSON delimiter,
-  // and trailing junk after the last delimiter. Handles `'json\n{...}'`,
-  // `Here is the JSON:\n{...}`, `{...}\n\nThanks!`, plus single-quoted JSON keys
-  // that some Claude variants emit when not strict-mode constrained.
-  const firstBrace = cleaned.search(/[\{\[]/);
-  if (firstBrace > 0) cleaned = cleaned.slice(firstBrace);
-  const lastBrace = Math.max(cleaned.lastIndexOf('}'), cleaned.lastIndexOf(']'));
-  if (lastBrace >= 0 && lastBrace < cleaned.length - 1) cleaned = cleaned.slice(0, lastBrace + 1);
-
-  // First-pass: raw JSON.parse — fastest path for compliant outputs.
-  try {
-    JSON.parse(cleaned);
-    return cleaned;
-  } catch {
-    // continue
-  }
-
-  // Second-pass: jsonrepair on the trimmed payload.
-  try {
-    return jsonrepair(cleaned);
-  } catch (e) {
-    // Third-pass: hand-convert single-quoted keys/strings to double quotes
-    // (some Claude haiku outputs serialize Python-style dicts) and retry.
-    const requoted = cleaned
-      .replace(/([\{,]\s*)'([^'\\]+)'(\s*:)/g, '$1"$2"$3') // single-quoted keys
-      .replace(/:\s*'([^'\\]*)'/g, ': "$1"');               // single-quoted string values
-    try {
-      JSON.parse(requoted);
-      return requoted;
-    } catch {
-      // continue
-    }
-    return jsonrepair(requoted);
-  }
-}
-
-const MAX_RECON_FILE_LIST = 400;
-const MAX_RECON_TOP_LEVEL_BUCKETS = 40;
-const MAX_RECON_SAMPLE_FILES = 120;
-
-function summarizeRepositoryStructure(allFiles: string[]): string {
-  if (allFiles.length <= MAX_RECON_FILE_LIST) {
-    return `Files found:\n${allFiles.map(f => `- ${f}`).join('\n')}`;
-  }
-
-  const topLevelCounts = new Map<string, number>();
-  const extCounts = new Map<string, number>();
-
-  for (const file of allFiles) {
-    const top = file.includes('/') ? file.split('/')[0] : '.';
-    topLevelCounts.set(top, (topLevelCounts.get(top) ?? 0) + 1);
-
-    const m = file.match(/(\.[A-Za-z0-9]+)$/);
-    const ext = m ? m[1].toLowerCase() : '(no-ext)';
-    extCounts.set(ext, (extCounts.get(ext) ?? 0) + 1);
-  }
-
-  const topLevelLines = [...topLevelCounts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_RECON_TOP_LEVEL_BUCKETS)
-    .map(([dir, count]) => `- ${dir}: ${count} files`);
-
-  const extensionLines = [...extCounts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 12)
-    .map(([ext, count]) => `- ${ext}: ${count}`);
-
-  const representativeFiles = allFiles.filter(f =>
-    f.endsWith('.sol') ||
-    f.endsWith('.rs') ||
-    f.endsWith('.vy') ||
-    f.endsWith('.json') ||
-    f.endsWith('.ts') ||
-    f.endsWith('.js') ||
-    f.endsWith('.md')
-  ).slice(0, MAX_RECON_SAMPLE_FILES);
-
-  return [
-    `Repository too large to list verbatim (${allFiles.length} files). Use the summary below instead of assuming unseen files.`,
-    '',
-    'Top-level layout:',
-    ...topLevelLines,
-    '',
-    'Extension counts:',
-    ...extensionLines,
-    '',
-    'Representative files:',
-    ...representativeFiles.map(f => `- ${f}`),
-  ].join('\n');
+  return extractAndRepairJSONShared(text);
 }
 
 function isTestLikePath(path: string): boolean {
@@ -593,165 +498,8 @@ function maybeApplySurfaceConditioning(
   };
 }
 
-function isOperationalArtifactFinding(finding: FindingV2): boolean {
-  if (isImplementationFile(finding.file)) return false;
-  const text = [
-    finding.type,
-    finding.file,
-    finding.description,
-    finding.brokenAssumption ?? '',
-  ].join(' ').toLowerCase();
-  return [
-    'subgraph',
-    'indexer',
-    'startblock',
-    'start block',
-    'implementation not proxy',
-    'address inconsistency',
-    'indexes implementation',
-    'missed events',
-  ].some((marker) => text.includes(marker));
-}
-
-interface FindingPartitions {
-  confirmed: FindingV2[];
-  triage: FindingV2[];
-  needsPoc: FindingV2[];
-  needsContext: FindingV2[];
-  preDeploymentRegression: FindingV2[];
-  failedValidation: FindingV2[];
-  validatorError: FindingV2[];
-  validatorParseError: FindingV2[];
-  validatorInconclusive: FindingV2[];
-  disproved: FindingV2[];
-  /** Auto-demoted by a high-confidence typed notABugRule (verdict=kill). Terminal, not survived. */
-  excludedNotABug: FindingV2[];
-  excludedConfirmed: FindingV2[];
-  excludedTriage: FindingV2[];
-  excludedNeedsPoc: FindingV2[];
-  excludedNeedsContext: FindingV2[];
-  excludedPreDeploymentRegression: FindingV2[];
-  excludedFailedValidation: FindingV2[];
-  excludedValidatorError: FindingV2[];
-  excludedValidatorParseError: FindingV2[];
-  excludedValidatorInconclusive: FindingV2[];
-  excludedDisproved: FindingV2[];
-  excludedArtifact: FindingV2[];
-  excludedBreaker: FindingV2[];
-  survivedTotal: FindingV2[];
-  survivedExcluded: FindingV2[];
-  /** Deployment-status buckets across ALL findings (survived + excluded). */
-  deploymentDeployed: FindingV2[];
-  deploymentLocalOnly: FindingV2[];
-  deploymentBoth: FindingV2[];
-  deploymentUnknown: FindingV2[];
-  /**
-   * Findings that are both DEPLOYED (or `both`) AND survived validation.
-   * This is the real "ready to submit" set — failed-validation findings
-   * on deployed contracts are NOT ready, despite being on live code.
-   */
-  submittableNow: FindingV2[];
-}
-
-function isBreakerExclusion(finding: FindingV2): boolean {
-  return (finding.exclusionReason ?? '').toLowerCase().includes('circuit breaker');
-}
-
 function partitionFindings(findings: FindingV2[]): FindingPartitions {
-  const confirmed = findings.filter((f) => f.falsification?.status === 'confirmed' && !f.excluded);
-  const triage = findings.filter((f) => f.falsification?.status === 'triage' && !f.excluded);
-  const needsPoc = findings.filter((f) => f.falsification?.status === 'needs-poc' && !f.excluded);
-  const needsContext = findings.filter((f) => f.falsification?.status === 'needs-context' && !f.excluded);
-  const preDeploymentRegression = findings.filter((f) => f.falsification?.status === 'pre-deployment-regression' && !f.excluded);
-  const failedValidation = findings.filter((f) => f.falsification?.status === 'failed-validation' && !f.excluded);
-  const validatorError = findings.filter((f) => f.falsification?.status === 'validator-error' && !f.excluded);
-  const validatorParseError = findings.filter((f) => f.falsification?.status === 'validator-parse-error' && !f.excluded);
-  const validatorInconclusive = findings.filter((f) => f.falsification?.status === 'validator-inconclusive' && !f.excluded);
-  const disproved = findings.filter((f) => f.falsification?.status === 'disproved' && !f.excluded);
-  // Auto-demoted by a high-confidence typed notABugRule (verdict=kill). Terminal
-  // OOS/already-refuted bucket — counted separately from generic `disproved` so
-  // the OOS net's effect is honest at a glance. Includes both `excluded`-flagged
-  // and not, since the demotion itself is the exclusion signal.
-  const excludedNotABug = findings.filter((f) => f.falsification?.status === 'excluded_notabug');
-
-  const excludedConfirmed = findings.filter((f) => f.falsification?.status === 'confirmed' && f.excluded);
-  const excludedTriage = findings.filter((f) => f.falsification?.status === 'triage' && f.excluded);
-  const excludedNeedsPoc = findings.filter((f) => f.falsification?.status === 'needs-poc' && f.excluded);
-  const excludedNeedsContext = findings.filter((f) => f.falsification?.status === 'needs-context' && f.excluded);
-  const excludedPreDeploymentRegression = findings.filter((f) => f.falsification?.status === 'pre-deployment-regression' && f.excluded);
-  const excludedFailedValidation = findings.filter((f) => f.falsification?.status === 'failed-validation' && f.excluded);
-  const excludedValidatorError = findings.filter((f) => f.falsification?.status === 'validator-error' && f.excluded);
-  const excludedValidatorParseError = findings.filter((f) => f.falsification?.status === 'validator-parse-error' && f.excluded);
-  const excludedValidatorInconclusive = findings.filter((f) => f.falsification?.status === 'validator-inconclusive' && f.excluded);
-  const excludedDisproved = findings.filter((f) => f.falsification?.status === 'disproved' && f.excluded);
-
-  const excludedAll = findings.filter((f) => f.excluded);
-  const excludedArtifact = excludedAll.filter((f) => !isBreakerExclusion(f));
-  const excludedBreaker = excludedAll.filter((f) => isBreakerExclusion(f));
-  const survivedTotal = findings.filter((f) => {
-    const status = f.falsification?.status;
-    return status === 'confirmed' ||
-      status === 'triage' ||
-      status === 'needs-context' ||
-      status === 'needs-poc' ||
-      status === 'pre-deployment-regression';
-  });
-  const survivedExcluded = [
-    ...excludedConfirmed,
-    ...excludedTriage,
-    ...excludedNeedsPoc,
-    ...excludedNeedsContext,
-    ...excludedPreDeploymentRegression,
-  ];
-
-  // Deployment-status buckets — orthogonal to falsification status, computed
-  // across ALL findings (survived + excluded). Findings without a tag default
-  // to `unknown` so totals always equal findings.length.
-  const deploymentDeployed = findings.filter((f) => f.deploymentStatus === 'deployed');
-  const deploymentLocalOnly = findings.filter((f) => f.deploymentStatus === 'local-only');
-  const deploymentBoth = findings.filter((f) => f.deploymentStatus === 'both');
-  const deploymentUnknown = findings.filter((f) => !f.deploymentStatus || f.deploymentStatus === 'unknown');
-
-  // "Immediately submittable" = (deployed ∪ both) ∩ survived-validation.
-  // A failed-validation finding on a deployed contract is NOT submittable;
-  // the prior phrasing conflated deployment with validation and made
-  // failed-validation reports read as ready-to-file. Survived = confirmed,
-  // triage, needs-context, needs-poc, or pre-deployment-regression.
-  const survivedIds = new Set(survivedTotal.map((f) => f.id));
-  const submittableNow = [...deploymentDeployed, ...deploymentBoth].filter((f) => survivedIds.has(f.id));
-
-  return {
-    confirmed,
-    triage,
-    needsPoc,
-    needsContext,
-    preDeploymentRegression,
-    failedValidation,
-    validatorError,
-    validatorParseError,
-    validatorInconclusive,
-    disproved,
-    excludedNotABug,
-    excludedConfirmed,
-    excludedTriage,
-    excludedNeedsPoc,
-    excludedNeedsContext,
-    excludedPreDeploymentRegression,
-    excludedFailedValidation,
-    excludedValidatorError,
-    excludedValidatorParseError,
-    excludedValidatorInconclusive,
-    excludedDisproved,
-    excludedArtifact,
-    excludedBreaker,
-    survivedTotal,
-    survivedExcluded,
-    deploymentDeployed,
-    deploymentLocalOnly,
-    deploymentBoth,
-    deploymentUnknown,
-    submittableNow,
-  };
+  return partitionFindingsShared(findings);
 }
 
 // ─── Recon ───────────────────────────────────────────────────────────────────
@@ -999,12 +747,12 @@ async function runRecon(
   }
 
   // Build prompt with optional scope context
-  const scopeSection = scopeContext ? `${scopeContext}\n\n` : '';
-  const chainHintSection = preferredChain
-    ? `## Operator Hint\n\nPrefer ${preferredChain} as the target chain unless the repository clearly contradicts that hint.\n\n`
-    : '';
-  const repoStructure = summarizeRepositoryStructure(allFiles);
-  const prompt = `${scopeSection}${chainHintSection}## Repository Structure\n\n${repoStructure}\n\n## Configuration & Source Files\n${contextFiles}\n\nAnalyze this repository and return the recon JSON.`;
+  const prompt = buildReconPrompt({
+    allFiles,
+    contextFiles,
+    scopeContext,
+    preferredChain,
+  });
 
   const reconEffort: EffortLevel = effortProfile === 'thorough' ? 'medium' : DEFAULT_EFFORT.recon;
 
@@ -1075,24 +823,7 @@ async function runRecon(
 // ─── Protocol Synthesis (ported from V1) ────────────────────────────────────
 
 async function loadSynthesisExamples(): Promise<string> {
-  const exampleFiles = ['layerzero-v2.json', 'lending-generic.json'];
-  const examples: string[] = [];
-
-  let baseDir = import.meta.dirname;
-  if (baseDir.includes('/dist/')) {
-    baseDir = baseDir.replace(/\/dist\/src\b/, '/src');
-  }
-  const protocolDir = resolve(baseDir, 'knowledge/protocols');
-
-  for (const file of exampleFiles) {
-    try {
-      const raw = await readFile(join(protocolDir, file), 'utf-8');
-      const entry = JSON.parse(raw);
-      const { fingerprint: _fp, _citations: _c, entryPoints: _e, ...rest } = entry;
-      examples.push(`<example protocol="${entry.id}">\n${JSON.stringify(rest, null, 2)}\n</example>`);
-    } catch { /* skip if file not found */ }
-  }
-  return examples.join('\n\n');
+  return loadSynthesisExamplesShared();
 }
 
 /**
@@ -1110,49 +841,13 @@ async function synthesizeProtocolEntry(
   try {
     const examples = await loadSynthesisExamples();
 
-    const systemPrompt = `You are a blockchain security researcher analyzing a new protocol that is not in your curated library.
-
-Below are REAL curated protocol entries from the library. Study them carefully — your output must match their structure, specificity, and depth. Pay attention to:
-- How trustModel names specific actors and their powers (not vague "admin can do things")
-- How invariants are concrete properties (not "be secure" but "A payload identified by (srcEid, sender, receiver, nonce) can never be delivered twice")
-- How notABug entries explain WHY the pattern is by design (not just "X is intentional")
-- How auditorHeuristics are phrased as actionable checks (not "is it secure?" but "For every lzReceive entry point: trace backwards to confirm nonce consumption is atomic with state change")
-
-${examples}
-
-Now produce a JSON object for the TARGET protocol with EXACTLY these fields:
-
-{
-  "id": "<kebab-case-id>-synthetic",
-  "displayName": "<Human Name>",
-  "type": "<one of: dex, lending, bridge, oracle, nft, dao, token, staking, vault, unknown>",
-  "trustModel": "<2-3 sentences naming specific actors, trust assumptions, and compromise consequences — match the depth of the examples above>",
-  "invariants": ["<each is a concrete property that MUST hold, phrased like the examples>"],
-  "historicalExploitClasses": ["<exploit classes relevant to this protocol type>"],
-  "notABug": ["<patterns that are BY DESIGN — each must explain WHY, like the examples>"],
-  "auditorHeuristics": ["<actionable checks phrased as 'For every [entry point/function]: [specific check]', like the examples>"]
-}
-
-Rules:
-- invariants: 3-8 items, each concrete and testable
-- notABug: 0-5 items, only include if CONFIDENT — each must explain the design rationale
-- auditorHeuristics: 3-6 items, phrased as "For every [entry point/function]: [specific check]"
-- trustModel: name the actors, their powers, and what compromise of each means
-- Return ONLY the JSON object, no markdown fences, no explanation`;
-
-    const prompt = `## README
-${readmeSnippet || '(no README found)'}
-
-## Dependencies
-${dependencies.slice(0, 30).join(', ')}
-
-## Directory Structure
-${topLevelDirs.join(', ')}
-
-## Detected Hints
-${protocolHints.join(', ') || 'none'}
-
-Produce the protocol entry JSON, matching the quality and specificity of the examples you were shown.`;
+    const systemPrompt = buildProtocolSynthesisSystemPrompt(examples);
+    const prompt = buildProtocolSynthesisPrompt({
+      readmeSnippet,
+      dependencies,
+      topLevelDirs,
+      protocolHints,
+    });
 
     const result = await agentCallAuto(
       {
@@ -1300,7 +995,7 @@ function generateMarkdownReport(
   const submittableNow = partitions.submittableNow.length;
   const deployedButUnreviewed = (deploymentDeployed.length + deploymentBoth.length) - submittableNow;
   const deployedSuffix = deployedButUnreviewed > 0
-    ? ` (${deployedButUnreviewed} on deployed code but failed validation / not submittable)`
+    ? ` (${deployedButUnreviewed} on deployed code but not submittable after validation/exclusion)`
     : '';
   lines.push(`**Deployment status:** ${submittableNow} immediately submittable (${deploymentDeployed.length} deployed, ${deploymentBoth.length} both)${deployedSuffix}, ${deploymentLocalOnly.length} pending deployment (local-only / F1-class), ${deploymentUnknown.length} unknown`);
   lines.push(`**Invariant targets:** ${invariantTargets.length} normalized safety propert${invariantTargets.length === 1 ? 'y' : 'ies'} used as search work items`);
@@ -1710,130 +1405,6 @@ export interface AuditOptions {
 }
 
 type AuditEffort = 'fast' | 'balanced' | 'thorough';
-
-function findingToPoCFinding(finding: FindingV2): PoCFinding | null {
-  const path = finding.hunterExploitPath;
-  if (!path) return null;
-
-  return {
-    id: finding.id,
-    type: finding.type,
-    severity: finding.severity,
-    location: {
-      file: finding.file,
-      line: finding.lines[0],
-      function: finding.function,
-    },
-    evidence: {
-      description: finding.description,
-      codeSnippet: finding.codeSnippet,
-      exploitScenario: finding.exploitScenario ?? [],
-      prerequisites: finding.prerequisites ?? [],
-    },
-    brokenAssumption: finding.brokenAssumption ?? '',
-    exploit_path: {
-      entry_point: path.entryPoint,
-      data_flow: [{
-        step: 1,
-        function_signature: finding.function ?? path.entryPoint,
-        location: `${finding.file}:${finding.lines[0]}`,
-        attacker_control: path.attackerControlAtSink,
-        state_change: finding.brokenAssumption ?? finding.description,
-      }],
-      sink_reached: true,
-      sink_operation: path.sinkOperation,
-      attacker_control_at_sink: path.attackerControlAtSink,
-      path_broken_at: null,
-      economic_model: path.economicModel
-        ? {
-            capital_required: path.economicModel.capitalRequired,
-            extracted_value: path.economicModel.extractedValue,
-            cost: path.economicModel.cost,
-            net_profit: path.economicModel.netProfit,
-          }
-        : null,
-    },
-  };
-}
-
-function createPoCClientAdapter() {
-  return {
-    messages: {
-      create: async (params: {
-        model: string;
-        max_tokens: number;
-        system: string;
-        messages: Array<{ role: string; content: string }>;
-      }) => {
-        const result = await agentCallAuto({
-          prompt: params.messages.map((message) => message.content).join('\n\n'),
-          model: process.env.ARGUS_POC_MODEL ?? params.model,
-          systemPrompt: params.system,
-          callName: 'poc_generation',
-          maxTurns: 1,
-          effort: 'high',
-        });
-        return {
-          content: [{ type: 'text', text: result.text }],
-        };
-      },
-    },
-  };
-}
-
-function isActionablePoCFailure(result: PoCResult): boolean {
-  if (result.success) return false;
-  return result.failureCategory === 'invariant' || result.failureCategory === 'reasoning';
-}
-
-function applyPoCResultsToFindings(findings: FindingV2[], pocResults: PoCResult[]): number {
-  const byId = new Map(pocResults.map((result) => [result.findingId, result]));
-  let demoted = 0;
-
-  for (const finding of findings) {
-    const result = byId.get(finding.id);
-    if (!result || !finding.falsification) continue;
-
-    const attempt: FalsificationAttempt = {
-      method: 'poc_execution',
-      description: result.success
-        ? 'Generated executable PoC passed'
-        : 'Generated executable PoC did not reproduce the finding',
-      result: result.success
-        ? 'confirmed'
-        : isActionablePoCFailure(result)
-          ? 'inconclusive'
-          : 'inconclusive',
-      evidence: [
-        `success=${result.success}`,
-        result.failureCategory ? `category=${result.failureCategory}` : '',
-        result.failureReason ? `reason=${result.failureReason}` : '',
-        result.execution?.output ? `execution=${result.execution.output.slice(0, 1_000)}` : '',
-      ].filter(Boolean).join('; '),
-      execution_output: result.execution?.output,
-    };
-
-    finding.falsification.attempts.push(attempt);
-
-    if (isActionablePoCFailure(result) && finding.falsification.status === 'confirmed') {
-      finding.falsification.status = 'needs-context';
-      finding.falsification.survived = true;
-      finding.reasoning = finding.reasoning
-        ? {
-            ...finding.reasoning,
-            evidence_against: [
-              ...finding.reasoning.evidence_against,
-              `Generated PoC failed to reproduce exploit: ${result.failureReason ?? result.failureCategory ?? 'unknown'}`,
-            ],
-            resolution_reason: `${finding.reasoning.resolution_reason}; generated PoC requires follow-up`,
-          }
-        : undefined;
-      demoted++;
-    }
-  }
-
-  return demoted;
-}
 
 function buildEvmRuntimeProtocolSignals(
   loadedFiles: FileContent[],
@@ -2835,7 +2406,10 @@ export async function audit(
     const expansion = await expandContext(
       loadedFiles,
       allRepoFiles,
-      repoPath,
+      // [CORR-2] every other post-acquisition disk path uses effectiveRepoPath (the
+      // materialized corpus on acquired-code runs); align this one. (Currently inert —
+      // expandContext's repoPath param is unread — but removes a latent trap.)
+      effectiveRepoPath,
       deterministicCtx.callGraph,
       recon.chain,
     );
@@ -3094,6 +2668,7 @@ export async function audit(
     // <slot_graph_unavailable> directive, and the rest of the pipeline
     // continues. Disable explicitly with ARGUS_SLOT_GRAPH_OFF=1.
     let slotGraphContext: AuditContext['slotGraphContext'];
+    let approvalDrainLeads: AuditContext['approvalDrainLeads'];
     let slotGraphAvailable = false;
     const slotGraphDisabled =
       process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true';
@@ -3163,6 +2738,16 @@ export async function audit(
           };
           slotGraphAvailable = ranked.length > 0;
           log(`[SLOT-GRAPH] ${slotGraphContext.stats.totalPairs} pairs (${slotGraphContext.stats.reentrantPairs} reentrant) → ${ranked.length} ranked hypotheses in ${Date.now() - sgT0}ms${outcome.result.cacheHit ? ' (cache hit)' : ''}`);
+          // Approval-drain (the dominant 2026 class): public/external functions that dispatch an
+          // external call to an attacker-controlled PARAMETER target with no privilege gate.
+          try {
+            approvalDrainLeads = findApprovalDrains(outcome.result.artifact);
+            if (approvalDrainLeads.length > 0) {
+              log(`[SLOT-GRAPH] approval-drain: ${approvalDrainLeads.length} structural lead(s)`);
+            }
+          } catch (err) {
+            log(`[SLOT-GRAPH] approval-drain analysis skipped: ${(err as Error).message}`);
+          }
         } else {
           log(`[SLOT-GRAPH] Pre-compute failed (${outcome.failure.reason}): ${outcome.failure.detail}`);
         }
@@ -3211,6 +2796,7 @@ export async function audit(
       relationalAvailable,
       relationalStats,
       slotGraphContext,
+      approvalDrainLeads,
       slotGraphAvailable,
     };
 
@@ -3239,14 +2825,18 @@ export async function audit(
     // hunters errored with no visible message in the live log.
     const hunterStats = new Map<string, {
       count: number; candidates: number; cost: number;
-      errors: number; firstError?: string;
+      errors: number; issues: number; firstError?: string; firstIssue?: string;
     }>();
     for (const hr of coordResult.hunterResults) {
       const key = hr.hunter;
-      const s = hunterStats.get(key) ?? { count: 0, candidates: 0, cost: 0, errors: 0 };
+      const s = hunterStats.get(key) ?? { count: 0, candidates: 0, cost: 0, errors: 0, issues: 0 };
       s.count += hr.findingsCount;
       s.candidates += hr.candidatesCount;
       s.cost += hr.costUsd;
+      if (hr.outputStatus && hr.outputStatus !== 'ok') {
+        s.issues++;
+        if (!s.firstIssue) s.firstIssue = hr.outputStatus;
+      }
       if (hr.error) {
         s.errors++;
         if (!s.firstError) s.firstError = hr.error;
@@ -3255,8 +2845,11 @@ export async function audit(
     }
     const ZERO_OUTPUT_COST_WARN_USD = Number(process.env.ARGUS_HUNTER_ZERO_OUTPUT_COST_WARN_USD ?? 1.5);
     for (const [hunter, s] of hunterStats) {
+      const issueSuffix = s.issues > 0 ? `, ${s.issues} issues${s.firstIssue ? ` (${s.firstIssue})` : ''}` : '';
       const status = s.errors > 0
         ? chalk.red(`${s.count} findings, ${s.candidates} candidates, ${s.errors} errors`)
+        : s.issues > 0
+          ? chalk.yellow(`${s.count} findings, ${s.candidates} candidates${issueSuffix}`)
         : chalk.green(`${s.count} findings, ${s.candidates} candidates`);
       log(`  [${hunter}] ${status} ($${s.cost.toFixed(4)})`);
       if (s.errors > 0 && s.firstError) {
@@ -3285,121 +2878,39 @@ export async function audit(
     log(`\n[HUNT] Total: ${coordResult.findings.length} unique findings (${coordResult.totalFindingsRaw} raw), ${coordResult.candidates.length} candidates from ${hunterStats.size} hunters`);
 
     // ─── Phase 3: Falsification ──────────────────────────────────────────
-    log(`\n${chalk.bold('[FALSIFY]')} Attempting to disprove ${coordResult.findings.length} findings...`);
-
-    log(`\n${chalk.bold('[VERIFY PREFLIGHT]')} Running execution and invariant probes...`);
-    const verificationPreflight = await runVerificationPreflight({
+    const postHunt = await executePostHuntPhases({
       auditId,
       repoPath: effectiveRepoPath,
       chain: recon.chain,
-      invariantTargets,
-      protocolMatch,
       framework: recon.framework,
       files: loadedFiles,
       allRepoFiles,
-      logger: log,
-    });
-    const executionProbe = verificationPreflight.executionProbe;
-    const invariantProbeResults = verificationPreflight.invariantProbeRun;
-    const materializedProbeSet = verificationPreflight.materializedProbeSet;
-
-    const falsificationPrep = await buildFalsificationContext({
-      repoPath: effectiveRepoPath,
-      chain: recon.chain,
-      files: loadedFiles,
       findings: coordResult.findings,
-      protocolMatch: protocolMatch ?? undefined,
-      protocolRuntimeSignals: protocolMatch?.runtimeSignals,
-      reconInvariants: recon.invariants,
       invariantTargets,
-      callGraph: deterministicCtx.callGraph,
-      executionProbe,
-      invariantProbeResults: invariantProbeResults.results,
-      invariantProbePlans: invariantProbeResults.plans,
+      protocolMatch,
       surfaceContext,
       memoryStore,
       immunefiUrl: _options?.immunefiUrl,
-      // Thread the relational graph through so the chain-hunter citation
-      // validator can reject findings with invented graph node ids.
+      callGraph: deterministicCtx.callGraph,
       relationalGraph,
-      logger: log,
-    });
-
-    const falsifiedFindings = await falsifyAll(
-      coordResult.findings,
-      falsificationPrep.context,
       tracer,
       rootSpanId,
-    );
-    const enrichedFindings = scanSiblingPatternCandidates(falsifiedFindings, loadedFiles);
-    const artifactExcludedIds = new Set<string>();
-    for (const finding of enrichedFindings) {
-      if (isOperationalArtifactFinding(finding)) {
-        finding.excluded = true;
-        finding.exclusionReason = 'demoted: artifact/indexing-only issue without concrete exploit-bearing implementation evidence';
-        artifactExcludedIds.add(finding.id);
-      }
-    }
-
-    const breakerExcludedIds = new Set<string>();
-
-    const confirmed = enrichedFindings.filter(f => f.falsification?.status === 'confirmed');
-
-    // Mark demoted findings from circuit breaker
-    for (const f of confirmed) {
-      if (breaker.isDemoted(f.type)) {
-        if (!f.excluded) {
-          f.excluded = true;
-          f.exclusionReason = 'demoted by circuit breaker (high historical FP rate)';
-          breakerExcludedIds.add(f.id);
-        }
-      }
-    }
-    let partitions = partitionFindings(enrichedFindings);
-    log(`[FALSIFY] ${partitions.confirmed.length} proof-confirmed, ${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
-    {
-      const deployedButUnreviewed = (partitions.deploymentDeployed.length + partitions.deploymentBoth.length) - partitions.submittableNow.length;
-      const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but failed validation]` : '';
-      log(`[FALSIFY] Deployment: ${partitions.submittableNow.length} immediately submittable${suffix} (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
-    }
-    if (artifactExcludedIds.size > 0) {
-      log(`[EXCLUDE] ${artifactExcludedIds.size} artifact/context finding(s) excluded after validation`);
-    }
-    if (breakerExcludedIds.size > 0) {
-      log(`[BREAKER] ${breakerExcludedIds.size} finding(s) demoted by circuit breaker`);
-    }
-
-    let activeConfirmed = partitions.confirmed;
-    let pocResults: PoCResult[] = [];
-
-    if (_options?.poc && recon.chain === 'evm' && activeConfirmed.length > 0) {
-      const pocFindings = activeConfirmed
-        .map(findingToPoCFinding)
-        .filter((finding): finding is PoCFinding => finding !== null);
-      if (pocFindings.length > 0) {
-        log(`\n${chalk.bold('[POC]')} Generating executable Foundry PoCs for ${pocFindings.length} finding(s)...`);
-        const pocConfig: PoCConfig = {
-          ..._options.poc,
-          workDir: _options.poc.workDir ?? join(effectiveRepoPath, '.argus-poc'),
-        };
-        pocResults = await generateAllPoCs(
-          pocFindings,
-          pocConfig,
-          createPoCClientAdapter() as Parameters<typeof generateAllPoCs>[2],
-        );
-        log(`[POC] ${pocResults.filter((result) => result.success).length}/${pocResults.length} PoC(s) passed`);
-        const pocDemotions = applyPoCResultsToFindings(enrichedFindings, pocResults);
-        if (pocDemotions > 0) {
-          partitions = partitionFindings(enrichedFindings);
-          activeConfirmed = partitions.confirmed;
-          log(`[POC] ${pocDemotions} confirmed finding(s) moved to needs-context after non-reproducing PoC result`);
-        }
-      } else {
-        log('[POC] Skipped: no confirmed findings had structured exploit paths');
-      }
-    } else if (_options?.poc && recon.chain !== 'evm') {
-      log(`[POC] Skipped: existing PoC generator is EVM/Foundry-only, target chain is ${recon.chain}`);
-    }
+      breaker,
+      logger: log,
+      poc: _options?.poc,
+      scanSiblingPatternCandidates,
+      reconInvariants: recon.invariants,
+      protocolRuntimeSignals: protocolMatch?.runtimeSignals,
+    });
+    const {
+      enrichedFindings,
+      partitions,
+      activeConfirmed,
+      pocResults,
+      invariantProbePlans,
+      invariantProbeResults,
+      materializedProbeSet,
+    } = postHunt;
 
     // ─── Report Generation ───────────────────────────────────────────────
     log(`\n${chalk.bold('[REPORT]')} Generating report...`);
@@ -3412,8 +2923,8 @@ export async function audit(
       coordResult.totalFindingsRaw,
       coordResult.candidates,
       invariantTargets,
-      invariantProbeResults.plans,
-      invariantProbeResults.results,
+      invariantProbePlans,
+      invariantProbeResults,
       materializedProbeSet,
       pocResults,
     );
@@ -3456,8 +2967,8 @@ export async function audit(
       total_cost_usd: coordResult.totalCostUsd,
       hunters_used: [...hunterStats.keys()],
       duration_ms: Date.now() - startTime,
-      invariant_probe_plans: invariantProbeResults.plans.length,
-      invariant_probe_results: invariantProbeResults.results.length,
+      invariant_probe_plans: invariantProbePlans.length,
+      invariant_probe_results: invariantProbeResults.length,
       invariant_probe_artifacts: materializedProbeSet?.artifacts.length ?? 0,
     });
 
@@ -3486,6 +2997,13 @@ export async function audit(
       audit_id: auditId,
       target: repoPath,
       timestamp: new Date().toISOString(),
+      // [CORR-1] Serialize the protocol match so memory's inferProtocolType reads a real
+      // protocol_type instead of falling back to normalizeProtocolId(target) (which made
+      // protocol_type === protocol_id for every persisted finding, degenerating the
+      // 0.25-weight type signal + all cross-protocol thresholds).
+      protocolMatch: protocolMatch
+        ? { id: protocolMatch.entry.id, type: protocolMatch.entry.type, confidence: protocolMatch.confidence }
+        : null,
       summary: {
         raw: coordResult.totalFindingsRaw,
         deduped: enrichedFindings.length,
@@ -3506,10 +3024,10 @@ export async function audit(
         demoted_breaker: partitions.excludedBreaker.length,
         candidates: coordResult.candidates.length,
         invariant_targets: invariantTargets.length,
-        invariant_probe_plans: invariantProbeResults.plans.length,
-        invariant_probe_executable: invariantProbeResults.plans.filter((plan) => plan.executable).length,
-        invariant_probe_recipe: invariantProbeResults.plans.filter((plan) => !plan.executable).length,
-        invariant_probe_executed: invariantProbeResults.results.length,
+      invariant_probe_plans: invariantProbePlans.length,
+      invariant_probe_executable: invariantProbePlans.filter((plan) => plan.executable).length,
+      invariant_probe_recipe: invariantProbePlans.filter((plan) => !plan.executable).length,
+      invariant_probe_executed: invariantProbeResults.length,
         invariant_probe_artifacts: materializedProbeSet?.artifacts.length ?? 0,
         // Deployment-status counters — orthogonal to falsification status.
         // `deployed` + `both` = immediately submittable; `local-only` =
@@ -3550,8 +3068,8 @@ export async function audit(
       },
       invariant_targets: invariantTargets,
       invariant_probe_coverage: {
-        plans: invariantProbeResults.plans,
-        results: invariantProbeResults.results,
+        plans: invariantProbePlans,
+        results: invariantProbeResults,
         materialized: materializedProbeSet,
       },
       findings: enrichedFindings,
@@ -3586,7 +3104,7 @@ export async function audit(
     log(`Findings: ${activeConfirmed.length} proof-confirmed (${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
     {
       const deployedButUnreviewed = (partitions.deploymentDeployed.length + partitions.deploymentBoth.length) - partitions.submittableNow.length;
-      const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but failed validation]` : '';
+      const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but not submittable after validation/exclusion]` : '';
       log(`Deployment: ${partitions.submittableNow.length} immediately submittable${suffix} (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
     }
     log(`Candidates: ${coordResult.candidates.length}`);

@@ -242,7 +242,11 @@ function parseScopeMd(content: string): { inScope: string[]; outOfScope: string[
 
         // Clean up path
         path = path.replace(/`/g, '').trim();
-        if (path && !path.startsWith('-') && path.includes('/') || path.endsWith('.sol') || path.endsWith('.rs')) {
+        if (
+          path &&
+          !path.startsWith('-') &&
+          (path.includes('/') || path.endsWith('.sol') || path.endsWith('.rs'))
+        ) {
           if (isOutOfScopeSection) {
             outOfScope.push(path);
           } else {

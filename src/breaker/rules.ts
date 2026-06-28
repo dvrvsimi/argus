@@ -74,7 +74,7 @@ export class CircuitBreaker {
       }
       const entry = byType.get(v.finding_type)!;
 
-      if (v.status === 'false_positive' || v.status === 'rejected') {
+      if (v.status === 'false_positive') {
         entry.fp++;
         entry.consecutive_fp++;
       } else if (TP_STATUSES.includes(v.status)) {

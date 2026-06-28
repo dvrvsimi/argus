@@ -1,4 +1,4 @@
-import { existsSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import type { ExecutableProbeEntry, ProtocolMatch } from '../context/protocol-context.js';
 import { classifyEvidenceClass } from '../context/surface-context.js';
@@ -131,12 +131,47 @@ function targetIdsForProbeText(text: string, targets: InvariantTarget[]): string
     : targets.slice(0, 3).map((target) => target.id);
 }
 
+/**
+ * Collect every contract/library/interface NAME defined in the repo (scoped source +
+ * test .sol). Used to skip `forge test --match-contract <C>` probes whose target contract
+ * does not exist — those run zero tests and exit 0, a FALSE "passed" with no proof signal.
+ */
+function collectDefinedContracts(
+  files: FileContent[],
+  allRepoFiles: string[],
+  repoPath: string,
+): Set<string> {
+  const names = new Set<string>();
+  const re = /(?:abstract\s+)?(?:contract|library|interface)\s+([A-Za-z_]\w*)/g;
+  const scan = (content: string): void => {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content)) !== null) names.add(m[1]);
+  };
+  const seen = new Set(files.map((f) => f.path));
+  for (const f of files) scan(f.content);
+  for (const p of allRepoFiles) {
+    if (seen.has(p) || !p.endsWith('.sol') || /node_modules|\/lib\//.test(p)) continue;
+    try {
+      scan(readFileSync(join(repoPath, p), 'utf8'));
+    } catch {
+      // unreadable — skip
+    }
+  }
+  return names;
+}
+
 function profilePlans(
   protocolMatch: ProtocolMatch | null | undefined,
   targets: InvariantTarget[],
+  definedContracts: Set<string>,
 ): InvariantProbePlan[] {
   return (protocolMatch?.entry.executableProbes ?? []).map((probe, index) => {
     const text = [probe.name, probe.reason, ...(probe.surfaces ?? []), ...(probe.invariantKeywords ?? [])].join(' ');
+    // A `--match-contract <C>` probe whose contract does NOT exist would run zero tests and exit 0
+    // (a false "passed"). Mark it non-executable — the executor skips non-executable plans.
+    const mcIdx = probe.command.indexOf('--match-contract');
+    const wantedContract = mcIdx >= 0 ? probe.command[mcIdx + 1] : undefined;
+    const contractMissing = wantedContract !== undefined && !definedContracts.has(wantedContract);
     return {
       id: `profile-${slugify(probe.name)}-${index + 1}`,
       kind: 'profile-provided',
@@ -144,9 +179,11 @@ function profilePlans(
       command: probe.command,
       targetIds: targetIdsForProbeText(text, targets),
       confidence: 0.9,
-      reason: probe.reason,
+      reason: contractMissing
+        ? `${probe.reason} [SKIPPED: no contract '${wantedContract}' in scope — this probe is a template to author, not a runnable test]`
+        : probe.reason,
       source: 'profile',
-      executable: probe.command.length > 0,
+      executable: probe.command.length > 0 && !contractMissing,
       timeoutMs: probe.timeoutMs,
     };
   });
@@ -238,8 +275,9 @@ function dedupePlans(plans: InvariantProbePlan[]): InvariantProbePlan[] {
 export function planInvariantProbes(input: PlanInvariantProbesInput): InvariantProbePlan[] {
   if (input.targets.length === 0) return [];
   const runners = detectProbeRunners(input.repoPath, input.files ?? []);
+  const definedContracts = collectDefinedContracts(input.files ?? [], input.allRepoFiles ?? [], input.repoPath);
   const executable = [
-    ...profilePlans(input.protocolMatch, input.targets),
+    ...profilePlans(input.protocolMatch, input.targets, definedContracts),
     ...existingTestPlans(input.files ?? [], input.allRepoFiles ?? [], input.targets, runners),
   ].sort((a, b) => b.confidence - a.confidence);
 

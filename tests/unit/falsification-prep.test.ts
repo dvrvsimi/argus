@@ -59,6 +59,19 @@ describe('falsification preparation phase', () => {
       }],
       findings: [finding()],
       invariantTargets: [],
+      materializedProbeSet: {
+        dir: '/tmp/generated-probes',
+        manifestPath: '/tmp/generated-probes/manifest.json',
+        artifacts: [{
+          planId: 'probe-1',
+          targetIds: ['inv-1'],
+          kind: 'skeleton',
+          runner: 'vitest',
+          files: ['/tmp/generated-probes/probe-1.test.ts'],
+          executable: false,
+          reason: 'requires target-specific setup',
+        }],
+      },
       surfaceContext: {
         surfaceFamilies: ['accounting'],
         evidenceClassesPresent: ['implementation'],
@@ -70,6 +83,7 @@ describe('falsification preparation phase', () => {
 
     expect(result.context.fileContentMap.get('contracts/Vault.sol')).toContain('withdraw');
     expect(result.context.memoryContextByFindingId).toBeInstanceOf(Map);
+    expect(result.context.materializedProbeSet?.manifestPath).toBe('/tmp/generated-probes/manifest.json');
     expect(queries).toHaveLength(2);
     expect(queries[0].surfaceFamilies).toEqual(['accounting']);
     expect(queries[1]).toMatchObject({

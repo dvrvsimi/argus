@@ -27,6 +27,7 @@ import {
   buildRelationalContext,
   estimateTokens,
 } from '../../src/context/relational-inject.js';
+import { summarizeRelationalGraphQuality } from '../../src/context/relational/quality.js';
 import {
   computeFileKey,
   computeRepoHashPrefix,
@@ -134,6 +135,174 @@ contract RewardsManager {
 }
 `;
 
+const HOOKS_AND_FREE_FUNCTIONS_SOL = `
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+contract HookedVault {
+    constructor(address admin_) {
+        require(admin_ != address(0), "zero");
+    }
+
+    receive() external payable {}
+
+    fallback() external payable {}
+
+    function ping() external returns (uint256) {
+        return freeHelper(1);
+    }
+}
+
+function freeHelper(uint256 value) returns (uint256) {
+    return value + 1;
+}
+`;
+
+const ROLE_POLLUTION_SOL = `
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+contract RoleManager {
+    address public keeper;
+    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
+    bytes32 public constant SUB_ROLE = keccak256("SUB_ROLE");
+
+    constructor(address keeper_) {
+        keeper = keeper_;
+        _grantRole(ADMIN_ROLE, keeper_);
+        _setRoleAdmin(ADMIN_ROLE, SUB_ROLE);
+        string memory text = "_grantRole(ADMIN_ROLE, fake)";
+        text;
+        // _grantRole(ADMIN_ROLE, commentFake);
+    }
+
+    function _grantRole(bytes32, address) internal {}
+    function _setRoleAdmin(bytes32, bytes32) internal {}
+
+    function gated() external onlyRole(ADMIN_ROLE) {}
+    modifier onlyRole(bytes32 role) { role; _; }
+}
+`;
+
+const MEMBER_CALL_REACHABILITY_SOL = `
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IToken {
+    function transfer(address to, uint256 amount) external;
+}
+
+contract VaultWithTypedToken {
+    IToken public token;
+
+    function withdraw(address to, uint256 amount) external {
+        token.transfer(to, amount);
+    }
+}
+`;
+
+const LOCAL_ALIAS_MEMBER_CALL_SOL = `
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IAliasToken {
+    function transfer(address to, uint256 amount) external;
+}
+
+contract VaultWithLocalAliases {
+    IAliasToken public token;
+
+    function withdrawWithParam(IAliasToken tokenArg, address to, uint256 amount) external {
+        tokenArg.transfer(to, amount);
+    }
+
+    function withdrawWithAlias(address to, uint256 amount) external {
+        IAliasToken localToken = token;
+        localToken.transfer(to, amount);
+    }
+
+    function withdrawWithCast(address tokenAddress, address to, uint256 amount) external {
+        IAliasToken castToken = IAliasToken(tokenAddress);
+        castToken.transfer(to, amount);
+    }
+}
+`;
+
+const STRUCT_PARAM_MEMBER_CALL_SOL = `
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IStructToken {
+    function transfer(address to, uint256 amount) external;
+}
+
+contract VaultWithStructParams {
+    struct Route {
+        IStructToken token;
+        address recipient;
+    }
+
+    Route public route;
+
+    function withdraw(Route calldata params, uint256 amount) external {
+        params.token.transfer(params.recipient, amount);
+    }
+
+    function withdrawFromState(uint256 amount) external {
+        route.token.transfer(route.recipient, amount);
+    }
+}
+`;
+
+const USING_FOR_LIBRARY_CALL_SOL = `
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+library BalanceLib {
+    function bump(mapping(address => uint256) storage balances, address user, uint256 amount) internal {
+        balances[user] += amount;
+    }
+}
+
+contract VaultWithUsingFor {
+    using BalanceLib for mapping(address => uint256);
+
+    mapping(address => uint256) internal balances;
+
+    function deposit(uint256 amount) external {
+        balances.bump(msg.sender, amount);
+    }
+}
+`;
+
+const INTERFACE_IMPLEMENTER_REACHABILITY_SOL = `
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IReceiver {
+    function onNotify(uint256 value) external;
+}
+
+contract Receiver is IReceiver {
+    uint256 public lastValue;
+
+    function onNotify(uint256 value) external {
+        lastValue = value;
+        _afterNotify();
+    }
+
+    function _afterNotify() internal {}
+}
+
+contract Caller {
+    IReceiver public receiver;
+
+    function trigger(uint256 value) external {
+        receiver.onNotify(value);
+    }
+}
+`;
+
 // ─── Extraction ──────────────────────────────────────────────────────────────
 
 describe('relational-extract — fallback parser', () => {
@@ -174,6 +343,19 @@ describe('relational-extract — fallback parser', () => {
       (n) => n.kind === 'function' && n.name === 'emergencyDrain',
     )!;
     expect(drain.roles).toContain('EMERGENCY_ROLE');
+  });
+
+  it('extracts constructors, receive/fallback hooks, and free functions', () => {
+    const graph = fallbackExtract('contracts/HookedVault.sol', HOOKS_AND_FREE_FUNCTIONS_SOL);
+    const functionNodes = [...graph.nodes.values()].filter((node) => node.kind === 'function');
+
+    expect(functionNodes.some((node) => node.name === 'constructor')).toBe(true);
+    expect(functionNodes.some((node) => node.name === 'receive')).toBe(true);
+    expect(functionNodes.some((node) => node.name === 'fallback')).toBe(true);
+
+    const freeHelper = functionNodes.find((node) => node.name === 'freeHelper');
+    expect(freeHelper).toBeDefined();
+    expect(freeHelper?.contract).toBeNull();
   });
 
   it('emits edges for calls/reads/writes/inherits', () => {
@@ -283,6 +465,150 @@ describe('relational-augment', () => {
     expect(reachEdges.length).toBeGreaterThanOrEqual(0);
   });
 
+  it('ignores role-admin rewiring and comment/string pollution when collecting holders', () => {
+    const graph = fallbackExtract('contracts/RoleManager.sol', ROLE_POLLUTION_SOL);
+    const augmented = augmentGraph(graph, {
+      files: [{ path: 'contracts/RoleManager.sol', content: ROLE_POLLUTION_SOL }],
+    });
+
+    const adminGate = augmented.roleMap?.find((entry) => entry.role === 'ADMIN_ROLE');
+    expect(adminGate).toBeDefined();
+    expect(adminGate?.staticHolders).toContain('keeper_');
+    expect(adminGate?.staticHolders).not.toContain('SUB_ROLE');
+    expect(adminGate?.staticHolders.some((holder) => holder.includes('fake'))).toBe(false);
+  });
+
+  it('resolves typed state-variable member calls into reachability edges', () => {
+    const graph = fallbackExtract('contracts/VaultWithTypedToken.sol', MEMBER_CALL_REACHABILITY_SOL);
+    augmentGraph(graph, {
+      files: [{ path: 'contracts/VaultWithTypedToken.sol', content: MEMBER_CALL_REACHABILITY_SOL }],
+    });
+
+    const withdraw = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.name === 'withdraw',
+    );
+    const transfer = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'IToken' && node.name === 'transfer',
+    );
+
+    expect(withdraw).toBeDefined();
+    expect(transfer).toBeDefined();
+    expect(graph.edges.some(
+      (edge) => edge.kind === 'reaches' && edge.from === withdraw?.id && edge.to === transfer?.id,
+    )).toBe(true);
+  });
+
+  it('resolves bare calls to free functions in reachability', () => {
+    const graph = fallbackExtract('contracts/HookedVault.sol', HOOKS_AND_FREE_FUNCTIONS_SOL);
+    augmentGraph(graph, {
+      files: [{ path: 'contracts/HookedVault.sol', content: HOOKS_AND_FREE_FUNCTIONS_SOL }],
+    });
+
+    const ping = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'HookedVault' && node.name === 'ping',
+    );
+    const freeHelper = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === null && node.name === 'freeHelper',
+    );
+
+    expect(graph.edges.some(
+      (edge) => edge.kind === 'reaches' && edge.from === ping?.id && edge.to === freeHelper?.id,
+    )).toBe(true);
+  });
+
+  it('resolves typed parameter and local-alias member calls into reachability edges', () => {
+    const graph = fallbackExtract('contracts/VaultWithLocalAliases.sol', LOCAL_ALIAS_MEMBER_CALL_SOL);
+    augmentGraph(graph, {
+      files: [{ path: 'contracts/VaultWithLocalAliases.sol', content: LOCAL_ALIAS_MEMBER_CALL_SOL }],
+    });
+
+    const transfer = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'IAliasToken' && node.name === 'transfer',
+    );
+    const roots = ['withdrawWithParam', 'withdrawWithAlias', 'withdrawWithCast']
+      .map((name) => [...graph.nodes.values()].find(
+        (node) => node.kind === 'function' && node.contract === 'VaultWithLocalAliases' && node.name === name,
+      ));
+
+    expect(transfer).toBeDefined();
+    for (const root of roots) {
+      expect(root).toBeDefined();
+      expect(graph.edges.some(
+        (edge) => edge.kind === 'reaches' && edge.from === root?.id && edge.to === transfer?.id,
+      )).toBe(true);
+    }
+  });
+
+  it('resolves struct-field member calls for params and state vars', () => {
+    const graph = fallbackExtract('contracts/VaultWithStructParams.sol', STRUCT_PARAM_MEMBER_CALL_SOL);
+    augmentGraph(graph, {
+      files: [{ path: 'contracts/VaultWithStructParams.sol', content: STRUCT_PARAM_MEMBER_CALL_SOL }],
+    });
+
+    const transfer = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'IStructToken' && node.name === 'transfer',
+    );
+    const roots = ['withdraw', 'withdrawFromState']
+      .map((name) => [...graph.nodes.values()].find(
+        (node) => node.kind === 'function' && node.contract === 'VaultWithStructParams' && node.name === name,
+      ));
+
+    expect(transfer).toBeDefined();
+    for (const root of roots) {
+      expect(root).toBeDefined();
+      expect(graph.edges.some(
+        (edge) => edge.kind === 'reaches' && edge.from === root?.id && edge.to === transfer?.id,
+      )).toBe(true);
+    }
+  });
+
+  it('resolves using-for library calls on typed receivers', () => {
+    const graph = fallbackExtract('contracts/VaultWithUsingFor.sol', USING_FOR_LIBRARY_CALL_SOL);
+    augmentGraph(graph, {
+      files: [{ path: 'contracts/VaultWithUsingFor.sol', content: USING_FOR_LIBRARY_CALL_SOL }],
+    });
+
+    const deposit = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'VaultWithUsingFor' && node.name === 'deposit',
+    );
+    const bump = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'BalanceLib' && node.name === 'bump',
+    );
+
+    expect(deposit).toBeDefined();
+    expect(bump).toBeDefined();
+    expect(graph.edges.some(
+      (edge) => edge.kind === 'reaches' && edge.from === deposit?.id && edge.to === bump?.id,
+    )).toBe(true);
+  });
+
+  it('resolves interface-typed calls through concrete implementers', () => {
+    const graph = fallbackExtract('contracts/Callback.sol', INTERFACE_IMPLEMENTER_REACHABILITY_SOL);
+    augmentGraph(graph, {
+      files: [{ path: 'contracts/Callback.sol', content: INTERFACE_IMPLEMENTER_REACHABILITY_SOL }],
+    });
+
+    const trigger = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'Caller' && node.name === 'trigger',
+    );
+    const callback = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'Receiver' && node.name === 'onNotify',
+    );
+    const sink = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'Receiver' && node.name === '_afterNotify',
+    );
+
+    expect(trigger).toBeDefined();
+    expect(callback).toBeDefined();
+    expect(sink).toBeDefined();
+    expect(graph.edges.some(
+      (edge) => edge.kind === 'reaches' && edge.from === trigger?.id && edge.to === callback?.id,
+    )).toBe(true);
+    expect(graph.edges.some(
+      (edge) => edge.kind === 'reaches' && edge.from === trigger?.id && edge.to === sink?.id,
+    )).toBe(true);
+  });
+
   it('detects state machines for vars with >=2 distinct writers', () => {
     const graph = fallbackExtract('contracts/Vault.sol', VAULT_SOL);
     augmentGraph(graph, {
@@ -349,8 +675,10 @@ describe('relational-inject', () => {
   it('shrinks to compact mode when even the floor exceeds budget', () => {
     const graph = fallbackExtract('contracts/Vault.sol', VAULT_SOL);
     augmentGraph(graph, { files: [{ path: 'contracts/Vault.sol', content: VAULT_SOL }] });
-    const ctx = buildRelationalContext(graph, { hunter: 'reentrancy', tokenBudget: 50 });
+    const ctx = buildRelationalContext(graph, { hunter: 'reentrancy', tokenBudget: 260 });
     expect(ctx.injectionText.length).toBeGreaterThan(0);
+    expect(ctx.tokenEstimate).toBeLessThanOrEqual(260);
+    expect(ctx.includedNodes.length).toBeLessThanOrEqual(8);
   });
 });
 
@@ -405,6 +733,9 @@ describe('runRelationalPipeline', () => {
         logger: () => {},
       });
       expect(result.graph.nodes.size).toBeGreaterThan(0);
+      expect(result.stats.quality.functionNodes).toBeGreaterThan(0);
+      expect(result.stats.quality.callEdges).toBeGreaterThan(0);
+      expect(result.stats.quality.unresolvedQualifiedCallEdges).toBeGreaterThanOrEqual(0);
       expect(Object.keys(result.contextByHunter)).toEqual(
         expect.arrayContaining(['reentrancy', 'access-control', 'chain-hunter']),
       );
@@ -1269,5 +1600,22 @@ describe('polish: inject + cache (Stage 4)', () => {
     const ctx = buildRelationalContext(g, { hunter: 'chain-hunter', tokenBudget: 4096 });
     expect(ctx.injectionText).toMatch(/extractor=.+\(fallback=1; 1 files\)/);
   });
-});
 
+  it('C8: graph quality summary surfaces unresolved fallback edges', () => {
+    const graph = fallbackExtract('contracts/Vault.sol', VAULT_SOL);
+    augmentGraph(graph, { files: [{ path: 'contracts/Vault.sol', content: VAULT_SOL }] });
+    const quality = summarizeRelationalGraphQuality(graph);
+    expect(quality.functionNodes).toBeGreaterThan(0);
+    expect(quality.callEdges).toBeGreaterThan(0);
+    expect(quality.unresolvedQualifiedCallEdges).toBeGreaterThan(0);
+    expect(quality.functionsWithStateAccess).toBeGreaterThan(0);
+  });
+
+  it('C9: graph quality distinguishes resolved bare calls from unresolved qualified calls', () => {
+    const graph = fallbackExtract('contracts/HookedVault.sol', HOOKS_AND_FREE_FUNCTIONS_SOL);
+    augmentGraph(graph, { files: [{ path: 'contracts/HookedVault.sol', content: HOOKS_AND_FREE_FUNCTIONS_SOL }] });
+    const quality = summarizeRelationalGraphQuality(graph);
+    expect(quality.resolvedBareCallEdges).toBeGreaterThan(0);
+    expect(quality.unresolvedQualifiedCallEdges).toBe(0);
+  });
+});

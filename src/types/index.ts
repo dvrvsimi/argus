@@ -58,6 +58,8 @@ export interface RelationalNode {
   name: string;
   /** Kind of node. */
   kind: RelationalNodeKind;
+  /** For `contract` nodes, the Solidity container type; optional on other nodes. */
+  contractType?: 'contract' | 'library' | 'interface';
   /** 1-indexed start line in the file. */
   line?: number;
   /** Function signature with paramTypes, e.g. `presentPOI(address,bytes32,uint256)`. */
@@ -74,6 +76,12 @@ export interface RelationalNode {
   reads?: string[];
   /** Storage state-variables this function writes. */
   writes?: string[];
+  /** Best-effort declared type for variable nodes (e.g. `IERC20`, `mapping`). */
+  declType?: string;
+  /** Best-effort receiver/member types keyed by identifier or dotted path for functions and typed state vars. */
+  memberTypes?: Record<string, string>;
+  /** Contract-scoped `using Library for Type` rules keyed by normalized type token. */
+  usingFor?: Record<string, string[]>;
   /** External calls in raw `Target.method` form. */
   calls?: string[];
   /** Inheritance lineage (for `contract` nodes). */
@@ -212,6 +220,31 @@ export interface RelationalContext {
   includedNodes: string[];
   /** Human-readable label of the personalization seed used. */
   rankPersonalization: string;
+}
+
+export interface RelationalQualitySummary {
+  functionNodes: number;
+  contractNodes: number;
+  variableNodes: number;
+  modifierNodes: number;
+  eventNodes: number;
+  callEdges: number;
+  resolvedCallEdges: number;
+  unresolvedCallEdges: number;
+  resolvedQualifiedCallEdges: number;
+  resolvedBareCallEdges: number;
+  unresolvedQualifiedCallEdges: number;
+  unresolvedBareCallEdges: number;
+  externalCallEdges: number;
+  lowLevelCallEdges: number;
+  stateReadEdges: number;
+  stateWriteEdges: number;
+  passesMemoryEdges: number;
+  reachEdges: number;
+  functionsWithStateAccess: number;
+  functionsWithRequires: number;
+  functionsWithTemporalOrdering: number;
+  functionsWithMemberTypes: number;
 }
 
 // Chain and language detection
@@ -784,6 +817,8 @@ export interface AuditContext {
   guardAsymmetryLeads?: GuardAsymmetryLead[];
   /** Structural liability-omission (NAV-misprice) leads derived from the relational graph. */
   liabilityOmissionLeads?: LiabilityOmissionLead[];
+  /** Structural approval-drain leads derived from the slot-graph (attacker-controlled dispatch). */
+  approvalDrainLeads?: ApprovalDrainLead[];
   /**
    * Whether the relational pre-flight produced a usable graph. True only when
    * the pipeline succeeded AND the resulting graph contained at least one
@@ -806,6 +841,7 @@ export interface AuditContext {
     cacheMissed: number;
     extractorCounts: Record<string, number>;
     extractionMs: number;
+    quality?: RelationalQualitySummary;
     perHunterTokens: Record<string, number>;
     memorySeeds?: {
       confirmedRecords: number;

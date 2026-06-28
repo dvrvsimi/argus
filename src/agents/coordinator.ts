@@ -33,6 +33,16 @@ import {
   type PriorRejection,
   type PriorCandidate,
 } from './hunters.js';
+import {
+  buildChainHunterRelationalSegment,
+  buildDirectOutputSystemPrompt,
+  buildHunterPayload,
+  buildMetaHunterSynthesisDirective,
+  buildProtocolInvariantsSegment,
+  buildSlotGraphCompositionSeedsSegment,
+  buildSlotGraphSegment,
+  stripLegacyGraphBlocks,
+} from './coordinator-prompts.js';
 import { buildPathHunterPreamble } from '../context/hunter-preamble.js';
 import { type HunterType } from './hunters.js';
 import type { CallGraph } from '../context/deterministic.js';
@@ -55,286 +65,92 @@ import {
   pickActiveMatch,
   citesAuthoritativeDocumentation,
 } from '../verify/notabug-matcher.js';
-import { coerceStringArray } from '../utils/coerce.js';
 
-// ─── Chain-hunter prompt-wiring helpers ─────────────────────────────────────
+function formatSettledError(reason: unknown, stackLines = 3): string {
+  if (!(reason instanceof Error)) return String(reason);
 
-/**
- * Directive injected ABOVE the legacy preamble when the relational
- * pre-flight failed or produced an empty graph. Tells the chain-hunter to
- * stop pretending the graph is ground truth and fall back to source-reading.
- */
-export const RELATIONAL_UNAVAILABLE_DIRECTIVE =
-  '<relational_context_unavailable>The relational graph was unavailable for this audit (pre-flight failed or produced an empty graph). Do NOT cite graph edges. Instead, read source files directly via the Read tool to trace cross-contract chains. Each chain step must cite a specific file:line, not a graph edge.</relational_context_unavailable>';
+  const parts = [reason.message];
+  const diagnostics = (reason as Error & { diagnostics?: unknown }).diagnostics;
+  if (diagnostics && typeof diagnostics === 'object') {
+    const record = diagnostics as Record<string, unknown>;
+    const stdoutTail = typeof record.stdoutTail === 'string' ? record.stdoutTail.trim() : '';
+    const stderrTail = typeof record.stderrTail === 'string' ? record.stderrTail.trim() : '';
+    const providerStatus = typeof record.providerStatus === 'string' ? record.providerStatus : '';
+    const progressEvents = typeof record.progressEvents === 'number' ? record.progressEvents : undefined;
 
-/**
- * Strip the legacy `<call_graph>` and `<state_dependencies>` XML blocks
- * from a hunter preamble. Used ONLY for chain-hunter/path-hunter dispatch
- * so they don't double-pay tokens for the same call-graph view they
- * already get via `<relational_context>`. The blocks are matched with
- * `[\s\S]` so newlines inside are consumed.
- *
- * Exported for unit-test access (D4 regression coverage).
- */
-export function stripLegacyGraphBlocks(preamble: string): string {
-  return preamble
-    .replace(/<call_graph>[\s\S]*?<\/call_graph>\s*/g, '')
-    .replace(/<state_dependencies>[\s\S]*?<\/state_dependencies>\s*/g, '');
+    const summary: Record<string, unknown> = {};
+    for (const key of ['nativeRepoInspection', 'schemaMode', 'exitCode', 'signal']) {
+      if (key in record) summary[key] = record[key];
+    }
+    if (providerStatus) summary.providerStatus = providerStatus;
+    if (progressEvents !== undefined) summary.progressEvents = progressEvents;
+    if (Object.keys(summary).length > 0) parts.push(`diagnostics=${JSON.stringify(summary)}`);
+    if (stdoutTail) parts.push(`stdoutTail:\n${stdoutTail}`);
+    if (stderrTail) parts.push(`stderrTail:\n${stderrTail}`);
+  }
+
+  if (reason.stack) {
+    const stack = reason.stack.split('\n').slice(1, 1 + stackLines).join('\n');
+    if (stack) parts.push(stack);
+  }
+  return parts.join('\n');
 }
 
-/**
- * Build the chain-hunter's relational-graph-related prompt segment:
- * either the personalized `<relational_context>` slice (when the graph
- * is available) OR the `<relational_context_unavailable>` directive
- * (when the pre-flight failed). Used by the meta + single dispatch paths
- * and exposed for D3 regression coverage.
- *
- * Returns `{ directive, slice }` so callers can splice them into the
- * larger prompt with appropriate ordering. When the graph is unavailable,
- * `slice` is always empty so we never inject the misleading empty XML
- * envelope.
- */
-export function buildChainHunterRelationalSegment(
-  hunterType: string,
-  context: AuditContext,
-): { directive: string; slice: string } {
-  const isChainOrPath = hunterType === 'chain-hunter' || hunterType === 'path-hunter';
-  if (!isChainOrPath) {
-    return {
-      directive: '',
-      slice: context.relationalContextByHunter?.[hunterType]?.injectionText ?? '',
-    };
-  }
-  if (context.relationalAvailable === false) {
-    return { directive: RELATIONAL_UNAVAILABLE_DIRECTIVE, slice: '' };
-  }
-  return {
-    directive: '',
-    slice: context.relationalContextByHunter?.[hunterType]?.injectionText ?? '',
-  };
+function isCodexPolicyRefusal(reason: unknown): boolean {
+  const text = reason instanceof Error
+    ? [
+      reason.name,
+      reason.message,
+      JSON.stringify((reason as Error & { diagnostics?: unknown }).diagnostics ?? {}),
+    ].join('\n')
+    : String(reason);
+  return /flagged for possible cybersecurity risk|Trusted Access for Cyber/i.test(text);
 }
 
-/**
- * Build the slot-graph hunter's `<slot_graph_hypotheses>` segment.
- *
- * Returns '' for all non-slot-graph hunters. For slot-graph: emits the
- * ranked hypothesis list as an XML block the prompt template knows how
- * to consume. When the static-analysis pre-flight didn't run or failed,
- * emits a fallback directive that tells the LLM to bail (it has no
- * structured input to judge).
- *
- * Each hypothesis is rendered with stable id, slot, write/read sites,
- * reentry flags, score, and the score-breakdown rules that fired. The
- * structured shape keeps the LLM in JUDGMENT mode (per the prompt's
- * design) rather than letting it invent pairs.
- */
-export function buildSlotGraphSegment(
-  hunterType: string,
-  context: AuditContext,
-): string {
-  if (hunterType !== 'slot-graph') return '';
-  const ctx = context.slotGraphContext;
-  if (!ctx || context.slotGraphAvailable === false) {
-    return [
-      '<slot_graph_unavailable>',
-      'The slot-graph pre-flight did not produce hypotheses for this run.',
-      'You MUST return {"findings":[],"candidates":[]} — the slot-graph hunter',
-      'has no work to do without structured input.',
-      '</slot_graph_unavailable>',
-    ].join('\n');
-  }
-  const lines: string[] = [];
-  lines.push('<slot_graph_hypotheses>');
-  lines.push(
-    '<!-- Pre-computed by slither + heuristic ranker. Each H-NNN is ONE ' +
-    'composite-attack hypothesis. Judge each independently per the prompt ' +
-    'procedure. Do NOT invent additional pairs. -->',
-  );
-  ctx.hypotheses.forEach((h, idx) => {
-    const tag = `H-${String(idx + 1).padStart(3, '0')}`;
-    const flags: string[] = [];
-    if (h.pair.reentrant) flags.push('reentrant');
-    if (h.pair.viaCallback) flags.push('viaCallback');
-    const flagStr = flags.length ? ` flags="${flags.join(',')}"` : '';
-    lines.push(`<hypothesis id="${tag}" score="${h.score}"${flagStr}>`);
-    lines.push(`  slot: ${h.pair.slotId}`);
-    lines.push(
-      `  write: ${h.pair.write.file}:${h.pair.write.line} ` +
-      `${h.pair.write.contract}.${h.pair.write.function} (${h.pair.write.functionVisibility})`,
-    );
-    if (h.pair.write.modifiers && h.pair.write.modifiers.length > 0) {
-      lines.push(`  write_modifiers: ${h.pair.write.modifiers.join(', ')}`);
-    }
-    lines.push(
-      `  read: ${h.pair.read.file}:${h.pair.read.line} ` +
-      `${h.pair.read.contract}.${h.pair.read.function} (${h.pair.read.functionVisibility})`,
-    );
-    if (h.pair.read.modifiers && h.pair.read.modifiers.length > 0) {
-      lines.push(`  read_modifiers: ${h.pair.read.modifiers.join(', ')}`);
-    }
-    lines.push('  score_breakdown:');
-    for (const c of h.scoreBreakdown) {
-      lines.push(`    ${c.rule} (${c.delta >= 0 ? '+' : ''}${c.delta}): ${c.reason}`);
-    }
-    if (h.pair.extractedGates && h.pair.extractedGates.length > 0) {
-      // Tier 1 hook: when the gate extractor populates these, render them
-      // so the LLM judges only the listed gates and doesn't re-enumerate.
-      lines.push('  extracted_gates:');
-      for (const g of h.pair.extractedGates) {
-        lines.push(`    [${g.kind}] ${g.file}:${g.line}: ${g.predicate}`);
-        if (g.readsSlots.length > 0) {
-          lines.push(`      reads: ${g.readsSlots.join(', ')}`);
-        }
-      }
-    }
-    lines.push('</hypothesis>');
+function pushPolicyRefusalHunterResult(
+  results: HunterRunResult[],
+  issues: HunterOutputIssue[],
+  params: { hunter: string; round: number; batch: number },
+): void {
+  results.push({
+    hunter: params.hunter,
+    round: params.round,
+    batch: params.batch,
+    model: 'unknown',
+    findingsCount: 0,
+    candidatesCount: 0,
+    rejectionsCount: 0,
+    costUsd: 0,
+    durationMs: 0,
+    effort: 'unknown',
+    outputStatus: 'policy-refusal',
   });
-  lines.push('</slot_graph_hypotheses>');
-  return lines.join('\n');
+  issues.push({
+    hunter: params.hunter,
+    round: params.round,
+    batch: params.batch,
+    model: 'unknown',
+    outputStatus: 'policy-refusal',
+    invalidCandidates: 0,
+    normalizationWarnings: ['provider refused this defensive-review prompt; no hunter output was produced'],
+    rawOutputChars: 0,
+  });
 }
 
-/**
- * Build the chain-hunter's `<slot_graph_composition_seeds>` segment.
- *
- * Returns '' for any hunter other than chain-hunter / path-hunter.
- *
- * For chain-hunter, filters `priorCandidates` to those produced by the
- * slot-graph hunter that survived its own judgment (status !== 'falsified')
- * and renders them as a distinct XML block of HIGH-CONFIDENCE composition
- * seeds. These are W→R storage transitions the slot-graph hunter already
- * judged worth pursuing — chain-hunter should prefer chains that traverse
- * them over chains built from raw pattern-hunter candidates.
- *
- * Wire context: this segment only carries content when slot-graph runs
- * BEFORE chain-hunter in the meta phase. The meta-hunter dispatch is split
- * into two waves (slot-graph first, then chain-hunter + adversarial) so the
- * slot-graph candidates are available in `priorCandidates` at chain-hunter
- * dispatch time. Without that split, the two hunters run in parallel and
- * this segment is empty.
- */
-export function buildSlotGraphCompositionSeedsSegment(
-  hunterType: string,
-  priorCandidates: PriorCandidate[],
-): string {
-  if (hunterType !== 'chain-hunter' && hunterType !== 'path-hunter') return '';
-
-  // NOTE: this filter relies on every PriorCandidate carrying the `hunter`
-  // field. Candidates flowing through `candidateToPriorCandidate` get it
-  // populated from `CandidateV2.hunter`. Manually-constructed PriorCandidates
-  // (e.g. older persisted state loaded from disk) may not have it, in which
-  // case the filter silently misses them. The wave-1 → wave-2 wire only
-  // depends on in-run conversions so the gap is theoretical for now, but
-  // the diagnostic below surfaces it if any slot-graph candidate is
-  // dropped purely because of the status filter.
-  const slotGraphAll = priorCandidates.filter((c) => c.hunter === 'slot-graph');
-  const slotGraphSeeds = slotGraphAll.filter((c) => c.status !== 'falsified');
-  if (slotGraphSeeds.length === 0) {
-    if (slotGraphAll.length > 0) {
-      console.error(
-        `[CHAIN-HUNTER] slot-graph candidates present (${slotGraphAll.length}) ` +
-          `but all marked falsified — no composition seeds available.`,
-      );
-    }
-    return '';
-  }
-
-  const out: string[] = [];
-  out.push('<slot_graph_composition_seeds>');
-  out.push(
-    '<!-- Slot-graph hunter judged these W→R pairs as worth pursuing ' +
-      '(verdicts: needs-context / needs-poc / triage / promoted). Treat ' +
-      'them as HIGH-CONFIDENCE composition seeds in PHASE 1 — they are ' +
-      'static-analysis-verified storage transitions the protocol exposes. ' +
-      'Prefer chains that traverse these seeds over chains built from raw ' +
-      'pattern-hunter candidates. -->',
-  );
-  for (const c of slotGraphSeeds) {
-    const sev = escapeXml(c.severityGuess ?? 'unknown');
-    const fn = escapeXml(c.function ?? '?');
-    const file = escapeXml(c.file || '?');
-    out.push(
-      `<seed id="${escapeXml(c.id)}" status="${escapeXml(c.status)}" severity="${sev}">`,
-    );
-    out.push(`  location: ${file} ${fn}`);
-    // Truncate hypothesis to 400 chars with explicit "..." marker so the
-    // model sees the cut. Replace newlines so the single-line `key: value`
-    // shape inside the XML body stays readable.
-    const hypRaw = (c.hypothesis ?? '').replace(/\n/g, ' ');
-    const hyp = truncateText(hypRaw, 400);
-    if (hyp) out.push(`  hypothesis: ${escapeXml(hyp)}`);
-    if (c.rootCause) {
-      out.push(`  root_cause: ${escapeXml(truncateText(c.rootCause, 200))}`);
-    }
-    if (c.invariant) {
-      out.push(`  invariant: ${escapeXml(truncateText(c.invariant, 200))}`);
-    }
-    if (c.actor) out.push(`  actor: ${escapeXml(c.actor)}`);
-    out.push(`</seed>`);
-  }
-  out.push('</slot_graph_composition_seeds>');
-  return out.join('\n');
-}
-
-/**
- * Build the chain/path-hunter's `<protocol_invariants>` segment. Pulls the
- * matched protocol's documented invariants and presents them as explicit
- * targets the meta-hunter must try to violate. Returns '' for non-meta
- * hunters and when the profile has no invariants.
- *
- * Rationale: the chain-hunter prompt previously asked the LLM to compose
- * chains "in any of the listed attack-pattern shapes" — leaving the choice
- * of WHAT to attack to LLM intuition. With invariants explicit, the LLM
- * iterates per-invariant ("for each one, does the graph contain a path
- * that violates it?") rather than free-form composing. This is the cheap
- * version of invariant-driven iteration (still one dispatch, but the prompt
- * carries enumerable targets) — a full per-invariant iteration would be a
- * future upgrade.
- */
-function buildProtocolInvariantsSegment(
-  hunterType: string,
-  context: AuditContext,
-): string {
-  const isChainOrPath = hunterType === 'chain-hunter' || hunterType === 'path-hunter';
-  if (!isChainOrPath) return '';
-
-  const profileInvariants = context.protocolMatch?.entry.invariants ?? [];
-  const reconInvariants = (context.invariants ?? [])
-    .filter((inv) => inv && inv.property)
-    .map((inv) => inv.property);
-
-  // Union, dedup (case-insensitive prefix), cap so the slice doesn't blow
-  // out the token budget. Protocol-profile invariants come first (they're
-  // human-curated, denser than recon-extracted ones).
-  const seen = new Set<string>();
-  const merged: string[] = [];
-  for (const inv of [...profileInvariants, ...reconInvariants]) {
-    if (typeof inv !== 'string' || inv.length < 8) continue;
-    const key = inv.slice(0, 80).toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(inv);
-    if (merged.length >= 30) break;
-  }
-  if (merged.length === 0) return '';
-
-  const lines: string[] = [];
-  lines.push('<protocol_invariants>');
-  lines.push(
-    '<!-- Documented invariants this protocol MUST uphold. Sourced from the ' +
-    'profile (specs + prior audit findings) and recon. For EACH invariant, ' +
-    'consider whether the relational graph + source contain a code path that ' +
-    'could VIOLATE it. A candidate violation path is one of the strongest ' +
-    'chains you can report — it has a concrete target (this invariant) and ' +
-    'concrete consequence (the protocol claim becomes false). Iterate the ' +
-    'list; do not just free-compose. -->',
-  );
-  for (let i = 0; i < merged.length; i++) {
-    const inv = merged[i];
-    lines.push(`INV-${String(i + 1).padStart(3, '0')}: ${inv}`);
-  }
-  lines.push('</protocol_invariants>');
-  return lines.join('\n');
-}
+export {
+  RELATIONAL_UNAVAILABLE_DIRECTIVE,
+  buildChainHunterRelationalSegment,
+  buildHunterPayload,
+  buildSlotGraphCompositionSeedsSegment,
+  buildSlotGraphSegment,
+  formatApprovalDrain,
+  formatCompositeChains,
+  formatDeploymentFrontier,
+  formatGuardAsymmetry,
+  formatLiabilityOmission,
+  selectRelevantEvidenceFiles,
+  stripLegacyGraphBlocks,
+} from './coordinator-prompts.js';
 
 /**
  * Emit chain-hunter citation telemetry: how many of the graph nodes we
@@ -402,7 +218,7 @@ export interface HunterRunResult {
   error?: string;
 }
 
-type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated';
+type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated' | 'policy-refusal';
 
 export interface CandidateV2 {
   id: string;
@@ -502,84 +318,6 @@ async function loadPrompt(name: string): Promise<string> {
   }
   const promptPath = resolve(baseDir, `prompts/${name}.md`);
   return readFile(promptPath, 'utf-8');
-}
-
-function buildDirectOutputSystemPrompt(prompt: string): string {
-  return `${prompt}
-
-<direct_output_mode>
-When repository inspection tools are available, use them to verify exact code paths before your final answer. Keep tool use targeted: search for guards, callers, inherited modifiers, state writes, and tests/config that can confirm or falsify the candidate path.
-
-If the prompt text tells you to call report_finding or any other tool, do NOT call a tool. Emit findings directly as compact JSON instead.
-
-Your final response must be ONLY valid JSON. No markdown, no prose, no explanation, no XML.
-
-Required output shape:
-{
-  "findings": [
-    {
-      "id": "string",
-      "type": "string",
-      "severity": "critical | high | medium | low | info",
-      "location": {
-        "file": "string",
-        "function": "string or omitted",
-        "line": 123,
-        "endLine": 130
-      },
-      "evidence": {
-        "description": "string",
-        "codeSnippet": "string"
-      },
-      "recommendation": "string",
-      "references": ["optional reference"]
-    }
-  ],
-  "candidates": [
-    {
-      "id": "string",
-      "type": "string",
-      "status": "unproven | needs-poc | needs-context | likely-low | likely-qa | scope-risk | falsified",
-      "severityGuess": "critical | high | medium | low | info",
-      "location": {
-        "file": "string",
-        "function": "string or omitted",
-        "line": 123,
-        "endLine": 130
-      },
-      "hypothesis": "concrete attack hypothesis",
-      "evidence": "specific code/state evidence seen so far",
-      "nextProbe": "next concrete PoC, fuzz, fork, or manual verification step",
-      "blocker": "why this is not a confirmed finding yet",
-      "rootCause": "optional concise root-cause shape",
-      "invariant": "optional invariant that may be broken",
-      "invariantTargetId": "optional invariant target id from <invariant_targets>",
-      "actor": "optional actor who can trigger or benefit",
-      "controlledVariables": ["optional attacker-controlled inputs/state/timing"],
-      "impactAsset": "optional affected asset or obligation",
-      "falsificationCondition": "optional concrete observation that would disprove it",
-      "probeType": "optional unit | fuzz | invariant | fork | live-runtime | manual | static",
-      "runtimeDependency": "optional external runtime needed for validation",
-      "severityRationale": "optional severity and downgrade reasoning",
-      "duplicateRisk": "optional known-report/scope-overlap risk"
-    }
-  ]
-}
-
-Optional fields only when they materially improve exploitability:
-- evidence.brokenAssumption
-- evidence.exploitScenario
-- evidence.prerequisites
-- exploitPath
-- candidate.rootCause / invariant / actor / controlledVariables / impactAsset
-- candidate.falsificationCondition / probeType / runtimeDependency / severityRationale / duplicateRisk
-
-If there are no valid findings, still preserve concrete near-misses in candidates.
-If there are no findings and no candidates, return exactly:
-{"findings":[],"candidates":[]}
-
-Keep every string concise. Do not repeat code already present in codeSnippet.
-</direct_output_mode>`;
 }
 
 export function hunterMaxTurns(): number {
@@ -1107,367 +845,6 @@ function parseDirectHunterFindings(
       outputStatus: likelyTruncated ? 'truncated' : 'parse-failed',
     };
   }
-}
-
-export interface HunterPayload {
-  /** Final prompt joined for callers that don't split cacheable prefix. */
-  prompt: string;
-  /**
-   * Stable audit-wide + hunter-stable prefix — the portion that is
-   * IDENTICAL across rounds for the same hunter AND across hunters with
-   * the same code corpus (explicit-scope path). Marked cacheable in the
-   * provider when supported (claude-direct). Logical layout:
-   *   audit_context → surface_context → hunter_surface_intent →
-   *   protocol_context → invariant_targets → test_gap_hints →
-   *   evidenceCorpus → code_to_audit
-   *
-   * Putting `code_to_audit` at the END of this prefix is intentional:
-   * it's the largest block and the most important to keep cached. The
-   * variable tail at `variableTail` comes after.
-   */
-  cacheablePrefix: string;
-  /**
-   * Variable parts — prior round findings/candidates and memory bundles
-   * — that change per round and per hunter. Append after the prefix.
-   */
-  variableTail: string;
-}
-
-/**
- * Render structural guard-asymmetry leads (from static-analysis/guard-asymmetry.ts) into a
- * compact, name-free block. These are NOT findings — they are "look here" leads: a sibling
- * guards the same sink, so the under-guarded path is suspicious. The hunter must confirm by
- * reading both paths. Empty string when there are no leads (no tokens wasted).
- */
-export function formatGuardAsymmetry(context: AuditContext): string {
-  const leads = context.guardAsymmetryLeads ?? [];
-  if (leads.length === 0) return '';
-  const x = (s: string): string =>
-    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  const lines = leads.slice(0, 8).map((l) =>
-    `  <lead score="${l.score.toFixed(2)}" kind="${l.sinkKind}" sink="${x(l.sinkName)}">` +
-    `${x(l.weak.name)} (${x(l.weak.visibility)}) ${l.sinkKind === 'slot' ? 'writes' : 'reaches'} the same sink as ` +
-    `${x(l.strong.name)}, which enforces [${l.missingGuards.map(x).join(', ')}] that ${x(l.weak.name)} does not. ` +
-    `Confirm whether the unguarded path is an intended exception or a missing guard.</lead>`);
-  return `<guard_asymmetry note="Structural leads — NOT findings. A sibling guards the same sink, so the guard is likely required. Verify by reading both paths; an intended public/permissionless path is a valid explanation.">
-${lines.join('\n')}
-</guard_asymmetry>`;
-}
-
-/**
- * Render liability-omission leads (static-analysis/liability-omission.ts) — the NAV/share-price
- * misprice class. Leads, not findings: confirm the omitted slot is a real liability (not fee
- * dust) and that it is never netted into the valuation. Empty string when there are no leads.
- */
-export function formatLiabilityOmission(context: AuditContext): string {
-  const leads = context.liabilityOmissionLeads ?? [];
-  if (leads.length === 0) return '';
-  const x = (s: string): string =>
-    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  const lines = leads.slice(0, 6).map((l) =>
-    `  <lead score="${l.score.toFixed(2)}" valuation="${x(l.valuationFn.name)}">` +
-    `reads asset slot "${x(l.assetSlot)}" but OMITS sibling "${x(l.liabilitySlot)}" (co-written by ${x(l.mintFn.name)}, ` +
-    `written by ${l.liabilityWriters} fns, read by no valuation). If "${x(l.liabilitySlot)}" is a redeemable liability, ` +
-    `the price/NAV overstates equity → mint/redeem at a wrong ratio.</lead>`);
-  return `<liability_omission note="Structural leads — NOT findings. A valuation sums assets but may drop a liability term. Confirm the omitted slot is a real liability (not fee dust) and is never netted.">
-${lines.join('\n')}
-</liability_omission>`;
-}
-
-export function buildHunterPayload(
-  priorContext: string,
-  context: AuditContext,
-  hunterType: HunterType,
-  codeContent: string,
-): HunterPayload {
-  const protocolHeuristics = context.protocolMatch
-    ? [
-        ...context.protocolMatch.entry.auditorHeuristics,
-        ...(context.protocolMatch.genericEntry?.auditorHeuristics ?? []),
-        ...(context.protocolMatch.runtimeHeuristics ?? []),
-      ]
-    : [];
-
-  const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
-  const evidenceCorpus = formatEvidenceCorpus(context, hunterType, codeContent);
-  const invariantTargets = formatInvariantTargets(context);
-  const postMortemAttackMemory = formatPostMortemAttackMemory(context, hunterType);
-
-  // STABLE PREFIX — audit-wide + per-hunter-but-cross-round.
-  // Order chosen so the model reads context → code BEFORE seeing the
-  // variable tail (prior findings + memory). The "Anthropic prompt
-  // caching minimum" is 1024 tokens on Sonnet 4.6 / 4096 on Opus 4.7;
-  // typical audit prefixes blow past both floors once the code is in.
-  const cacheableParts: string[] = [
-    `<audit_context>
-  <chain>${context.recon.chain}</chain>
-  <framework>${context.recon.framework}</framework>
-  <language>${context.recon.language}</language>
-  <programs>${context.recon.programs.map(p => p.name).join(', ')}</programs>
-  <entry_points>${context.recon.programs.flatMap(p => p.entryPoints).join(', ')}</entry_points>
-</audit_context>`,
-    context.surfaceContext
-      ? `<surface_context>
-  <surface_families>${context.surfaceContext.surfaceFamilies.join(' | ')}</surface_families>
-  <evidence_classes>${context.surfaceContext.evidenceClassesPresent.join(' | ')}</evidence_classes>
-  <scope_sufficiency>${context.surfaceContext.scopeSufficiency}</scope_sufficiency>
-  <notes>${context.surfaceContext.notes.join(' | ')}</notes>
-</surface_context>`
-      : '',
-    hunterIntent
-      ? `<hunter_surface_intent>
-  <hunter>${hunterType}</hunter>
-  <target_surfaces>${hunterIntent.targetSurfaces.join(' | ')}</target_surfaces>
-  <evidence_focus>${hunterIntent.evidenceFocus.join(' | ')}</evidence_focus>
-  <scope_policy>${hunterIntent.scopePolicy}</scope_policy>
-  <rationale>${hunterIntent.rationale.join(' | ')}</rationale>
-</hunter_surface_intent>`
-      : '',
-    context.protocolMatch
-      ? `<protocol_context>
-  <protocol>${context.protocolMatch.entry.displayName}</protocol>
-  <type>${context.protocolMatch.entry.type}</type>
-  <trust_model>${context.protocolMatch.entry.trustModel}</trust_model>
-  <invariants>${context.protocolMatch.entry.invariants.join(' | ')}</invariants>
-  <heuristics>${protocolHeuristics.join(' | ')}</heuristics>
-  <runtime_signals>${(context.protocolRuntimeSignals ?? []).join(' | ')}</runtime_signals>
-</protocol_context>`
-      : '',
-    invariantTargets || '',
-    formatGuardAsymmetry(context),
-    formatLiabilityOmission(context),
-    context.testGapHints && context.testGapHints.length > 0
-      ? `<test_gap_hints>
-  ${context.testGapHints.join('\n  ')}
-</test_gap_hints>`
-      : '',
-    evidenceCorpus,
-    `<code_to_audit>
-${codeContent}
-</code_to_audit>`,
-  ].filter((s) => s && s.length > 0);
-
-  // VARIABLE TAIL — priorContext (round-N-specific) and memory bundles
-  // (per-hunter-type but may evolve as memory store changes). Postmortem
-  // attack memory is per-hunter so it COULD go in the prefix; placed in
-  // tail because the postmortem store updates more often than the audit
-  // corpus and we want to avoid cache invalidation churn.
-  const tailParts: string[] = [];
-  if (priorContext) tailParts.push(priorContext);
-  if (context.huntMemoryContext) {
-    tailParts.push(`<argus_memory>
-${context.huntMemoryContext}
-</argus_memory>`);
-  }
-  if (context.attackMemoryContext) tailParts.push(context.attackMemoryContext);
-  if (postMortemAttackMemory) tailParts.push(postMortemAttackMemory);
-
-  const cacheablePrefix = cacheableParts.join('\n\n');
-  const variableTail = tailParts.join('\n\n');
-  const prompt = variableTail.length > 0
-    ? `${cacheablePrefix}\n\n${variableTail}`
-    : cacheablePrefix;
-
-  return { prompt, cacheablePrefix, variableTail };
-}
-
-function evidenceRetrievalQuery(context: AuditContext, hunterType: HunterType, codeContent: string): string {
-  const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
-  return [
-    hunterType,
-    context.files.map((file) => file.path).join(' '),
-    hunterIntent?.targetSurfaces.join(' ') ?? '',
-    hunterIntent?.evidenceFocus.join(' ') ?? '',
-    context.protocolMatch?.entry.displayName ?? '',
-    context.protocolRuntimeSignals?.join(' ') ?? '',
-    codeContent.slice(0, 12_000),
-  ].join(' ');
-}
-
-function scoreEvidenceFile(
-  file: NonNullable<AuditContext['evidenceFiles']>[number],
-  queryTokens: Set<string>,
-): number {
-  let score = 0;
-  if (file.evidenceClass === 'config') score += 80;
-  if (file.evidenceClass === 'abi') score += 70;
-  if (file.evidenceClass === 'tests') score += 55;
-  if (file.evidenceClass === 'docs') score += 35;
-  if (/(^|\/)(deploy|deployments|script|scripts)(\/|$)/i.test(file.path)) score += 95;
-  if (/(address|oracle|keeper|multisig|proxy|upgrade|role|admin|owner|chain|fork|mainnet|config)/i.test(file.path)) score += 45;
-
-  const pathTokens = new Set(tokenizeFingerprintText(file.path));
-  for (const token of pathTokens) {
-    if (queryTokens.has(token)) score += 12;
-  }
-
-  const sample = file.content.slice(0, 12_000).toLowerCase();
-  for (const token of queryTokens) {
-    if (token.length >= 5 && sample.includes(token)) score += 2;
-  }
-  return score;
-}
-
-export function selectRelevantEvidenceFiles(
-  context: AuditContext,
-  hunterType: HunterType,
-  codeContent: string,
-  maxFiles = 32,
-): NonNullable<AuditContext['evidenceFiles']> {
-  const evidenceFiles = context.evidenceFiles ?? [];
-  if (evidenceFiles.length === 0 || maxFiles <= 0) return [];
-  const queryTokens = new Set(tokenizeFingerprintText(evidenceRetrievalQuery(context, hunterType, codeContent)));
-  return evidenceFiles
-    .map((file, index) => ({ file, index, score: scoreEvidenceFile(file, queryTokens) }))
-    .filter(({ file }) => file.chars <= 80_000)
-    .sort((a, b) => b.score - a.score || a.index - b.index)
-    .slice(0, maxFiles)
-    .map(({ file }) => file);
-}
-
-function formatEvidenceCorpus(context: AuditContext, hunterType: HunterType, codeContent: string): string {
-  const evidenceFiles = context.evidenceFiles ?? [];
-  if (evidenceFiles.length === 0) return '';
-
-  const selected = selectRelevantEvidenceFiles(context, hunterType, codeContent, 32);
-  if (selected.length === 0) {
-    return `<evidence_corpus count="${evidenceFiles.length}">
-  <note>Supporting evidence files were detected but omitted from hunter prompt due to size limits. Use repository tools for tests, configs, ABIs, deployments, docs, and scripts when needed.</note>
-</evidence_corpus>`;
-  }
-
-  const lines = [
-    `<evidence_corpus count="${evidenceFiles.length}" shown="${selected.length}">`,
-    '  <instruction>These files are supporting evidence only. They can explain deployment/config/test assumptions, but they do not confirm runtime exploitability without proof against audited source.</instruction>',
-  ];
-  for (const file of selected) {
-    lines.push(
-      `  <evidence_file path="${escapeXml(file.path)}" class="${escapeXml(file.evidenceClass ?? 'config')}">`,
-      escapeXml(truncateText(file.content, 4_000)),
-      '  </evidence_file>',
-    );
-  }
-  lines.push('</evidence_corpus>');
-  return lines.join('\n');
-}
-
-function formatInvariantTargets(context: AuditContext): string {
-  const targets = context.invariantTargets ?? [];
-  if (targets.length === 0) return '';
-
-  const lines = [
-    `<invariant_targets count="${targets.length}">`,
-    '  <!-- Treat these as work items. Strong findings and candidates should break one target or explain why no target applies. -->',
-  ];
-  for (const target of targets.slice(0, 16)) {
-    lines.push(
-      `  <target id="${escapeXml(target.id)}" type="${escapeXml(target.type)}" critical="${target.critical ? 'true' : 'false'}" source="${escapeXml(target.source)}">`,
-      `    <property>${escapeXml(truncateText(target.property, 420))}</property>`,
-      target.components.length > 0 ? `    <components>${escapeXml(target.components.join(' | '))}</components>` : '',
-      target.assets.length > 0 ? `    <assets>${escapeXml(target.assets.join(' | '))}</assets>` : '',
-      target.accountingVariables.length > 0 ? `    <accounting_variables>${escapeXml(target.accountingVariables.join(' | '))}</accounting_variables>` : '',
-      target.entrypoints.length > 0 ? `    <entrypoints>${escapeXml(target.entrypoints.join(' | '))}</entrypoints>` : '',
-      `    <probe>${escapeXml(target.expectedProbeType)}</probe>`,
-      target.breakSignals.length > 0 ? `    <break_signals>${escapeXml(target.breakSignals.join(' | '))}</break_signals>` : '',
-      target.predicate ? `    <invariant_shape>${escapeXml(truncateText(target.predicate.shape, 300))}</invariant_shape>` : '',
-      target.predicate && target.predicate.expectedGuard.length > 0 ? `    <expected_guard>${escapeXml(target.predicate.expectedGuard.join(' | '))}</expected_guard>` : '',
-      `  </target>`,
-    );
-  }
-  lines.push(`</invariant_targets>`);
-  return lines.filter(Boolean).join('\n');
-}
-
-function formatPostMortemAttackMemory(context: AuditContext, hunterType: HunterType): string {
-  const entry = context.protocolMatch?.entry;
-  if (!entry) return '';
-
-  const playbook = entry.postMortemAttackPlaybook ?? [];
-  const assignments = entry.hunterAssignments ?? [];
-  const hints = entry.memoryInjectionHints ?? [];
-
-  if (
-    playbook.length === 0 &&
-    assignments.length === 0 &&
-    hints.length === 0
-  ) {
-    return '';
-  }
-
-  const normalizedHunter = hunterType.toLowerCase();
-  const matchingAssignments = assignments.filter(assignment => {
-    const hunter = assignment.hunter.toLowerCase();
-    return hunter === normalizedHunter || hunter.includes(normalizedHunter);
-  });
-  const renderedAssignments = (matchingAssignments.length > 0 ? matchingAssignments : assignments)
-    .map(assignment => {
-      const lines = [
-        `    <assignment hunter="${escapeXml(assignment.hunter)}">`,
-        `      <goal>${escapeXml(assignment.goal)}</goal>`,
-      ];
-      // Profiles author these as string[] OR a single delimited string — coerce.
-      const playbookInputs = coerceStringArray(assignment.playbookInputs);
-      const passes = coerceStringArray(assignment.passes);
-      if (playbookInputs.length > 0) {
-        lines.push(`      <inputs>${playbookInputs.map(escapeXml).join(' | ')}</inputs>`);
-      }
-      if (passes.length > 0) {
-        lines.push(`      <passes>${passes.map(escapeXml).join(' | ')}</passes>`);
-      }
-      lines.push('    </assignment>');
-      return lines.join('\n');
-    })
-    .join('\n');
-
-  const renderedPlaybook = playbook
-    .map(item => {
-      // Profiles author these as string[] OR a single delimited string — coerce.
-      const waysToBreak = [...coerceStringArray(item.waysToBreak), ...coerceStringArray(item.waysToBreakSSV)];
-      const entryPoints = [...coerceStringArray(item.entryPoints), ...coerceStringArray(item.ssvEntryPoints)];
-      const lines = [
-        `    <incident name="${escapeXml(item.incident)}">`,
-        item.source ? `      <source>${escapeXml(item.source)}</source>` : '',
-        `      <attack_lesson>${escapeXml(item.attackLesson)}</attack_lesson>`,
-      ].filter(Boolean);
-      if (waysToBreak.length > 0) {
-        lines.push(`      <ways_to_break>${waysToBreak.map(escapeXml).join(' | ')}</ways_to_break>`);
-      }
-      if (entryPoints.length > 0) {
-        lines.push(`      <entry_points>${entryPoints.map(escapeXml).join(' | ')}</entry_points>`);
-      }
-      if (item.validImpactShape) {
-        lines.push(`      <valid_impact_shape>${escapeXml(item.validImpactShape)}</valid_impact_shape>`);
-      }
-      lines.push('    </incident>');
-      return lines.join('\n');
-    })
-    .join('\n');
-
-  return `<post_mortem_attack_memory priority="critical">
-  <instruction>Use these post-mortem-derived lessons as attack-generation memory for this hunter pass. They are higher priority than generic audit heuristics and must not be treated as background audit history or false-positive filters unless current-code evidence falsifies the path.</instruction>
-  <hunter>${escapeXml(hunterType)}</hunter>
-  ${
-    renderedAssignments
-      ? `<hunter_assignments>
-${renderedAssignments}
-  </hunter_assignments>`
-      : ''
-  }
-  ${
-    renderedPlaybook
-      ? `<attack_playbook>
-${renderedPlaybook}
-  </attack_playbook>`
-      : ''
-  }
-  ${
-    hints.length > 0
-      ? `<memory_injection_hints>
-    ${hints.map(escapeXml).join('\n    ')}
-  </memory_injection_hints>`
-      : ''
-  }
-</post_mortem_attack_memory>`;
 }
 
 function escapeXml(text: string | undefined | null): string {
@@ -2069,9 +1446,15 @@ export async function runCoordinator(
         // debug pass doesn't have to instrument from scratch.
         const batchKey = promiseBatchKeys[i] ?? 'unknown::0';
         const [hunterType, batchIdxStr] = batchKey.split('::');
-        const err = settled.reason instanceof Error
-          ? `${settled.reason.message}${settled.reason.stack ? '\n' + settled.reason.stack.split('\n').slice(1, 4).join('\n') : ''}`
-          : String(settled.reason);
+        if (isCodexPolicyRefusal(settled.reason)) {
+          pushPolicyRefusalHunterResult(allHunterResults, hunterOutputIssues, {
+            hunter: hunterType || 'unknown',
+            round: roundNum,
+            batch: Number(batchIdxStr) || 0,
+          });
+          continue;
+        }
+        const err = formatSettledError(settled.reason);
         allHunterResults.push({
           hunter: hunterType || 'unknown',
           round: roundNum,
@@ -2311,9 +1694,15 @@ export async function runCoordinator(
           waveCandidates.push(...r.candidates);
           metaFindingsCount += r.findings.length;
         } else {
-          const err = settled.reason instanceof Error
-            ? settled.reason.message
-            : String(settled.reason);
+          if (isCodexPolicyRefusal(settled.reason)) {
+            pushPolicyRefusalHunterResult(allHunterResults, hunterOutputIssues, {
+              hunter: owner.hunterType,
+              round: 0,
+              batch: owner.batchIdx,
+            });
+            continue;
+          }
+          const err = formatSettledError(settled.reason);
           allHunterResults.push({
             hunter: owner.hunterType,
             round: 0,
@@ -2368,13 +1757,15 @@ export async function runCoordinator(
   } else if (
     runMetaHunters &&
     endedEarlyAfterBarrenRoundOne &&
-    metaConfigs.some((config) => config.type === 'path-hunter') &&
+    metaConfigs.some((config) => config.type === 'path-hunter' || config.type === 'chain-hunter') &&
     context.surfaceContext?.scopeSufficiency === 'implementation-bearing' &&
     (context.recon.hunterSelectionMode ?? 'default') === 'guided'
   ) {
     const metaSpanId = tracer.startSpan('phase', 'hunt_meta_fallback', phaseSpanId);
-    const fallbackConfigs = metaConfigs.filter((config) => config.type === 'path-hunter');
-    console.error('\n[HUNT] Running fallback path-hunter pass after barren round 1...');
+    const fallbackConfigs = metaConfigs.filter(
+      (config) => config.type === 'path-hunter' || config.type === 'chain-hunter',
+    );
+    console.error('\n[HUNT] Running fallback chain/path-hunter pass after barren round 1...');
 
     type PromiseMeta = { hunterType: string; batchIdx: number };
     const metaPromises: Array<Promise<SingleRunResult>> = [];
@@ -2405,7 +1796,7 @@ export async function runCoordinator(
 
     for (let i = 0; i < metaResults.length; i++) {
       const settled = metaResults[i];
-      const owner = metaPromiseOwners[i] ?? { hunterType: 'path-hunter', batchIdx: 0 };
+      const owner = metaPromiseOwners[i] ?? { hunterType: 'chain-hunter', batchIdx: 0 };
       if (settled.status === 'fulfilled') {
         const r = settled.value;
         allHunterResults.push({
@@ -2441,9 +1832,15 @@ export async function runCoordinator(
         allCandidates.push(...r.candidates);
         metaFindingsCount += r.findings.length;
       } else {
-        const err = settled.reason instanceof Error
-          ? settled.reason.message
-          : String(settled.reason);
+        if (isCodexPolicyRefusal(settled.reason)) {
+          pushPolicyRefusalHunterResult(allHunterResults, hunterOutputIssues, {
+            hunter: owner.hunterType,
+            round: 0,
+            batch: owner.batchIdx,
+          });
+          continue;
+        }
+        const err = formatSettledError(settled.reason);
         allHunterResults.push({
           hunter: owner.hunterType,
           round: 0,
@@ -2461,7 +1858,7 @@ export async function runCoordinator(
     }
 
     tracer.endSpan(metaSpanId, { meta_findings: metaFindingsCount });
-    console.error(`[HUNT] Fallback path-hunter: ${metaFindingsCount} findings`);
+    console.error(`[HUNT] Fallback chain/path-hunter: ${metaFindingsCount} findings`);
   } else if (runMetaHunters && _meta.length > 0) {
     console.error(metaConfigs.length === 0
       ? '\n[HUNT] Skipping meta-hunters: disabled by memory policy'
@@ -2734,65 +2131,7 @@ async function runMetaHunterCall(
   ].filter(Boolean).join('\n\n');
 
   const codeContent = formatBatchCode(batch, context.profile.language);
-  // Per-hunter meta-task directive. Slot-graph and chain-hunter both need
-  // different framing than the original "compose stronger chains from prior
-  // findings or return empty" directive — verified broken in run9:
-  //   - slot-graph received the directive AND its own "judge each
-  //     hypothesis" prompt. The LLM tried to obey both, blew the output
-  //     budget on H-001, then emitted a fallback empty JSON.
-  //   - chain-hunter literally followed the directive and returned
-  //     `{"findings":[],"candidates":[]}` (31 chars) because prior
-  //     candidates were dominated by acknowledged-class re-discoveries —
-  //     no "stronger chain" existed by the directive's bar.
-  const synthesisDirective = (() => {
-    if (config.type === 'slot-graph') {
-      // Slot-graph's task is structured judgment of pre-computed
-      // (W, R, gates) hypotheses — NOT synthesis from prior findings.
-      // The <slot_graph_hypotheses> block is its input; the slot-graph.md
-      // prompt is its task. No meta directive needed.
-      return '';
-    }
-    if (config.type === 'chain-hunter' || config.type === 'path-hunter') {
-      // Chain-hunter composes multi-step chains. Allow it to emit
-      // candidates with `status: needs-context` for the most plausible
-      // chains even when they're not strictly STRONGER than prior
-      // findings — corroborating composition has value when prior
-      // candidates are mostly known classes.
-      //
-      // The "SHOULD NOT return empty" rule was added to fix run9's
-      // chain-hunter returning exactly `{}` on dominated-by-known-class
-      // priors. With slot-graph seeds now also injected, the input space
-      // is richer — but if seeds + invariants + prior all yield no
-      // plausible composition, forcing a low-quality emission just
-      // pollutes the falsifier. The directive now permits empty output
-      // when every source is genuinely weak.
-      return [
-        '<meta_hunter_task>',
-        'You compose multi-step attack chains across the relational graph using prior findings, slot-graph composition seeds, and protocol invariants as seed material.',
-        'Emit:',
-        '  1. A FINDING when a composed chain demonstrates a NEW exploit not visible in any single prior root cause.',
-        '  2. A CANDIDATE (status: needs-context) for the most plausible composed chain you can build from the prior material, even if you cannot prove novelty.',
-        '  3. A FINDING when a code path violates one of the explicit `<protocol_invariants>` listed below.',
-        'You MAY return an empty result ONLY if ALL of the following hold:',
-        '  (a) `<slot_graph_composition_seeds>` is absent or contains no seed with non-trivial graph fan-out reachable from an attacker-controlled entry, AND',
-        '  (b) `<prior_audit_context>` contains only acknowledged-class re-discoveries with no composable extension, AND',
-        '  (c) No protocol invariant has a defensible violation path through the relational graph.',
-        'Otherwise, emit the strongest candidate-grade composition you can defend and let the falsifier disprove it. Forcing weak compositions when all three inputs are genuinely empty just pollutes the ledger.',
-        '</meta_hunter_task>',
-      ].join('\n');
-    }
-    // Default meta-hunter directive (adversarial + future meta types).
-    return [
-      '<meta_hunter_task>',
-      'You are operating on deduplicated root causes from earlier rounds, not fresh raw findings.',
-      'Only emit a finding if you either:',
-      '1. compose multiple prior root causes into a new exploit chain, or',
-      '2. discover a materially broader root cause that collapses weaker variants into one stronger attack-centric report.',
-      '3. find a code path that violates one of the explicit `<protocol_invariants>` listed below.',
-      'If you cannot produce a stronger synthesized attack than the prior root causes/candidates already imply, AND no invariant-violation path exists, return {"findings":[],"candidates":[]}.',
-      '</meta_hunter_task>',
-    ].join('\n');
-  })();
+  const synthesisDirective = buildMetaHunterSynthesisDirective(config.type);
   const payload = buildHunterPayload(
     priorContext,
     context,

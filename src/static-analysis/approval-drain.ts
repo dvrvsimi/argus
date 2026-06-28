@@ -24,18 +24,14 @@
  * "unprotected setter") — 12 false positives on audited Polymarket. The precise SwapNet case is
  * dispatch to a function PARAMETER, which `dispatchTargetIsParam` isolates.
  *
- * ⚠️ NOT WIRED YET — the param arm cut Polymarket FPs from 12 → 9 but did not clear the < 3
- * precision gate, so the orchestrator does NOT yet compute/inject these leads. Two residual
- * false-positive classes on audited polymarket-v2 (2026-06-08):
- *   1. param-indexed TRUSTED REGISTRY: `addr = registry[param]; ICallee(addr).f(...)` (Router's
- *      `moduleById[_conditionId.moduleId()]`). `is_dependent` flags the destination because the
- *      mapping VALUE transitively depends on the param KEY, but the registry is admin-curated —
- *      the attacker selects a registered module by id, not a raw address. Needs the param arm to
- *      distinguish "destination IS the param" from "destination is a state read keyed BY the param".
- *   2. privilege-detection gap: genuine param dispatch (`ICallee(_module).f()`) inside an
- *      `onlyAdmin` function that slither's `is_protected()` fails to flag, so `isPrivileged` is
- *      unset and the privilege filter lets it through.
- * Until both are addressed this detector stays uncomputed by the orchestrator.
+ * WIRED (precision-validated). FP history on audited polymarket-v2: 12 (raw hasAttackerControlledDispatch)
+ * → 9 (param-only) → 0 after two refinements:
+ *   A1 (extractor, _destination_depends_on_param): a RAW attacker target depends ONLY on a param;
+ *      `registry[param]` (Router.moduleById) ALSO depends on the registry state var. Require
+ *      param-dependence AND no state-var dependence → drops the registry-lookup FPs.
+ *   A2 (here, privilegedByModifier): slither's is_protected() misses some `onlyAdmin`-style
+ *      modifiers; treat any access-control-shaped modifier as privileged for the filter.
+ * 0 leads on audited polymarket-v2 (clean precision). Recall validated on synthetic fixtures only.
  */
 
 import type { ApprovalDrainLead } from '../types/index.js';
@@ -54,6 +50,18 @@ function attackerReachable(s: SiteDescriptor): boolean {
   return s.functionVisibility === 'external' || s.functionVisibility === 'public';
 }
 
+// A2 fallback: slither's `is_protected()` misses some access-control modifiers (e.g. a custom
+// `onlyAdmin`/`onlyOperator` whose msg.sender check it can't see), leaving `isPrivileged` unset on
+// genuinely admin-gated functions. Treat any function carrying an access-control-shaped modifier
+// as privileged for THIS filter — a param-dispatch behind `onlyAdmin` is not attacker-reachable, so
+// excluding it removes FPs; the only cost is missing a "drain" that is itself admin-only (not a bug).
+const PRIVILEGE_MODIFIER =
+  /^only|\brole\b|owner|admin|operator|govern|manager|authoriz|guardian|onlyself/i;
+
+function privilegedByModifier(s: SiteDescriptor): boolean {
+  return (s.modifiers ?? []).some((m) => PRIVILEGE_MODIFIER.test(m));
+}
+
 export function findApprovalDrains(
   artifact: SlotGraphArtifact,
   opts: { minScore?: number; maxLeads?: number } = {},
@@ -69,7 +77,7 @@ export function findApprovalDrains(
   // Aggregate per function (the dispatch is a function property; one lead per function).
   const byFn = new Map<string, { site: SiteDescriptor; valueBearing: boolean }>();
   for (const s of [...artifact.writes, ...artifact.reads]) {
-    if (!s.dispatchTargetIsParam || s.isPrivileged === true || !attackerReachable(s)) continue;
+    if (!s.dispatchTargetIsParam || s.isPrivileged === true || privilegedByModifier(s) || !attackerReachable(s)) continue;
     const key = `${s.contract}::${s.function}`;
     const vb = valueBearing(s.slotId);
     const existing = byFn.get(key);

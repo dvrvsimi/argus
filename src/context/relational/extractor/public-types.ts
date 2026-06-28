@@ -1,0 +1,29 @@
+import type { RelationalGraph } from '../../../types/index.js';
+
+export interface ExtractOptions {
+  repoRoot: string;
+  forceFallback?: boolean;
+}
+
+export interface ExtractResult {
+  graph: RelationalGraph;
+  extractor: 'fallback' | 'empty';
+}
+
+export interface SlitherOverlayOptions {
+  repoRoot: string;
+  slitherPath?: string;
+  slitherTimeoutMs?: number;
+}
+
+export interface SlitherOverlayResult {
+  edges: Array<{
+    fromContract: string;
+    fromFunction: string;
+    toContract: string;
+    toFunction: string;
+    callType: 'internal' | 'external';
+  }>;
+  succeeded: boolean;
+  note: string;
+}

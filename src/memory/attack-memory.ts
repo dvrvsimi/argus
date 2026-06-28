@@ -3,7 +3,8 @@ import { existsSync } from 'fs';
 import { basename, join } from 'path';
 
 import type { ChainType } from '../types/index.js';
-import { manualRunDir, memoryDir, reportsDir } from '../runtime/paths.js';
+import { listKnownReportJsonPaths } from '../report/registry.js';
+import { manualRunDir, memoryDir } from '../runtime/paths.js';
 
 function normalizeIdentifier(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'unknown';
@@ -36,10 +37,6 @@ function readNdjsonLines<T>(text: string): T[] {
 
 function toNdjson(records: unknown[]): string {
   return records.map((record) => JSON.stringify(record)).join('\n') + (records.length > 0 ? '\n' : '');
-}
-
-function isReportJson(name: string): boolean {
-  return name.endsWith('.json') && !name.endsWith('.trace.json') && !name.endsWith('.metrics.json') && !name.includes('crash');
 }
 
 function extractConcepts(...parts: Array<string | undefined>): string[] {
@@ -908,33 +905,29 @@ export class AttackMemoryStore {
     let runtimeAssumptions: RuntimeAssumption[] = [];
     let duplicateRisks: DuplicateRisk[] = [];
 
-    const reports = reportsDir();
-    if (existsSync(reports)) {
-      for (const file of await readdir(reports)) {
-        if (!isReportJson(file)) continue;
-        const source = `reports/${file}`;
-        try {
-          const report = JSON.parse(await readFile(join(reports, file), 'utf-8')) as Record<string, unknown>;
-          const candidates = Array.isArray(report.candidates) ? report.candidates as ReportCandidateLike[] : [];
-          for (const raw of candidates) {
-            const candidate = candidateFromReport(report, raw, source);
-            if (!candidate) continue;
-            candidateLedger.push(candidate);
-            const smell = smellFromCandidate(candidate);
-            if (smell) stillSmells.push(smell);
-            const runtime = runtimeFromCandidate(candidate);
-            if (runtime) runtimeAssumptions.push(runtime);
-            const duplicate = duplicateFromCandidate(candidate);
-            if (duplicate) duplicateRisks.push(duplicate);
-          }
-          const findings = Array.isArray(report.findings) ? report.findings as Record<string, unknown>[] : [];
-          for (const raw of findings) {
-            const falsification = falsificationFromFinding(report, raw, source);
-            if (falsification) falsifications.push(falsification);
-          }
-        } catch {
-          continue;
+    for (const jsonPath of await listKnownReportJsonPaths()) {
+      const source = jsonPath;
+      try {
+        const report = JSON.parse(await readFile(jsonPath, 'utf-8')) as Record<string, unknown>;
+        const candidates = Array.isArray(report.candidates) ? report.candidates as ReportCandidateLike[] : [];
+        for (const raw of candidates) {
+          const candidate = candidateFromReport(report, raw, source);
+          if (!candidate) continue;
+          candidateLedger.push(candidate);
+          const smell = smellFromCandidate(candidate);
+          if (smell) stillSmells.push(smell);
+          const runtime = runtimeFromCandidate(candidate);
+          if (runtime) runtimeAssumptions.push(runtime);
+          const duplicate = duplicateFromCandidate(candidate);
+          if (duplicate) duplicateRisks.push(duplicate);
         }
+        const findings = Array.isArray(report.findings) ? report.findings as Record<string, unknown>[] : [];
+        for (const raw of findings) {
+          const falsification = falsificationFromFinding(report, raw, source);
+          if (falsification) falsifications.push(falsification);
+        }
+      } catch {
+        continue;
       }
     }
 

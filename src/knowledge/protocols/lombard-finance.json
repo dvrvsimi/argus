@@ -2,7 +2,12 @@
   "id": "lombard-finance",
   "displayName": "Lombard Finance (LBTC)",
   "type": "bitcoin-lst",
-  "fingerprint": "BTC LST on Babylon; cross-chain via Bascule attestation + Consortium signing; CCIP/LayerZero/IBC adapters",
+  "_fingerprintNote": "[SCHEMA-2] fingerprint was a PROSE STRING — scoreMatch returns 0 for that (string is truthy so it passes the !fingerprint guard, but fp.deps/fp.symbols are undefined → total 0 → can never fingerprint-match; matched only via the derived immunefi slug). Converted to an object from the prose: 'BTC LST on Babylon; cross-chain via Bascule attestation + Consortium signing; CCIP/LayerZero/IBC adapters'. Deps best-effort (unverified vs the live repo); symbols are the distinctive Lombard names.",
+  "fingerprint": {
+    "symbols": ["Bascule", "Consortium", "LBTC"],
+    "deps": ["@chainlink/contracts-ccip", "@layerzerolabs"],
+    "dirs": ["bascule", "consortium", "bridge", "adapters"]
+  },
   "bountyMeta": {
     "program": "https://immunefi.com/bug-bounty/lombard-finance/",
     "informationPage": "https://immunefi.com/bug-bounty/lombard-finance/information/",

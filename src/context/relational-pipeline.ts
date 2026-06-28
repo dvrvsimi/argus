@@ -12,10 +12,11 @@ import { join } from 'path';
 import type {
   RelationalContext,
   RelationalGraph,
+  RelationalQualitySummary,
 } from '../types/index.js';
 import type { MemorySeedsMap } from './relational-rank.js';
 
-import { augmentGraph } from './relational-augment.js';
+import { augmentGraph } from './relational/augmentation.js';
 import {
   computeFileKey,
   computeRepoHashPrefix,
@@ -25,13 +26,18 @@ import {
   type CacheOptions,
 } from './relational-cache.js';
 import {
-  applySlitherOverlay,
   emptyGraph,
   extractFileGraph,
-  extractRepoCallGraph,
   mergeGraphs,
-} from './relational-extract.js';
-import { buildRelationalContext } from './relational-inject.js';
+} from './relational/parser.js';
+import {
+  applySlitherOverlay,
+  extractRepoCallGraph,
+} from './relational/overlay.js';
+import {
+  summarizeRelationalGraphQuality,
+} from './relational/quality.js';
+import { buildRelationalContext } from './relational/rendering.js';
 import { type RankableHunter } from './relational-rank.js';
 
 export interface PipelineOptions {
@@ -79,6 +85,7 @@ export interface PipelineResult {
     extractionMs: number;
     totalNodes: number;
     totalEdges: number;
+    quality: RelationalQualitySummary;
     /** Token estimate of each per-hunter injection slice. */
     perHunterTokens: Record<string, number>;
     /** Memory-seed builder stats when a provider was supplied; otherwise undefined. */
@@ -177,6 +184,7 @@ export async function runRelationalPipeline(
   });
 
   const extractionMs = Date.now() - start;
+  const quality = summarizeRelationalGraphQuality(merged);
   const stats: PipelineResult['stats'] = {
     totalFiles: options.files.length,
     solidityFiles: solFiles.length,
@@ -186,6 +194,7 @@ export async function runRelationalPipeline(
     extractionMs,
     totalNodes: merged.nodes.size,
     totalEdges: merged.edges.length,
+    quality,
     perHunterTokens: {},
   };
 
@@ -194,6 +203,15 @@ export async function runRelationalPipeline(
   );
   log(`[GRAPH] Cached ${cacheReused}/${solFiles.length} files reused, ${cacheMissed} extracted`);
   log(`[GRAPH] Slither overlay: ${slitherNote}`);
+  log(
+    `[GRAPH] Call resolution: ${quality.resolvedCallEdges}/${quality.callEdges} resolved ` +
+    `(${quality.resolvedQualifiedCallEdges} qualified, ${quality.resolvedBareCallEdges} bare), ` +
+    `${quality.unresolvedCallEdges} unresolved (${quality.unresolvedQualifiedCallEdges} qualified, ${quality.unresolvedBareCallEdges} bare)`,
+  );
+  const typedResolutionMisses = Math.max(0, quality.unresolvedQualifiedCallEdges - quality.lowLevelCallEdges);
+  if (quality.callEdges > 0 && typedResolutionMisses / quality.callEdges >= 0.25) {
+    log('[GRAPH][WARN] High unresolved qualified-call rate; receiver/member-type resolution is likely the current bottleneck');
+  }
 
   // ─── Memory seeds (optional) ──────────────────────────────────────────
   // Builder runs AFTER extraction + augmentation so it can resolve

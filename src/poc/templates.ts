@@ -113,6 +113,7 @@ ${contractDecls}
 
     function setUp() public {
         vm.createSelectFork("${params.rpcUrl}", ${params.blockNumber});
+        require(block.chainid == ${params.chainId}, "RPC chain != --chain-id"); // [CORR-6] make the required chainId load-bearing
     }
 
     function test_exploit() public {
@@ -274,6 +275,7 @@ ${contractDecls}
 
     function setUp() public {
         vm.createSelectFork("${params.rpcUrl}", ${params.blockNumber});
+        require(block.chainid == ${params.chainId}, "RPC chain != --chain-id"); // [CORR-6] make the required chainId load-bearing
 
         // Deploy attacker contract
         // Max reentries — adjust based on gas limit / exploit requirements

@@ -1,6 +1,6 @@
 import { execFile } from 'child_process';
-import { existsSync } from 'fs';
-import { join } from 'path';
+import { existsSync, readdirSync, statSync } from 'fs';
+import { join, relative } from 'path';
 import type { ChainType, FileContent, Framework } from '../types/index.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
@@ -47,6 +47,17 @@ export interface InvariantExecutionProbeRun {
 
 const DEFAULT_MAX_INVARIANT_PROBES = 8;
 
+const NESTED_HARNESS_IGNORE_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'lib',
+  'out',
+  'artifacts',
+  'cache',
+  'broadcast',
+  'coverage',
+]);
+
 const PROBE_RISK_TERMS: Array<[RegExp, number]> = [
   [/\b(drain|theft|steal|loss|lost|under[- ]?backed|unbacked|insolv\w*|over[- ]?credit\w*)\b/i, 45],
   [/\b(conservation|solvency|liquidat\w*|commingled|settlement|debt|deficit)\b/i, 35],
@@ -78,6 +89,86 @@ function probeText(plan: InvariantProbePlan): string {
     plan.recipe?.breakSignals.join(' ') ?? '',
     plan.recipe?.assertions.join(' ') ?? '',
   ].join(' ');
+}
+
+function isForgeBuildCommand(command: string, args: string[]): boolean {
+  return command === 'forge' && args[0] === 'build';
+}
+
+function findNestedHarnessRoots(
+  repoPath: string,
+  names: string[],
+  maxDepth = 3,
+): string[] {
+  const roots: Array<{ path: string; depth: number; priority: number }> = [];
+  const visit = (dir: string, depth: number): void => {
+    if (depth > maxDepth) return;
+    if (names.some((name) => existsSync(join(dir, name)))) {
+      const rel = relative(repoPath, dir);
+      const lower = rel.toLowerCase();
+      roots.push({
+        path: dir,
+        depth,
+        priority:
+          /\bdeployed\b/.test(lower) ? 0 :
+            /\bsrc\b|\bcontracts\b/.test(lower) ? 1 :
+              2,
+      });
+      return;
+    }
+
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (NESTED_HARNESS_IGNORE_DIRS.has(entry)) continue;
+      const child = join(dir, entry);
+      try {
+        if (statSync(child).isDirectory()) visit(child, depth + 1);
+      } catch {
+        // Ignore disappearing or unreadable children during bounded discovery.
+      }
+    }
+  };
+
+  visit(repoPath, 0);
+  return roots
+    .sort((a, b) =>
+      a.depth - b.depth ||
+      a.priority - b.priority ||
+      a.path.localeCompare(b.path),
+    )
+    .map((root) => root.path);
+}
+
+async function runCommandAtNestedRoot(
+  repoPath: string,
+  roots: string[],
+  command: string,
+  args: string[],
+  timeoutMs: number,
+): Promise<ExecutionProbeResult | null> {
+  const root = roots[0];
+  if (!root || root === repoPath) return null;
+  const result = await runCommand(command, args, root, timeoutMs);
+  const rel = relative(repoPath, root) || '.';
+  return {
+    ...result,
+    reason: result.reason
+      ? `nested harness root=${rel}; ${result.reason}`
+      : `nested harness root=${rel}`,
+  };
+}
+
+function hasViaIrArg(args: string[]): boolean {
+  return args.includes('--via-ir') || args.includes('--via_ir');
+}
+
+function isStackTooDeepCompileFailure(text: string): boolean {
+  return /\bstack too deep\b/i.test(text) && /\bvia-ir\b|\bviaIR\b/i.test(text);
 }
 
 function scoreInvariantProbePlan(plan: InvariantProbePlan): number {
@@ -162,6 +253,22 @@ function runCommand(
         }
         if (err.signal === 'SIGTERM' || err.signal === 'SIGKILL') {
           resolve({ ...output, status: 'timeout', failureKind: 'timeout', reason: `${command} exceeded ${timeoutMs / 1000}s timeout` });
+          return;
+        }
+        const combinedOutput = [stdout, stderr, error.message].filter(Boolean).join('\n');
+        if (
+          isForgeBuildCommand(command, args) &&
+          !hasViaIrArg(args) &&
+          isStackTooDeepCompileFailure(combinedOutput)
+        ) {
+          runCommand(command, [...args, '--via-ir'], cwd, timeoutMs).then((retry) => {
+            resolve({
+              ...retry,
+              reason: retry.reason
+                ? `retried with --via-ir after stack-too-deep compile failure; ${retry.reason}`
+                : 'retried with --via-ir after stack-too-deep compile failure',
+            });
+          });
           return;
         }
         const failed = { ...output, status: 'failed' as const, reason: error.message };
@@ -257,6 +364,10 @@ export async function runRepositoryExecutionProbe(
   const hasHardhat = existsSync(join(repoPath, 'hardhat.config.ts')) || existsSync(join(repoPath, 'hardhat.config.js'));
   const hasCargo = existsSync(join(repoPath, 'Cargo.toml'));
   const hasAnchor = existsSync(join(repoPath, 'Anchor.toml'));
+  const nestedFoundryRoots = hasFoundry ? [] : findNestedHarnessRoots(repoPath, ['foundry.toml', 'remappings.txt']);
+  const nestedHardhatRoots = hasHardhat ? [] : findNestedHarnessRoots(repoPath, ['hardhat.config.ts', 'hardhat.config.js']);
+  const nestedAnchorRoots = hasAnchor ? [] : findNestedHarnessRoots(repoPath, ['Anchor.toml']);
+  const nestedCargoRoots = hasCargo ? [] : findNestedHarnessRoots(repoPath, ['Cargo.toml']);
 
   if (chain === 'evm' && hasHardhat && framework === 'hardhat') {
     return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs);
@@ -266,16 +377,36 @@ export async function runRepositoryExecutionProbe(
     return runCommand('forge', ['build'], repoPath, timeoutMs);
   }
 
+  if (chain === 'evm' && nestedFoundryRoots.length > 0) {
+    const result = await runCommandAtNestedRoot(repoPath, nestedFoundryRoots, 'forge', ['build'], timeoutMs);
+    if (result) return result;
+  }
+
   if (chain === 'evm' && hasHardhat) {
     return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs);
+  }
+
+  if (chain === 'evm' && nestedHardhatRoots.length > 0) {
+    const result = await runCommandAtNestedRoot(repoPath, nestedHardhatRoots, 'npx', ['hardhat', 'compile'], timeoutMs);
+    if (result) return result;
   }
 
   if (chain === 'solana' && hasAnchor) {
     return runCommand('anchor', ['build'], repoPath, timeoutMs);
   }
 
+  if (chain === 'solana' && nestedAnchorRoots.length > 0) {
+    const result = await runCommandAtNestedRoot(repoPath, nestedAnchorRoots, 'anchor', ['build'], timeoutMs);
+    if (result) return result;
+  }
+
   if ((chain === 'solana' || chain === 'stellar') && hasCargo) {
     return runCommand('cargo', ['test', '--no-run'], repoPath, timeoutMs);
+  }
+
+  if ((chain === 'solana' || chain === 'stellar') && nestedCargoRoots.length > 0) {
+    const result = await runCommandAtNestedRoot(repoPath, nestedCargoRoots, 'cargo', ['test', '--no-run'], timeoutMs);
+    if (result) return result;
   }
 
   return {

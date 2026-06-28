@@ -227,8 +227,25 @@ async function fetchText(url: string): Promise<string> {
   return response.text();
 }
 
+// [SEC-1] Decode a single-quoted JS string literal scraped from block-explorer HTML
+// (e.g. `var editor_contractJsonData = '...'`). NEVER use Function()/eval here — the
+// captured content is attacker-influenceable (anyone can verify a contract whose
+// source embeds `'; <payload>; '`), so executing it is remote code execution. This is a
+// pure escape-sequence decoder matching the escapes explorers emit.
 function decodeEmbeddedJsString(raw: string): string {
-  return Function(`"use strict"; return '${raw}';`)() as string;
+  return raw.replace(/\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[\s\S])/g, (_m, esc: string) => {
+    if (esc[0] === 'u' || esc[0] === 'x') return String.fromCharCode(parseInt(esc.slice(1), 16));
+    switch (esc) {
+      case 'n': return '\n';
+      case 'r': return '\r';
+      case 't': return '\t';
+      case 'b': return '\b';
+      case 'f': return '\f';
+      case 'v': return '\v';
+      case '0': return '\0';
+      default: return esc; // \' \" \\ \/ and any other escaped char → the literal char
+    }
+  });
 }
 
 function decodeHtmlEntities(value: string): string {

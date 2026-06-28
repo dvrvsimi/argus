@@ -754,17 +754,27 @@ def _destination_depends_on_param(
     which produced 12 false approval-drain leads on audited polymarket-v2.
     This is the PRECISE attacker-controlled-dispatch signal: the call
     target is supplied by the caller on this single call. Protocol-agnostic;
-    no method-name list."""
+    no method-name list.
+
+    A1 refinement: a RAW caller-supplied target depends ONLY on a parameter;
+    `registry[param]` (e.g. `moduleById[id]`) ALSO depends on the `registry`
+    state variable. So require dependence on a param AND the ABSENCE of any
+    state-variable dependence — otherwise the destination was read from
+    storage (an admin-curated mapping / trusted immutable), not a raw
+    attacker address. This drops the registry-lookup false positives that
+    bare param-dependence flagged on audited polymarket-v2 (Router.split etc.)."""
     if destination is None:
         return False
     fn_label = (
         f"{function.contract.name}.{function_label(function)}"
         if getattr(function, "contract", None) else function_label(function)
     )
+    depends_on_param = False
     for param in function.parameters:
         try:
             if is_dependent(destination, param, function):
-                return True
+                depends_on_param = True
+                break
         except Exception as e:  # noqa: BLE001
             bucket.warn(
                 diagnostics,
@@ -773,7 +783,24 @@ def _destination_depends_on_param(
                 f"raised: {e}",
             )
             continue
-    return False
+    if not depends_on_param:
+        return False
+    # A1: exclude storage-derived destinations (registry[param] / trusted immutables).
+    contract = getattr(function, "contract", None)
+    if contract is not None:
+        for state_var in contract.state_variables:
+            try:
+                if is_dependent(destination, state_var, function):
+                    return False
+            except Exception as e:  # noqa: BLE001
+                bucket.warn(
+                    diagnostics,
+                    "is-dependent-statevar-raised",
+                    f"is_dependent(destination, state_var={state_var.name}, "
+                    f"{fn_label}) raised: {e}",
+                )
+                continue
+    return True
 
 
 def _slot_param_taint(

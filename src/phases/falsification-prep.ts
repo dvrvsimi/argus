@@ -8,6 +8,7 @@ import {
   inferGenericSurfaceContext,
 } from '../context/surface-context.js';
 import type { InvariantTarget } from '../invariants/targets.js';
+import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
 import { formatValidationMemoryContext, type MemoryStore } from '../memory/store.js';
 import type { FileContent, FindingV2, RelationalGraph, SurfaceContext } from '../types/index.js';
 import type { FalsificationContext } from '../verify/falsifier.js';
@@ -33,6 +34,7 @@ export interface BuildFalsificationContextInput {
   executionProbe?: ExecutionProbeResult;
   invariantProbeResults?: InvariantExecutionProbeResult[];
   invariantProbePlans?: InvariantProbePlan[];
+  materializedProbeSet?: MaterializedProbeSet | null;
   surfaceContext?: SurfaceContext;
   memoryStore: MemoryStore;
   /**
@@ -100,6 +102,7 @@ export async function buildFalsificationContext(
     executionProbe: input.executionProbe,
     invariantProbeResults: input.invariantProbeResults,
     invariantProbePlans: input.invariantProbePlans,
+    materializedProbeSet: input.materializedProbeSet,
     excludedAttackClasses,
     ledgerModel: extractLedgerModel(input.files),
     relationalGraph: input.relationalGraph,

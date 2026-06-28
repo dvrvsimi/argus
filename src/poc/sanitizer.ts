@@ -153,14 +153,13 @@ export function sanitizeSoliditySource(source: string): SanitizeResult {
   // ─── Pass 6: Cheatcode Signature Fixes ────────────────────────────────
   // Common LLM mistakes with Foundry cheatcodes:
   //   - vm.prank() used when vm.startPrank()/vm.stopPrank() intended
-  //   - vm.deal() instead of deal()
   //   - vm.warp vs vm.roll confusion (timestamp vs block number)
-
-  // Fix vm.deal() → deal() (it's a Test.sol helper, not a vm cheatcode)
-  if (/\bvm\.deal\s*\(/.test(s)) {
-    s = s.replace(/\bvm\.deal\s*\(/g, 'deal(');
-    fixes.push('Fixed vm.deal() → deal() (Test.sol helper)');
-  }
+  //
+  // NOTE: do NOT rewrite vm.deal( → deal(. `vm.deal(address,uint256)` IS a real
+  // Foundry cheatcode (sets ETH balance); the 3-arg `deal(token,to,amount)` is the
+  // StdCheats ERC20 helper and the 2-arg `deal` just forwards to vm.deal. A blanket
+  // rewrite corrupts valid ETH-funding PoCs (arity error → compile failure → can
+  // demote a real finding). [CORR-3]
 
   // ─── Pass 7: Clean up blank lines ────────────────────────────────────
   // LLMs sometimes produce excessive blank lines

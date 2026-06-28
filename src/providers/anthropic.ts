@@ -19,6 +19,7 @@ import type {
   ModelCallResult,
   ToolCallRecord,
 } from './types.js';
+import { joinCacheableUserPrompt } from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
 
 // ─── Retry / Timeout Configuration ──────────────────────────────────────────
@@ -274,11 +275,7 @@ export class AnthropicProvider implements ModelProvider {
       // happened. The cache benefit (~$3-4/Midnight-run) only realizes on
       // the claude-direct provider path; this provider just stays
       // semantically equivalent.
-      const promptForSdk =
-        typeof options.cacheableUserPrefix === 'string' &&
-        options.cacheableUserPrefix.length > 0
-          ? `${options.cacheableUserPrefix}\n\n${options.prompt}`
-          : options.prompt;
+      const promptForSdk = joinCacheableUserPrompt(options);
       const q: Query = query({
         prompt: promptForSdk,
         options: {

@@ -425,6 +425,10 @@ async function callLLM(
 
 // ─── Compilation ────────────────────────────────────────────────────────────
 
+function isStackTooDeepCompileFailure(text: string): boolean {
+  return /\bstack too deep\b/i.test(text) && /\bvia-ir\b|\bviaIR\b/i.test(text);
+}
+
 /**
  * Attempt to compile a Solidity test file using forge build.
  * Returns structured errors if compilation fails.
@@ -442,9 +446,36 @@ function compileTest(workDir: string, _testFile: string, timeout: number): { suc
     const execError = err as { stderr?: string; stdout?: string };
     const stderr = execError.stderr || '';
     const stdout = execError.stdout || '';
+    const output = `${stderr}\n${stdout}`;
+
+    if (isStackTooDeepCompileFailure(output)) {
+      try {
+        execSync(`forge build --via-ir --root "${workDir}"`, {
+          encoding: 'utf-8',
+          timeout,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          cwd: workDir,
+        });
+        return { success: true, errors: [] };
+      } catch (retryErr: unknown) {
+        const retryError = retryErr as { stderr?: string; stdout?: string };
+        const retryOutput = `${retryError.stderr || ''}\n${retryError.stdout || ''}`;
+        const retryErrorLines = retryOutput
+          .split('\n')
+          .filter(l => /error|Error|-->/.test(l))
+          .slice(0, 20);
+
+        return {
+          success: false,
+          errors: retryErrorLines.length > 0
+            ? ['Retried with --via-ir after stack-too-deep failure:', ...retryErrorLines]
+            : ['Compilation failed after retrying with --via-ir'],
+        };
+      }
+    }
 
     // Parse forge compilation errors into structured messages
-    const errorLines = (stderr + '\n' + stdout)
+    const errorLines = output
       .split('\n')
       .filter(l => /error|Error|-->/.test(l))
       .slice(0, 20); // Cap at 20 error lines to avoid token waste

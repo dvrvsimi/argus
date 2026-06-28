@@ -3,8 +3,8 @@ import { readFileSync } from 'fs';
 
 import { rankPairs } from '../../src/static-analysis/slot-graph-ranker.js';
 import type { ReachPair, SiteDescriptor } from '../../src/static-analysis/slot-graph-types.js';
-import { formatGuardAsymmetry, formatLiabilityOmission } from '../../src/agents/coordinator.js';
-import type { AuditContext, GuardAsymmetryLead, LiabilityOmissionLead } from '../../src/types/index.js';
+import { formatGuardAsymmetry, formatLiabilityOmission, formatApprovalDrain, formatCompositeChains, formatDeploymentFrontier } from '../../src/agents/coordinator.js';
+import type { AuditContext, GuardAsymmetryLead, LiabilityOmissionLead, ApprovalDrainLead } from '../../src/types/index.js';
 
 /**
  * The two "phantom connection" fixes — relational-seeds keyed on repoPath, and
@@ -61,6 +61,7 @@ describe('slot-graph ranker consumes the protocol compositeAttackProfile', () =>
 // ─── 2. Slim call-site guards (behavior proven above + in relational-seeds.test.ts) ──
 
 const ORCH = readFileSync(new URL('../../src/orchestrator-v2.ts', import.meta.url), 'utf8');
+const COORDINATOR_PROMPTS = readFileSync(new URL('../../src/agents/coordinator-prompts.ts', import.meta.url), 'utf8');
 
 function blockAfter(marker: string, window = 400): string {
   const idx = ORCH.indexOf(marker);
@@ -92,8 +93,7 @@ describe('orchestrator call-site guards', () => {
   });
 
   it('coordinator injects the guard-asymmetry block into the cacheable hunter prefix', () => {
-    const src = readFileSync('src/agents/coordinator.ts', 'utf8');
-    expect(src).toMatch(/formatGuardAsymmetry\(context\),/);
+    expect(COORDINATOR_PROMPTS).toMatch(/formatGuardAsymmetry\(context\),/);
   });
 });
 
@@ -135,6 +135,70 @@ describe('liability-omission hunter-payload block + wiring', () => {
   it('orchestrator computes leads and the coordinator injects the block', () => {
     expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/findLiabilityOmissions\(relationalGraph\)/);
     expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/\n\s*liabilityOmissionLeads,/);
-    expect(readFileSync('src/agents/coordinator.ts', 'utf8')).toMatch(/formatLiabilityOmission\(context\),/);
+    expect(COORDINATOR_PROMPTS).toMatch(/formatLiabilityOmission\(context\),/);
+  });
+});
+
+describe('approval-drain hunter-payload block + wiring', () => {
+  const lead: ApprovalDrainLead = {
+    contract: 'Router', function: 'swap', file: 'Router.sol', line: 12, visibility: 'external',
+    slotId: 'Router::balances', valueBearing: true, viaDelegatecall: false, alsoTaintedWrite: false,
+    score: 0.75, rationale: 'dispatches to an attacker-controlled target',
+  };
+  it('renders an <approval_drain> block (with the function + rationale) when leads exist', () => {
+    const block = formatApprovalDrain({ approvalDrainLeads: [lead] } as AuditContext);
+    expect(block).toContain('<approval_drain');
+    expect(block).toContain('Router.swap');
+    expect(block).toContain('attacker-controlled target');
+  });
+  it('emits nothing when there are no leads', () => {
+    expect(formatApprovalDrain({ approvalDrainLeads: [] } as AuditContext)).toBe('');
+    expect(formatApprovalDrain({} as AuditContext)).toBe('');
+  });
+  it('orchestrator computes leads from the slot-graph artifact and the coordinator injects the block', () => {
+    expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/findApprovalDrains\(outcome\.result\.artifact\)/);
+    expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/\n\s*approvalDrainLeads,/);
+    expect(COORDINATOR_PROMPTS).toMatch(/formatApprovalDrain\(context\),/);
+  });
+});
+
+describe('composite attack chains + deployment frontier — profile-field wiring', () => {
+  const ctxWith = (entry: Record<string, unknown>): AuditContext =>
+    ({ protocolMatch: { entry } } as unknown as AuditContext);
+
+  it('renders <composite_attack_chains> from the profile compositeChains (the cross-contract dive)', () => {
+    const block = formatCompositeChains(ctxWith({
+      compositeAttackProfile: {
+        compositeChains: [{
+          id: 'chain-A', description: 'cross-chain mint into rewards', breaksInvariant: 'minted==burned',
+          dispatchers: ['OFTWrapper::lzReceive'], levers: ['increaseSupplyToAddress'], crossContractSlots: ['totalSupply_'],
+        }],
+      },
+    }));
+    expect(block).toContain('<composite_attack_chains');
+    expect(block).toContain('chain-A');
+    expect(block).toContain('OFTWrapper::lzReceive');
+    expect(block).toContain('minted==burned');
+  });
+
+  it('emits nothing when the profile has no compositeChains (protocol-agnostic, empty)', () => {
+    expect(formatCompositeChains(ctxWith({ compositeAttackProfile: {} }))).toBe('');
+    expect(formatCompositeChains({} as AuditContext)).toBe('');
+  });
+
+  it('renders <deployment_frontier> from deployedVsRepo + eligibleFrontier, empty when absent', () => {
+    const block = formatDeploymentFrontier(ctxWith({
+      deployedVsRepo: { results: ['USDG live impl 0xfacd ≈ repo'] },
+      eligibleFrontier: { note: 'on-chain', leads: ['diff the diamond facets'] },
+    }));
+    expect(block).toContain('<deployment_frontier');
+    expect(block).toContain('0xfacd');
+    expect(block).toContain('diff the diamond facets');
+    expect(formatDeploymentFrontier({} as AuditContext)).toBe('');
+  });
+
+  it('coordinator injects both blocks into the cacheable hunter prefix', () => {
+    expect(COORDINATOR_PROMPTS).toMatch(/formatCompositeChains\(context\),/);
+    expect(COORDINATOR_PROMPTS).toMatch(/formatDeploymentFrontier\(context\),/);
   });
 });

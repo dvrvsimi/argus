@@ -50,6 +50,7 @@ import {
 } from './notabug-matcher.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from './execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
+import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
 import { classifyProbeFailure, formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
 import { formatLedgerModel, type LedgerModel } from './ledger.js';
 import { analyzeTaintTrace, type TaintTraceResult } from './taint.js';
@@ -97,6 +98,8 @@ export interface FalsificationContext {
   invariantProbeResults?: InvariantExecutionProbeResult[];
   /** All planned invariant probes, including executable probes that were not run. */
   invariantProbePlans?: InvariantProbePlan[];
+  /** Materialized recipe/static probe artifacts generated during preflight. */
+  materializedProbeSet?: MaterializedProbeSet | null;
   /** Lightweight asset/liability model extracted from loaded implementation files. */
   ledgerModel?: LedgerModel;
   /**
@@ -1396,11 +1399,11 @@ export async function falsifyFinding(
     const result = await agentCallAuto(
       {
         prompt,
-        model: resolveModelForRole('validator'),
+        model: resolveModelForRole('falsifier'),
         systemPrompt: validatorPrompt,
         callName: `falsify_${finding.id}`,
         maxTurns: validatorMaxTurns(),
-        effort: DEFAULT_EFFORT.validator,
+        effort: DEFAULT_EFFORT.falsifier,
         cwd: ctx.repoPath,
         outputSchema: VALIDATOR_OUTPUT_SCHEMA,
         onProgress,
@@ -1638,6 +1641,26 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
     parts.push('These are bounded local commands selected from protocol knowledge. Treat failures as strong leads and passes only as limited negative evidence.');
     parts.push('```');
     parts.push(formatInvariantProbeEvidence(relevantInvariantProbeResults));
+    parts.push('```');
+  }
+
+  if (ctx.materializedProbeSet?.artifacts.length) {
+    parts.push('# Materialized Probe Artifacts\n');
+    parts.push('These are generated probe blueprints for non-executable invariant checks. Use them as concrete setup/assertion hints, not as proof of exploitability.');
+    parts.push('```json');
+    parts.push(JSON.stringify({
+      dir: ctx.materializedProbeSet.dir,
+      manifestPath: ctx.materializedProbeSet.manifestPath,
+      artifacts: ctx.materializedProbeSet.artifacts.map((artifact) => ({
+        planId: artifact.planId,
+        targetIds: artifact.targetIds,
+        kind: artifact.kind,
+        runner: artifact.runner,
+        executable: artifact.executable,
+        reason: artifact.reason,
+        files: artifact.files,
+      })),
+    }, null, 2));
     parts.push('```');
   }
 

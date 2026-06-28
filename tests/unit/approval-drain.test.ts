@@ -64,4 +64,18 @@ describe('findApprovalDrains — attacker-controlled dispatch with no privilege 
     expect(withTaint[0].alsoTaintedWrite).toBe(true);
     expect(withTaint[0].score).toBeGreaterThan(withoutTaint[0].score);
   });
+
+  // A2: privilege-modifier fallback (slither's is_protected misses some onlyAdmin-style guards)
+  it('does NOT flag a function carrying an access-control modifier even if isPrivileged is unset', () => {
+    expect(findApprovalDrains(artifact([
+      site({ dispatchTargetIsParam: true, isPrivileged: false, modifiers: ['onlyAdmin'] }),
+    ]))).toEqual([]);
+  });
+
+  it('STILL flags when the only modifier is non-access-control (e.g. nonReentrant)', () => {
+    const leads = findApprovalDrains(artifact([
+      site({ dispatchTargetIsParam: true, isPrivileged: false, modifiers: ['nonReentrant'] }),
+    ]));
+    expect(leads.length).toBe(1);
+  });
 });

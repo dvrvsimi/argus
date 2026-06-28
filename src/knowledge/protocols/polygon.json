@@ -721,5 +721,170 @@
     "Bounty cap: Immunefi $1M for criticals (also $250K Cantina). Critical-tier requires fund theft / freezing / consensus break. Polygon paid the iczc disclosure (2023 V1 zkEVM bridge claim-credit griefing). Historical pattern: 0 critical in V2 audits — finding one requires a NEW bug class or subtle regression of a fixed pattern. Re-discoveries of audited findings are NOT bountiable.",
     "For ANY finding in this bundle: (1) bytecode-verify against the deployed impl address listed in inScopeContracts (verified MATCH on 2026-06-01), (2) cross-reference against agglayer-contracts/audits/ for pre-coverage, (3) check whether the symptom matches a known FIXED pattern (PR 489, PR 167, PR #164, etc.) — fixed-class symptoms are NOT bountiable even on a fresh code reading. SHAPE-MATCH IS NOT EVIDENCE OF UNFIXED-NESS — trace the upstream/downstream guards before filing.",
     "Three-question filter for AggLayer V2 candidates: (a) Exploitable? Trace from the symptom THROUGH the downstream consumer (aggkit, settlement loop, exit-root claim) and demonstrate a state corruption that can't be undone elsewhere. (b) Known-design / admin-discipline-only? Match against ACKNOWLEDGED items above — those are NOT bountiable. (c) Workaround? Check whether the timelock + multisig + emergency council can defang the attack faster than the attacker can execute."
-  ]
+  ],
+  "_compositeAttackProfile_provenance": "SOURCE-CHECKED 2026-06-20 against test/vulnerable-repos/foundry-polygon-b7380017b344d329. The local bundle contains four implementation surfaces (AgglayerBridge_66e0, AgglayerManager_15ca, AgglayerGateway_d062, AgglayerGER_7f16) plus four proxies. Public mutators and high-value internal seams were enumerated from the Solidity source. This profile is intentionally AggLayer V2 / LXLY only; PoS bridge, staking, Bor, Heimdall and Cosmos entries in Immunefi scope are not in this local source bundle.",
+  "compositeAttackProfile": {
+    "valueBearingSlots": [
+      "AgglayerBridge::depositCount",
+      "AgglayerBridge::lastUpdatedDepositCount",
+      "AgglayerBridge::claimedBitMap",
+      "AgglayerBridge::tokenInfoToWrappedToken",
+      "AgglayerBridge::wrappedTokenToTokenInfo",
+      "AgglayerBridge::globalExitRootManager",
+      "AgglayerBridge::WETHToken",
+      "AgglayerBridge::proxiedTokensManager",
+      "AgglayerBridge::pendingProxiedTokensManager",
+      "AgglayerGER::lastMainnetExitRoot",
+      "AgglayerGER::lastRollupExitRoot",
+      "AgglayerGER::globalExitRootMap",
+      "AgglayerGER::l1InfoRootMap",
+      "AgglayerManager::rollupTypeMap",
+      "AgglayerManager::_rollupIDToRollupData",
+      "AgglayerManager::rollupAddressToID",
+      "AgglayerManager::chainIDToRollupID",
+      "AgglayerManager::totalSequencedBatches",
+      "AgglayerManager::totalVerifiedBatches",
+      "AgglayerManager::lastAggregationTimestamp",
+      "AgglayerManager::isRollupMigrating",
+      "AgglayerGateway::pessimisticVKeyRoutes",
+      "AgglayerGateway::defaultAggchainVKeys",
+      "AgglayerGateway::aggchainSigners",
+      "AgglayerGateway::signerToURLs",
+      "AgglayerGateway::threshold",
+      "AgglayerGateway::aggchainMultisigHash"
+    ],
+    "falsePositiveSlots": [
+      "*::__gap",
+      "*::DEFAULT_ADMIN_ROLE",
+      "*::*_ROLE",
+      "*::*_VERSION"
+    ],
+    "_falsePositiveSlots_note": "Role identifiers and version constants are not value-bearing state. The value slots above are protocol-declared seeds for relational ranking and hunter prompts; validate against the actual slot graph produced for each separately compiled Instascope tree before assuming the mechanical extractor emitted the same IDs.",
+    "transientLockSlots": [
+      "AgglayerBridge::_status",
+      "AgglayerManager::_status"
+    ],
+    "callbackInterfaceMethods": [
+      "IBridgeMessageReceiver.onMessageReceived",
+      "IPolygonRollupBase.onVerifyBatches",
+      "IAggchainBase.onVerifyPessimistic",
+      "IAggchainBase.getAggchainHash",
+      "ISP1Verifier.verifyProof",
+      "IVerifierRollup.verifyProof",
+      "IBaseLegacyAgglayerGER.updateExitRoot",
+      "ITokenWrappedBridgeUpgradeable.mint",
+      "ITokenWrappedBridgeUpgradeable.burn",
+      "ITokenWrappedBridgeUpgradeable.initialize"
+    ],
+    "dispatcherFunctions": [
+      "AgglayerBridge::bridgeAsset",
+      "AgglayerBridge::bridgeMessage",
+      "AgglayerBridge::bridgeMessageWETH",
+      "AgglayerBridge::claimAsset",
+      "AgglayerBridge::claimMessage",
+      "AgglayerBridge::updateGlobalExitRoot",
+      "AgglayerManager::attachAggchainToAL",
+      "AgglayerManager::addExistingRollup",
+      "AgglayerManager::updateRollup",
+      "AgglayerManager::initMigration",
+      "AgglayerManager::rollbackBatches",
+      "AgglayerManager::onSequenceBatches",
+      "AgglayerManager::verifyBatchesTrustedAggregator",
+      "AgglayerManager::verifyPessimisticTrustedAggregator",
+      "AgglayerGateway::verifyPessimisticProof",
+      "AgglayerGateway::updateSignersAndThreshold",
+      "AgglayerGER::updateExitRoot"
+    ],
+    "snapshotBoundFunctions": [
+      "AgglayerBridge::_verifyLeafBridge",
+      "AgglayerBridge::_verifyLeaf",
+      "AgglayerBridge::_validateAndDecodeGlobalIndex",
+      "AgglayerBridge::_setAndCheckClaimed",
+      "AgglayerManager::_getInputPessimisticBytes",
+      "AgglayerManager::_getInputSnarkBytes",
+      "AgglayerManager::_checkStateRootInsidePrime",
+      "AgglayerGateway::verifyPessimisticProof",
+      "AgglayerGateway::getAggchainMultisigHash"
+    ],
+    "highLeverageInvariants": [
+      {
+        "slot": "AgglayerBridge::claimedBitMap",
+        "claim": "A claim is spendable exactly once per (leafIndex, sourceBridgeNetwork). _validateAndDecodeGlobalIndex must reject polluted upper bits before _setAndCheckClaimed derives the legacy-compatible bitmap key; any bypass is direct double-claim / bridge theft."
+      },
+      {
+        "slot": "AgglayerGER::globalExitRootMap",
+        "claim": "Only roots produced by AgglayerBridge.updateGlobalExitRoot or AgglayerManager.verify* via AgglayerGER.updateExitRoot are claimable. _verifyLeaf must require globalExitRootMap[calculateGlobalExitRoot(mainnetExitRoot, rollupExitRoot)] != 0 before accepting Merkle proofs."
+      },
+      {
+        "slot": "AgglayerManager::_rollupIDToRollupData",
+        "claim": "For each rollup, lastLocalExitRoot / lastPessimisticRoot / lastVerifiedBatch / rollupVerifierType must move monotonically through sequence, verify, migration and rollback paths. A proof for one rollup/type must not update another rollup or an incompatible verifier type."
+      },
+      {
+        "slot": "AgglayerGateway::pessimisticVKeyRoutes",
+        "claim": "The first four proof bytes select exactly one non-frozen verifier+vkey route. A route cannot be overwritten and a frozen route cannot verify; selector confusion is a proof-substitution bug."
+      },
+      {
+        "slot": "AgglayerGateway::aggchainMultisigHash",
+        "claim": "aggchainMultisigHash must be the canonical hash of (threshold, aggchainSigners) after every signer update. Removal order, duplicate URL mapping, threshold zero/nonzero and stale hash states directly affect off-chain aggchain certificate validity."
+      },
+      {
+        "slot": "AgglayerBridge::tokenInfoToWrappedToken",
+        "claim": "Each (originNetwork, originTokenAddress) maps to one deterministic wrapped token deployed with fixed proxy init bytecode and initialized once from the source metadata. A mapping/code/metadata mismatch can mint the wrong asset or strand backing."
+      },
+      {
+        "slot": "AgglayerManager::isRollupMigrating",
+        "claim": "Migration temporarily rewrites lastLocalExitRoot to zero for bootstrap proof input, then must clear isRollupMigrating and restore the new committed root atomically. Any stuck/partial migration blocks or corrupts settlement."
+      }
+    ],
+    "compositeChains": [
+      {
+        "id": "polygon-chain-A-bridge-claim-nullifier",
+        "description": "Trace bridgeAsset/bridgeMessage/bridgeMessageWETH -> _addLeafBridge -> AgglayerGER.updateExitRoot -> claimAsset/claimMessage -> _verifyLeafBridge/_verifyLeaf -> _setAndCheckClaimed. Probe whether a leaf can be proven under one GER but nullified under a different sourceBridgeNetwork or globalIndex encoding, especially the legacy mainnet/ZKEVM special-case in isClaimed/_setAndCheckClaimed.",
+        "dispatchers": ["AgglayerBridge::claimAsset", "AgglayerBridge::claimMessage"],
+        "levers": ["AgglayerBridge::_validateAndDecodeGlobalIndex", "AgglayerGER::globalExitRootMap", "AgglayerBridge::claimedBitMap"],
+        "crossContractSlots": ["AgglayerBridge::claimedBitMap", "AgglayerGER::globalExitRootMap", "AgglayerBridge::depositCount"],
+        "breaksInvariant": "each committed leaf is claimable exactly once under the same source network and local leaf index used by the Merkle proof"
+      },
+      {
+        "id": "polygon-chain-B-pessimistic-proof-route",
+        "description": "Trace verifyPessimisticTrustedAggregator -> _getInputPessimisticBytes -> AgglayerGateway.verifyPessimisticProof -> SP1 verifier route. Probe selector/vkey/publicValues confusion: proof[0:4] route selection, ALGateway vs Pessimistic rollup type, rollupID binding, l1InfoRoot freshness and aggchainData hash callback.",
+        "dispatchers": ["AgglayerManager::verifyPessimisticTrustedAggregator", "AgglayerGateway::verifyPessimisticProof"],
+        "levers": ["AgglayerGateway::pessimisticVKeyRoutes", "AgglayerManager::_getInputPessimisticBytes", "IAggchainBase::getAggchainHash"],
+        "crossContractSlots": ["AgglayerManager::_rollupIDToRollupData", "AgglayerGateway::pessimisticVKeyRoutes", "AgglayerGER::l1InfoRootMap"],
+        "breaksInvariant": "a proof for one route, rollup, L1 info root and aggchain hash cannot update any other rollup state or pessimistic root"
+      },
+      {
+        "id": "polygon-chain-C-rollup-lifecycle-migration",
+        "description": "Trace attachAggchainToAL/addExistingRollup/updateRollup/initMigration/rollbackBatches/onSequenceBatches/verify* over the same RollupData. Probe incompatible rollupVerifierType transitions, stale lastVerifiedBatchBeforeUpgrade, bootstrap migration lastLocalExitRoot zeroing, chainID/rollupAddress uniqueness and rollback clearing of pending sequence state.",
+        "dispatchers": ["AgglayerManager::attachAggchainToAL", "AgglayerManager::updateRollup", "AgglayerManager::initMigration", "AgglayerManager::rollbackBatches", "AgglayerManager::verifyBatchesTrustedAggregator", "AgglayerManager::verifyPessimisticTrustedAggregator"],
+        "levers": ["AgglayerManager::_updateRollup", "AgglayerManager::onSequenceBatches", "IPolygonRollupBase::onVerifyBatches", "IAggchainBase::onVerifyPessimistic"],
+        "crossContractSlots": ["AgglayerManager::_rollupIDToRollupData", "AgglayerManager::rollupAddressToID", "AgglayerManager::chainIDToRollupID", "AgglayerManager::isRollupMigrating"],
+        "breaksInvariant": "rollup lifecycle state transitions preserve one chainID<->rollupID<->rollupContract mapping and cannot verify, migrate or rollback under an incompatible verifier type"
+      },
+      {
+        "id": "polygon-chain-D-wrapped-token-determinism",
+        "description": "Trace claimAsset for non-local origin tokens -> _deployWrappedToken -> tokenInfoToWrappedToken/wrappedTokenToTokenInfo -> later bridgeAsset burns wrapped supply. Probe CREATE2 salt/bytecode/metadata mismatches, WETH special salt zero, sovereign remapped tokens, fee-on-transfer received-amount accounting and proxiedTokensManager role transfer.",
+        "dispatchers": ["AgglayerBridge::claimAsset", "AgglayerBridge::bridgeAsset", "AgglayerBridge::transferProxiedTokensManagerRole", "AgglayerBridge::acceptProxiedTokensManagerRole"],
+        "levers": ["AgglayerBridge::_deployWrappedToken", "ITokenWrappedBridgeUpgradeable::initialize", "ITokenWrappedBridgeUpgradeable::mint", "ITokenWrappedBridgeUpgradeable::burn"],
+        "crossContractSlots": ["AgglayerBridge::tokenInfoToWrappedToken", "AgglayerBridge::wrappedTokenToTokenInfo", "AgglayerBridge::WETHToken", "AgglayerBridge::proxiedTokensManager"],
+        "breaksInvariant": "one origin asset maps to one initialized wrapped token and every mint/burn/lock operation preserves 1:1 backing after fee-on-transfer and sovereign-token remapping semantics"
+      },
+      {
+        "id": "polygon-chain-E-emergency-and-ger-cascade",
+        "description": "Trace AgglayerManager.activateEmergencyState/deactivateEmergencyState -> bridgeAddress.activateEmergencyState/deactivateEmergencyState and updateGlobalExitRoot/updateExitRoot. Probe whether emergency state halts every bridge ingress/claim path while still allowing recovery roots, and whether permissionless halt after timeout can be abused to freeze without a genuine aggregation halt.",
+        "dispatchers": ["AgglayerManager::activateEmergencyState", "AgglayerManager::deactivateEmergencyState", "AgglayerBridge::activateEmergencyState", "AgglayerBridge::deactivateEmergencyState", "AgglayerGER::updateExitRoot"],
+        "levers": ["AgglayerManager::lastAggregationTimestamp", "AgglayerManager::lastDeactivatedEmergencyStateTimestamp", "AgglayerBridge::ifNotEmergencyState"],
+        "crossContractSlots": ["AgglayerManager::lastAggregationTimestamp", "AgglayerBridge::globalExitRootManager", "AgglayerGER::lastMainnetExitRoot", "AgglayerGER::lastRollupExitRoot"],
+        "breaksInvariant": "emergency mode consistently freezes user-facing bridge movement without letting unauthorized callers publish false roots or permanently block recovery"
+      },
+      {
+        "id": "polygon-chain-F-aggchain-multisig-hash",
+        "description": "Trace updateSignersAndThreshold -> _removeSignerInternal/_addSignerInternal -> _updateAggchainMultisigHash -> getAggchainMultisigHash consumed by aggchain certificate construction. Probe descending-index removal, duplicate signer URL semantics, threshold zero/nonzero, max signer cap and stale hash after batched changes.",
+        "dispatchers": ["AgglayerGateway::updateSignersAndThreshold", "AgglayerGateway::getAggchainMultisigHash"],
+        "levers": ["AgglayerGateway::aggchainSigners", "AgglayerGateway::signerToURLs", "AgglayerGateway::threshold"],
+        "crossContractSlots": ["AgglayerGateway::aggchainSigners", "AgglayerGateway::signerToURLs", "AgglayerGateway::threshold", "AgglayerGateway::aggchainMultisigHash"],
+        "breaksInvariant": "the on-chain aggchainMultisigHash always represents exactly the active signer set and threshold expected by downstream aggchain verification"
+      }
+    ]
+  }
 }

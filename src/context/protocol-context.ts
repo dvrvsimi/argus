@@ -14,6 +14,7 @@ import { readFile, readdir } from 'fs/promises';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import type { DeterministicContext } from './deterministic.js';
+import { validateProtocolEntry } from './protocol-schema.js';
 import {
   fetchImmunefiKnownIssues,
   exclusionsToNotABug,
@@ -274,6 +275,13 @@ export async function loadProtocols(): Promise<ProtocolEntry[]> {
       if (!file.endsWith('.json')) continue;
       const content = await readFile(join(dir, file), 'utf-8');
       const raw = JSON.parse(content) as ProtocolEntry;
+      // [SCHEMA-1] Validate shape before use. On failure, SKIP this one profile with a
+      // loud error rather than crash the whole run on one stale field (degrade-don't-crash).
+      const validation = validateProtocolEntry(raw, file);
+      if (!validation.ok) {
+        console.error(`[protocol-context] ${validation.error}`);
+        continue;
+      }
       entries.push(backfillImmunefiSlug(mergeLegacyRejectionFields(raw)));
     }
   } catch (e) {

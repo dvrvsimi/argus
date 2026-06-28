@@ -134,6 +134,72 @@ describe('TASK 1 — falsifier hard-demotes typed kill rules to excluded_notabug
     expect(out.falsification?.status).toBe('excluded_notabug');
   });
 
+  it('hard-demotes refuted combinatorial multi-op recomposition candidates', () => {
+    const finding = makeFinding({
+      id: 'F-combinatorial-recompose',
+      type: 'rounding-recomposition',
+      severity: 'medium',
+      file: 'polymarket-v2-deployed/src/modules/CombinatorialModule.sol',
+      function: 'inject',
+      description:
+        'Fractional legs can make decomposed claims round down while recomposition mints a full NO claim with a larger rounded payout; a multi-op loop can exceed backing versus the atomic position.',
+      brokenAssumption: 'decomposed redemption cannot exceed atomic redemption',
+      exploitScenario: [
+        'attacker extracts fractional combinatorial legs',
+        'attacker injects/recomposes into a full NO and redeems more than atomic backing',
+      ],
+      codeSnippet: 'function inject(...) external { /* recomposition */ }',
+    });
+    const matches = matchNotABugRules(finding, polymarketRules, { protocolId: 'polymarket' });
+    const active = pickActiveMatch(matches.filter((m) => m.score >= 0.6), 'medium');
+    expect(active?.rule.id).toBe('pm-refuted-combinatorial-multi-op-recomposition');
+    expect(active?.rule.verdict).toBe('kill');
+  });
+
+  it('hard-demotes migrated NegRisk native reportResult resolver-trust candidates', () => {
+    const finding = makeFinding({
+      id: 'F-native-report-result',
+      type: 'accounting-invariant-violation',
+      severity: 'high',
+      file: 'polymarket-v2-deployed/src/modules/NegRiskModule.sol',
+      function: 'reportResult',
+      description:
+        'Migrated neg-risk conditions may be finalized through native NegRiskModule.reportResult, skipping _redeemLegacyPositions and _settleLegacyCollateralToVault so legacy backing remains stranded while V2 positions redeem.',
+      brokenAssumption: 'migration conditions always settle legacy backing before V2 redemption',
+      exploitScenario: [
+        'resolver calls native reportResult on a migrated condition',
+        'the migrated condition resolves without legacy settlement',
+      ],
+      codeSnippet: 'function reportResult(bytes32 _conditionId, uint256 _result) external onlyResolver',
+    });
+    const matches = matchNotABugRules(finding, polymarketRules, { protocolId: 'polymarket' });
+    const active = pickActiveMatch(matches.filter((m) => m.score >= 0.6), 'high');
+    expect(active?.rule.id).toBe('pm-oos-migrated-negrisk-native-reportresult-resolver-trust');
+    expect(active?.rule.verdict).toBe('kill');
+  });
+
+  it('hard-demotes non-canonical migration payout normalization without a non-admin path', () => {
+    const finding = makeFinding({
+      id: 'F-migration-payout-normalization',
+      type: 'precision-boundary',
+      severity: 'medium',
+      file: 'polymarket-v2-deployed/src/modules/migration/BaseMigrationMixin.sol',
+      function: '_resolveMigrationCondition',
+      description:
+        'A migrated legacy condition with non-canonical payout numerators whose denominator does not divide 1e6 can over-credit the NO side during normalization.',
+      brokenAssumption: 'legacy payout numerators always normalize exactly into V2 ppm',
+      exploitScenario: [
+        'legacy payoutNumerators are [1,2]',
+        'migration normalization floors YES and complements NO, creating a one-ppm over-credit',
+      ],
+      codeSnippet: 'result_[0] = legacyPayout0 * RESULT_DENOMINATOR / payoutDenominator;',
+    });
+    const matches = matchNotABugRules(finding, polymarketRules, { protocolId: 'polymarket' });
+    const active = pickActiveMatch(matches.filter((m) => m.score >= 0.6), 'medium');
+    expect(active?.rule.id).toBe('pm-oos-migration-noncanonical-legacy-payout-admin-only');
+    expect(active?.rule.verdict).toBe('kill');
+  });
+
   it('a finding OUTSIDE every typed rule surface produces NO kill-eligible active match (no false demotion)', () => {
     // The typed-kill branch's precondition: an active match that is
     // confidence=high + verdict=kill + score>=0.6. A finding on a file/type

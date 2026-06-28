@@ -1,0 +1,201 @@
+import { describe, expect, it } from 'vitest';
+
+import { OpenAIProvider } from '../../src/providers/openai.js';
+import {
+  normalizeSchemaForCodex,
+  salvageCodexStructuredOutput,
+  salvageCodexStructuredOutputFromJsonl,
+  shouldTerminateCodexForIdle,
+} from '../../src/providers/codex.js';
+import { joinCacheableUserPrompt } from '../../src/providers/prompt-utils.js';
+
+describe('provider prompt contracts', () => {
+  it('joins cacheable prefix and prompt tail consistently', () => {
+    expect(joinCacheableUserPrompt({
+      cacheableUserPrefix: 'stable prefix',
+      prompt: 'variable tail',
+    })).toBe('stable prefix\n\nvariable tail');
+
+    expect(joinCacheableUserPrompt({
+      prompt: 'tail only',
+    })).toBe('tail only');
+  });
+
+  it('preserves the cacheable prefix in OpenAI Responses calls', async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const provider = new OpenAIProvider() as any;
+    provider.getClient = async () => ({
+      responses: {
+        create: async (body: Record<string, unknown>) => {
+          seenBodies.push(body);
+          return {
+            id: 'resp-1',
+            output_text: 'ok',
+            output: [],
+            usage: { input_tokens: 10, output_tokens: 2 },
+            status: 'completed',
+          };
+        },
+      },
+    });
+
+    await provider.call({
+      prompt: 'variable tail',
+      cacheableUserPrefix: 'stable prefix',
+      systemPrompt: 'system',
+      model: 'gpt-5',
+      callName: 'unit_test',
+    });
+
+    expect((seenBodies[0].input as Array<{ content: string }>)[0].content).toBe(
+      'stable prefix\n\nvariable tail',
+    );
+  });
+
+  it('preserves the cacheable prefix in OpenAI Chat calls', async () => {
+    const prevMode = process.env.ARGUS_OPENAI_API_MODE;
+    process.env.ARGUS_OPENAI_API_MODE = 'chat';
+    try {
+      const seenBodies: Array<Record<string, unknown>> = [];
+      const provider = new OpenAIProvider() as any;
+      provider.getClient = async () => ({
+        chat: {
+          completions: {
+            create: async (body: Record<string, unknown>) => {
+              seenBodies.push(body);
+              return {
+                id: 'chat-1',
+                choices: [{
+                  index: 0,
+                  message: { role: 'assistant', content: 'ok' },
+                  finish_reason: 'stop',
+                }],
+                usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8 },
+              };
+            },
+          },
+        },
+      });
+
+      await provider.call({
+        prompt: 'variable tail',
+        cacheableUserPrefix: 'stable prefix',
+        systemPrompt: 'system',
+        model: 'gpt-5',
+        callName: 'unit_test',
+      });
+
+      const messages = seenBodies[0].messages as Array<{ role: string; content: string }>;
+      expect(messages[1].content).toBe('stable prefix\n\nvariable tail');
+    } finally {
+      if (prevMode === undefined) delete process.env.ARGUS_OPENAI_API_MODE;
+      else process.env.ARGUS_OPENAI_API_MODE = prevMode;
+    }
+  });
+});
+
+describe('Codex schema normalization', () => {
+  it('makes nested object schemas strict for Codex structured output', () => {
+    const normalized = normalizeSchemaForCodex({
+      type: 'object',
+      properties: {
+        optionalText: { type: 'string' },
+        nested: {
+          type: 'object',
+          properties: {
+            requiredLeaf: { type: 'string' },
+            optionalLeaf: { type: 'number' },
+          },
+          required: ['requiredLeaf'],
+        },
+      },
+      required: ['nested'],
+    });
+
+    expect(normalized.required).toEqual(['optionalText', 'nested']);
+    expect((normalized.properties as Record<string, unknown>).optionalText).toBeDefined();
+    expect(
+      ((normalized.properties as Record<string, unknown>).nested as Record<string, unknown>).required,
+    ).toEqual(['requiredLeaf', 'optionalLeaf']);
+  });
+});
+
+describe('Codex idle timeout handling', () => {
+  it('only terminates truly idle startup attempts, not progressed silent attempts', () => {
+    const nowMs = 1_000_000;
+    const idleTimeoutMs = 180_000;
+
+    expect(shouldTerminateCodexForIdle({
+      lastActivityMs: nowMs - idleTimeoutMs - 1,
+      progressEvents: 0,
+      startedItems: 0,
+      completedItems: 0,
+    }, idleTimeoutMs, nowMs)).toBe(true);
+
+    expect(shouldTerminateCodexForIdle({
+      lastActivityMs: nowMs - idleTimeoutMs - 1,
+      progressEvents: 126,
+      startedItems: 62,
+      completedItems: 62,
+    }, idleTimeoutMs, nowMs)).toBe(false);
+
+    expect(shouldTerminateCodexForIdle({
+      lastActivityMs: nowMs - idleTimeoutMs - 1,
+      progressEvents: 126,
+      startedItems: 62,
+      completedItems: 62,
+    }, 0, nowMs)).toBe(false);
+  });
+});
+
+describe('Codex nonzero output salvage', () => {
+  const hunterSchema = {
+    type: 'object',
+    properties: {
+      findings: {
+        type: 'array',
+        items: { type: 'object' },
+      },
+      candidates: {
+        type: 'array',
+        items: { type: 'object' },
+      },
+    },
+    required: ['findings', 'candidates'],
+    additionalProperties: false,
+  };
+
+  it('keeps schema-valid final output from a later nonzero Codex exit', () => {
+    const salvaged = salvageCodexStructuredOutput(
+      '{"findings":[],"candidates":[]}',
+      hunterSchema,
+    );
+
+    expect(salvaged).toEqual({
+      rawText: '{"findings":[],"candidates":[]}',
+      parsedJson: { findings: [], candidates: [] },
+    });
+  });
+
+  it('rejects nonzero final output that does not satisfy the schema', () => {
+    expect(salvageCodexStructuredOutput(
+      '{"findings":[]}',
+      hunterSchema,
+    )).toBeNull();
+  });
+
+  it('salvages schema-valid agent messages from failed Codex JSONL turns', () => {
+    const stdout = [
+      '{"type":"thread.started","thread_id":"t"}',
+      '{"type":"turn.started"}',
+      '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\\"findings\\":[],\\"candidates\\":[]}"}}',
+      '{"type":"error","message":"This content was flagged for possible cybersecurity risk."}',
+      '{"type":"turn.failed","error":{"message":"This content was flagged for possible cybersecurity risk."}}',
+    ].join('\n');
+
+    expect(salvageCodexStructuredOutputFromJsonl(stdout, hunterSchema)).toEqual({
+      rawText: '{"findings":[],"candidates":[]}',
+      parsedJson: { findings: [], candidates: [] },
+    });
+  });
+});
