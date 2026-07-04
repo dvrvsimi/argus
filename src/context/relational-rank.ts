@@ -385,6 +385,49 @@ function buildDelegatecallNodes(graph: RelationalGraph): Set<string> {
   return out;
 }
 
+function buildCompositionSourceSignals(graph: RelationalGraph): Map<string, number> {
+  const signals = new Map<string, number>();
+  const functions = new Map<string, RelationalNode>();
+  for (const node of graph.nodes.values()) {
+    if (node.kind === 'function') functions.set(node.id, node);
+  }
+
+  const add = (id: string, weight: number): void => {
+    if (!functions.has(id) || weight <= 0) return;
+    signals.set(id, Math.min(1.5, (signals.get(id) ?? 0) + weight));
+  };
+
+  for (const edge of graph.edges) {
+    if (edge.kind === 'passes-memory' || edge.kind === 'temporal-after') {
+      add(edge.from, 0.45);
+      add(edge.to, 0.25);
+      continue;
+    }
+    if (edge.kind !== 'reaches') continue;
+
+    const source = functions.get(edge.from);
+    const target = functions.get(edge.to);
+    if (!source || !target || source.id === target.id) continue;
+
+    let weight = 0;
+    if ((target.writes?.length ?? 0) > 0) weight += 0.65;
+    if (target.visibility === 'internal' || target.visibility === 'private') weight += 0.2;
+    if (target.hasLowLevelCall) weight += 0.2;
+    if ((target.calls ?? []).some((call) => /mint|burn|transfer|withdraw|deposit|redeem|claim|collect|settle|swap|bridge/i.test(call))) {
+      weight += 0.2;
+    }
+    if (/(resize|settle|redeem|claim|collect|mint|burn|withdraw|deposit|allocate|slash|liquidate|bridge|finalize|execute|resolve|merge|split)/i.test(target.name)) {
+      weight += 0.15;
+    }
+    if (weight > 0) {
+      if (source.visibility === 'external' || source.visibility === 'public') weight += 0.15;
+      add(source.id, weight);
+    }
+  }
+
+  return signals;
+}
+
 /**
  * Build the personalization seed map for the given hunter. Returns a sparse
  * Map of {nodeId → unnormalized weight} that personalizedPageRank
@@ -396,6 +439,10 @@ function buildPersonalization(
 ): Map<string, number> {
   const out = new Map<string, number>();
   const delegatecallNodes = buildDelegatecallNodes(graph);
+  const compositionSourceSignals =
+    hunter === 'chain-hunter' || hunter === 'path-hunter' || hunter === 'adversarial'
+      ? buildCompositionSourceSignals(graph)
+      : new Map<string, number>();
 
   switch (hunter) {
     case 'access-control': {
@@ -491,6 +538,7 @@ function buildPersonalization(
         if (delegatecallNodes.has(node.id)) {
           out.set(node.id, Math.min(1.0, (out.get(node.id) ?? 0) + 0.5));
         }
+
       }
       break;
     }
@@ -524,6 +572,16 @@ function buildPersonalization(
         // A3: delegatecall boost (capped at 1.0 via Math.min).
         if (delegatecallNodes.has(node.id)) {
           out.set(node.id, Math.min(1.0, (out.get(node.id) ?? 0) + 0.5));
+        }
+
+        // Composition-source seed: public/external functions that reach
+        // mutating internal sinks, memory/temporal edges, or value-moving
+        // helpers are more useful to chain-hunter than generic public getters.
+        // This avoids equal-score lexicographic domination by large utility
+        // contracts while staying protocol-agnostic.
+        const composition = compositionSourceSignals.get(node.id) ?? 0;
+        if (composition > 0) {
+          out.set(node.id, Math.min(1.5, Math.max(out.get(node.id) ?? 0, 0.85 + composition)));
         }
       }
       break;

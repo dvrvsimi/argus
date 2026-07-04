@@ -20,8 +20,10 @@ export interface SlitherOverlayResult {
   edges: Array<{
     fromContract: string;
     fromFunction: string;
+    fromSignature?: string;
     toContract: string;
     toFunction: string;
+    toSignature?: string;
     callType: 'internal' | 'external';
   }>;
   succeeded: boolean;

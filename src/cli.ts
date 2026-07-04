@@ -61,16 +61,21 @@ program
       process.exit(1);
     }
 
-    // Configure provider if specified
-    if (options.provider && options.provider !== 'anthropic') {
+    // Configure provider if specified. Commander always supplies the default,
+    // so make every explicit/default provider value override stale env state.
+    if (options.provider) {
       const provider = String(options.provider) as ProviderName;
       const envConfig = loadConfigFromEnv();
       getRouter({
         ...envConfig,
         defaultProvider: provider,
       });
-      process.env.ARGUS_USE_ROUTER = 'true';
-      process.env.ARGUS_PROVIDER = provider;
+      if (provider === 'auto') {
+        delete process.env.ARGUS_PROVIDER;
+      } else {
+        process.env.ARGUS_PROVIDER = provider;
+      }
+      process.env.ARGUS_USE_ROUTER = provider === 'auto' ? 'false' : 'true';
     }
 
     if (typeof options.model === 'string') process.env.ARGUS_MODEL = options.model;
@@ -161,4 +166,4 @@ program
 
 // ─── Parse ──────────────────────────────────────────────────────────────────
 
-program.parse();
+await program.parseAsync();

@@ -29,6 +29,12 @@ export interface InvariantProbePlan {
   recipe?: GenericProbeRecipe;
   executable: boolean;
   timeoutMs?: number;
+  leadIds?: string[];
+  priorityScore?: number;
+  scoreBreakdown?: Record<string, number>;
+  nonExecutableReason?: string;
+  proofObligations?: InvariantTarget['proofObligations'];
+  probeExecutableHint?: string;
 }
 
 export interface PlanInvariantProbesInput {
@@ -131,6 +137,29 @@ function targetIdsForProbeText(text: string, targets: InvariantTarget[]): string
     : targets.slice(0, 3).map((target) => target.id);
 }
 
+function targetPlanMetadata(targetIds: string[], targets: InvariantTarget[]): Pick<InvariantProbePlan, 'leadIds' | 'priorityScore' | 'scoreBreakdown' | 'proofObligations' | 'probeExecutableHint'> {
+  const relatedTargets = targets.filter((target) => targetIds.includes(target.id));
+  const leadIds = [...new Set(relatedTargets.map((target) => target.leadId).filter((leadId): leadId is string => Boolean(leadId)))];
+  const scoredTargets = relatedTargets.filter((target) => typeof target.discoveryScore === 'number');
+  const priorityTarget = scoredTargets.sort((a, b) => (b.discoveryScore ?? 0) - (a.discoveryScore ?? 0))[0];
+  const proofObligations = relatedTargets
+    .flatMap((target) => target.proofObligations ?? [])
+    .filter((obligation, index, all) =>
+      all.findIndex((candidate) => `${candidate.kind}:${candidate.question}` === `${obligation.kind}:${obligation.question}`) === index,
+    )
+    .slice(0, 12);
+  const probeExecutableHint = relatedTargets
+    .map((target) => target.probeExecutableHint)
+    .find((hint): hint is string => Boolean(hint));
+  return {
+    leadIds: leadIds.length ? leadIds : undefined,
+    priorityScore: priorityTarget?.discoveryScore,
+    scoreBreakdown: priorityTarget?.scoreBreakdown,
+    proofObligations: proofObligations.length ? proofObligations : undefined,
+    probeExecutableHint,
+  };
+}
+
 /**
  * Collect every contract/library/interface NAME defined in the repo (scoped source +
  * test .sol). Used to skip `forge test --match-contract <C>` probes whose target contract
@@ -172,12 +201,13 @@ function profilePlans(
     const mcIdx = probe.command.indexOf('--match-contract');
     const wantedContract = mcIdx >= 0 ? probe.command[mcIdx + 1] : undefined;
     const contractMissing = wantedContract !== undefined && !definedContracts.has(wantedContract);
+    const targetIds = targetIdsForProbeText(text, targets);
     return {
       id: `profile-${slugify(probe.name)}-${index + 1}`,
       kind: 'profile-provided',
       runner: runnerForCommand(probe.command),
       command: probe.command,
-      targetIds: targetIdsForProbeText(text, targets),
+      targetIds,
       confidence: 0.9,
       reason: contractMissing
         ? `${probe.reason} [SKIPPED: no contract '${wantedContract}' in scope — this probe is a template to author, not a runnable test]`
@@ -185,6 +215,7 @@ function profilePlans(
       source: 'profile',
       executable: probe.command.length > 0 && !contractMissing,
       timeoutMs: probe.timeoutMs,
+      ...targetPlanMetadata(targetIds, targets),
     };
   });
 }
@@ -222,6 +253,7 @@ function existingTestPlans(
       reason: `Existing test path/content overlaps invariant target(s): ${targetIds.join(', ')}`,
       source: 'existing-tests',
       executable: true,
+      ...targetPlanMetadata(targetIds, targets),
     });
   }
 
@@ -236,19 +268,24 @@ function recipePlans(
     const recipe = selectGenericProbeRecipe(targetText(target), target.breakSignals);
     const runner = recipe.runnerHints.find((hint) => runners.includes(hint as ProbeRunner)) as ProbeRunner | undefined;
     const regression = target.source === 'regression';
+    const lead = target.source === 'lead';
     return {
       id: `recipe-${recipe.id}-${index + 1}`,
       kind: recipe.kind,
       runner: runner ?? runners[0] ?? 'unknown',
       command: [],
       targetIds: [target.id],
-      confidence: regression ? 0.45 : 0.35,
+      confidence: Math.max(regression ? 0.45 : 0.35, target.discoveryScore ?? 0),
       reason: regression
         ? `Fix-regression check has no matching executable test; use generic recipe "${recipe.title}" to mutate the prior issue into a concrete harness.`
+        : lead
+          ? `Lead-only probe work item has no matching executable test; use generic recipe "${recipe.title}" to prove or kill the lead without claiming confirmation.`
         : `No matching executable test was selected; use generic recipe "${recipe.title}" to generate a harness.`,
       source: 'generic-recipe',
       recipe,
       executable: false,
+      ...targetPlanMetadata([target.id], targets),
+      nonExecutableReason: 'No matching executable test/harness was selected from loaded repository context.',
     };
   });
 }

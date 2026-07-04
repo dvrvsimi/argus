@@ -8,6 +8,7 @@ import {
   shouldTerminateCodexForIdle,
 } from '../../src/providers/codex.js';
 import { joinCacheableUserPrompt } from '../../src/providers/prompt-utils.js';
+import { normalizeJsonSchemaForOpenAI } from '../../src/providers/transport-helpers.js';
 
 describe('provider prompt contracts', () => {
   it('joins cacheable prefix and prompt tail consistently', () => {
@@ -117,6 +118,58 @@ describe('Codex schema normalization', () => {
     expect(
       ((normalized.properties as Record<string, unknown>).nested as Record<string, unknown>).required,
     ).toEqual(['requiredLeaf', 'optionalLeaf']);
+  });
+});
+
+describe('strict provider schema normalization', () => {
+  it('makes optional properties required-but-nullable for OpenAI strict mode', () => {
+    const normalized = normalizeJsonSchemaForOpenAI({
+      type: 'object',
+      properties: {
+        requiredText: { type: 'string' },
+        optionalText: { type: 'string' },
+        nested: {
+          type: 'object',
+          properties: {
+            optionalLeaf: { type: 'number' },
+          },
+        },
+      },
+      required: ['requiredText'],
+    });
+
+    expect(normalized.required).toEqual(['requiredText', 'optionalText', 'nested']);
+    const props = normalized.properties as Record<string, Record<string, unknown>>;
+    expect(props.optionalText.type).toEqual(['string', 'null']);
+    const nested = props.nested;
+    expect(nested.type).toEqual(['object', 'null']);
+    expect((nested.properties as Record<string, Record<string, unknown>>).optionalLeaf.type).toEqual(['number', 'null']);
+  });
+
+  it('does not retry OpenAI structured output calls without schema on schema failures', async () => {
+    const provider = new OpenAIProvider() as any;
+    let calls = 0;
+    provider.getClient = async () => ({
+      responses: {
+        create: async () => {
+          calls += 1;
+          throw new Error('invalid_json_schema');
+        },
+      },
+    });
+
+    await expect(provider.call({
+      prompt: 'x',
+      systemPrompt: 'system',
+      model: 'gpt-5',
+      callName: 'schema_failure_unit',
+      outputSchema: {
+        type: 'object',
+        properties: { findings: { type: 'array', items: { type: 'object' } } },
+        required: ['findings'],
+      },
+    })).rejects.toThrow(/refusing schema-less retry/);
+    expect(calls).toBe(1);
   });
 });
 

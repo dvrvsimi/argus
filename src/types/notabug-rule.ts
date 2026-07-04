@@ -122,6 +122,8 @@ export interface SourceReadClaimClassifier {
   matchesClaim: (claimText: string) => boolean;
   /** ANY presence pattern matching the cited file refutes the claim. */
   presencePatterns: RegExp[];
+  /** Optional file-wide refutations for global facts such as implementation locks or pragmas. */
+  filePresencePatterns?: RegExp[];
   /**
    * Whether comments should be stripped from the file before greping.
    * Default is true — most classifiers (missing-initializer-guard, missing-
@@ -131,6 +133,8 @@ export interface SourceReadClaimClassifier {
    * block-comment design rationale IS its signal.
    */
   stripCommentsBeforeMatch?: boolean;
+  /** Search the whole cited file or a local finding line window. Default: local window when line metadata exists. */
+  presenceScope?: 'local-window' | 'file';
   /**
    * Fields to OMIT from the candidate text fed to `matchesClaim`. Defaults
    * to `[]` (use everything). Set to e.g. `['prerequisites','exploitScenario']`

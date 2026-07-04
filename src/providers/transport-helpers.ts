@@ -8,19 +8,27 @@ export function joinCacheableUserPrompt(options: Pick<ModelCallOptions, 'prompt'
 
 function normalizeNestedJsonSchema(
   schema: Record<string, unknown>,
-  options?: { forceClosedObjects?: boolean },
+  options?: { forceClosedObjects?: boolean; nullableOptionalProperties?: boolean },
 ): Record<string, unknown> {
   const normalized: Record<string, unknown> = { ...schema };
 
   if (normalized.properties && typeof normalized.properties === 'object' && !Array.isArray(normalized.properties)) {
     const properties = normalized.properties as Record<string, unknown>;
+    const required = Array.isArray(normalized.required)
+      ? new Set(normalized.required.filter((item): item is string => typeof item === 'string'))
+      : new Set<string>();
     normalized.properties = Object.fromEntries(
-      Object.entries(properties).map(([key, value]) => [
-        key,
-        value && typeof value === 'object' && !Array.isArray(value)
+      Object.entries(properties).map(([key, value]) => {
+        const nested = value && typeof value === 'object' && !Array.isArray(value)
           ? normalizeNestedJsonSchema(value as Record<string, unknown>, options)
-          : value,
-      ]),
+          : value;
+        return [
+          key,
+          options?.nullableOptionalProperties && !required.has(key) && nested && typeof nested === 'object' && !Array.isArray(nested)
+            ? makeNullable(nested as Record<string, unknown>)
+            : nested,
+        ];
+      }),
     );
     if (options?.forceClosedObjects) {
       normalized.additionalProperties = false;
@@ -46,10 +54,32 @@ function normalizeNestedJsonSchema(
   return normalized;
 }
 
+function makeNullable(schema: Record<string, unknown>): Record<string, unknown> {
+  if (schema.type === undefined) {
+    return {
+      anyOf: [
+        schema,
+        { type: 'null' },
+      ],
+    };
+  }
+  if (Array.isArray(schema.type)) {
+    return schema.type.includes('null') ? schema : { ...schema, type: [...schema.type, 'null'] };
+  }
+  if (schema.type === 'null') return schema;
+  return { ...schema, type: [schema.type, 'null'] };
+}
+
 export function normalizeJsonSchemaForOpenAI(schema: Record<string, unknown>): Record<string, unknown> {
-  return normalizeNestedJsonSchema(schema);
+  return normalizeNestedJsonSchema(schema, {
+    forceClosedObjects: true,
+    nullableOptionalProperties: true,
+  });
 }
 
 export function normalizeSchemaForCodex(schema: Record<string, unknown>): Record<string, unknown> {
-  return normalizeNestedJsonSchema(schema, { forceClosedObjects: true });
+  return normalizeNestedJsonSchema(schema, {
+    forceClosedObjects: true,
+    nullableOptionalProperties: true,
+  });
 }

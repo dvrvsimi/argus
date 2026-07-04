@@ -1,4 +1,4 @@
-import type { RelationalGraph, RelationalNode } from '../../../types/index.js';
+import type { ControlSummary, RelationalGraph, RelationalNode } from '../../../types/index.js';
 import { emptyGraph } from './graph-core.js';
 import { parseBodyLineForCallsAndState } from './solidity-body-parser.js';
 import {
@@ -18,6 +18,17 @@ import {
   type ContractFrame,
   type FunctionFrame,
 } from './solidity-parser-shared.js';
+
+function entryControlForFunction(visibility: RelationalNode['visibility'], modifiers: string[]): ControlSummary {
+  const modifierText = modifiers.join(' ').toLowerCase();
+  if (/(onlyowner|owner|admin|govern|operator|guardian|manager|role|auth)/.test(modifierText)) {
+    return { actor: 'owner-admin', strength: 'gated', reason: 'function has authority-shaped modifier' };
+  }
+  if (visibility === 'public' || visibility === 'external' || visibility === 'unknown') {
+    return { actor: 'attacker', strength: 'direct', reason: `${visibility ?? 'unknown'} entrypoint parameter` };
+  }
+  return { actor: 'protocol', strength: 'bounded', reason: `${visibility ?? 'internal'} function parameter` };
+}
 
 export function fallbackExtract(filePath: string, source: string): RelationalGraph {
   const graph = emptyGraph('fallback');
@@ -80,6 +91,11 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
         kind: 'contract',
         contractType: kind as RelationalNode['contractType'],
         line: lineNum,
+        sourceRange: {
+          startLine: lineNum,
+          endLine: lineNum,
+          extractor: 'fallback',
+        },
         inherits,
         usingFor: {},
       };
@@ -129,6 +145,11 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
           name: fname,
           kind: 'function',
           line: lineNum,
+          sourceRange: {
+            startLine: lineNum,
+            endLine: lineNum,
+            extractor: 'fallback',
+          },
           signature,
           visibility,
           mutability,
@@ -151,6 +172,9 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
         const seededLocals = new Set<string>();
         const seededStoragePointers = new Map<string, string>();
         const seededMemberTypes = new Map<string, string>();
+        const seededParamControls = new Map<string, ControlSummary>();
+        const seededLocalControls = new Map<string, ControlSummary>();
+        const entryControl = entryControlForFunction(visibility, modifiers);
         for (const param of splitParamsAtDepth0(paramList)) {
           const storageMatch = param.match(/\bstorage\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/);
           if (storageMatch) {
@@ -161,9 +185,19 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
           if (memMatch) seededMemoryLocals.add(memMatch[1]);
           const nameMatch = param.match(/\b([A-Za-z_][A-Za-z0-9_]*)\s*$/);
           if (nameMatch) {
-            seededLocals.add(nameMatch[1]);
+            const paramName = nameMatch[1];
+            seededLocals.add(paramName);
+            seededParamControls.set(paramName, entryControl);
+            seededLocalControls.set(paramName, entryControl);
+            node.controlFacts ??= [];
+            node.controlFacts.push({
+              ...entryControl,
+              subject: paramName,
+              subjectKind: 'param',
+              line: lineNum,
+            });
             const memberType = extractReferenceTypeFromDeclaration(param) ?? extractReceiverTypeKey(param);
-            if (memberType) seedMemberType(seededMemberTypes, nameMatch[1], memberType, structTypes);
+            if (memberType) seedMemberType(seededMemberTypes, paramName, memberType, structTypes);
           }
         }
 
@@ -179,6 +213,8 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
             storagePointers: seededStoragePointers,
             memoryLocals: seededMemoryLocals,
             memberTypes: seededMemberTypes,
+            paramControls: seededParamControls,
+            localControls: seededLocalControls,
             structTypes,
             locals: seededLocals,
             contractKind: owner?.kind ?? 'contract',
@@ -204,6 +240,11 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
         name: mname,
         kind: 'modifier',
         line: lineNum,
+        sourceRange: {
+          startLine: lineNum,
+          endLine: lineNum,
+          extractor: 'fallback',
+        },
       });
     }
 
@@ -219,6 +260,11 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
         name: ename,
         kind: 'event',
         line: lineNum,
+        sourceRange: {
+          startLine: lineNum,
+          endLine: lineNum,
+          extractor: 'fallback',
+        },
       });
     }
 
@@ -268,15 +314,9 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
     }
 
     if (contractStack.length > 0 && functionStack.length === 0) {
-      const varMatch =
-        line.match(
-          /^\s*(mapping\s*\([^\)]+\))\s*(?:public|private|internal|immutable|constant)?\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[=;]/,
-        ) ??
-        line.match(
-          /^\s*((?:uint\d*|int\d*|address(?:\s+payable)?|bool|bytes\d*|string|[A-Z][A-Za-z0-9_]*(?:\[\])?))\s+(?:public|private|internal|immutable|constant\s+)*\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*[=;]/,
-        );
+      const varMatch = parseStateVariableDeclaration(line);
       if (varMatch) {
-        const [, declType, vname] = varMatch;
+        const { declType, name: vname } = varMatch;
         const owner = topContract()!;
         const id = `${filePath}::${owner.name}::var::${vname}`;
         if (!graph.nodes.has(id)) {
@@ -288,6 +328,11 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
             kind: 'variable',
             declType,
             line: lineNum,
+            sourceRange: {
+              startLine: lineNum,
+              endLine: lineNum,
+              extractor: 'fallback',
+            },
           };
           const memberType =
             extractReferenceTypeFromDeclaration(`${declType} ${vname}`) ??
@@ -317,7 +362,9 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
       }
       if (bodyContent !== null && bodyContent.trim().length > 0) {
         activeFrame.bodyLines.push(rawLine);
-        parseBodyLineForCallsAndState(bodyContent, lineNum, activeFrame, graph, allStateVarsInFile);
+        for (const statement of completeBodyStatements(activeFrame, bodyContent, lineNum)) {
+          parseBodyLineForCallsAndState(statement.text, statement.line, activeFrame, graph, allStateVarsInFile);
+        }
       }
     }
 
@@ -343,7 +390,15 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
       functionStack[functionStack.length - 1].bodyOpened &&
       braceDepth < functionStack[functionStack.length - 1].startBraceDepth
     ) {
-      functionStack.pop();
+      const completed = functionStack.pop()!;
+      completed.node.sourceRange = {
+        ...(completed.node.sourceRange ?? {
+          startLine: completed.headerLine,
+          endLine: lineNum,
+          extractor: 'fallback' as const,
+        }),
+        endLine: Math.max(lineNum, completed.headerLine),
+      };
     }
     while (
       structStack.length > 0 &&
@@ -358,7 +413,18 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
       contractStack[contractStack.length - 1].bodyOpened &&
       braceDepth <= contractStack[contractStack.length - 1].startBraceDepth
     ) {
-      contractStack.pop();
+      const completed = contractStack.pop()!;
+      const contractNode = graph.nodes.get(`${filePath}::${completed.name}`);
+      if (contractNode) {
+        contractNode.sourceRange = {
+          ...(contractNode.sourceRange ?? {
+            startLine: contractNode.line ?? lineNum,
+            endLine: lineNum,
+            extractor: 'fallback' as const,
+          }),
+          endLine: Math.max(lineNum, contractNode.line ?? lineNum),
+        };
+      }
     }
   }
 
@@ -372,4 +438,54 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
   }
 
   return graph;
+}
+
+function parseStateVariableDeclaration(line: string): { declType: string; name: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed || !/[;=]/.test(trimmed)) return null;
+  if (/^(function|modifier|event|error|struct|enum|using)\b/.test(trimmed)) return null;
+  const semicolonIdx = trimmed.indexOf(';');
+  const assignmentIdx = trimmed.search(/(?<![<>=!])=(?![=>])/);
+  const endIdx = [semicolonIdx, assignmentIdx].filter((idx) => idx >= 0).sort((a, b) => a - b)[0] ?? trimmed.length;
+  const declaration = trimmed.slice(0, endIdx).trim();
+  if (!declaration) return null;
+  const tokens = declaration.match(/mapping\s*\((?:[^()]|\([^()]*\))*\)(?:\s*\[[^\]]*\])*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?(?:\s+payable)?(?:\s*\[[^\]]*\])*/g) ?? [];
+  if (tokens.length < 2) return null;
+  const name = tokens[tokens.length - 1];
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return null;
+  const modifierSet = new Set(['public', 'private', 'internal', 'external', 'immutable', 'constant', 'override', 'virtual', 'payable']);
+  const typeTokens = tokens.slice(0, -1).filter((token) => !modifierSet.has(token));
+  if (typeTokens.length === 0) return null;
+  return { declType: typeTokens.join(' '), name };
+}
+
+function completeBodyStatements(
+  frame: FunctionFrame,
+  bodyContent: string,
+  lineNum: number,
+): Array<{ text: string; line: number }> {
+  const parts: Array<{ text: string; line: number }> = [];
+  const trimmed = bodyContent.trim();
+  if (!trimmed) return parts;
+  const pending = frame.pendingStatement;
+  const startLine = pending?.line ?? lineNum;
+  const text = [pending?.text, trimmed].filter(Boolean).join(' ');
+  const parenDepth = (pending?.parenDepth ?? 0) + parenDelta(trimmed);
+  const complete = parenDepth <= 0 && /[;{}]\s*$/.test(trimmed);
+  if (complete) {
+    frame.pendingStatement = undefined;
+    parts.push({ text, line: startLine });
+  } else {
+    frame.pendingStatement = { text, line: startLine, parenDepth };
+  }
+  return parts;
+}
+
+function parenDelta(value: string): number {
+  let depth = 0;
+  for (const ch of value) {
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+  }
+  return depth;
 }

@@ -1,10 +1,12 @@
-import type { RelationalNode } from '../../../types/index.js';
+import type { ControlSummary, RelationalNode } from '../../../types/index.js';
 
 export interface BodyParseFrame {
   node: RelationalNode;
   storagePointers: Map<string, string>;
   memoryLocals: Set<string>;
   memberTypes: Map<string, string>;
+  paramControls: Map<string, ControlSummary>;
+  localControls: Map<string, ControlSummary>;
   structTypes: Map<string, Map<string, string>>;
   locals: Set<string>;
   contractKind: 'contract' | 'library' | 'interface';
@@ -23,6 +25,7 @@ export interface ContractFrame {
 export interface FunctionFrame extends BodyParseFrame {
   startBraceDepth: number;
   bodyLines: string[];
+  pendingStatement?: { text: string; line: number; parenDepth: number };
   headerLine: number;
   headerEndLineIdx: number;
   bodyOpened: boolean;

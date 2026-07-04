@@ -43,7 +43,30 @@ function comment(prefix: string, lines: string[]): string {
 }
 
 function targetSummary(targets: InvariantTarget[]): string[] {
-  return targets.map((target) => `${target.id}: ${target.property}`);
+  return targets.map((target) => {
+    const score = typeof target.discoveryScore === 'number' ? ` score=${target.discoveryScore.toFixed(2)}` : '';
+    const lead = target.leadId ? ` lead=${target.leadId}` : '';
+    return `${target.id}${score}${lead}: ${target.property}`;
+  });
+}
+
+function targetProofSummary(targets: InvariantTarget[]): string[] {
+  const lines: string[] = [];
+  for (const target of targets) {
+    if (target.proofObligations?.length) {
+      lines.push(`${target.id} proof obligations:`);
+      lines.push(...target.proofObligations.slice(0, 8).map((obligation) =>
+        `- [${obligation.kind}/${obligation.status}] ${obligation.question}${obligation.evidence ? ` Evidence: ${obligation.evidence}` : ''}`,
+      ));
+    }
+    if (target.probeExecutableHint) {
+      lines.push(`${target.id} next probe hint: ${target.probeExecutableHint}`);
+    }
+    if (target.scoreBreakdown) {
+      lines.push(`${target.id} score breakdown: ${Object.entries(target.scoreBreakdown).map(([k, v]) => `${k}=${Number(v).toFixed(2)}`).join(', ')}`);
+    }
+  }
+  return lines;
 }
 
 function recipeSummary(plan: InvariantProbePlan): string[] {
@@ -127,10 +150,16 @@ function markdownForPlan(plan: InvariantProbePlan, targets: InvariantTarget[], s
     `Executable now: ${plan.executable ? 'yes' : 'no'}`,
     '',
     `Reason: ${plan.reason}`,
+    plan.nonExecutableReason ? `Non-executable reason: ${plan.nonExecutableReason}` : '',
+    typeof plan.priorityScore === 'number' ? `Lead priority: ${plan.priorityScore.toFixed(2)}` : '',
     '',
     '## Invariant Targets',
     '',
     ...targetSummary(relatedTargets).map((line) => `- ${line}`),
+    '',
+    '## Lead Proof Context',
+    '',
+    ...targetProofSummary(relatedTargets),
     '',
     '## Generic Recipe',
     '',
@@ -156,6 +185,7 @@ function tsSkeleton(plan: InvariantProbePlan, targets: InvariantTarget[], setupH
       `Argus generated invariant probe skeleton: ${plan.id}`,
       `Reason: ${plan.reason}`,
       ...targetSummary(targets.filter((target) => plan.targetIds.includes(target.id))),
+      ...targetProofSummary(targets.filter((target) => plan.targetIds.includes(target.id))),
       ...recipeSummary(plan),
       ...setupHintSummary(setupHints),
     ]),
@@ -180,6 +210,7 @@ function solSkeleton(plan: InvariantProbePlan, targets: InvariantTarget[], setup
       `Argus generated invariant probe skeleton: ${plan.id}`,
       `Reason: ${plan.reason}`,
       ...targetSummary(targets.filter((target) => plan.targetIds.includes(target.id))),
+      ...targetProofSummary(targets.filter((target) => plan.targetIds.includes(target.id))),
       ...recipeSummary(plan),
       ...setupHintSummary(setupHints),
     ]),
@@ -200,6 +231,7 @@ function rustSkeleton(plan: InvariantProbePlan, targets: InvariantTarget[], setu
       `Argus generated invariant probe skeleton: ${plan.id}`,
       `Reason: ${plan.reason}`,
       ...targetSummary(targets.filter((target) => plan.targetIds.includes(target.id))),
+      ...targetProofSummary(targets.filter((target) => plan.targetIds.includes(target.id))),
       ...recipeSummary(plan),
       ...setupHintSummary(setupHints),
     ]),

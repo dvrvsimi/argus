@@ -35,6 +35,10 @@ import {
   extractRepoCallGraph,
 } from './relational/overlay.js';
 import {
+  applySlitherSemanticOverlay,
+  extractRepoSemanticGraph,
+} from './relational/extractor/slither-semantic.js';
+import {
   summarizeRelationalGraphQuality,
 } from './relational/quality.js';
 import { buildRelationalContext } from './relational/rendering.js';
@@ -156,6 +160,27 @@ export async function runRelationalPipeline(
 
   const merged = solFiles.length > 0 ? mergeGraphs(perFileGraphs, fileExtractors) : emptyGraph('empty');
 
+  // ─── Optional Slither semantic overlay ────────────────────────────────
+  // This is the deeper SlithIR-backed analysis path: source ranges, IR
+  // calls, value movement, guards, and state writes. It is advisory and
+  // non-fatal; fallback graph facts remain the baseline when Slither cannot
+  // compile the repo.
+  let semanticNote = 'skipped';
+  if (!options.forceFallback && solFiles.length > 0) {
+    try {
+      const semantic = await extractRepoSemanticGraph({
+        repoRoot: options.repoRoot,
+        scopeFiles: solFiles.map((file) => file.path),
+      });
+      const stats = applySlitherSemanticOverlay(merged, semantic);
+      semanticNote = semantic.succeeded
+        ? `overlay functions=${stats.functionsApplied} operations=${stats.operationsApplied} edges=${stats.edgesAdded} (${semantic.note})`
+        : `not applied (${semantic.note})`;
+    } catch (err) {
+      semanticNote = `error: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
   // ─── Optional Slither call-graph overlay ──────────────────────────────
   // Slither requires solc + project context (Foundry/Hardhat). We try it
   // ONCE at the repo root after per-file extraction is done and let it
@@ -202,6 +227,7 @@ export async function runRelationalPipeline(
     `[GRAPH] Extracted ${merged.nodes.size} nodes (functions + contracts + vars) and ${merged.edges.length} edges across ${solFiles.length} files in ${extractionMs} ms (fallback=${extractorCounts.fallback ?? 0}, merged-cached=${extractorCounts.merged ?? 0})`,
   );
   log(`[GRAPH] Cached ${cacheReused}/${solFiles.length} files reused, ${cacheMissed} extracted`);
+  log(`[GRAPH] Slither semantic: ${semanticNote}`);
   log(`[GRAPH] Slither overlay: ${slitherNote}`);
   log(
     `[GRAPH] Call resolution: ${quality.resolvedCallEdges}/${quality.callEdges} resolved ` +

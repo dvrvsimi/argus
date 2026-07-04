@@ -20,6 +20,15 @@ const target: InvariantTarget = {
   entrypoints: ['contracts/Vault.sol:withdraw'],
   expectedProbeType: 'invariant',
   breakSignals: ['accounting-drift'],
+  leadId: 'semantic-call-vault-execute',
+  proofObligations: [
+    { kind: 'path-feasibility', status: 'partially-supported', question: 'Prove the semantic call path is reachable.' },
+    { kind: 'guard-dominance', status: 'partially-supported', question: 'Prove no guard dominates the semantic sink.' },
+    { kind: 'value-movement', status: 'partially-supported', question: 'Tie the sink to value movement.' },
+    { kind: 'cross-path-reuse', status: 'unchecked', question: 'Check weaker alternate public paths.' },
+    { kind: 'single-use-state', status: 'unchecked', question: 'Check nonce/order/terminal-state consumption.' },
+  ],
+  probeExecutableHint: 'Build a lead-only semantic probe.',
 };
 
 const plan: InvariantProbePlan = {
@@ -63,13 +72,17 @@ describe('probe materializer', () => {
       const markdown = await readFile(markdownPath!, 'utf-8');
       const skeleton = await readFile(skeletonPath!, 'utf-8');
 
-    expect(markdown).toContain(target.property);
-    expect(markdown).toContain('Asset conservation');
-    expect(markdown).toContain('Setup Discovery');
-    expect(markdown).toContain('test/fixtures/deployVault.ts');
-    expect(skeleton).toContain('describe.skip');
-    expect(skeleton).toContain('test/fixtures/deployVault.ts');
-    expect(skeleton).toContain('TODO: deploy or load target fixture');
+      expect(markdown).toContain(target.property);
+      expect(markdown).toContain('Asset conservation');
+      expect(markdown).toContain('Lead Proof Context');
+      expect(markdown).toContain('cross-path-reuse');
+      expect(markdown).toContain('single-use-state');
+      expect(markdown).toContain('Setup Discovery');
+      expect(markdown).toContain('test/fixtures/deployVault.ts');
+      expect(skeleton).toContain('describe.skip');
+      expect(skeleton).toContain('cross-path-reuse');
+      expect(skeleton).toContain('test/fixtures/deployVault.ts');
+      expect(skeleton).toContain('TODO: deploy or load target fixture');
     } finally {
       await rm(outputDir, { recursive: true, force: true });
     }

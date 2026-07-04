@@ -3,7 +3,7 @@
   "version": "2.0.0",
   "description": "Multi-agent blockchain security auditor with MCP support",
   "type": "module",
-  "main": "dist/index.js",
+  "main": "dist/src/cli.js",
   "bin": {
     "argus": "dist/src/cli.js"
   },

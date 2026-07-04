@@ -155,6 +155,32 @@ describe('source-read gate — missing-access-control', () => {
     const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
     expect(result).not.toBeNull();
   });
+
+  it('does not kill from an unrelated guard far outside the cited function window', () => {
+    const finding = makeFinding({
+      type: 'access-control',
+      description: 'dangerous lacks access control — anyone can call it',
+      function: 'dangerous',
+      lines: [31, 33],
+      codeSnippet: 'function dangerous() external { value = 1; }',
+    });
+    const lines = [
+      'contract Foo {',
+      '  function setOwner(address owner) external onlyOwner {',
+      '    _owner = owner;',
+      '  }',
+      ...Array.from({ length: 25 }, (_, index) => `  function filler${index}() external {}`),
+      '  function dangerous() external {',
+      '    value = 1;',
+      '  }',
+      '}',
+    ];
+    const fileContentMap = new Map<string, string>();
+    fileContentMap.set('contracts/Foo.sol', lines.join('\n'));
+
+    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    expect(result).toBeNull();
+  });
 });
 
 describe('source-read gate — selector collision', () => {

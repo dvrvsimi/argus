@@ -80,4 +80,19 @@ describe('candidate promotion phase', () => {
 
     expect(promoteHighEvidenceCandidates([candidate()], existing, context, files)).toHaveLength(0);
   });
+
+  it('blocks known-risk annotations before promotion', () => {
+    const promoted = promoteHighEvidenceCandidates([
+      candidate({
+        auditRediscoveryMatch: {
+          matchedClass: 'historical accounting drift class',
+          phraseHits: 2,
+          overlapCount: 5,
+          overlapRatio: 0.6,
+        },
+      }),
+    ], [], context, files);
+
+    expect(promoted).toHaveLength(0);
+  });
 });

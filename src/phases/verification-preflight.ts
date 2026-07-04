@@ -59,7 +59,9 @@ export async function runVerificationPreflight(
   if (invariantProbeRun.plans.length > 0) {
     const executablePlans = invariantProbeRun.plans.filter((plan) => plan.executable).length;
     const recipePlans = invariantProbeRun.plans.filter((plan) => !plan.executable).length;
-    log(input, `[INVARIANTS] planned ${invariantProbeRun.plans.length} probe(s): ${executablePlans} executable, ${recipePlans} recipe/static`);
+    const leadPlans = invariantProbeRun.plans.filter((plan) => (plan.leadIds?.length ?? 0) > 0).length;
+    const leadRecipePlans = invariantProbeRun.plans.filter((plan) => (plan.leadIds?.length ?? 0) > 0 && !plan.executable).length;
+    log(input, `[INVARIANTS] planned ${invariantProbeRun.plans.length} probe(s): ${executablePlans} executable, ${recipePlans} recipe/static${leadPlans > 0 ? `; ${leadPlans} lead-derived (${leadRecipePlans} recipe/static)` : ''}`);
     if (recipePlans > 0) {
       materializedProbeSet = await materializeInvariantProbePlans(
         input.auditId,

@@ -91,28 +91,11 @@ export function isPromotableCandidate(candidate: CandidateV2): boolean {
   if (!isImplementationFile(candidate.file)) return false;
   if (isTestLikePath(candidate.file)) return false;
   if (dependsOnMockOrPlaceholderEvidence(candidate)) return false;
+  if (candidate.auditRediscoveryMatch || candidate.notABugRuleMatch) return false;
   if (!['unproven', 'needs-poc', 'needs-context'].includes(candidate.status)) return false;
   if (!['critical', 'high', 'medium'].includes(candidate.severityGuess ?? '')) return false;
   if (!candidate.lines && !candidate.function) return false;
   if ((candidate.invariantScore ?? 0) < 0.12 && !candidate.invariant && !candidate.invariantTargetId) return false;
-  // AUDIT-REDISCOVERY HARD STOP. Deterministically-matched candidates against
-  // the protocol profile's historicalExploitClasses NEVER become findings.
-  // The tag is set by the coordinator after all hunters complete (see
-  // src/agents/coordinator.ts AUDIT-REDISCOVERY TAGGING block). Even a
-  // critical-severity tag with an exploit-shaped evidence blob stops here
-  // — the public record exists, the protocol team has had time to triage,
-  // and the Cantina "previous security reports / audits" OOS rule will
-  // reject the submission. Tagged candidates flow through to the report's
-  // dedicated rediscovery bucket via candidate.auditRediscoveryMatch.
-  if (candidate.auditRediscoveryMatch) return false;
-  // NOTABUGRULE HARD STOP. Symmetric to the historicalExploit gate above.
-  // The coordinator tags candidates whose claim matches a typed notABug
-  // rule that cites authoritative documentation (audit reports, protocol
-  // docs, GHSA/CVE). Same logic the falsifier auto-rejects via at
-  // falsifier.ts:1018-1063 for findings; running it here saves a wasted
-  // promotion + LLM falsifier call per tagged candidate.
-  if (candidate.notABugRuleMatch) return false;
-
   const evidenceBlob = [
     candidate.hypothesis,
     candidate.evidence,

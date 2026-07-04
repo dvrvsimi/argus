@@ -51,6 +51,11 @@ import { AttackMemoryStore, formatAttackMemoryContext } from './memory/attack-me
 import { writeAuditOutputs } from './report/output.js';
 import { promoteHighEvidenceCandidates } from './phases/candidate-promotion.js';
 import {
+  buildLeadQueue,
+  leadQueueToInvariantTargets,
+  type LeadQueueEntry,
+} from './phases/lead-queue.js';
+import {
   executePostHuntPhases,
   partitionFindings as partitionFindingsShared,
   type FindingPartitions,
@@ -69,6 +74,13 @@ import { extractDeterministic } from './context/deterministic.js';
 import { runRelationalPipeline } from './context/relational-pipeline.js';
 import { findGuardAsymmetries } from './static-analysis/guard-asymmetry.js';
 import { findLiabilityOmissions } from './static-analysis/liability-omission.js';
+import { findValueMovementGuardLeads } from './static-analysis/value-movement-guard.js';
+import {
+  findCallbackValueCompositeLeads,
+  findOracleSettlementLeads,
+  findSignatureReplayLeads,
+  findStateMachineTransitionLeads,
+} from './static-analysis/structural-breadth.js';
 import { findApprovalDrains } from './static-analysis/approval-drain.js';
 import { buildRelationalSeeds } from './memory/relational-seeds.js';
 import type { RankableHunter } from './context/relational-rank.js';
@@ -1553,6 +1565,8 @@ export interface AuditResult {
   findings: FindingV2[];
   /** Concrete unconfirmed attack paths preserved from hunter rounds. */
   candidates: CandidateV2[];
+  /** Durable discovery leads from hunters and deterministic detectors. */
+  leadQueue: LeadQueueEntry[];
   /** Findings that survived falsification and aren't demoted. */
   confirmedFindings: FindingV2[];
   /** Findings grouped by falsification status for machine consumers. */
@@ -1569,6 +1583,7 @@ export interface AuditResult {
     disproved: FindingV2[];
     excludedConfirmed?: FindingV2[];
     excludedTriage?: FindingV2[];
+    excludedNeedsPoc?: FindingV2[];
     excludedNeedsContext?: FindingV2[];
     excludedPreDeploymentRegression?: FindingV2[];
     excludedFailedValidation?: FindingV2[];
@@ -1861,7 +1876,8 @@ export async function audit(
         detectedScope.inScope = detectedScope.inScope.filter((file) => !excludedPaths.has(file));
         log(`\n[SCOPE] Using explicit scope file: ${_options.scopeFile} (${parsed.inScope.length} files)`);
       } catch (e) {
-        log(`[SCOPE] Warning: Could not read scope file: ${_options.scopeFile}`);
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new Error(`Could not read explicit scope file ${_options.scopeFile}: ${msg}`);
       }
     } else if (!detectedScope) {
       // Auto-detect from repo
@@ -2017,6 +2033,12 @@ export async function audit(
         for (const ex of scopeResult.excluded) log(`  ✗ ${ex.path} — ${ex.reason}`);
       }
       loadedFiles = scopeResult.kept;
+      if (loadedFiles.length === 0) {
+        throw new Error(
+          `No auditable contract files remain after ${recon.chain} scope filtering. ` +
+          `The filter excluded ${scopeResult.excluded.length} file(s); refusing to continue with an empty audit.`,
+        );
+      }
     }
 
     // Validate recon's file selection against filesystem reality.
@@ -2557,6 +2579,11 @@ export async function audit(
     let relationalContextByHunter: AuditContext['relationalContextByHunter'];
     let guardAsymmetryLeads: AuditContext['guardAsymmetryLeads'];
     let liabilityOmissionLeads: AuditContext['liabilityOmissionLeads'];
+    let valueMovementGuardLeads: AuditContext['valueMovementGuardLeads'];
+    let stateMachineTransitionLeads: AuditContext['stateMachineTransitionLeads'];
+    let signatureReplayLeads: AuditContext['signatureReplayLeads'];
+    let oracleSettlementLeads: AuditContext['oracleSettlementLeads'];
+    let callbackValueCompositeLeads: AuditContext['callbackValueCompositeLeads'];
     let relationalAvailable = false;
     let relationalStats: AuditContext['relationalStats'];
     try {
@@ -2619,7 +2646,7 @@ export async function audit(
       // Structural guard-asymmetry leads (name-free): same sink reached by a guarded AND an
       // under-guarded attacker-reachable path. Derived from the merged graph; injected to hunters.
       try {
-        guardAsymmetryLeads = findGuardAsymmetries(relationalGraph);
+        guardAsymmetryLeads = findGuardAsymmetries(relationalGraph, { files: loadedFiles });
         if (guardAsymmetryLeads.length > 0) {
           log(`[RELATIONAL] guard-asymmetry: ${guardAsymmetryLeads.length} structural lead(s)`);
         }
@@ -2635,6 +2662,47 @@ export async function audit(
       } catch (err) {
         log(`[RELATIONAL] liability-omission analysis skipped: ${(err as Error).message}`);
       }
+      // Value-movement guard leads — same movement operation behind weaker guards than a sibling.
+      try {
+        valueMovementGuardLeads = findValueMovementGuardLeads(relationalGraph, { files: loadedFiles });
+        if (valueMovementGuardLeads.length > 0) {
+          log(`[RELATIONAL] value-movement-guard: ${valueMovementGuardLeads.length} structural lead(s)`);
+        }
+      } catch (err) {
+        log(`[RELATIONAL] value-movement-guard analysis skipped: ${(err as Error).message}`);
+      }
+      try {
+        stateMachineTransitionLeads = findStateMachineTransitionLeads(relationalGraph, { files: loadedFiles });
+        if (stateMachineTransitionLeads.length > 0) {
+          log(`[RELATIONAL] state-machine-transition: ${stateMachineTransitionLeads.length} structural lead(s)`);
+        }
+      } catch (err) {
+        log(`[RELATIONAL] state-machine-transition analysis skipped: ${(err as Error).message}`);
+      }
+      try {
+        signatureReplayLeads = findSignatureReplayLeads(relationalGraph);
+        if (signatureReplayLeads.length > 0) {
+          log(`[RELATIONAL] signature-replay: ${signatureReplayLeads.length} structural lead(s)`);
+        }
+      } catch (err) {
+        log(`[RELATIONAL] signature-replay analysis skipped: ${(err as Error).message}`);
+      }
+      try {
+        oracleSettlementLeads = findOracleSettlementLeads(relationalGraph);
+        if (oracleSettlementLeads.length > 0) {
+          log(`[RELATIONAL] oracle-settlement: ${oracleSettlementLeads.length} structural lead(s)`);
+        }
+      } catch (err) {
+        log(`[RELATIONAL] oracle-settlement analysis skipped: ${(err as Error).message}`);
+      }
+      try {
+        callbackValueCompositeLeads = findCallbackValueCompositeLeads(relationalGraph);
+        if (callbackValueCompositeLeads.length > 0) {
+          log(`[RELATIONAL] callback-value-composite: ${callbackValueCompositeLeads.length} structural lead(s)`);
+        }
+      } catch (err) {
+        log(`[RELATIONAL] callback-value-composite analysis skipped: ${(err as Error).message}`);
+      }
       relationalStats = {
         totalNodes: pipelineResult.stats.totalNodes,
         totalEdges: pipelineResult.stats.totalEdges,
@@ -2645,6 +2713,7 @@ export async function audit(
         extractionMs: pipelineResult.stats.extractionMs,
         perHunterTokens: pipelineResult.stats.perHunterTokens,
         memorySeeds: pipelineResult.stats.memorySeeds,
+        quality: pipelineResult.stats.quality,
       };
       // Mark the graph as available only if at least one node was extracted.
       // An empty graph is functionally the same as a pre-flight failure for
@@ -2725,6 +2794,7 @@ export async function audit(
           slotGraphContext = {
             artifact: outcome.result.artifact,
             hypotheses: ranked,
+            crossTreeChains: outcome.result.artifact.crossTreeChains,
             stats: {
               totalSlots: outcome.result.artifact.slots.length,
               totalWrites: outcome.result.artifact.writes.length,
@@ -2793,6 +2863,11 @@ export async function audit(
       relationalContextByHunter,
       guardAsymmetryLeads,
       liabilityOmissionLeads,
+      valueMovementGuardLeads,
+      stateMachineTransitionLeads,
+      signatureReplayLeads,
+      oracleSettlementLeads,
+      callbackValueCompositeLeads,
       relationalAvailable,
       relationalStats,
       slotGraphContext,
@@ -2806,6 +2881,19 @@ export async function audit(
       effortProfile,
     });
     coordResult.candidates = enrichCandidatesWithInvariantLinks(coordResult.candidates, invariantTargets);
+    let leadQueue = buildLeadQueue(context, coordResult.candidates);
+    let leadInvariantTargets = leadQueueToInvariantTargets(leadQueue);
+    let bugFindingInvariantTargets = [...invariantTargets, ...leadInvariantTargets];
+    if (leadInvariantTargets.length > 0) {
+      context.invariantTargets = bugFindingInvariantTargets;
+      coordResult.candidates = enrichCandidatesWithInvariantLinks(coordResult.candidates, bugFindingInvariantTargets);
+      leadQueue = buildLeadQueue(context, coordResult.candidates);
+      leadInvariantTargets = leadQueueToInvariantTargets(leadQueue);
+      bugFindingInvariantTargets = [...invariantTargets, ...leadInvariantTargets];
+      context.invariantTargets = bugFindingInvariantTargets;
+      coordResult.candidates = enrichCandidatesWithInvariantLinks(coordResult.candidates, bugFindingInvariantTargets);
+    }
+    log(`[LEADS] ${leadQueue.length} durable lead(s), ${leadInvariantTargets.length} lead-derived probe target(s)`);
     const promotedCandidateFindings = promoteHighEvidenceCandidates(
       coordResult.candidates,
       coordResult.findings,
@@ -2886,7 +2974,7 @@ export async function audit(
       files: loadedFiles,
       allRepoFiles,
       findings: coordResult.findings,
-      invariantTargets,
+      invariantTargets: bugFindingInvariantTargets,
       protocolMatch,
       surfaceContext,
       memoryStore,
@@ -2922,7 +3010,7 @@ export async function audit(
       profile,
       coordResult.totalFindingsRaw,
       coordResult.candidates,
-      invariantTargets,
+      bugFindingInvariantTargets,
       invariantProbePlans,
       invariantProbeResults,
       materializedProbeSet,
@@ -3023,7 +3111,10 @@ export async function audit(
         demoted_artifact: partitions.excludedArtifact.length,
         demoted_breaker: partitions.excludedBreaker.length,
         candidates: coordResult.candidates.length,
-        invariant_targets: invariantTargets.length,
+        invariant_targets: bugFindingInvariantTargets.length,
+        original_invariant_targets: invariantTargets.length,
+        lead_queue: leadQueue.length,
+        lead_probe_targets: leadInvariantTargets.length,
       invariant_probe_plans: invariantProbePlans.length,
       invariant_probe_executable: invariantProbePlans.filter((plan) => plan.executable).length,
       invariant_probe_recipe: invariantProbePlans.filter((plan) => !plan.executable).length,
@@ -3066,7 +3157,9 @@ export async function audit(
         both: partitions.deploymentBoth.map(f => f.id),
         unknown: partitions.deploymentUnknown.map(f => f.id),
       },
-      invariant_targets: invariantTargets,
+      invariant_targets: bugFindingInvariantTargets,
+      lead_queue: leadQueue,
+      lead_probe_targets: leadInvariantTargets,
       invariant_probe_coverage: {
         plans: invariantProbePlans,
         results: invariantProbeResults,
@@ -3121,6 +3214,7 @@ export async function audit(
       auditId,
       findings: enrichedFindings,
       candidates: coordResult.candidates,
+      leadQueue,
       confirmedFindings: activeConfirmed,
       findingsByStatus: {
         confirmed: activeConfirmed,
@@ -3133,7 +3227,16 @@ export async function audit(
         validatorParseError: partitions.validatorParseError,
         validatorInconclusive: partitions.validatorInconclusive,
         disproved: [...partitions.disproved, ...partitions.excludedDisproved],
+        excludedConfirmed: partitions.excludedConfirmed,
+        excludedTriage: partitions.excludedTriage,
+        excludedNeedsPoc: partitions.excludedNeedsPoc,
+        excludedNeedsContext: partitions.excludedNeedsContext,
         excludedPreDeploymentRegression: partitions.excludedPreDeploymentRegression,
+        excludedFailedValidation: partitions.excludedFailedValidation,
+        excludedValidatorError: partitions.excludedValidatorError,
+        excludedValidatorParseError: partitions.excludedValidatorParseError,
+        excludedValidatorInconclusive: partitions.excludedValidatorInconclusive,
+        excludedDisproved: partitions.excludedDisproved,
       },
       findingsByDeploymentStatus: {
         deployed: partitions.deploymentDeployed,

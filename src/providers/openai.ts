@@ -102,17 +102,24 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`timeout: ${label} exceeded ${ms / 1000}s`)),
-      ms,
-    );
-    promise.then(
-      (val) => { clearTimeout(timer); resolve(val); },
-      (err) => { clearTimeout(timer); reject(err); },
-    );
-  });
+async function withAbortableTimeout<T>(
+  start: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+  label: string,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error(`timeout: ${label} exceeded ${ms / 1000}s`));
+      }, ms);
+      start(controller.signal).then(resolve, reject);
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 interface ResponsesUsage {
@@ -236,17 +243,13 @@ export class OpenAIProvider implements ModelProvider {
         message.includes('client.responses.create is unavailable') ||
         message.includes('Unknown parameter') ||
         message.includes('unsupported_parameter') ||
-        message.includes('invalid_request_error');
+        message.includes('invalid_request_error') ||
+        message.includes('invalid_json_schema');
       if (!canFallback || process.env.ARGUS_OPENAI_DISABLE_CHAT_FALLBACK === 'true') {
         throw err;
       }
-      if (options.outputSchema && process.env.ARGUS_OPENAI_DISABLE_SCHEMA_RETRY !== 'true') {
-        try {
-          console.error(`[OpenAI] Responses structured-output call failed for ${options.callName}; retrying Responses without strict schema: ${message}`);
-          return await this.callResponsesWithRetry({ ...options, outputSchema: undefined });
-        } catch (retryErr) {
-          console.error(`[OpenAI] Responses schema retry failed for ${options.callName}: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`);
-        }
+      if (options.outputSchema && /schema|response_format|text\.format|json_schema/i.test(message)) {
+        throw new Error(`[OpenAI] structured-output schema failed for ${options.callName}; refusing schema-less retry: ${message}`);
       }
       console.error(`[OpenAI] Responses API failed for ${options.callName}; falling back to Chat Completions: ${message}`);
       return this.callChatCompletionsWithRetry(options);
@@ -333,8 +336,8 @@ export class OpenAIProvider implements ModelProvider {
           if (!client.responses?.create) {
             throw new Error('client.responses.create is unavailable');
           }
-          response = await withTimeout(
-            client.responses.create(requestBody) as Promise<ResponsesCreateResponse>,
+          response = await withAbortableTimeout(
+            (signal) => client.responses.create(requestBody, { signal }) as Promise<ResponsesCreateResponse>,
             PER_CALL_TIMEOUT_MS,
             `openai_responses_${options.callName}_turn${turn}`,
           );
@@ -358,6 +361,12 @@ export class OpenAIProvider implements ModelProvider {
       totalOutputTokens += response.usage?.output_tokens ?? 0;
       stopReason = response.incomplete_details?.reason ?? response.status ?? null;
 
+      const refusal = extractResponsesRefusal(response);
+      if (refusal) {
+        stopReason = 'refusal';
+        lastText = refusal;
+        break;
+      }
       const text = extractResponsesText(response);
       if (text) lastText = text;
 
@@ -369,15 +378,17 @@ export class OpenAIProvider implements ModelProvider {
       const toolOutputs: Array<{ type: 'function_call_output'; call_id: string; output: string }> = [];
       for (const call of functionCalls) {
         const handler = toolHandlers.get(call.name);
-        let parsedArgs: Record<string, unknown>;
+        let parsedArgs: Record<string, unknown> | null;
         try {
           parsedArgs = JSON.parse(call.arguments || '{}') as Record<string, unknown>;
         } catch {
-          parsedArgs = {};
+          parsedArgs = null;
         }
 
         let output: string;
-        if (handler) {
+        if (!parsedArgs) {
+          output = `Error: malformed JSON arguments for tool '${call.name}'`;
+        } else if (handler) {
           const result = await handler(parsedArgs);
           output = result.content.map((c) => c.text).join('\n');
           allToolCalls.push({
@@ -486,8 +497,8 @@ export class OpenAIProvider implements ModelProvider {
 
         try {
           const client = await this.getClient();
-          response = await withTimeout(
-            client.chat.completions.create(requestBody) as Promise<ChatCompletionResponse>,
+          response = await withAbortableTimeout(
+            (signal) => client.chat.completions.create(requestBody, { signal }) as Promise<ChatCompletionResponse>,
             PER_CALL_TIMEOUT_MS,
             `openai_${options.callName}_turn${turn}`,
           );
@@ -544,21 +555,25 @@ export class OpenAIProvider implements ModelProvider {
 
         let toolResultText: string;
         if (handler) {
-          let parsedArgs: Record<string, unknown>;
+          let parsedArgs: Record<string, unknown> | null;
           try {
             parsedArgs = JSON.parse(tc.function.arguments);
           } catch {
-            parsedArgs = {};
+            parsedArgs = null;
           }
 
-          const result: ToolResult = await handler(parsedArgs);
-          toolResultText = result.content.map((c) => c.text).join('\n');
+          if (!parsedArgs) {
+            toolResultText = `Error: malformed JSON arguments for tool '${toolName}'`;
+          } else {
+            const result: ToolResult = await handler(parsedArgs);
+            toolResultText = result.content.map((c) => c.text).join('\n');
 
-          // Record for Argus's findings collection
-          allToolCalls.push({
-            toolName,
-            input: parsedArgs,
-          });
+            // Record for Argus's findings collection
+            allToolCalls.push({
+              toolName,
+              input: parsedArgs,
+            });
+          }
         } else {
           toolResultText = `Error: unknown tool '${toolName}'`;
         }
@@ -651,6 +666,22 @@ function extractResponsesText(response: ResponsesCreateResponse): string {
     for (const content of record.content) {
       if (typeof content.text === 'string') {
         parts.push(content.text);
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
+function extractResponsesRefusal(response: ResponsesCreateResponse): string {
+  const parts: string[] = [];
+  for (const item of response.output ?? []) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as ResponsesOutputMessage;
+    if (record.type !== 'message' || !Array.isArray(record.content)) continue;
+    for (const content of record.content) {
+      const candidate = content as { refusal?: unknown };
+      if (typeof candidate.refusal === 'string' && candidate.refusal.trim()) {
+        parts.push(candidate.refusal.trim());
       }
     }
   }

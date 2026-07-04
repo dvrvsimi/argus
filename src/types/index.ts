@@ -46,6 +46,129 @@ export type RelationalEdgeKind =
   | 'passes-memory'  // function → callee; arg is a memory/calldata local/struct snapshot
   | 'temporal-after';// intra-function ordering (currently encoded as node metadata, not edges)
 
+/** Source span for graph objects. Lines/columns are 1-indexed when present. */
+export interface RelationalSourceRange {
+  startLine: number;
+  endLine: number;
+  startColumn?: number;
+  endColumn?: number;
+  startOffset?: number;
+  length?: number;
+  extractor: 'fallback' | 'slither' | 'manual';
+}
+
+export interface PathGuardEvidence {
+  line: number;
+  kind: 'require' | 'if-revert' | 'assert' | 'guard-call' | 'modifier' | 'role';
+  condition: string;
+  confidence: 'high' | 'medium' | 'low';
+  matchedMissingGuards?: string[];
+}
+
+export type ControlActor = 'attacker' | 'owner-admin' | 'protocol' | 'oracle' | 'external-user' | 'mixed' | 'unknown';
+export type ControlStrength = 'direct' | 'derived' | 'bounded' | 'gated' | 'unknown';
+export type ControlSubjectKind =
+  | 'param'
+  | 'call-target'
+  | 'selector'
+  | 'storage-write'
+  | 'movement-arg'
+  | 'signature-field'
+  | 'oracle-input'
+  | 'unknown';
+
+export interface ControlSummary {
+  actor: ControlActor;
+  strength: ControlStrength;
+  reason: string;
+}
+
+export interface AttackerControlFact extends ControlSummary {
+  subject: string;
+  subjectKind: ControlSubjectKind;
+  line?: number;
+}
+
+export interface ValueMovementArgumentEvidence {
+  expression: string;
+  role: 'sender' | 'receiver' | 'quantity' | 'asset' | 'unknown';
+  control?: ControlSummary;
+}
+
+export interface ValueMovementSite {
+  sink: string;
+  method: string;
+  receiver?: string;
+  args?: string[];
+  line?: number;
+  kind: 'transfer' | 'transferFrom' | 'mint' | 'burn' | 'wrap' | 'unwrap' | 'deposit' | 'withdraw' | 'redeem' | 'native-send' | 'fee' | 'unknown';
+  sender?: ValueMovementArgumentEvidence;
+  recipient?: ValueMovementArgumentEvidence;
+  quantity?: ValueMovementArgumentEvidence;
+}
+
+export type SemanticOperationKind =
+  | 'read'
+  | 'write'
+  | 'call'
+  | 'guard'
+  | 'transition'
+  | 'unknown';
+
+export interface SemanticOperationFact {
+  id: string;
+  kind: SemanticOperationKind;
+  irType?: string;
+  expression?: string;
+  target?: string;
+  receiver?: string;
+  method?: string;
+  args?: string[];
+  callType?: RelationalCallType;
+  valueExpression?: string;
+  movement?: ValueMovementSite;
+  sourceRange?: RelationalSourceRange;
+  line?: number;
+  reads?: string[];
+  writes?: string[];
+  guardCondition?: string;
+  taintSources?: string[];
+}
+
+export interface SemanticGuardFact {
+  id: string;
+  kind: 'require' | 'assert' | 'if' | 'modifier' | 'revert' | 'unknown';
+  condition: string;
+  sourceRange?: RelationalSourceRange;
+  line?: number;
+  dominatesOperationIds?: string[];
+}
+
+export interface SemanticStateTransitionFact {
+  variable: string;
+  from?: string;
+  to?: string;
+  sourceRange?: RelationalSourceRange;
+  line?: number;
+  guardOperationIds?: string[];
+}
+
+export interface SemanticFunctionSummary {
+  extractor: 'slither-semantic';
+  nodeIds?: string[];
+  cfgNodeCount: number;
+  operationCount: number;
+  externalCallCount: number;
+  lowLevelCallCount: number;
+  valueMovementCount: number;
+  guardCount: number;
+  transitionCount: number;
+  guards?: SemanticGuardFact[];
+  operations?: SemanticOperationFact[];
+  stateTransitions?: SemanticStateTransitionFact[];
+  diagnostics?: string[];
+}
+
 /** A single function (or modifier/variable/event/contract) node. */
 export interface RelationalNode {
   /** Stable id: `<file>::<contract>::<symbol>[(<paramTypes>)]` */
@@ -62,6 +185,8 @@ export interface RelationalNode {
   contractType?: 'contract' | 'library' | 'interface';
   /** 1-indexed start line in the file. */
   line?: number;
+  /** Best-known AST/parser source range for this node. Prefer this over name regex slicing. */
+  sourceRange?: RelationalSourceRange;
   /** Function signature with paramTypes, e.g. `presentPOI(address,bytes32,uint256)`. */
   signature?: string;
   /** Solidity visibility. */
@@ -84,6 +209,8 @@ export interface RelationalNode {
   usingFor?: Record<string, string[]>;
   /** External calls in raw `Target.method` form. */
   calls?: string[];
+  /** Best-effort taint/control facts for params, call args, signatures, oracle inputs, and movement sinks. */
+  controlFacts?: AttackerControlFact[];
   /** Inheritance lineage (for `contract` nodes). */
   inherits?: string[];
   /** Crude arithmetic-density count (`+ - * / %` operator hits). */
@@ -106,7 +233,12 @@ export interface RelationalNode {
     kind: 'read' | 'write' | 'call';
     target: string;
     line: number;
+    receiver?: string;
+    method?: string;
+    args?: string[];
   }>;
+  /** Slither/SlithIR-backed semantic facts. Advisory breadth signal, not a proof by itself. */
+  semanticSummary?: SemanticFunctionSummary;
 }
 
 /** A typed edge between two nodes (by id). */
@@ -118,6 +250,8 @@ export interface RelationalEdge {
   callType?: RelationalCallType;
   /** Optional source line for the edge (for `calls`/`reads`/`writes`). */
   line?: number;
+  /** Optional source-derived control summary; advisory, never a safety proof. */
+  control?: ControlSummary;
 }
 
 /** A role mapping: function → modifier → role → holders. */
@@ -154,6 +288,17 @@ export interface RelationalGraph {
   extractor: 'slither' | 'fallback' | 'merged' | 'empty';
   /** Per-file extractor used (for partial-merge cases). */
   fileExtractors?: Record<string, 'slither' | 'fallback'>;
+  /** Repo-level semantic artifact stats/diagnostics when Slither semantic extraction succeeded. */
+  semanticStats?: {
+    schemaVersion: string;
+    extractor: 'slither-semantic';
+    functions: number;
+    operations: number;
+    valueMovements: number;
+    guards: number;
+    stateTransitions: number;
+    diagnostics: string[];
+  };
 }
 
 /**
@@ -169,6 +314,7 @@ export interface GuardAsymmetryLead {
   weak: { id: string; name: string; file: string; visibility: string; guards: string[] };
   strong: { id: string; name: string; guards: string[] };
   missingGuards: string[];
+  inlineGuards?: PathGuardEvidence[];
   score: number;
   rationale: string;
 }
@@ -206,6 +352,79 @@ export interface ApprovalDrainLead {
   valueBearing: boolean;
   viaDelegatecall: boolean;
   alsoTaintedWrite: boolean;
+  score: number;
+  rationale: string;
+}
+
+/**
+ * Structural value-movement guard lead: an attacker-reachable function performs a
+ * token/native/collateral movement operation with a weaker guard set than a sibling
+ * movement path. This is intentionally broad and emits leads, not findings.
+ */
+export interface ValueMovementGuardLead {
+  movementKind: 'transfer' | 'transferFrom' | 'mint' | 'burn' | 'wrap' | 'unwrap' | 'deposit' | 'withdraw' | 'redeem' | 'native-send' | 'fee' | 'unknown';
+  movementSink: string;
+  movementSite?: ValueMovementSite;
+  controlEvidence?: ControlSummary[];
+  weak: { id: string; name: string; file: string; visibility: string; guards: string[] };
+  strong: { id: string; name: string; guards: string[] };
+  missingGuards: string[];
+  inlineGuards?: PathGuardEvidence[];
+  missingEvidence?: string[];
+  safeEvidence?: string[];
+  intendedDesignChecks?: string[];
+  score: number;
+  rationale: string;
+}
+
+export interface StateMachineTransitionLead {
+  variable: string;
+  contract: string;
+  weak: { id: string; name: string; file: string; visibility: string; guards: string[] };
+  strong?: { id: string; name: string; guards: string[] };
+  missingGuards: string[];
+  inlineGuards?: PathGuardEvidence[];
+  controlEvidence?: ControlSummary[];
+  missingEvidence?: string[];
+  safeEvidence?: string[];
+  intendedDesignChecks?: string[];
+  score: number;
+  rationale: string;
+}
+
+export interface SignatureReplayLead {
+  function: { id: string; name: string; file: string; visibility: string };
+  nonceSlots: string[];
+  orderSlots: string[];
+  signatureSignals: string[];
+  controlEvidence?: ControlSummary[];
+  missingEvidence?: string[];
+  safeEvidence?: string[];
+  intendedDesignChecks?: string[];
+  score: number;
+  rationale: string;
+}
+
+export interface OracleSettlementLead {
+  function: { id: string; name: string; file: string; visibility: string };
+  oracleSignals: string[];
+  settlementSignals: string[];
+  controlEvidence?: ControlSummary[];
+  missingEvidence?: string[];
+  safeEvidence?: string[];
+  intendedDesignChecks?: string[];
+  score: number;
+  rationale: string;
+}
+
+export interface CallbackValueCompositeLead {
+  function: { id: string; name: string; file: string; visibility: string };
+  sequence: Array<{ kind: 'read' | 'write' | 'call'; target: string; line: number }>;
+  valueSignals: string[];
+  controlEvidence?: ControlSummary[];
+  missingEvidence?: string[];
+  safeEvidence?: string[];
+  intendedDesignChecks?: string[];
   score: number;
   rationale: string;
 }
@@ -817,6 +1036,16 @@ export interface AuditContext {
   guardAsymmetryLeads?: GuardAsymmetryLead[];
   /** Structural liability-omission (NAV-misprice) leads derived from the relational graph. */
   liabilityOmissionLeads?: LiabilityOmissionLead[];
+  /** Structural value-movement guard leads derived from the relational graph. */
+  valueMovementGuardLeads?: ValueMovementGuardLead[];
+  /** Structural state-machine transition leads derived from the relational graph. */
+  stateMachineTransitionLeads?: StateMachineTransitionLead[];
+  /** Structural signature/nonce replay leads derived from the relational graph. */
+  signatureReplayLeads?: SignatureReplayLead[];
+  /** Structural oracle/settlement leads derived from the relational graph. */
+  oracleSettlementLeads?: OracleSettlementLead[];
+  /** Structural callback/value composite leads derived from the relational graph. */
+  callbackValueCompositeLeads?: CallbackValueCompositeLead[];
   /** Structural approval-drain leads derived from the slot-graph (attacker-controlled dispatch). */
   approvalDrainLeads?: ApprovalDrainLead[];
   /**

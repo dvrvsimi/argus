@@ -256,12 +256,19 @@ async function reportFindingHandler(
   args: Record<string, unknown>,
 ): Promise<ToolResult> {
   try {
-    collector.push(args as RawFinding);
-    const loc = args.location as { file: string; function?: string };
+    const parsed = FindingSchema.safeParse(args);
+    if (!parsed.success) {
+      return {
+        content: [{ type: 'text' as const, text: `Error recording finding: invalid arguments (${parsed.error.issues[0]?.message ?? 'schema mismatch'})` }],
+        isError: true,
+      };
+    }
+    collector.push(parsed.data);
+    const loc = parsed.data.location;
     return {
       content: [{
         type: 'text' as const,
-        text: `Finding ${String(args.id)} (${String(args.severity)} ${String(args.type)}) recorded at ${loc.file}${loc.function ? ':' + loc.function : ''}`,
+        text: `Finding ${parsed.data.id} (${parsed.data.severity} ${parsed.data.type}) recorded at ${loc.file}${loc.function ? ':' + loc.function : ''}`,
       }],
     };
   } catch (err) {
@@ -278,12 +285,19 @@ async function reportCandidateHandler(
   args: Record<string, unknown>,
 ): Promise<ToolResult> {
   try {
-    collector.pushCandidate(args as RawCandidate);
-    const loc = args.location as { file: string; function?: string };
+    const parsed = CandidateSchema.safeParse(args);
+    if (!parsed.success) {
+      return {
+        content: [{ type: 'text' as const, text: `Error recording candidate: invalid arguments (${parsed.error.issues[0]?.message ?? 'schema mismatch'})` }],
+        isError: true,
+      };
+    }
+    collector.pushCandidate(parsed.data);
+    const loc = parsed.data.location;
     return {
       content: [{
         type: 'text' as const,
-        text: `Candidate ${String(args.id)} (${String(args.status)} ${String(args.type)}) recorded at ${loc.file}${loc.function ? ':' + loc.function : ''}`,
+        text: `Candidate ${parsed.data.id} (${parsed.data.status} ${parsed.data.type}) recorded at ${loc.file}${loc.function ? ':' + loc.function : ''}`,
       }],
     };
   } catch (err) {

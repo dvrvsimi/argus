@@ -262,6 +262,7 @@ const CLASSIFIERS: SourceReadClaimClassifier[] = [
     id: 'missing-initializer-guard',
     matchesClaim: (text) => MISSING_INITIALIZER_CLAIM.test(text),
     presencePatterns: MISSING_INITIALIZER_PRESENCE,
+    filePresencePatterns: [/\b_disableInitializers\s*\(/g],
     stripCommentsBeforeMatch: true,
     killMessageFor: ({ file, matchedLineNumbers, matchedSnippets }) =>
       `Candidate claims initializer guard is missing, but ${file} contains an init/re-init guard at line(s) ${matchedLineNumbers.join(', ')}: ${truncate(matchedSnippets[0] ?? '', 200)}. Structural refutation — claim is false on its own cited file.`,
@@ -330,6 +331,7 @@ const CLASSIFIERS: SourceReadClaimClassifier[] = [
     // some SafeMath imports are commented during migration; we'd rather
     // miss those than over-kill.
     stripCommentsBeforeMatch: false,
+    presenceScope: 'file',
     killMessageFor: ({ file, matchedLineNumbers, matchedSnippets }) =>
       `Candidate claims integer overflow / missing SafeMath, but ${file} uses Solidity 0.8+ (built-in checked arithmetic) or imports SafeMath. Pragma / import at line(s) ${matchedLineNumbers.join(', ')}: ${truncate(matchedSnippets[0] ?? '', 200)}. Structural refutation — unchecked{} blocks still need manual review.`,
   },
@@ -506,10 +508,26 @@ export function runSourceReadGate(
     if (!classifier.matchesClaim(claimText)) continue;
 
     const stripComments = classifier.stripCommentsBeforeMatch ?? true;
-    const content = stripComments ? codeOnlyContent : fileContent;
-    const lines = stripComments ? codeOnlyLines : fileLines;
-    const matched = findPresence(content, lines, classifier.presencePatterns);
-    if (matched.lineNumbers.length === 0) continue;
+    const source = classifier.presenceScope === 'file'
+      ? {
+          content: stripComments ? codeOnlyContent : fileContent,
+          lines: stripComments ? codeOnlyLines : fileLines,
+          lineOffset: 0,
+        }
+      : stripComments
+        ? sourceWindowForFinding(codeOnlyLines, finding)
+        : sourceWindowForFinding(fileLines, finding);
+    const matched = findPresence(source.content, source.lines, classifier.presencePatterns, source.lineOffset);
+    let effectiveMatched = matched;
+    if (effectiveMatched.lineNumbers.length === 0 && classifier.filePresencePatterns?.length) {
+      effectiveMatched = findPresence(
+        stripComments ? codeOnlyContent : fileContent,
+        stripComments ? codeOnlyLines : fileLines,
+        classifier.filePresencePatterns,
+        0,
+      );
+    }
+    if (effectiveMatched.lineNumbers.length === 0) continue;
 
     return {
       finding_id: finding.id,
@@ -519,8 +537,8 @@ export function runSourceReadGate(
       proofLevel: 'static',
       reportabilityBlocker: classifier.killMessageFor({
         file: finding.file,
-        matchedLineNumbers: matched.lineNumbers.slice(0, 6),
-        matchedSnippets: matched.snippets.slice(0, 6),
+        matchedLineNumbers: effectiveMatched.lineNumbers.slice(0, 6),
+        matchedSnippets: effectiveMatched.snippets.slice(0, 6),
       }),
       attempts: [
         {
@@ -529,8 +547,8 @@ export function runSourceReadGate(
           result: 'disproved',
           evidence: classifier.killMessageFor({
             file: finding.file,
-            matchedLineNumbers: matched.lineNumbers.slice(0, 6),
-            matchedSnippets: matched.snippets.slice(0, 6),
+            matchedLineNumbers: effectiveMatched.lineNumbers.slice(0, 6),
+            matchedSnippets: effectiveMatched.snippets.slice(0, 6),
           }),
         },
       ],
@@ -549,7 +567,28 @@ interface PresenceMatch {
   snippets: string[];
 }
 
-function findPresence(content: string, lines: string[], patterns: RegExp[]): PresenceMatch {
+function sourceWindowForFinding(lines: string[], finding: FindingV2): {
+  content: string;
+  lines: string[];
+  lineOffset: number;
+} {
+  if (!finding.lines) {
+    return { content: lines.join('\n'), lines, lineOffset: 0 };
+  }
+  if (finding.lines[0] < 1 || finding.lines[0] > lines.length || finding.lines[1] < finding.lines[0]) {
+    return { content: lines.join('\n'), lines, lineOffset: 0 };
+  }
+  const start = Math.max(1, finding.lines[0] - 8);
+  const end = Math.min(lines.length, finding.lines[1] + 8);
+  const windowLines = lines.slice(start - 1, end);
+  return {
+    content: windowLines.join('\n'),
+    lines: windowLines,
+    lineOffset: start - 1,
+  };
+}
+
+function findPresence(content: string, lines: string[], patterns: RegExp[], lineOffset = 0): PresenceMatch {
   const lineNumbers: number[] = [];
   const snippets: string[] = [];
   const seenLines = new Set<number>();
@@ -563,9 +602,10 @@ function findPresence(content: string, lines: string[], patterns: RegExp[]): Pre
     while ((m = re.exec(content)) !== null) {
       const upTo = content.slice(0, m.index);
       const lineNum = upTo.split('\n').length;
+      const absoluteLineNum = lineNum + lineOffset;
       if (seenLines.has(lineNum)) continue;
       seenLines.add(lineNum);
-      lineNumbers.push(lineNum);
+      lineNumbers.push(absoluteLineNum);
       const snippet = (lines[lineNum - 1] ?? '').trim();
       snippets.push(snippet.length > 0 ? snippet : m[0]);
       // bound iterations on the same pattern to avoid pathological globs

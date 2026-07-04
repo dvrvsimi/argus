@@ -35,6 +35,8 @@ import {
   setCachedGraph,
 } from '../../src/context/relational-cache.js';
 import { runRelationalPipeline } from '../../src/context/relational-pipeline.js';
+import { buildCallResolutionIndex, resolveCallEdgeTargets } from '../../src/context/relational/call-resolution.js';
+import { applySlitherOverlay } from '../../src/context/relational/extractor/slither-overlay.js';
 import {
   resolveHunters,
   partitionHunters,
@@ -329,7 +331,7 @@ describe('relational-extract — fallback parser', () => {
     const deposit = [...graph.nodes.values()].find(
       (n) => n.kind === 'function' && n.name === 'deposit',
     )!;
-    expect(deposit.writes ?? []).toEqual(expect.arrayContaining(['balances', 'totalSupply']));
+    expect(deposit.writes ?? []).toEqual(expect.arrayContaining(['state::Vault::balances', 'state::Vault::totalSupply']));
     expect(deposit.calls ?? []).toEqual(expect.arrayContaining(['IToken.safeTransferFrom']));
 
     // Modifier chain captured for setAdmin.
@@ -824,6 +826,74 @@ describe('mergeGraphs', () => {
   });
 });
 
+describe('call resolution regressions', () => {
+  it('resolves Slither overlay edges that already target graph node IDs', () => {
+    const graph = emptyGraph('merged');
+    const callerId = 'contracts/A.sol::A::run()';
+    const calleeId = 'contracts/B.sol::B::go()';
+    graph.nodes.set(callerId, {
+      id: callerId,
+      file: 'contracts/A.sol',
+      contract: 'A',
+      name: 'run',
+      signature: 'run()',
+      kind: 'function',
+      visibility: 'external',
+      line: 1,
+    });
+    graph.nodes.set(calleeId, {
+      id: calleeId,
+      file: 'contracts/B.sol',
+      contract: 'B',
+      name: 'go',
+      signature: 'go()',
+      kind: 'function',
+      visibility: 'external',
+      line: 1,
+    });
+    const edge = { from: callerId, to: calleeId, kind: 'calls' as const, callType: 'external' as const };
+    graph.edges.push(edge);
+
+    expect(resolveCallEdgeTargets(edge, buildCallResolutionIndex(graph)).targets).toEqual([calleeId]);
+  });
+
+  it('uses Slither signatures to avoid fan-out across overloads', () => {
+    const graph = emptyGraph('merged');
+    const callerId = 'contracts/A.sol::A::run()';
+    const fooUint = 'contracts/B.sol::B::foo(uint256)';
+    const fooAddress = 'contracts/B.sol::B::foo(address)';
+    for (const node of [
+      { id: callerId, file: 'contracts/A.sol', contract: 'A', name: 'run', signature: 'run()' },
+      { id: fooUint, file: 'contracts/B.sol', contract: 'B', name: 'foo', signature: 'foo(uint256)' },
+      { id: fooAddress, file: 'contracts/B.sol', contract: 'B', name: 'foo', signature: 'foo(address)' },
+    ]) {
+      graph.nodes.set(node.id, {
+        ...node,
+        kind: 'function',
+        visibility: 'external',
+        line: 1,
+      });
+    }
+
+    applySlitherOverlay(graph, {
+      succeeded: true,
+      note: 'unit',
+      edges: [{
+        fromContract: 'A',
+        fromFunction: 'run',
+        fromSignature: 'run()',
+        toContract: 'B',
+        toFunction: 'foo',
+        toSignature: 'foo(uint256)',
+        callType: 'external',
+      }],
+    });
+
+    const calls = graph.edges.filter((edge) => edge.kind === 'calls' && edge.from === callerId);
+    expect(calls.map((edge) => edge.to)).toEqual([fooUint]);
+  });
+});
+
 // ─── Synthetic two-hop chain visibility ─────────────────────────────────────
 
 const CHAIN_A_SOL = `
@@ -891,7 +961,7 @@ describe('regression: 2026-05-30 critique fixes', () => {
     expect(resize).toBeDefined();
     // _resizeAllocation does `_allocations[allocationId].tokens = newSize` — must be
     // attributed as a write to `_allocations` (an F1-class state slot).
-    expect(resize!.writes).toContain('_allocations');
+    expect(resize!.writes).toContain('state::AllocationHandler::_allocations');
   });
 
   // hasRole is a CHECK, not a GRANT — must not pollute role-holder catalog.
@@ -1435,7 +1505,7 @@ describe('regression: extraction-layer fixes (B5 / B6 / D5)', () => {
     expect(tick).toBeDefined();
     const log = tick!.temporalOrdering ?? [];
     // Must include a write of `balances` followed by a call to `bar`.
-    const writeIdx = log.findIndex((e) => e.kind === 'write' && e.target === 'balances');
+    const writeIdx = log.findIndex((e) => e.kind === 'write' && e.target === 'state::Orderly::balances');
     const callIdx = log.findIndex((e) => e.kind === 'call' && e.target === 'bar');
     expect(writeIdx).toBeGreaterThanOrEqual(0);
     expect(callIdx).toBeGreaterThan(writeIdx);

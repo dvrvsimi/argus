@@ -186,6 +186,8 @@ export interface SlotGraphArtifact {
   pairs: ReachPair[];
   /** Diagnostics from the extractor — warnings, dropped slots, etc. */
   diagnostics: ExtractorDiagnostic[];
+  /** Computed cross-tree composite chains; present for multi-framework repos. */
+  crossTreeChains?: CompositeChainInstance[];
 }
 
 export interface ExtractorDiagnostic {
@@ -203,6 +205,8 @@ export interface SlotGraphContext {
   /** Ranked hypotheses ready to feed the slot-graph hunter, capped at
    * `maxHypotheses`. */
   hypotheses: RankedHypothesis[];
+  /** Cross-tree chains computed before ranking; consumed by chain/path hunters. */
+  crossTreeChains?: CompositeChainInstance[];
   /** Stats surfaced to run summary. */
   stats: {
     totalSlots: number;

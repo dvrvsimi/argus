@@ -85,6 +85,7 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const excludedArtifact = excludedAll.filter((finding) => !isBreakerExclusion(finding));
   const excludedBreaker = excludedAll.filter((finding) => isBreakerExclusion(finding));
   const survivedTotal = findings.filter((finding) => {
+    if (finding.excluded) return false;
     const status = finding.falsification?.status;
     return status === 'confirmed' ||
       status === 'triage' ||
@@ -106,7 +107,9 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const deploymentUnknown = findings.filter((finding) => !finding.deploymentStatus || finding.deploymentStatus === 'unknown');
 
   const survivedIds = new Set(survivedTotal.map((finding) => finding.id));
-  const submittableNow = [...deploymentDeployed, ...deploymentBoth].filter((finding) => survivedIds.has(finding.id));
+  const submittableNow = [...deploymentDeployed, ...deploymentBoth].filter((finding) =>
+    survivedIds.has(finding.id) && !finding.excluded,
+  );
 
   return {
     confirmed,

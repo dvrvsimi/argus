@@ -50,8 +50,10 @@ import { graphFromJSON, graphToJSON } from './relational-extract.js';
  *   6 — 2026-06-20: contract nodes record Solidity container type and
  *       call resolution expands interface-typed dispatch to concrete
  *       in-scope implementers.
+ *   7 — 2026-07-03: fallback extraction records node source ranges for
+ *       AST/range-first source slicing.
  */
-export const EXTRACTOR_SCHEMA_VERSION = 6;
+export const EXTRACTOR_SCHEMA_VERSION = 7;
 
 export interface CacheKey {
   repoHashPrefix: string;
@@ -123,7 +125,12 @@ export function computeFileKey(
 // ─── On-disk layout ──────────────────────────────────────────────────────────
 
 function sanitizeRelative(filePath: string): string {
-  return filePath.replace(/\\/g, '/').replace(/[^A-Za-z0-9_./-]/g, '_');
+  return filePath
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((part) => part.length > 0 && part !== '.' && part !== '..')
+    .map((part) => part.replace(/[^A-Za-z0-9_.-]/g, '_'))
+    .join('__') || 'root';
 }
 
 function cachePathFor(opts: Required<CacheOptions>, key: CacheKey): string {

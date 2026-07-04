@@ -42,7 +42,7 @@ const execFileAsync = promisify(execFile);
  * Override explicitly via the `pythonBin` option or
  * `ARGUS_SLOT_GRAPH_PYTHON` env var.
  */
-async function detectPythonBin(explicit?: string): Promise<string> {
+export async function detectPythonBin(explicit?: string): Promise<string> {
   if (explicit) return explicit;
   const fromEnv = process.env.ARGUS_SLOT_GRAPH_PYTHON;
   if (fromEnv) return fromEnv;
@@ -66,7 +66,7 @@ async function detectPythonBin(explicit?: string): Promise<string> {
  * Mirrors the prompt-loader trick in `src/agents/coordinator.ts:333-342`:
  * when running from `dist/`, walk up to the source-root sibling so the
  * script ships alongside the source tree, not duplicated under dist. */
-function resolveScriptPath(relPath: string = SCRIPT_REL_PATH): string {
+export function resolveScriptPath(relPath: string = SCRIPT_REL_PATH): string {
   let baseDir = dirname(fileURLToPath(import.meta.url));
   if (baseDir.includes('/dist/')) {
     baseDir = baseDir.replace(/\/dist\/src\/static-analysis\b/, '/src/static-analysis');
@@ -77,7 +77,7 @@ function resolveScriptPath(relPath: string = SCRIPT_REL_PATH): string {
 
 /** Best-effort active solc version. Returns 'unknown' when solc isn't on
  * PATH (the artifact diagnostics will surface the miss). */
-async function detectSolcVersion(): Promise<string> {
+export async function detectSolcVersion(): Promise<string> {
   try {
     const { stdout } = await execFileAsync('solc', ['--version'], { timeout: 10_000 });
     const m = stdout.match(/Version:\s*([^\s]+)/);
@@ -173,14 +173,14 @@ export async function resolveHostSolcVersion(): Promise<string> {
 
 /** Build the child-process env with a host-compatible SOLC_VERSION pinned
  * when one is resolvable. Leaves the env untouched otherwise. */
-async function buildSlitherEnv(): Promise<NodeJS.ProcessEnv> {
+export async function buildSlitherEnv(): Promise<NodeJS.ProcessEnv> {
   const solc = await resolveHostSolcVersion();
   if (!solc) return process.env;
   return { ...process.env, SOLC_VERSION: solc };
 }
 
 /** Best-effort slither version via `slither --version`. */
-async function detectSlitherVersion(pythonBin: string): Promise<string> {
+export async function detectSlitherVersion(pythonBin: string): Promise<string> {
   // Try the venv-shipped slither script first; fall back to standalone.
   const candidates = [
     resolve(dirname(pythonBin), 'slither'),
@@ -684,7 +684,7 @@ const NON_SOURCE_SUBTREE_DIRS = new Set([
 ]);
 
 /** Normalize a path to POSIX separators for stable comparison. */
-function toPosix(p: string): string {
+export function toPosix(p: string): string {
   return p.split('\\').join('/');
 }
 
@@ -736,7 +736,7 @@ export async function discoverFrameworkSubtrees(
 
 /** Rewrite a parent-relative scope path to a subtree-relative one, or null
  * when the path doesn't fall under the subtree. */
-function reanchorScopeFile(scopeFile: string, subtreeRel: string): string | null {
+export function reanchorScopeFile(scopeFile: string, subtreeRel: string): string | null {
   const f = toPosix(scopeFile);
   const prefix = toPosix(subtreeRel) + '/';
   if (!f.startsWith(prefix)) return null;
@@ -767,6 +767,7 @@ export function combineArtifacts(
     reads: artifacts.flatMap((a) => a.reads),
     pairs: artifacts.flatMap((a) => a.pairs),
     diagnostics: artifacts.flatMap((a) => a.diagnostics),
+    crossTreeChains: artifacts.flatMap((a) => a.crossTreeChains ?? []),
   };
 
   // Cross-tree seams: a write in one tree read in another. Mechanical, no
@@ -781,6 +782,7 @@ export function combineArtifacts(
       for (const chain of cross.chains.slice(0, 10)) {
         combined.diagnostics.push({ level: 'info', message: `cross-tree chain: ${chain.summary}` });
       }
+      combined.crossTreeChains = cross.chains;
     }
   } catch {
     // Merge is best-effort decoration over the union artifact.

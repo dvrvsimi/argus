@@ -141,9 +141,23 @@ function augmentStateMachines(graph: RelationalGraph): void {
     if (node.kind !== 'function' || !node.contract) continue;
     const scopes = ancestorsOf(node.contract);
     for (const write of node.writes ?? []) {
+      const canonical = parseStateKey(write);
+      if (canonical) {
+        const declSet = varsByContract.get(canonical.contract);
+        let owner = canonical.contract;
+        if (!declSet?.has(canonical.variable)) {
+          owner = [...scopes].find((scope) => varsByContract.get(scope)?.has(canonical.variable)) ?? '';
+          if (!owner) continue;
+        }
+        const key = `${owner}::${canonical.variable}`;
+        const set = writeIndex.get(key) ?? new Set();
+        set.add(node.id);
+        writeIndex.set(key, set);
+        continue;
+      }
       for (const owner of scopes) {
         const declSet = varsByContract.get(owner);
-        if (owner === node.contract || (declSet && declSet.has(write))) {
+        if (declSet && declSet.has(write)) {
           const key = `${owner}::${write}`;
           const set = writeIndex.get(key) ?? new Set();
           set.add(node.id);
@@ -168,6 +182,11 @@ function augmentStateMachines(graph: RelationalGraph): void {
       graph.edges.push({ from: fid, to: `state::${contract}::${variable}`, kind: 'transitions' });
     }
   }
+}
+
+function parseStateKey(value: string): { contract: string; variable: string } | null {
+  const match = value.match(/^state::([^:]+)::(.+)$/);
+  return match ? { contract: match[1], variable: match[2] } : null;
 }
 
 function augmentReachability(

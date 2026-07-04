@@ -17,7 +17,8 @@
  * it only observes that the codebase guards a sink on one path and not on another.
  */
 
-import type { GuardAsymmetryLead, RelationalGraph, RelationalNode } from '../types/index.js';
+import type { FileContent, GuardAsymmetryLead, RelationalGraph, RelationalNode } from '../types/index.js';
+import { buildSourceMap, findDominatingInlineGuards, matchedAllMissingGuards } from './path-guards.js';
 
 export type { GuardAsymmetryLead };
 
@@ -61,17 +62,18 @@ export function guardSet(node: RelationalNode | undefined): Set<string> {
   return g;
 }
 
-/** Group caller node-ids by the sink they reach, for one edge kind. */
-function callersBySink(graph: RelationalGraph, kind: 'calls' | 'writes'): Map<string, Set<string>> {
-  const bySink = new Map<string, Set<string>>();
+/** Group caller node-ids by the sink they reach, preserving the earliest sink line. */
+function callersBySink(graph: RelationalGraph, kind: 'calls' | 'writes'): Map<string, Map<string, number | undefined>> {
+  const bySink = new Map<string, Map<string, number | undefined>>();
   for (const e of graph.edges) {
     if (e.kind !== kind) continue;
-    let set = bySink.get(e.to);
-    if (!set) {
-      set = new Set<string>();
-      bySink.set(e.to, set);
+    let callers = bySink.get(e.to);
+    if (!callers) {
+      callers = new Map<string, number | undefined>();
+      bySink.set(e.to, callers);
     }
-    set.add(e.from);
+    const previous = callers.get(e.from);
+    callers.set(e.from, previous === undefined ? e.line : (e.line === undefined ? previous : Math.min(previous, e.line)));
   }
   return bySink;
 }
@@ -83,11 +85,12 @@ function nodeName(graph: RelationalGraph, id: string): string {
 function analyzeSink(
   graph: RelationalGraph,
   sinkId: string,
-  callerIds: Set<string>,
+  callerLines: Map<string, number | undefined>,
   sinkKind: 'callee' | 'slot',
   out: GuardAsymmetryLead[],
+  sourceByPath: Map<string, string>,
 ): void {
-  if (callerIds.size < 2) return;
+  if (callerLines.size < 2) return;
   // The sink must be SENSITIVE. Slot-writes are state mutation (inherently sensitive). For a
   // callee sink, require it to resolve to a state-mutating function — skip view/pure helpers
   // (hashOrder, computePositionId) and parser artifacts ("assembly", library "add").
@@ -95,7 +98,7 @@ function analyzeSink(
     const sn = graph.nodes.get(sinkId);
     if (!sn || sn.kind !== 'function' || isReadOnly(sn)) return;
   }
-  const callers = [...callerIds].map((id) => ({ id, node: graph.nodes.get(id), guards: guardSet(graph.nodes.get(id)) }));
+  const callers = [...callerLines.keys()].map((id) => ({ id, node: graph.nodes.get(id), guards: guardSet(graph.nodes.get(id)), sinkLine: callerLines.get(id) }));
   const strongs = callers.filter((c) => c.guards.size > 0);
   if (strongs.length === 0) return; // no sibling guards the sink → no evidence it needs one
 
@@ -124,6 +127,14 @@ function analyzeSink(
     }
     if (!best) continue;
 
+    const inlineGuards = findDominatingInlineGuards(
+      sourceByPath.get(node?.file ?? ''),
+      node,
+      { sinkLine: weak.sinkLine, missingGuards: best.missing },
+    );
+    const inlineDominatesMissing = matchedAllMissingGuards(inlineGuards, best.missing);
+    if (inlineDominatesMissing) continue;
+
     const stateWrite = sinkKind === 'slot';
     const externalEntry = visibility === 'external' || visibility === 'public';
     const fullyUnguarded = weak.guards.size === 0; // strongest signal: a totally open path
@@ -132,6 +143,7 @@ function analyzeSink(
     if (fullyUnguarded) score += 0.15;
     if (stateWrite) score += 0.2;
     if (externalEntry) score += 0.1;
+    if (inlineGuards.length > 0) score -= inlineGuards.some((guard) => guard.matchedMissingGuards?.length) ? 0.15 : 0.05;
     score = Math.min(1, score);
 
     const sinkName = nodeName(graph, sinkId);
@@ -148,6 +160,7 @@ function analyzeSink(
       },
       strong: { id: best.strong.id, name: best.strong.node?.name ?? best.strong.id, guards: [...best.strong.guards] },
       missingGuards: best.missing,
+      inlineGuards: inlineGuards.length > 0 ? inlineGuards : undefined,
       score,
       rationale:
         `${sinkKind === 'slot' ? 'Storage slot' : 'Callee'} "${sinkName}" is ${sinkKind === 'slot' ? 'written' : 'reached'} by ` +
@@ -164,7 +177,7 @@ function analyzeSink(
  */
 export function findGuardAsymmetries(
   graph: RelationalGraph,
-  opts: { minScore?: number; maxLeads?: number; includeCalleeSinks?: boolean } = {},
+  opts: { minScore?: number; maxLeads?: number; includeCalleeSinks?: boolean; files?: FileContent[] } = {},
 ): GuardAsymmetryLead[] {
   const minScore = opts.minScore ?? 0.5;
   const maxLeads = opts.maxLeads ?? 50;
@@ -176,13 +189,14 @@ export function findGuardAsymmetries(
   // when callee nodes resolve.
   const includeCallee = opts.includeCalleeSinks ?? false;
   const leads: GuardAsymmetryLead[] = [];
+  const sourceByPath = buildSourceMap(opts.files ?? []);
 
   for (const [sinkId, callers] of callersBySink(graph, 'writes')) {
-    analyzeSink(graph, sinkId, callers, 'slot', leads);
+    analyzeSink(graph, sinkId, callers, 'slot', leads, sourceByPath);
   }
   if (includeCallee) {
     for (const [sinkId, callers] of callersBySink(graph, 'calls')) {
-      analyzeSink(graph, sinkId, callers, 'callee', leads);
+      analyzeSink(graph, sinkId, callers, 'callee', leads, sourceByPath);
     }
   }
 

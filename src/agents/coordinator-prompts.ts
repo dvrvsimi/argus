@@ -334,6 +334,79 @@ ${lines.join('\n')}
 </liability_omission>`;
 }
 
+export function formatValueMovementGuard(context: AuditContext): string {
+  const leads = context.valueMovementGuardLeads ?? [];
+  if (leads.length === 0) return '';
+  const lines = leads.slice(0, 8).map((l) =>
+    `  <lead score="${l.score.toFixed(2)}" kind="${escapeXml(l.movementKind)}" sink="${escapeXml(l.movementSink)}">` +
+    `${escapeXml(l.weak.name)} (${escapeXml(l.weak.visibility)}) performs value movement with weaker guards than ` +
+    `${escapeXml(l.strong.name)}, which enforces [${l.missingGuards.map(escapeXml).join(', ')}]. ` +
+    `${l.movementSite ? `site args=[${(l.movementSite.args ?? []).map(escapeXml).join(', ')}]. ` : ''}` +
+    `${l.missingEvidence?.length ? `missingEvidence=[${l.missingEvidence.map(escapeXml).join('; ')}]. ` : ''}` +
+    `${l.safeEvidence?.length ? `safeEvidence=[${l.safeEvidence.map(escapeXml).join('; ')}]. ` : ''}` +
+    `${escapeXml(l.rationale)}</lead>`);
+  return `<value_movement_guard note="Structural leads — NOT findings. Prove/kill obligations: attacker control, concrete asset movement, guard dominance, intended public/self-only design, and reachable impact. Safe evidence should kill or downgrade; missing evidence keeps the lead open, not confirmed.">
+${lines.join('\n')}
+</value_movement_guard>`;
+}
+
+export function formatStateMachineTransitions(context: AuditContext): string {
+  const leads = context.stateMachineTransitionLeads ?? [];
+  if (leads.length === 0) return '';
+  const lines = leads.slice(0, 8).map((l) =>
+    `  <lead score="${l.score.toFixed(2)}" variable="${escapeXml(`${l.contract}.${l.variable}`)}">` +
+    `${escapeXml(l.weak.name)} (${escapeXml(l.weak.visibility)}) mutates state-machine-like storage` +
+    `${l.strong ? ` with weaker guards than ${escapeXml(l.strong.name)} [${l.missingGuards.map(escapeXml).join(', ')}]` : ' with weak/no extracted function-level guard'}. ` +
+    `${l.missingEvidence?.length ? ` missingEvidence=[${l.missingEvidence.map(escapeXml).join('; ')}].` : ''} ` +
+    `${l.safeEvidence?.length ? ` safeEvidence=[${l.safeEvidence.map(escapeXml).join('; ')}].` : ''} ` +
+    `${escapeXml(l.rationale)}</lead>`);
+  return `<state_machine_transition note="Structural leads — NOT findings. Prove/kill obligations: allowed transitions, forbidden ordering, actor reachability, inline/upstream guards, and value/security impact. Do not suppress intended public monotonic transitions; classify as safe evidence/design decision.">
+${lines.join('\n')}
+</state_machine_transition>`;
+}
+
+export function formatSignatureReplay(context: AuditContext): string {
+  const leads = context.signatureReplayLeads ?? [];
+  if (leads.length === 0) return '';
+  const lines = leads.slice(0, 8).map((l) =>
+    `  <lead score="${l.score.toFixed(2)}" fn="${escapeXml(l.function.name)}">` +
+    `nonce/order slots=[${l.nonceSlots.concat(l.orderSlots).map(escapeXml).join(', ')}], signature signals=[${l.signatureSignals.map(escapeXml).join(', ')}]. ` +
+    `${l.missingEvidence?.length ? `missingEvidence=[${l.missingEvidence.map(escapeXml).join('; ')}]. ` : ''}` +
+    `${l.safeEvidence?.length ? `safeEvidence=[${l.safeEvidence.map(escapeXml).join('; ')}]. ` : ''}` +
+    `${escapeXml(l.rationale)}</lead>`);
+  return `<signature_replay note="Structural leads — NOT findings. Prove/kill obligations: digest binding, single-use state, signature-path parity, cross-path reuse, and value impact. Missing local evidence is not a bug if shared internal validation proves the obligation.">
+${lines.join('\n')}
+</signature_replay>`;
+}
+
+export function formatOracleSettlement(context: AuditContext): string {
+  const leads = context.oracleSettlementLeads ?? [];
+  if (leads.length === 0) return '';
+  const lines = leads.slice(0, 8).map((l) =>
+    `  <lead score="${l.score.toFixed(2)}" fn="${escapeXml(l.function.name)}">` +
+    `oracle=[${l.oracleSignals.map(escapeXml).join(', ')}], settlement=[${l.settlementSignals.map(escapeXml).join(', ')}]. ` +
+    `${l.missingEvidence?.length ? `missingEvidence=[${l.missingEvidence.map(escapeXml).join('; ')}]. ` : ''}` +
+    `${l.safeEvidence?.length ? `safeEvidence=[${l.safeEvidence.map(escapeXml).join('; ')}]. ` : ''}` +
+    `${escapeXml(l.rationale)}</lead>`);
+  return `<oracle_settlement note="Structural leads — NOT findings. Prove/kill obligations: oracle identity/control, freshness/finality, settlement coupling, manipulation window, and value impact. Trusted/dispute-finalized flows are safe evidence, not suppression during discovery.">
+${lines.join('\n')}
+</oracle_settlement>`;
+}
+
+export function formatCallbackValueComposite(context: AuditContext): string {
+  const leads = context.callbackValueCompositeLeads ?? [];
+  if (leads.length === 0) return '';
+  const lines = leads.slice(0, 8).map((l) =>
+    `  <lead score="${l.score.toFixed(2)}" fn="${escapeXml(l.function.name)}">` +
+    `sequence=${escapeXml(l.sequence.map((op) => `${op.kind}:${op.target}@${op.line}`).join(' -> '))}; value=[${l.valueSignals.map(escapeXml).join(', ')}]. ` +
+    `${l.missingEvidence?.length ? `missingEvidence=[${l.missingEvidence.map(escapeXml).join('; ')}]. ` : ''}` +
+    `${l.safeEvidence?.length ? `safeEvidence=[${l.safeEvidence.map(escapeXml).join('; ')}]. ` : ''}` +
+    `${escapeXml(l.rationale)}</lead>`);
+  return `<callback_value_composite note="Structural leads — NOT findings. Prove/kill obligations: callback control, stale state exposure, reentry path, post-call value/security consumption, and guard coverage. Trusted/static/event-only paths should be reported as safe evidence.">
+${lines.join('\n')}
+</callback_value_composite>`;
+}
+
 export function formatApprovalDrain(context: AuditContext): string {
   const leads = context.approvalDrainLeads ?? [];
   if (leads.length === 0) return '';
@@ -352,13 +425,19 @@ export function formatCompositeChains(context: AuditContext): string {
   const lines = chains.slice(0, 10).map((c) =>
     `  <chain id="${escapeXml(c.id)}" breaks="${escapeXml(c.breaksInvariant)}">\n` +
     `    ${escapeXml(c.description)}\n` +
-    `    <dispatchers>${((c.dispatchers as unknown[]) ?? []).map(escapeXml).join(', ')}</dispatchers>\n` +
-    `    <levers>${((c.levers as unknown[]) ?? []).map(escapeXml).join(', ')}</levers>\n` +
-    `    <cross_contract_slots>${((c.crossContractSlots as unknown[]) ?? []).map(escapeXml).join(', ')}</cross_contract_slots>\n` +
+    `    <dispatchers>${stringList(c.dispatchers).map(escapeXml).join(', ')}</dispatchers>\n` +
+    `    <levers>${stringList(c.levers).map(escapeXml).join(', ')}</levers>\n` +
+    `    <cross_contract_slots>${stringList(c.crossContractSlots).map(escapeXml).join(', ')}</cross_contract_slots>\n` +
     `  </chain>`);
   return `<composite_attack_chains note="Cross-contract attack HYPOTHESES — the seams BETWEEN separately-audited components (each per-component audit assumed the others safe). NOT confirmed findings. For each: drive the dispatcher entrypoint so it reaches a sink via the lever (the call/op crossing the seam) and try to break the named invariant; the cross_contract_slots are where to assert it.">
 ${lines.join('\n')}
 </composite_attack_chains>`;
+}
+
+function stringList(value: unknown): string[] {
+  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  if (typeof value === 'string' && value.trim()) return [value.trim()];
+  return [];
 }
 
 export function formatDeploymentFrontier(context: AuditContext): string {
@@ -437,8 +516,14 @@ export function buildHunterPayload(
     invariantTargets || '',
     formatGuardAsymmetry(context),
     formatLiabilityOmission(context),
+    formatValueMovementGuard(context),
+    formatStateMachineTransitions(context),
+    formatSignatureReplay(context),
+    formatOracleSettlement(context),
+    formatCallbackValueComposite(context),
     formatApprovalDrain(context),
     formatCompositeChains(context),
+    formatComputedCrossTreeChains(context),
     formatDeploymentFrontier(context),
     context.testGapHints && context.testGapHints.length > 0
       ? `<test_gap_hints>
@@ -468,6 +553,29 @@ ${context.huntMemoryContext}
     : cacheablePrefix;
 
   return { prompt, cacheablePrefix, variableTail };
+}
+
+export function formatComputedCrossTreeChains(context: AuditContext): string {
+  const chains = context.slotGraphContext?.crossTreeChains ?? context.slotGraphContext?.artifact.crossTreeChains ?? [];
+  if (chains.length === 0) return '';
+  const lines = chains.slice(0, 12).map((chain, index) => {
+    const seed = chain.seedWrite;
+    const sites = chain.crossSites.slice(0, 4).map((site) =>
+      `${site.file}:${site.line}:${site.contract}.${site.function}:${site.slotId}`,
+    );
+    const edges = chain.edges.slice(0, 4).map((edge) =>
+      `${edge.fromContract}.${edge.fromFunction}->${edge.toContract}${edge.toFunction ? `.${edge.toFunction}` : ''}`,
+    );
+    return `  <chain id="computed-${index + 1}" template="${escapeXml(chain.templateId)}" score="${chain.score.toFixed(2)}" reentrant="${chain.reentrant ? 'true' : 'false'}">\n` +
+      `    summary: ${escapeXml(chain.summary)}\n` +
+      `    seed_write: ${escapeXml(`${seed.file}:${seed.line}:${seed.contract}.${seed.function}:${seed.slotId}`)}\n` +
+      `    edges: ${escapeXml(edges.join(' | '))}\n` +
+      `    cross_sites: ${escapeXml(sites.join(' | '))}\n` +
+      `  </chain>`;
+  });
+  return `<computed_cross_tree_chains note="Slot-graph computed cross-tree chain leads. These are NOT findings; prove path feasibility, value/authority impact, and guard coverage before escalation.">
+${lines.join('\n')}
+</computed_cross_tree_chains>`;
 }
 
 function evidenceRetrievalQuery(context: AuditContext, hunterType: HunterType, codeContent: string): string {

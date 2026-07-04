@@ -44,6 +44,7 @@ import type {
 } from './types.js';
 import { createFileTools } from '../utils/file-tools.js';
 import type { Tracer } from '../trace/tracer.js';
+import { normalizeSchemaForCodex } from './transport-helpers.js';
 
 const MAX_RETRIES = 3;
 const INITIAL_BACKOFF_MS = 5_000;
@@ -92,23 +93,24 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`timeout: ${label} exceeded ${ms / 1000}s`)),
-      ms,
-    );
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
+async function withAbortableTimeout<T>(
+  start: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+  label: string,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error(`timeout: ${label} exceeded ${ms / 1000}s`));
+      }, ms);
+      start(controller.signal).then(resolve, reject);
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function toolResultToText(result: ToolResult): string {
@@ -540,6 +542,18 @@ export class ClaudeDirectProvider implements ModelProvider {
         } effort=${effortForApi ?? 'default'}`,
       );
 
+      const outputConfig = {
+        ...(effortForApi ? { effort: effortForApi } : {}),
+        ...(options.outputSchema
+          ? {
+              format: {
+                type: 'json_schema' as const,
+                schema: normalizeSchemaForCodex(options.outputSchema),
+              },
+            }
+          : {}),
+      };
+
       const request: Messages.MessageCreateParamsNonStreaming = {
         model: options.model,
         system: systemBlocks,
@@ -547,11 +561,11 @@ export class ClaudeDirectProvider implements ModelProvider {
         max_tokens: maxTokens,
         ...(anthropicTools ? { tools: anthropicTools } : {}),
         ...(thinking ? { thinking } : {}),
-        ...(effortForApi ? { output_config: { effort: effortForApi } } : {}),
+        ...(Object.keys(outputConfig).length > 0 ? { output_config: outputConfig } : {}),
       };
 
-      const response = await withTimeout(
-        this.client.messages.create(request),
+      const response = await withAbortableTimeout(
+        (signal) => this.client.messages.create(request, { signal }),
         PER_CALL_TIMEOUT_MS,
         `claude_direct_${options.callName}_turn${turn}`,
       );
@@ -568,7 +582,10 @@ export class ClaudeDirectProvider implements ModelProvider {
         typeof response.usage.cache_read_input_tokens === 'number'
           ? response.usage.cache_read_input_tokens
           : 0;
-      stopReason = response.stop_reason;
+      const stopDetails = (response as unknown as { stop_details?: { type?: string; reason?: string } }).stop_details;
+      stopReason = stopDetails?.type === 'refusal' || stopDetails?.reason === 'refusal'
+        ? 'refusal'
+        : response.stop_reason;
 
       const textBlocks = response.content
         .filter((block) => block.type === 'text')

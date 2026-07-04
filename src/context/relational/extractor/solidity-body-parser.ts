@@ -1,4 +1,4 @@
-import type { RelationalGraph, RelationalNode } from '../../../types/index.js';
+import type { AttackerControlFact, ControlSummary, RelationalGraph, RelationalNode } from '../../../types/index.js';
 import {
   extractReceiverTypeKey,
   extractReferenceTypeFromDeclaration,
@@ -7,6 +7,7 @@ import {
   looksLikeState,
   RESERVED_FUNCTION_TOKENS,
   seedMemberType,
+  splitParamsAtDepth0,
   type BodyParseFrame,
 } from './solidity-parser-shared.js';
 
@@ -14,6 +15,107 @@ const TEMPORAL_ORDERING_CAP = 32;
 const PASSES_MEMORY_CAP = 8;
 const REQUIRES_CAP = 16;
 const REQUIRES_MAX_LEN = 80;
+
+function storageKey(node: RelationalNode, slot: string): string {
+  return node.contract ? `state::${node.contract}::${slot}` : slot;
+}
+
+function joinControl(left: ControlSummary | undefined, right: ControlSummary | undefined): ControlSummary {
+  if (!left) return right ?? { actor: 'unknown', strength: 'unknown', reason: 'no control evidence' };
+  if (!right) return left;
+  if (left.actor === right.actor) return left.strength === 'direct' ? left : right;
+  if (left.actor === 'unknown') return right;
+  if (right.actor === 'unknown') return left;
+  return { actor: 'mixed', strength: left.strength === 'direct' || right.strength === 'direct' ? 'direct' : 'derived', reason: `${left.reason}; ${right.reason}` };
+}
+
+function classifyExpressionControl(expr: string, frame: BodyParseFrame): ControlSummary {
+  let summary: ControlSummary | undefined;
+  for (const match of expr.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+    const name = match[1];
+    summary = joinControl(summary, frame.localControls.get(name) ?? frame.paramControls.get(name));
+  }
+  if (/\bmsg\.sender\b|\btx\.origin\b/.test(expr)) {
+    summary = joinControl(summary, { actor: 'attacker', strength: 'direct', reason: 'expression references caller identity' });
+  }
+  if (/\b(block\.timestamp|block\.number|blockhash)\b/.test(expr)) {
+    summary = joinControl(summary, { actor: 'external-user', strength: 'bounded', reason: 'expression references bounded block context' });
+  }
+  return summary ?? { actor: 'unknown', strength: 'unknown', reason: 'expression control not classified' };
+}
+
+function addControlFact(node: RelationalNode, fact: AttackerControlFact): void {
+  const list = (node.controlFacts ??= []);
+  const key = `${fact.subjectKind}:${fact.subject}:${fact.line ?? ''}:${fact.actor}:${fact.strength}`;
+  if (list.some((existing) => `${existing.subjectKind}:${existing.subject}:${existing.line ?? ''}:${existing.actor}:${existing.strength}` === key)) return;
+  if (list.length >= 48) return;
+  list.push(fact);
+}
+
+function callArgs(line: string, openIdx: number): string[] {
+  const close = findMatchingParen(line, openIdx);
+  if (close < 0) return [];
+  return splitParamsAtDepth0(line.slice(openIdx + 1, close)).map((arg) => arg.trim()).filter(Boolean).slice(0, 8);
+}
+
+function findCallOpenParenAfter(line: string, startIdx: number): number {
+  let braceDepth = 0;
+  for (let idx = startIdx; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (ch === '{') {
+      braceDepth++;
+      continue;
+    }
+    if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      continue;
+    }
+    if (ch === '(' && braceDepth === 0) return idx;
+    if (ch === ';' && braceDepth === 0) return -1;
+  }
+  return -1;
+}
+
+function extractCallValueOption(line: string, startIdx: number, openIdx: number): string | undefined {
+  if (openIdx <= startIdx) return undefined;
+  const options = line.slice(startIdx, openIdx);
+  const match = options.match(/\bvalue\s*:\s*([^,}]+)/);
+  return match?.[1]?.trim();
+}
+
+function recordCallControlFacts(
+  node: RelationalNode,
+  receiver: string | undefined,
+  method: string,
+  args: string[],
+  lineNum: number,
+  frame: BodyParseFrame,
+): void {
+  const methodText = method.toLowerCase();
+  if (receiver) {
+    const receiverControl = classifyExpressionControl(receiver, frame);
+    if (receiverControl.actor !== 'unknown') {
+      addControlFact(node, { ...receiverControl, subject: receiver, subjectKind: 'call-target', line: lineNum });
+    }
+  }
+  const movementLike = /(transfer|transferfrom|safetransfer|mint|burn|deposit|withdraw|redeem|wrap|unwrap|refund|fee|call|send)/i.test(method);
+  const signatureLike = /(ecrecover|recover|isvalidsignature|permit|signature|digest|hash|typeddata|authorization|authorize)/i.test(method);
+  const oracleLike = /(oracle|price|feed|answer|round|twap|slot0|pyth|chainlink|uma|dvm|report|resolve|settle)/i.test(method);
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    const control = classifyExpressionControl(arg, frame);
+    if (movementLike) addControlFact(node, { ...control, subject: arg, subjectKind: 'movement-arg', line: lineNum });
+    if (signatureLike || /sig|signature|digest|hash|nonce|deadline|expiry|salt|order/i.test(arg)) {
+      addControlFact(node, { ...control, subject: arg, subjectKind: 'signature-field', line: lineNum });
+    }
+    if (oracleLike || /price|answer|round|oracle|feed|resolution|outcome/i.test(arg)) {
+      addControlFact(node, { ...control, subject: arg, subjectKind: 'oracle-input', line: lineNum });
+    }
+    if (index === 0 && /(functioncall|call|delegatecall)/i.test(methodText)) {
+      addControlFact(node, { ...control, subject: arg, subjectKind: 'selector', line: lineNum });
+    }
+  }
+}
 
 export function parseBodyLineForCallsAndState(
   line: string,
@@ -76,6 +178,8 @@ export function parseBodyLineForCallsAndState(
         seedMemberType(frame.memberTypes, name, memberType, frame.structTypes);
         node.memberTypes = Object.fromEntries(frame.memberTypes);
       }
+      const assignmentIdx = line.indexOf('=');
+      if (assignmentIdx >= 0) frame.localControls.set(name, classifyExpressionControl(line.slice(assignmentIdx + 1), frame));
     }
   }
 
@@ -87,12 +191,17 @@ export function parseBodyLineForCallsAndState(
     /([A-Z][A-Za-z0-9_]*)\([^)]*\)\.([A-Za-z_][A-Za-z0-9_]*)/g,
     '$1.$2',
   );
-  for (const match of normalized.matchAll(/((?:[A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\s*\(/g)) {
+  for (const match of normalized.matchAll(/((?:[A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\s*(?:\{[^;]*?\}\s*)?\(/g)) {
     const receiverPath = match[1];
     const splitAt = receiverPath.lastIndexOf('.');
     if (splitAt <= 0 || splitAt >= receiverPath.length - 1) continue;
     const target = receiverPath.slice(0, splitAt);
     const method = receiverPath.slice(splitAt + 1);
+    const afterReceiverIdx = (match.index ?? 0) + receiverPath.length;
+    const openIdx = findCallOpenParenAfter(normalized, afterReceiverIdx);
+    const args = openIdx >= 0 ? callArgs(normalized, openIdx) : [];
+    const valueOption = extractCallValueOption(normalized, afterReceiverIdx, openIdx);
+    const enrichedArgs = method === 'call' && valueOption ? [valueOption, ...args] : args;
     const callType =
       method === 'call'
         ? 'external'
@@ -103,8 +212,10 @@ export function parseBodyLineForCallsAndState(
             : 'external';
     const callee = `${target}.${method}`;
     if (!node.calls!.includes(callee)) node.calls!.push(callee);
-    graph.edges.push({ from: node.id, to: callee, kind: 'calls', callType, line: lineNum });
-    pushTemporal(node, { kind: 'call', target: callee, line: lineNum });
+    const targetControl = classifyExpressionControl(target, frame);
+    graph.edges.push({ from: node.id, to: callee, kind: 'calls', callType, line: lineNum, control: targetControl.actor !== 'unknown' ? targetControl : undefined });
+    pushTemporal(node, { kind: 'call', target: callee, line: lineNum, receiver: target, method, args: enrichedArgs });
+    recordCallControlFacts(node, target, method, enrichedArgs, lineNum, frame);
     maybeEmitPassesMemory(normalized, match.index ?? 0, callee, frame, graph, lineNum);
   }
 
@@ -112,9 +223,12 @@ export function parseBodyLineForCallsAndState(
     const fname = match[1];
     if (RESERVED_FUNCTION_TOKENS.has(fname)) continue;
     if (/^[A-Z]/.test(fname) && !KNOWN_CAPITALIZED_FREE_FUNCTIONS.has(fname)) continue;
+    const openIdx = line.indexOf('(', match.index ?? 0);
+    const args = openIdx >= 0 ? callArgs(line, openIdx) : [];
     if (!node.calls!.includes(fname)) node.calls!.push(fname);
     graph.edges.push({ from: node.id, to: fname, kind: 'calls', callType: 'internal', line: lineNum });
-    pushTemporal(node, { kind: 'call', target: fname, line: lineNum });
+    pushTemporal(node, { kind: 'call', target: fname, line: lineNum, method: fname, args });
+    recordCallControlFacts(node, undefined, fname, args, lineNum, frame);
     maybeEmitPassesMemory(line, match.index ?? 0, fname, frame, graph, lineNum);
   }
 
@@ -126,10 +240,20 @@ export function parseBodyLineForCallsAndState(
     const base = writeMatch[1];
     const resolved = frame.storagePointers.get(base) ?? base;
     writtenBase = resolved;
+    const assignmentIdx = line.indexOf('=');
+    if (assignmentIdx >= 0) {
+      addControlFact(node, {
+        ...classifyExpressionControl(line.slice(assignmentIdx + 1), frame),
+        subject: resolved,
+        subjectKind: 'storage-write',
+        line: lineNum,
+      });
+    }
     if (stateVars.has(resolved) || looksLikeState(resolved, frame.locals)) {
-      if (!node.writes!.includes(resolved)) node.writes!.push(resolved);
-      graph.edges.push({ from: node.id, to: resolved, kind: 'writes', line: lineNum });
-      pushTemporal(node, { kind: 'write', target: resolved, line: lineNum });
+      const key = storageKey(node, resolved);
+      if (!node.writes!.includes(key)) node.writes!.push(key);
+      graph.edges.push({ from: node.id, to: key, kind: 'writes', line: lineNum });
+      pushTemporal(node, { kind: 'write', target: key, line: lineNum });
     }
   }
 
@@ -139,11 +263,12 @@ export function parseBodyLineForCallsAndState(
     const resolved = frame.storagePointers.get(name) ?? name;
     if (resolved === writtenBase) continue;
     if (stateVars.has(resolved) || looksLikeState(resolved, frame.locals)) {
-      if (!node.reads!.includes(resolved)) node.reads!.push(resolved);
-      graph.edges.push({ from: node.id, to: resolved, kind: 'reads', line: lineNum });
-      if (!seenReadThisLine.has(resolved)) {
-        seenReadThisLine.add(resolved);
-        pushTemporal(node, { kind: 'read', target: resolved, line: lineNum });
+      const key = storageKey(node, resolved);
+      if (!node.reads!.includes(key)) node.reads!.push(key);
+      graph.edges.push({ from: node.id, to: key, kind: 'reads', line: lineNum });
+      if (!seenReadThisLine.has(key)) {
+        seenReadThisLine.add(key);
+        pushTemporal(node, { kind: 'read', target: key, line: lineNum });
       }
     }
   }
@@ -151,7 +276,7 @@ export function parseBodyLineForCallsAndState(
 
 function pushTemporal(
   node: RelationalNode,
-  entry: { kind: 'read' | 'write' | 'call'; target: string; line: number },
+  entry: NonNullable<RelationalNode['temporalOrdering']>[number],
 ): void {
   const list = (node.temporalOrdering ??= []);
   if (list.length >= TEMPORAL_ORDERING_CAP) return;

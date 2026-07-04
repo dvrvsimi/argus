@@ -7,6 +7,7 @@
  */
 
 import type {
+  RelationalEdge,
   RelationalContext,
   RelationalGraph,
   RelationalNode,
@@ -31,7 +32,11 @@ export function buildRelationalContext(
     hunter: options.hunter,
     memorySeeds: options.memorySeeds,
   });
-  const fnNodes = ranked.map((record) => record.node).filter((node) => node.kind === 'function');
+  const fnNodes = orderFunctionNodesForSlice(
+    ranked.filter((record) => record.node.kind === 'function'),
+    graph,
+    options.hunter,
+  );
   const scoreById = new Map(ranked.map((record) => [record.node.id, record.score]));
 
   if (fnNodes.length === 0) {
@@ -121,6 +126,126 @@ export function buildRelationalContext(
     includedNodes: bestIncluded,
     rankPersonalization: options.hunter,
   };
+}
+
+function orderFunctionNodesForSlice(
+  records: Array<{ node: RelationalNode; score: number }>,
+  graph: RelationalGraph,
+  hunter: RankableHunter,
+): RelationalNode[] {
+  if (hunter !== 'chain-hunter' && hunter !== 'path-hunter' && hunter !== 'adversarial') {
+    return records.map((record) => record.node);
+  }
+
+  const priorityById = buildChainSlicePriority(graph);
+  const ordered: RelationalNode[] = [];
+  let index = 0;
+  while (index < records.length) {
+    const band: Array<{ node: RelationalNode; score: number; originalIndex: number }> = [];
+    const score = records[index].score;
+    while (index < records.length && Math.abs(records[index].score - score) <= 1e-12) {
+      band.push({ ...records[index], originalIndex: index });
+      index += 1;
+    }
+    ordered.push(...roundRobinScoreBand(band, priorityById).map((record) => record.node));
+  }
+  return ordered;
+}
+
+function roundRobinScoreBand(
+  band: Array<{ node: RelationalNode; score: number; originalIndex: number }>,
+  priorityById: Map<string, number>,
+): Array<{ node: RelationalNode; score: number; originalIndex: number }> {
+  if (band.length <= 2) return band;
+
+  const buckets = new Map<string, Array<{ node: RelationalNode; score: number; originalIndex: number }>>();
+  for (const record of band) {
+    const key = `${record.node.file}::${record.node.contract ?? '(free)'}`;
+    const bucket = buckets.get(key) ?? [];
+    bucket.push(record);
+    buckets.set(key, bucket);
+  }
+  if (buckets.size <= 1) {
+    return band.slice().sort((left, right) => compareSliceRecords(left, right, priorityById));
+  }
+
+  const bucketList = [...buckets.values()].map((bucket) =>
+    bucket.slice().sort((left, right) => compareSliceRecords(left, right, priorityById)),
+  );
+  bucketList.sort((left, right) => {
+    const leftPriority = Math.max(...left.map((record) => priorityById.get(record.node.id) ?? 0));
+    const rightPriority = Math.max(...right.map((record) => priorityById.get(record.node.id) ?? 0));
+    if (rightPriority !== leftPriority) return rightPriority - leftPriority;
+    return left[0].originalIndex - right[0].originalIndex;
+  });
+
+  const out: Array<{ node: RelationalNode; score: number; originalIndex: number }> = [];
+  let emitted = true;
+  let offset = 0;
+  while (emitted) {
+    emitted = false;
+    for (const bucket of bucketList) {
+      const record = bucket[offset];
+      if (!record) continue;
+      out.push(record);
+      emitted = true;
+    }
+    offset += 1;
+  }
+  return out;
+}
+
+function compareSliceRecords(
+  left: { node: RelationalNode; originalIndex: number },
+  right: { node: RelationalNode; originalIndex: number },
+  priorityById: Map<string, number>,
+): number {
+  const leftPriority = priorityById.get(left.node.id) ?? 0;
+  const rightPriority = priorityById.get(right.node.id) ?? 0;
+  if (rightPriority !== leftPriority) return rightPriority - leftPriority;
+  return left.originalIndex - right.originalIndex;
+}
+
+function buildChainSlicePriority(graph: RelationalGraph): Map<string, number> {
+  const functions = new Map<string, RelationalNode>();
+  for (const node of graph.nodes.values()) {
+    if (node.kind === 'function') functions.set(node.id, node);
+  }
+
+  const reachesMutatingSink = new Set<string>();
+  const memoryOrTemporal = new Set<string>();
+  const addEdgeSignal = (edge: RelationalEdge): void => {
+    if (edge.kind === 'passes-memory' || edge.kind === 'temporal-after') {
+      memoryOrTemporal.add(edge.from);
+      memoryOrTemporal.add(edge.to);
+      return;
+    }
+    if (edge.kind !== 'reaches') return;
+    const target = functions.get(edge.to);
+    if (target && (target.writes?.length ?? 0) > 0) {
+      reachesMutatingSink.add(edge.from);
+    }
+  };
+  for (const edge of graph.edges) addEdgeSignal(edge);
+
+  const out = new Map<string, number>();
+  for (const node of functions.values()) {
+    let priority = 0;
+    if (reachesMutatingSink.has(node.id)) priority += 8;
+    if ((node.writes?.length ?? 0) > 0) priority += 6;
+    if (memoryOrTemporal.has(node.id)) priority += 6;
+    if ((node.calls ?? []).some((call) => /mint|burn|transfer|withdraw|deposit|redeem|claim|collect|settle|swap|bridge/i.test(call))) {
+      priority += 4;
+    }
+    if (/(resize|settle|redeem|claim|collect|mint|burn|withdraw|deposit|allocate|slash|liquidate|bridge|finalize|execute|resolve|merge|split|present)/i.test(node.name)) {
+      priority += 3;
+    }
+    if (node.visibility === 'external' || node.visibility === 'public') priority += 1;
+    if (node.visibility === 'internal' || node.visibility === 'private') priority += 0.5;
+    if (node.mutability === 'view' || node.mutability === 'pure') priority -= 2;
+    if (priority !== 0) out.set(node.id, priority);
+  }
+  return out;
 }
 
 function computeReachPins(

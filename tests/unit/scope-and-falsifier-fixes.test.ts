@@ -32,6 +32,7 @@ import {
   matchProtocol,
 } from '../../src/context/protocol-context.js';
 import { detectDeploymentStatus, runStaticFindingChecks } from '../../src/verify/static-checks.js';
+import { partitionFindings } from '../../src/phases/post-hunt.js';
 import type { DeterministicContext } from '../../src/context/deterministic.js';
 import type { FindingV2 } from '../../src/types/index.js';
 
@@ -577,6 +578,7 @@ describe('BUG-4: report summary counters by deployment status', () => {
     file: string,
     status: FindingV2['falsification'] extends infer X ? X extends { status: infer S } ? S : never : never,
     deploymentStatus: 'deployed' | 'local-only' | 'both' | 'unknown' | undefined,
+    overrides: Partial<FindingV2> = {},
   ): FindingV2 {
     return {
       ...finding({ file }),
@@ -591,6 +593,7 @@ describe('BUG-4: report summary counters by deployment status', () => {
       },
       deploymentStatus,
       deploymentEvidence: deploymentStatus ? `tag=${deploymentStatus}` : undefined,
+      ...overrides,
     };
   }
 
@@ -649,5 +652,20 @@ describe('BUG-4: report summary counters by deployment status', () => {
     expect(f.deploymentStatus).toBeUndefined();
     const unknownCount = [f].filter((x) => !x.deploymentStatus || x.deploymentStatus === 'unknown').length;
     expect(unknownCount).toBe(1);
+  });
+
+  it('does not count excluded deployed findings as survived or submittable', () => {
+    const active = falsifiedFinding('contracts/A.sol', 'confirmed', 'deployed');
+    const excluded = falsifiedFinding('contracts/B.sol', 'confirmed', 'deployed', {
+      excluded: true,
+      exclusionReason: 'known issue',
+    });
+
+    const partitions = partitionFindings([active, excluded]);
+
+    expect(partitions.confirmed).toEqual([active]);
+    expect(partitions.excludedConfirmed).toEqual([excluded]);
+    expect(partitions.survivedTotal).toEqual([active]);
+    expect(partitions.submittableNow).toEqual([active]);
   });
 });

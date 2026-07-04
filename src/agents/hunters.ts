@@ -415,7 +415,7 @@ function resolvePromptPath(hunterType: HunterType, chain: ChainType): string {
 /**
  * Build HunterConfig for a given type and chain.
  */
-function buildConfig(hunterType: HunterType, chain: ChainType): HunterConfig {
+export function buildConfig(hunterType: HunterType, chain: ChainType): HunterConfig {
   const isAdversarial = hunterType === 'adversarial';
   const isSlotGraph = hunterType === 'slot-graph';
   // Meta hunters run AFTER pattern hunters complete all rounds and receive

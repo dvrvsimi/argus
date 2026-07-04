@@ -5,7 +5,7 @@ import type { VulnerabilityHypothesis } from '../context/semantic-detector.js';
 import { coerceStringArray } from '../utils/coerce.js';
 import { selectGenericProbeRecipe } from './probe-recipes.js';
 
-export type InvariantSource = 'protocol' | 'generic-protocol' | 'recon' | 'semantic' | 'regression';
+export type InvariantSource = 'protocol' | 'generic-protocol' | 'recon' | 'semantic' | 'regression' | 'lead';
 export type InvariantProbeType = 'static' | 'unit' | 'fuzz' | 'invariant' | 'fork' | 'manual';
 
 export interface InvariantTarget {
@@ -20,6 +20,11 @@ export interface InvariantTarget {
   entrypoints: string[];
   expectedProbeType: InvariantProbeType;
   breakSignals: string[];
+  leadId?: string;
+  discoveryScore?: number;
+  scoreBreakdown?: Record<string, number>;
+  proofObligations?: Array<{ kind: string; status: string; question: string; evidence?: string }>;
+  probeExecutableHint?: string;
   /**
    * Structured, machine-derived predicate selected from the generic recipe
    * library. Turns the target from prose into a triage-ready work item: the

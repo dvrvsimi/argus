@@ -19,6 +19,7 @@ export interface CallResolutionResult {
 }
 
 export interface CallResolutionIndex {
+  nodeIds: Set<string>;
   fnByQualified: Map<string, RelationalNode[]>;
   fnByContract: Map<string, Map<string, RelationalNode[]>>;
   freeFunctionsByName: Map<string, RelationalNode[]>;
@@ -117,6 +118,7 @@ export function buildCallResolutionIndex(graph: RelationalGraph): CallResolution
   }
 
   return {
+    nodeIds: new Set(graph.nodes.keys()),
     fnByQualified,
     fnByContract,
     freeFunctionsByName,
@@ -140,6 +142,10 @@ export function resolveCallEdgeTargets(
 
   const fromContract = index.sourceContractOf.get(edge.from);
   const memberTypes = index.memberTypesByFunction.get(edge.from);
+
+  if (index.nodeIds.has(edge.to)) {
+    return { targets: [edge.to], mode: 'qualified-exact' };
+  }
 
   const resolveQualifiedTargets = (contractName: string, method: string): { targets: string[]; viaImplementer: boolean } => {
     const targets = new Set<string>();

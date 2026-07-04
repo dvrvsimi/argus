@@ -88,7 +88,7 @@ describe('orchestrator call-site guards', () => {
 
   it('computes guard-asymmetry leads from the relational graph and stores them on the context', () => {
     const src = readFileSync('src/orchestrator-v2.ts', 'utf8');
-    expect(src).toMatch(/findGuardAsymmetries\(relationalGraph\)/);
+    expect(src).toMatch(/findGuardAsymmetries\(relationalGraph,\s*\{\s*files:\s*loadedFiles\s*\}\)/);
     expect(src).toMatch(/\n\s*guardAsymmetryLeads,/); // present in the AuditContext literal
   });
 
@@ -171,7 +171,7 @@ describe('composite attack chains + deployment frontier — profile-field wiring
       compositeAttackProfile: {
         compositeChains: [{
           id: 'chain-A', description: 'cross-chain mint into rewards', breaksInvariant: 'minted==burned',
-          dispatchers: ['OFTWrapper::lzReceive'], levers: ['increaseSupplyToAddress'], crossContractSlots: ['totalSupply_'],
+          dispatchers: 'OFTWrapper::lzReceive', levers: 'increaseSupplyToAddress', crossContractSlots: 'totalSupply_',
         }],
       },
     }));

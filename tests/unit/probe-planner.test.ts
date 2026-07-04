@@ -75,4 +75,44 @@ describe('invariant probe planner', () => {
     expect(plans[0].recipe?.id).toBe('asset-conservation');
     expect(plans[0].targetIds).toEqual([accountingTarget.id]);
   });
+
+  it('carries lead proof obligations into generic probe work items', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-planner-'));
+    const leadTarget: InvariantTarget = {
+      ...accountingTarget,
+      id: 'lead-semantic-call-1',
+      source: 'lead',
+      leadId: 'semantic-call-vault-execute',
+      discoveryScore: 0.72,
+      proofObligations: [
+        { kind: 'path-feasibility', status: 'partially-supported', question: 'Prove the semantic call path is reachable.' },
+        { kind: 'guard-dominance', status: 'partially-supported', question: 'Prove no guard dominates the semantic sink.' },
+        { kind: 'value-movement', status: 'partially-supported', question: 'Tie the sink to value movement.' },
+        { kind: 'cross-path-reuse', status: 'unchecked', question: 'Check weaker alternate public paths.' },
+        { kind: 'single-use-state', status: 'unchecked', question: 'Check nonce/order/terminal-state consumption.' },
+      ],
+      probeExecutableHint: 'Build a lead-only probe; do not claim confirmation.',
+    };
+
+    const plans = planInvariantProbes({
+      repoPath: repo,
+      chain: 'evm',
+      files: [],
+      allRepoFiles: [],
+      targets: [leadTarget],
+    });
+
+    expect(plans[0].source).toBe('generic-recipe');
+    expect(plans[0].reason).toContain('Lead-only probe work item');
+    expect(plans[0].leadIds).toEqual(['semantic-call-vault-execute']);
+    expect(plans[0].priorityScore).toBe(0.72);
+    expect(plans[0].probeExecutableHint).toContain('lead-only probe');
+    expect(plans[0].proofObligations?.map((item) => item.kind)).toEqual(expect.arrayContaining([
+      'path-feasibility',
+      'guard-dominance',
+      'value-movement',
+      'cross-path-reuse',
+      'single-use-state',
+    ]));
+  });
 });
