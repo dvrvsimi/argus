@@ -45,6 +45,9 @@ export interface FindingPartitions {
   validatorError: FindingV2[];
   validatorParseError: FindingV2[];
   validatorInconclusive: FindingV2[];
+  /** Roadmap §2.4: findings the falsifier never assessed (provider refusal /
+   *  provider failure). NOT disproved, NOT negative evidence. */
+  unassessed: FindingV2[];
   disproved: FindingV2[];
   excludedNotABug: FindingV2[];
   excludedConfirmed: FindingV2[];
@@ -56,6 +59,7 @@ export interface FindingPartitions {
   excludedValidatorError: FindingV2[];
   excludedValidatorParseError: FindingV2[];
   excludedValidatorInconclusive: FindingV2[];
+  excludedUnassessed: FindingV2[];
   excludedDisproved: FindingV2[];
   excludedArtifact: FindingV2[];
   excludedBreaker: FindingV2[];
@@ -78,6 +82,7 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const validatorError = findings.filter((finding) => finding.falsification?.status === 'validator-error' && !finding.excluded);
   const validatorParseError = findings.filter((finding) => finding.falsification?.status === 'validator-parse-error' && !finding.excluded);
   const validatorInconclusive = findings.filter((finding) => finding.falsification?.status === 'validator-inconclusive' && !finding.excluded);
+  const unassessed = findings.filter((finding) => finding.falsification?.status === 'unassessed' && !finding.excluded);
   const disproved = findings.filter((finding) => finding.falsification?.status === 'disproved' && !finding.excluded);
   const excludedNotABug = findings.filter((finding) => finding.falsification?.status === 'excluded_notabug');
 
@@ -90,6 +95,7 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const excludedValidatorError = findings.filter((finding) => finding.falsification?.status === 'validator-error' && finding.excluded);
   const excludedValidatorParseError = findings.filter((finding) => finding.falsification?.status === 'validator-parse-error' && finding.excluded);
   const excludedValidatorInconclusive = findings.filter((finding) => finding.falsification?.status === 'validator-inconclusive' && finding.excluded);
+  const excludedUnassessed = findings.filter((finding) => finding.falsification?.status === 'unassessed' && finding.excluded);
   const excludedDisproved = findings.filter((finding) => finding.falsification?.status === 'disproved' && finding.excluded);
 
   const excludedAll = findings.filter((finding) => finding.excluded);
@@ -132,6 +138,7 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
     validatorError,
     validatorParseError,
     validatorInconclusive,
+    unassessed,
     disproved,
     excludedNotABug,
     excludedConfirmed,
@@ -143,6 +150,7 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
     excludedValidatorError,
     excludedValidatorParseError,
     excludedValidatorInconclusive,
+    excludedUnassessed,
     excludedDisproved,
     excludedArtifact,
     excludedBreaker,
@@ -279,7 +287,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
   }
 
   let partitions = partitionFindings(enrichedFindings);
-  input.logger(`[FALSIFY] ${partitions.confirmed.length} proof-confirmed, ${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
+  input.logger(`[FALSIFY] ${partitions.confirmed.length} proof-confirmed, ${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.unassessed.length} unassessed (provider refusal/failure), ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
   {
     const deployedButUnreviewed = (partitions.deploymentDeployed.length + partitions.deploymentBoth.length) - partitions.submittableNow.length;
     const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but failed validation]` : '';

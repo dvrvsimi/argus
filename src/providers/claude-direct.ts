@@ -45,6 +45,13 @@ import type {
 import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
 import type { Tracer } from '../trace/tracer.js';
 import { normalizeSchemaForCodex } from './transport-helpers.js';
+import {
+  attachProviderFailure,
+  classifyProviderError,
+  providerFailureKindDefaults,
+  type ProviderFailure,
+  type ProviderFailureKind,
+} from './outcomes.js';
 
 const MAX_RETRIES = 3;
 const INITIAL_BACKOFF_MS = 5_000;
@@ -370,8 +377,50 @@ export class ClaudeDirectProvider implements ModelProvider {
       if (spanId && tracer) {
         tracer.endSpan(spanId, { error: errorMsg });
       }
-      throw err;
+      // Roadmap §2.1: thrown errors carry the typed classification.
+      throw attachProviderFailure(err, this.classifyError(err, options.model));
     }
+  }
+
+  /**
+   * Roadmap §2.1 classification driven by the Anthropic SDK's typed exception
+   * hierarchy (with structural status checks for duck-typed equivalents):
+   *   RateLimitError / 429         → rate_limit
+   *   AuthenticationError / 401,403→ authentication
+   *   529                          → overloaded
+   *   5xx                          → provider_unavailable
+   *   400 (schema-flavored)        → schema_contract, otherwise invalid_request
+   * Everything else defers to the shared string/status classifier (which
+   * covers our timeout:/ECONNRESET/ETIMEDOUT wrappers and policy refusals).
+   */
+  classifyError(err: unknown, model: string): ProviderFailure {
+    let kind: ProviderFailureKind | null = null;
+    if (err instanceof Anthropic.RateLimitError) kind = 'rate_limit';
+    else if (err instanceof Anthropic.AuthenticationError) kind = 'authentication';
+    else if (err instanceof Anthropic.APIError || (err !== null && typeof err === 'object' && typeof (err as { status?: unknown }).status === 'number')) {
+      const status = (err as { status: number }).status;
+      const message = err instanceof Error ? err.message : String(err);
+      if (status === 401 || status === 403) kind = 'authentication';
+      else if (status === 429) kind = 'rate_limit';
+      else if (status === 529) kind = 'overloaded';
+      else if (status === 500 || status === 502 || status === 503 || status === 504) kind = 'provider_unavailable';
+      else if (status === 400) {
+        kind = /schema|response_format|json_schema/i.test(message)
+          ? 'schema_contract'
+          : 'invalid_request';
+      } else kind = 'invalid_request';
+    }
+    if (kind) {
+      const defaults = providerFailureKindDefaults(kind);
+      return {
+        kind,
+        provider: 'claude-direct',
+        model,
+        message: err instanceof Error ? err.message : String(err),
+        ...defaults,
+      };
+    }
+    return classifyProviderError(err, 'claude-direct', model);
   }
 
   private async callWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {

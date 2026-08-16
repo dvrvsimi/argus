@@ -24,8 +24,14 @@ import { join, resolve } from 'path';
 import {
   getRouter,
   AnthropicProvider,
+  ProviderCallRunner,
+  errorFromFailure,
+  type CallIntent,
+  type ModelCallOptions,
+  type ModelCallResult,
   type ProviderRole,
   type ProviderName,
+  type ProviderRunResult,
   type EffortLevel,
   type ToolCallRecord,
   type ToolDefinition,
@@ -455,29 +461,37 @@ export async function agentCall(
     ...(options.tools ?? []),  // built-in tools also need to be in allowed
   ];
 
-  const result = await provider.call(
-    {
-      prompt: options.prompt,
-      cacheableUserPrefix: options.cacheableUserPrefix,
-      systemPrompt: options.systemPrompt,
-      model: options.model,
-      callName: options.callName,
-      tools: options.customTools,
-      // Don't pass options.tools (string[]) as ModelCallOptions.tools (ToolDefinition[])
-      // The provider auto-adds built-in tools when cwd is set
-      allowedTools: allAllowedTools,
-      maxTurns: normalizeMaxTurns(options),
-      cwd: options.cwd,
-      accessPolicy,
-      effort: options.effort,
-      resume: options.resume,
-      maxBudgetUsd: options.maxBudgetUsd,
-      mcpServers: options.mcpServers,
-      outputSchema: options.outputSchema,
-      onProgress: options.onProgress,
-    },
-    tracer,
-    parentSpanId,
+  const modelOptions: ModelCallOptions = {
+    prompt: options.prompt,
+    cacheableUserPrefix: options.cacheableUserPrefix,
+    systemPrompt: options.systemPrompt,
+    model: options.model,
+    callName: options.callName,
+    tools: options.customTools,
+    // Don't pass options.tools (string[]) as ModelCallOptions.tools (ToolDefinition[])
+    // The provider auto-adds built-in tools when cwd is set
+    allowedTools: allAllowedTools,
+    maxTurns: normalizeMaxTurns(options),
+    cwd: options.cwd,
+    accessPolicy,
+    effort: options.effort,
+    resume: options.resume,
+    maxBudgetUsd: options.maxBudgetUsd,
+    mcpServers: options.mcpServers,
+    outputSchema: options.outputSchema,
+    onProgress: options.onProgress,
+  };
+
+  // Roadmap §2.2: execute through the runner (strict anthropic intent, using
+  // the SDK singleton) so the logical call is recorded in the attempt ledger.
+  const runner = new ProviderCallRunner(getRouter(), { extraProviders: [provider] });
+  const result = resultFromRun(
+    await runner.runForResult(
+      buildCallIntent(options, { providerMode: 'strict', requestedProvider: 'anthropic' }),
+      modelOptions,
+      tracer,
+      parentSpanId,
+    ),
   );
 
   return {
@@ -521,6 +535,60 @@ function inferRole(callName: string): ProviderRole {
   return 'hunter'; // Default to hunter for unmatched calls
 }
 
+// ─── Typed-outcome wiring (roadmap §2.2–§2.3) ────────────────────────────────
+//
+// Both entry points below execute through ProviderCallRunner so every logical
+// call lands in the audit-scoped attempt ledger with a typed terminal
+// outcome. The RETURNED shape (and thrown-error behavior) is unchanged:
+// in-band refusals return normally and thrown provider errors still throw.
+
+/**
+ * Build the CallIntent for one call. Explicit provider configuration
+ * (ARGUS_PROVIDER / role overrides, or agentCall's forced anthropic path)
+ * maps to strict mode; ARGUS_*_MODEL env overrides make the model explicit.
+ */
+function buildCallIntent(
+  options: AgentCallOptions,
+  routing: { providerMode: 'strict' | 'auto'; requestedProvider?: Exclude<ProviderName, 'auto'> },
+): CallIntent {
+  const role = inferRole(options.callName);
+  const envModel =
+    process.env[`ARGUS_${role.toUpperCase()}_MODEL`] ?? process.env.ARGUS_MODEL;
+  const hasMcpServers =
+    options.mcpServers !== undefined && Object.keys(options.mcpServers).length > 0;
+  const hasCustomTools = (options.customTools?.length ?? 0) > 0;
+  return {
+    role,
+    providerMode: routing.providerMode,
+    ...(routing.requestedProvider ? { requestedProvider: routing.requestedProvider } : {}),
+    requestedModel: options.model,
+    modelSource: envModel ? 'explicit' : 'role-default',
+    requirements: {
+      ...(options.outputSchema ? { structuredOutput: true } : {}),
+      ...(hasCustomTools || hasMcpServers ? { customTools: true } : {}),
+      ...(options.cwd ? { nativeFileInspection: true } : {}),
+      ...(options.effort ? { effort: options.effort } : {}),
+    },
+    // MCP tools (report_finding) commit audit state; file/custom tools are
+    // reads. Once a non-idempotent call commits tool effects the runner must
+    // not fall back (roadmap §2.3).
+    sideEffectClass: hasMcpServers ? 'non-idempotent' : hasCustomTools || options.cwd ? 'idempotent' : 'none',
+  };
+}
+
+/**
+ * Convert a runner result back to the legacy ModelCallResult contract:
+ * completed and in-band-refused calls return the provider result unchanged;
+ * everything else re-throws the original provider error (which carries the
+ * typed .providerFailure classification).
+ */
+function resultFromRun(run: ProviderRunResult): ModelCallResult {
+  if (run.outcome.kind === 'completed') return run.outcome.result;
+  if (run.result) return run.result;
+  if (run.error) throw run.error;
+  throw errorFromFailure(run.outcome.failure);
+}
+
 /**
  * Execute a model call through the provider router.
  *
@@ -554,28 +622,42 @@ export async function agentCallRouted(
     ...(options.tools ?? []),
   ];
 
-  const result = await router.call(
-    role,
-    {
-      prompt: options.prompt,
-      cacheableUserPrefix: options.cacheableUserPrefix,
-      systemPrompt: options.systemPrompt,
-      model: options.model,
-      callName: options.callName,
-      tools: options.customTools,
-      allowedTools: allAllowedTools,
-      maxTurns: normalizeMaxTurns(options),
-      cwd: options.cwd,
-      accessPolicy,
-      effort: options.effort,
-      resume: options.resume,
-      maxBudgetUsd: options.maxBudgetUsd,
-      mcpServers: options.mcpServers,
-      outputSchema: options.outputSchema,
-      onProgress: options.onProgress,
-    },
-    tracer,
-    parentSpanId,
+  const modelOptions: ModelCallOptions = {
+    prompt: options.prompt,
+    cacheableUserPrefix: options.cacheableUserPrefix,
+    systemPrompt: options.systemPrompt,
+    model: options.model,
+    callName: options.callName,
+    tools: options.customTools,
+    allowedTools: allAllowedTools,
+    maxTurns: normalizeMaxTurns(options),
+    cwd: options.cwd,
+    accessPolicy,
+    effort: options.effort,
+    resume: options.resume,
+    maxBudgetUsd: options.maxBudgetUsd,
+    mcpServers: options.mcpServers,
+    outputSchema: options.outputSchema,
+    onProgress: options.onProgress,
+  };
+
+  // Roadmap §2.2/§2.3: execute through the runner. An explicitly configured
+  // provider (ARGUS_PROVIDER / role override) is strict intent — no silent
+  // failure fallback (the router's model-based rerouting is preserved inside
+  // the runner); 'auto' stays auto. The returned shape is unchanged.
+  const routerConfig = router.getConfig();
+  const configuredProvider = routerConfig.providerOverrides?.[role] ?? routerConfig.defaultProvider;
+  const runner = new ProviderCallRunner(router);
+  const result = resultFromRun(
+    await runner.runForResult(
+      buildCallIntent(options, {
+        providerMode: configuredProvider === 'auto' ? 'auto' : 'strict',
+        ...(configuredProvider !== 'auto' ? { requestedProvider: configuredProvider } : {}),
+      }),
+      modelOptions,
+      tracer,
+      parentSpanId,
+    ),
   );
 
   return {

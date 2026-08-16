@@ -34,6 +34,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFi
 import { homedir } from 'os';
 import { join, parse, resolve } from 'path';
 import type { AnthropicLike } from '../providers/types.js';
+import { isPolicyRefusalReason } from '../providers/refusal.js';
+import { extractProviderFailure } from '../providers/outcomes.js';
 import { selectTemplate, type TemplateParams, type ContractRef, type TokenRef } from './templates.js';
 import { sanitizeSoliditySource } from './sanitizer.js';
 import { sanitizedTargetEnv } from '../utils/child-env.js';
@@ -149,8 +151,10 @@ export interface PoCResult {
   compilerRounds: CompilerFeedback[];
   execution?: ExecutionResult;
   failureReason?: string;
-  /** ReX failure taxonomy for analytics */
-  failureCategory?: 'syntactic' | 'harness' | 'invariant' | 'reasoning' | 'timeout' | 'foundry-missing';
+  /** ReX failure taxonomy for analytics. 'provider-refusal' (roadmap §2.4):
+   *  the model provider refused the PoC-generation request — the finding is
+   *  inconclusive, NEVER a reasoning failure of the exploit hypothesis. */
+  failureCategory?: 'syntactic' | 'harness' | 'invariant' | 'reasoning' | 'timeout' | 'foundry-missing' | 'provider-refusal';
   /** Executed assertion bound to the finding's claimed call and observed state. */
   observationProof?: PoCObservationProof;
   /** Fork trace evidence that the configured deployed target executed the claimed method. */
@@ -1050,12 +1054,19 @@ export async function generatePoC(
     );
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
+    // Roadmap §2.4: a provider refusal is NOT a reasoning failure — the
+    // finding's PoC status stays inconclusive with a provider-refusal marker.
+    const refusal =
+      extractProviderFailure(err)?.kind === 'policy_refusal' ||
+      isPolicyRefusalReason(err);
     return {
       findingId: finding.id,
       success: false,
       compilerRounds,
-      failureReason: `LLM generation failed: ${message}`,
-      failureCategory: 'reasoning',
+      failureReason: refusal
+        ? `PoC generation refused by model provider policy: ${message}`
+        : `LLM generation failed: ${message}`,
+      failureCategory: refusal ? 'provider-refusal' : 'reasoning',
     };
   }
 
@@ -1155,15 +1166,22 @@ export async function generatePoC(
           failureCategory: 'reasoning',
         };
       }
-    } catch {
+    } catch (correctionErr: unknown) {
+      // Same §2.4 accounting for the compiler-feedback LLM round: refusal is
+      // inconclusive/provider-refusal, not a syntactic failure of the PoC.
+      const refusal =
+        extractProviderFailure(correctionErr)?.kind === 'policy_refusal' ||
+        isPolicyRefusalReason(correctionErr);
       return {
         findingId: finding.id,
         success: false,
         testSource: source,
         testPath: testFullPath,
         compilerRounds,
-        failureReason: 'LLM correction failed during compiler feedback loop',
-        failureCategory: 'syntactic',
+        failureReason: refusal
+          ? 'PoC compiler-feedback round refused by model provider policy'
+          : 'LLM correction failed during compiler feedback loop',
+        failureCategory: refusal ? 'provider-refusal' : 'syntactic',
       };
     }
   }

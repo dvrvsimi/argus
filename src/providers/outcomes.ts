@@ -1,0 +1,372 @@
+/**
+ * Typed Provider Outcomes (roadmap §2.1–§2.3)
+ *
+ * Normalized envelope for provider calls: every thrown adapter error and every
+ * in-band refusal is classified into a `ProviderFailure`, and every logical
+ * call executed through the ProviderCallRunner ends in exactly one
+ * `ProviderCallOutcome` while retaining every physical `ProviderAttempt`.
+ *
+ * The text-matching helpers in `refusal.ts` remain the compatibility fallback
+ * for consumers of the legacy `ModelCallResult` shape; callers that consume
+ * `ProviderCallOutcome` should treat these typed outcomes as primary.
+ */
+
+import type {
+  EffortLevel,
+  ModelCallResult,
+  ProviderName,
+  ProviderRole,
+} from './types.js';
+import {
+  isPolicyRefusalReason,
+  isPolicyRefusalStopReason,
+  isPolicyRefusalText,
+} from './refusal.js';
+
+// ─── Failure Kinds (roadmap §2.1) ───────────────────────────────────────────
+
+export type ProviderFailureKind =
+  | 'policy_refusal'
+  | 'authentication'
+  | 'provider_unavailable'
+  | 'rate_limit'
+  | 'overloaded'
+  | 'transport'
+  | 'startup_timeout'
+  | 'deadline_exceeded'
+  | 'cancelled'
+  | 'invalid_request'
+  | 'capability_mismatch'
+  | 'schema_contract'
+  | 'output_parse'
+  | 'tool_execution'
+  | 'nonzero_exit'
+  | 'provider_internal';
+
+/**
+ * Provider diagnostics after redaction: sensitive keys are masked and long
+ * strings truncated before the diagnostics are attached to a failure record.
+ */
+export type RedactedProviderDiagnostics = Record<string, unknown>;
+
+export interface ProviderFailure {
+  kind: ProviderFailureKind;
+  provider: Exclude<ProviderName, 'auto'>;
+  model: string;
+  message: string;
+  /** Same-provider retry may succeed (transient provider-side condition). */
+  retryableSameProvider: boolean;
+  /** A different provider may be able to serve the same logical call. */
+  fallbackEligible: boolean;
+  rawStopReason?: string | null;
+  rawProviderStatus?: string | null;
+  diagnostics?: RedactedProviderDiagnostics;
+}
+
+// ─── Attempts and Outcomes (roadmap §2.2) ───────────────────────────────────
+
+export interface ProviderAttempt {
+  attemptId: string;
+  provider: Exclude<ProviderName, 'auto'>;
+  model: string;
+  /** ISO-8601 start time of this physical attempt. */
+  startedAt: string;
+  durationMs: number;
+  outcome: 'completed' | 'refused' | 'failed' | 'cancelled';
+  /** Why this provider/attempt was chosen (route-selected, retry, fallback). */
+  routeReason: string;
+  failure?: ProviderFailure;
+  usage?: ModelCallResult['usage'];
+  /**
+   * Whether this attempt executed any tool call. Conservative fallback gate:
+   * once a `non-idempotent` logical call has committed tool effects, the
+   * runner must NOT fall back to another provider (roadmap §2.3).
+   */
+  toolEffectsCommitted: boolean;
+}
+
+export type ProviderCallOutcome =
+  | { kind: 'completed'; result: ModelCallResult; attempts: ProviderAttempt[] }
+  | {
+      kind: 'refused';
+      failure: ProviderFailure & { kind: 'policy_refusal' };
+      attempts: ProviderAttempt[];
+    }
+  | { kind: 'failed'; failure: ProviderFailure; attempts: ProviderAttempt[] };
+
+// ─── Call Intent (roadmap §2.3) ─────────────────────────────────────────────
+
+export interface CallIntent {
+  role: ProviderRole;
+  /** 'strict' = explicit provider selection; 'auto' = router-selected. */
+  providerMode: 'strict' | 'auto';
+  requestedProvider?: Exclude<ProviderName, 'auto'>;
+  requestedModel?: string;
+  modelSource: 'explicit' | 'role-default';
+  requirements: {
+    structuredOutput?: boolean;
+    customTools?: boolean;
+    nativeFileInspection?: boolean;
+    effort?: EffortLevel;
+  };
+  sideEffectClass: 'none' | 'idempotent' | 'non-idempotent';
+}
+
+// ─── Retry / Fallback Defaults per Kind ─────────────────────────────────────
+
+const PROVIDER_FAILURE_KIND_DEFAULTS: Record<
+  ProviderFailureKind,
+  { retryableSameProvider: boolean; fallbackEligible: boolean }
+> = {
+  policy_refusal: { retryableSameProvider: false, fallbackEligible: false },
+  authentication: { retryableSameProvider: false, fallbackEligible: true },
+  provider_unavailable: { retryableSameProvider: true, fallbackEligible: true },
+  rate_limit: { retryableSameProvider: true, fallbackEligible: true },
+  overloaded: { retryableSameProvider: true, fallbackEligible: true },
+  transport: { retryableSameProvider: true, fallbackEligible: true },
+  startup_timeout: { retryableSameProvider: true, fallbackEligible: true },
+  deadline_exceeded: { retryableSameProvider: false, fallbackEligible: true },
+  cancelled: { retryableSameProvider: false, fallbackEligible: false },
+  invalid_request: { retryableSameProvider: false, fallbackEligible: false },
+  capability_mismatch: { retryableSameProvider: false, fallbackEligible: false },
+  schema_contract: { retryableSameProvider: false, fallbackEligible: false },
+  output_parse: { retryableSameProvider: false, fallbackEligible: false },
+  tool_execution: { retryableSameProvider: false, fallbackEligible: false },
+  nonzero_exit: { retryableSameProvider: false, fallbackEligible: true },
+  provider_internal: { retryableSameProvider: false, fallbackEligible: true },
+};
+
+export function providerFailureKindDefaults(kind: ProviderFailureKind): {
+  retryableSameProvider: boolean;
+  fallbackEligible: boolean;
+} {
+  return PROVIDER_FAILURE_KIND_DEFAULTS[kind];
+}
+
+// ─── Diagnostics Redaction ──────────────────────────────────────────────────
+
+const SENSITIVE_DIAGNOSTIC_KEY =
+  /(token|secret|password|credential|authorization|cookie|api[-_]?key|access[-_]?key)/i;
+const DIAGNOSTIC_STRING_LIMIT = 500;
+const DIAGNOSTIC_MAX_DEPTH = 2;
+
+/**
+ * Redact a provider diagnostics object for inclusion in a ProviderFailure:
+ * sensitive keys masked, strings truncated, nesting capped. Returns undefined
+ * for non-object input.
+ */
+export function redactDiagnostics(
+  value: unknown,
+  depth = 0,
+): RedactedProviderDiagnostics | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const out: RedactedProviderDiagnostics = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_DIAGNOSTIC_KEY.test(key)) {
+      out[key] = '[redacted]';
+    } else if (typeof entry === 'string') {
+      out[key] =
+        entry.length > DIAGNOSTIC_STRING_LIMIT
+          ? `${entry.slice(0, DIAGNOSTIC_STRING_LIMIT)}…`
+          : entry;
+    } else if (
+      entry !== null &&
+      typeof entry === 'object' &&
+      !Array.isArray(entry) &&
+      depth < DIAGNOSTIC_MAX_DEPTH
+    ) {
+      out[key] = redactDiagnostics(entry, depth + 1) ?? '[truncated]';
+    } else if (
+      typeof entry === 'number' ||
+      typeof entry === 'boolean' ||
+      entry === null
+    ) {
+      out[key] = entry;
+    } else {
+      out[key] = String(entry);
+    }
+  }
+  return out;
+}
+
+// ─── Error <-> Failure Bridging ─────────────────────────────────────────────
+
+/**
+ * Attach a ProviderFailure to a thrown error. Thrown provider errors carry
+ * `.providerFailure` so consumers of the legacy throw-based contract (and the
+ * refusal.ts compatibility fallback, which reads providerStatus/diagnostics)
+ * keep working while typed consumers read the classification directly.
+ */
+export function attachProviderFailure<T>(err: T, failure: ProviderFailure): T {
+  if (err !== null && (typeof err === 'object' || typeof err === 'function')) {
+    (err as { providerFailure?: ProviderFailure }).providerFailure = failure;
+  }
+  return err;
+}
+
+/** Read back a ProviderFailure previously attached to a thrown error. */
+export function extractProviderFailure(err: unknown): ProviderFailure | undefined {
+  if (err === null || typeof err !== 'object') return undefined;
+  const failure = (err as { providerFailure?: unknown }).providerFailure;
+  if (failure === null || typeof failure !== 'object') return undefined;
+  const kind = (failure as { kind?: unknown }).kind;
+  if (typeof kind !== 'string' || !(kind in PROVIDER_FAILURE_KIND_DEFAULTS)) {
+    return undefined;
+  }
+  return failure as ProviderFailure;
+}
+
+/** Build a thrown Error from a terminal failure, preserving refusal.ts compat. */
+export function errorFromFailure(failure: ProviderFailure): Error {
+  const err = new Error(failure.message);
+  err.name = 'ProviderCallError';
+  attachProviderFailure(err, failure);
+  if (failure.rawProviderStatus !== undefined) {
+    (err as { providerStatus?: string | null }).providerStatus = failure.rawProviderStatus;
+  }
+  if (failure.diagnostics !== undefined) {
+    (err as { diagnostics?: RedactedProviderDiagnostics }).diagnostics =
+      failure.diagnostics;
+  }
+  return err;
+}
+
+// ─── Generic Classification ─────────────────────────────────────────────────
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+function extractHttpStatus(err: unknown): number | undefined {
+  if (err === null || typeof err !== 'object') return undefined;
+  const status = (err as { status?: unknown }).status;
+  return typeof status === 'number' ? status : undefined;
+}
+
+function extractStringField(err: unknown, field: string): string | null | undefined {
+  if (err === null || typeof err !== 'object') return undefined;
+  const value = (err as Record<string, unknown>)[field];
+  if (typeof value === 'string' || value === null) return value;
+  return undefined;
+}
+
+/**
+ * Classify an arbitrary thrown error into a ProviderFailureKind using HTTP
+ * status (when present) and message content. Provider adapters with richer
+ * typed errors should classify those first and defer to this for the rest.
+ */
+export function classifyErrorKind(err: unknown): ProviderFailureKind {
+  // Policy refusal is authoritative — check before any string heuristic.
+  if (isPolicyRefusalReason(err)) return 'policy_refusal';
+
+  const message = errorMessage(err);
+  const status = extractHttpStatus(err);
+
+  if (
+    message.includes('AbortError') ||
+    message.includes('AbortSignal') ||
+    /\baborted\b/i.test(message)
+  ) {
+    return 'cancelled';
+  }
+
+  if (status === 401 || status === 403) return 'authentication';
+  if (status === 429) return 'rate_limit';
+  if (status === 529) return 'overloaded';
+  if (status !== undefined && [500, 502, 503, 504].includes(status)) {
+    return 'provider_unavailable';
+  }
+  if (status === 400) {
+    return /schema|response_format|json_schema/i.test(message)
+      ? 'schema_contract'
+      : 'invalid_request';
+  }
+
+  if (/401|403|unauthorized|forbidden|invalid api key|authentication/i.test(message)) {
+    return 'authentication';
+  }
+  if (message.includes('429') || /rate[-_]limit/i.test(message)) return 'rate_limit';
+  if (message.includes('529') || message.includes('overloaded')) return 'overloaded';
+  if (/\b(502|503|504)\b/.test(message) || /service unavailable/i.test(message)) {
+    return 'provider_unavailable';
+  }
+  if (
+    message.includes('ECONNRESET') ||
+    message.includes('ETIMEDOUT') ||
+    message.includes('ENOTFOUND') ||
+    message.includes('EAI_AGAIN') ||
+    message.includes('socket hang up') ||
+    message.includes('fetch failed')
+  ) {
+    return 'transport';
+  }
+  if (/invalid_json_schema|response_format/i.test(message)) return 'schema_contract';
+  if (/invalid_request/i.test(message)) return 'invalid_request';
+  if (/\b400\b/.test(message)) return 'invalid_request';
+  if (/timeout|timed out/i.test(message)) return 'deadline_exceeded';
+  return 'provider_internal';
+}
+
+/**
+ * Generic classifier used when a provider adapter has not supplied a more
+ * specific classification (and the error carries no attached ProviderFailure).
+ */
+export function classifyProviderError(
+  err: unknown,
+  provider: Exclude<ProviderName, 'auto'>,
+  model: string,
+): ProviderFailure {
+  const attached = extractProviderFailure(err);
+  if (attached) return attached;
+  const kind = classifyErrorKind(err);
+  const defaults = providerFailureKindDefaults(kind);
+  return {
+    kind,
+    provider,
+    model,
+    message: errorMessage(err),
+    retryableSameProvider: defaults.retryableSameProvider,
+    fallbackEligible: defaults.fallbackEligible,
+    rawStopReason: extractStringField(err, 'stopReason'),
+    rawProviderStatus: extractStringField(err, 'providerStatus'),
+    diagnostics: redactDiagnostics(
+      err !== null && typeof err === 'object'
+        ? (err as { diagnostics?: unknown }).diagnostics
+        : undefined,
+    ),
+  };
+}
+
+/**
+ * Detect an in-band policy refusal on a completed ModelCallResult and build
+ * the corresponding ProviderFailure. Stop reason and provider status are the
+ * primary signals; refusal-banner text matching is the compatibility fallback
+ * (same precedence as normalizePolicyStopReason in refusal.ts).
+ */
+export function refusalFailureFromResult(
+  provider: Exclude<ProviderName, 'auto'>,
+  model: string,
+  result: ModelCallResult,
+): (ProviderFailure & { kind: 'policy_refusal' }) | null {
+  const refused =
+    isPolicyRefusalStopReason(result.stopReason) ||
+    isPolicyRefusalStopReason(result.providerStatus) ||
+    isPolicyRefusalText(result.text);
+  if (!refused) return null;
+  return {
+    kind: 'policy_refusal',
+    provider,
+    model,
+    message:
+      `Provider '${provider}' refused the call ` +
+      `(stopReason=${result.stopReason ?? 'null'}, providerStatus=${result.providerStatus ?? 'null'})`,
+    retryableSameProvider: false,
+    fallbackEligible: false,
+    rawStopReason: result.stopReason,
+    rawProviderStatus: result.providerStatus ?? null,
+    diagnostics: redactDiagnostics(result.diagnostics),
+  };
+}

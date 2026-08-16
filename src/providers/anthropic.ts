@@ -25,6 +25,12 @@ import { createScopedFileTools } from '../utils/file-tools.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { Tracer } from '../trace/tracer.js';
 import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
+import {
+  attachProviderFailure,
+  classifyProviderError,
+  providerFailureKindDefaults,
+  type ProviderFailure,
+} from './outcomes.js';
 
 // ─── Retry / Timeout Configuration ──────────────────────────────────────────
 //
@@ -255,6 +261,37 @@ export class AnthropicProvider implements ModelProvider {
 
   supportsBuiltInTools(): boolean {
     return true;
+  }
+
+  /**
+   * Roadmap §2.1 classification. This provider's specifics: the idle/hard-
+   * ceiling watchdog produces deadline_exceeded, bare aborts are cancelled;
+   * everything else defers to the shared string/status classifier, which
+   * already mirrors this provider's retry classes (rate_limit/overloaded,
+   * transport, policy_refusal).
+   */
+  classifyError(err: unknown, model: string): ProviderFailure {
+    if (isIdleTimeout(err)) {
+      const defaults = providerFailureKindDefaults('deadline_exceeded');
+      return {
+        kind: 'deadline_exceeded',
+        provider: 'anthropic',
+        model,
+        message: errorMessage(err),
+        ...defaults,
+      };
+    }
+    if (isAborted(err)) {
+      const defaults = providerFailureKindDefaults('cancelled');
+      return {
+        kind: 'cancelled',
+        provider: 'anthropic',
+        model,
+        message: errorMessage(err),
+        ...defaults,
+      };
+    }
+    return classifyProviderError(err, 'anthropic', model);
   }
 
   async call(
@@ -641,7 +678,8 @@ export class AnthropicProvider implements ModelProvider {
           if (spanId && tracer) {
             tracer.endSpan(spanId, { error: errorMsg, retries: attempt });
           }
-          throw err;
+          // Roadmap §2.1: thrown errors carry the typed classification.
+          throw attachProviderFailure(err, this.classifyError(err, options.model));
         }
         if (isRateLimited(err)) rateLimitRetries++;
         else if (isNetworkError(err)) networkRetries++;

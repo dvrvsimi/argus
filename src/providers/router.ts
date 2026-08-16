@@ -59,6 +59,13 @@ export class ModelRouter {
   }
 
   /**
+   * Look up a registered provider by name.
+   */
+  getProvider(name: string): ModelProvider | undefined {
+    return this.providers.get(name);
+  }
+
+  /**
    * Get provider for a specific role.
    * Uses role-specific override if configured, otherwise default.
    */
@@ -244,6 +251,9 @@ function configSignature(config: Partial<RouterConfig> | undefined): string {
   return JSON.stringify({
     defaultProvider: config.defaultProvider ?? null,
     providerOverrides: Object.fromEntries(Object.entries(overrides).sort(([a], [b]) => a.localeCompare(b))),
+    refusalFallback: config.refusalFallback ?? null,
+    providerFallback: config.providerFallback ?? null,
+    maxAttemptsPerProvider: config.maxAttemptsPerProvider ?? null,
   });
 }
 

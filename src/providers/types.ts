@@ -7,6 +7,18 @@
 
 import type { Tracer } from '../trace/tracer.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
+import type { ProviderFailure } from './outcomes.js';
+
+// Typed provider outcomes (roadmap §2.1–§2.3) live in outcomes.ts; types.ts
+// remains the public face of the provider contract.
+export type {
+  ProviderFailureKind,
+  RedactedProviderDiagnostics,
+  ProviderFailure,
+  ProviderAttempt,
+  ProviderCallOutcome,
+  CallIntent,
+} from './outcomes.js';
 
 // ─── Effort Levels ──────────────────────────────────────────────────────────
 
@@ -172,6 +184,16 @@ export interface ModelProvider {
     tracer?: Tracer,
     parentSpanId?: string,
   ): Promise<ModelCallResult>;
+
+  /**
+   * Classify an error thrown by `call()` into a typed ProviderFailure
+   * (roadmap §2.1). Optional: the ProviderCallRunner falls back to the
+   * generic classifier in outcomes.ts when a provider doesn't implement it.
+   * Thrown errors SHOULD also carry `.providerFailure` (see
+   * attachProviderFailure) so typed consumers can read the classification
+   * directly off the error.
+   */
+  classifyError?(err: unknown, model: string): ProviderFailure;
 }
 
 // ─── Provider Role ──────────────────────────────────────────────────────────
@@ -187,4 +209,22 @@ export interface RouterConfig {
   defaultProvider: ProviderName;
   /** Per-role provider overrides. */
   providerOverrides?: Partial<Record<ProviderRole, ProviderName>>;
+  /**
+   * Roadmap §2.3: policy refusals are terminal by default. When explicitly
+   * enabled, the runner forwards the same bounded task to a fallback provider
+   * exactly once, preserving the original refusal in the attempt log.
+   */
+  refusalFallback?: boolean;
+  /**
+   * Roadmap §2.3: explicit (strict) provider selection does not fall back to
+   * another provider after a failure unless this is explicitly enabled.
+   * Auto-mode calls may always fall back on fallback-eligible failures.
+   */
+  providerFallback?: boolean;
+  /**
+   * Runner-level retry budget per provider. Providers own their internal
+   * retry loops, so the default is 1 (a thrown error already exhausted the
+   * adapter's retries); raise only for adapters without internal retries.
+   */
+  maxAttemptsPerProvider?: number;
 }

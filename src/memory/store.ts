@@ -169,7 +169,10 @@ function normalizeHunter(perspective?: string): string | undefined {
 }
 
 function isValidatorIssue(status?: string): boolean {
-  return status === 'validator-error' || status === 'validator-parse-error' || status === 'validator-inconclusive';
+  // 'unassessed' (roadmap §2.4 — provider refusal/failure) is grouped with
+  // validator issues: the finding was never meaningfully evaluated, so memory
+  // must not treat it as positive OR negative outcome evidence.
+  return status === 'validator-error' || status === 'validator-parse-error' || status === 'validator-inconclusive' || status === 'unassessed';
 }
 
 function normalizedRootCause(record: MemoryFindingRecord): string {

@@ -815,7 +815,14 @@ export type FalsificationStatus =
   | 'validator-error'
   | 'validator-parse-error'
   | 'validator-inconclusive'
-  | 'failed-validation';
+  | 'failed-validation'
+  /**
+   * The falsifier could not assess the finding at all because the provider
+   * refused the call or failed at transport/runtime level (roadmap §2.4).
+   * NEVER counts as disproved or as negative evidence; `unassessedReason`
+   * distinguishes 'provider-refusal' from 'provider-error'.
+   */
+  | 'unassessed';
 
 /**
  * Where does the cited code path live, relative to the deployed bytecode?
@@ -864,6 +871,14 @@ export interface FalsificationResult {
   deploymentStatus?: DeploymentStatus;
   /** Short string explaining how deploymentStatus was determined. Mirrored from the finding. */
   deploymentEvidence?: string;
+  /**
+   * Set only when status === 'unassessed' (roadmap §2.4): why the falsifier
+   * produced no verdict — the provider refused the defensive-review prompt
+   * ('provider-refusal') or failed at transport/runtime level
+   * ('provider-error'). Unassessed findings are never disproved and never
+   * count as negative evidence.
+   */
+  unassessedReason?: 'provider-refusal' | 'provider-error';
 }
 
 // ─── Source Provenance (roadmap §1.3) ────────────────────────────────────────

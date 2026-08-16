@@ -23,7 +23,15 @@ import {
   normalizeSchemaForCodex as normalizeSchemaForCodexShared,
 } from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
-import { isPolicyRefusalStopReason, isPolicyRefusalText } from './refusal.js';
+import { isPolicyRefusalReason, isPolicyRefusalStopReason, isPolicyRefusalText } from './refusal.js';
+import {
+  attachProviderFailure,
+  classifyProviderError,
+  providerFailureKindDefaults,
+  redactDiagnostics,
+  type ProviderFailure,
+  type ProviderFailureKind,
+} from './outcomes.js';
 import { sanitizedCodexEnv } from '../utils/child-env.js';
 import {
   createScopedAccessMirror,
@@ -58,7 +66,7 @@ interface CodexInvocationErrorOptions {
   cause?: unknown;
 }
 
-class CodexInvocationError extends Error {
+export class CodexInvocationError extends Error {
   readonly kind: CodexFailureKind;
   readonly attempt: number;
   readonly retryable: boolean;
@@ -1325,7 +1333,50 @@ export class CodexProvider implements ModelProvider {
       if (spanId && tracer) {
         tracer.endSpan(spanId, { error: errorMsg });
       }
-      throw err;
+      // Roadmap §2.1: thrown errors carry the typed classification.
+      throw attachProviderFailure(err, this.classifyError(err, options.model));
     }
+  }
+
+  /**
+   * Roadmap §2.1 classification. Maps the typed CodexFailureKind onto the
+   * shared taxonomy, preserving the adapter's own retryability decision:
+   *   timeout              → deadline_exceeded
+   *   transport_failure    → transport
+   *   nonzero_exit         → nonzero_exit (policy_refusal when the process
+   *                          output/diagnostics carry a refusal)
+   *   no_final_output      → provider_unavailable
+   *   output_parse_failure → output_parse
+   */
+  classifyError(err: unknown, model: string): ProviderFailure {
+    if (err instanceof CodexInvocationError) {
+      const rawProviderStatus =
+        typeof err.diagnostics.providerStatus === 'string'
+          ? err.diagnostics.providerStatus
+          : null;
+      const kind: ProviderFailureKind = isPolicyRefusalReason(err)
+        ? 'policy_refusal'
+        : (
+            {
+              timeout: 'deadline_exceeded',
+              transport_failure: 'transport',
+              nonzero_exit: 'nonzero_exit',
+              no_final_output: 'provider_unavailable',
+              output_parse_failure: 'output_parse',
+            } as const
+          )[err.kind];
+      return {
+        kind,
+        provider: 'codex',
+        model,
+        message: err.message,
+        retryableSameProvider:
+          kind === 'policy_refusal' ? false : err.retryable,
+        fallbackEligible: providerFailureKindDefaults(kind).fallbackEligible,
+        rawProviderStatus,
+        diagnostics: redactDiagnostics(err.diagnostics),
+      };
+    }
+    return classifyProviderError(err, 'codex', model);
   }
 }

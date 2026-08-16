@@ -17,7 +17,35 @@ export type {
   ProviderRole,
   ProviderName,
   RouterConfig,
+  ProviderFailureKind,
+  RedactedProviderDiagnostics,
+  ProviderFailure,
+  ProviderAttempt,
+  ProviderCallOutcome,
+  CallIntent,
 } from './types.js';
+
+// Typed outcome helpers (roadmap §2.1–§2.3)
+export {
+  attachProviderFailure,
+  classifyErrorKind,
+  classifyProviderError,
+  errorFromFailure,
+  extractProviderFailure,
+  providerFailureKindDefaults,
+  redactDiagnostics,
+  refusalFailureFromResult,
+} from './outcomes.js';
+
+// Logical-call runner + audit-scoped attempt ledger (roadmap §2.2)
+export { ProviderCallRunner, type ProviderRunResult } from './runner.js';
+export {
+  AttemptLedger,
+  clearAttemptLedger,
+  getAttemptLedger,
+  setAttemptLedger,
+  type LogicalCallRecord,
+} from './attempt-ledger.js';
 
 // Providers
 export { AnthropicProvider } from './anthropic.js';

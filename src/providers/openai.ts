@@ -31,6 +31,12 @@ import {
 } from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
 import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
+import {
+  attachProviderFailure,
+  classifyErrorKind,
+  classifyProviderError,
+  type ProviderFailure,
+} from './outcomes.js';
 
 // ─── Types for OpenAI Chat Completions API ─────────────────────────────────
 
@@ -81,21 +87,23 @@ const MAX_RETRIES = 3;
 const INITIAL_BACKOFF_MS = 5_000;
 const PER_CALL_TIMEOUT_MS = 300_000; // 5 min
 
+/**
+ * Roadmap §2.1: retryability is derived from the typed failure kind instead
+ * of a standalone string match. The kind set below reproduces the legacy
+ * matcher exactly: 429/rate_limit → rate_limit; overloaded → overloaded;
+ * 502/503 → provider_unavailable; timeout → deadline_exceeded;
+ * ECONNRESET/ETIMEDOUT → transport.
+ */
+const RETRYABLE_KINDS = new Set([
+  'rate_limit',
+  'overloaded',
+  'provider_unavailable',
+  'deadline_exceeded',
+  'transport',
+]);
+
 function isRetryable(err: unknown): boolean {
-  if (err instanceof Error) {
-    const msg = err.message;
-    return (
-      msg.includes('429') ||
-      msg.includes('rate_limit') ||
-      msg.includes('overloaded') ||
-      msg.includes('timeout') ||
-      msg.includes('ECONNRESET') ||
-      msg.includes('ETIMEDOUT') ||
-      msg.includes('502') ||
-      msg.includes('503')
-    );
-  }
-  return false;
+  return RETRYABLE_KINDS.has(classifyErrorKind(err));
 }
 
 function sleep(ms: number): Promise<void> {
@@ -224,8 +232,21 @@ export class OpenAIProvider implements ModelProvider {
       if (spanId && tracer) {
         tracer.endSpan(spanId, { error: errorMsg });
       }
-      throw err;
+      // Roadmap §2.1: thrown errors carry the typed classification.
+      throw attachProviderFailure(err, this.classifyError(err, options.model));
     }
+  }
+
+  /**
+   * Roadmap §2.1 classification for the raw-openai transport. The shared
+   * string/status classifier already encodes this provider's mapping:
+   * 429/rate_limit → rate_limit, overloaded → overloaded, 5xx →
+   * provider_unavailable, ECONNRESET/ETIMEDOUT → transport, 400 schema →
+   * schema_contract, 401/403 → authentication, refusal stop reasons →
+   * policy_refusal.
+   */
+  classifyError(err: unknown, model: string): ProviderFailure {
+    return classifyProviderError(err, 'openai', model);
   }
 
   // ─── Core API Call ─────────────────────────────────────────────────────────

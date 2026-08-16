@@ -59,6 +59,8 @@ import {
 } from './targeted-discovery.js';
 import { agentCallAuto, type AgentCallResult, type EffortLevel } from '../engine/sdk-client.js';
 import { isPolicyRefusalReason, isPolicyRefusalText } from '../providers/refusal.js';
+import { extractProviderFailure } from '../providers/outcomes.js';
+import { getAttemptLedger } from '../providers/attempt-ledger.js';
 import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
 import { auditEffortDefaults } from '../config/audit-effort.js';
 import { getRouter } from '../providers/index.js';
@@ -109,30 +111,52 @@ function formatSettledError(reason: unknown, stackLines = 3): string {
 function pushPolicyRefusalHunterResult(
   results: HunterRunResult[],
   issues: HunterOutputIssue[],
-  params: { hunter: string; round: number; batch: number },
+  params: { hunter: string; round: number; batch: number; reason?: unknown; callName?: string },
 ): void {
+  // Roadmap §2.4: a refused hunter lane must preserve provider/model/
+  // duration/attempt metadata — never an anonymous zero-cost placeholder.
+  // The thrown error carries the typed ProviderFailure (part 2a); duration
+  // and attempt count come from the audit attempt ledger (keyed by callName).
+  const failure = extractProviderFailure(params.reason);
+  const ledgerRecord = params.callName
+    ? getAttemptLedger()?.getAll().filter((r) => r.callName === params.callName).at(-1)
+    : undefined;
+  const provider = failure?.provider ?? ledgerRecord?.outcome.attempts.at(-1)?.provider;
+  const model = failure?.model ?? ledgerRecord?.outcome.attempts.at(-1)?.model ?? 'unknown';
+  const durationMs = ledgerRecord?.durationMs ?? 0;
+  const attemptCount = ledgerRecord?.outcome.attempts.length ?? 0;
+  const detail =
+    `provider refused this defensive-review prompt; no hunter output was produced` +
+    ` (provider=${provider ?? 'unknown'}, model=${model}, attempts=${attemptCount}, durationMs=${durationMs})`;
+
   results.push({
     hunter: params.hunter,
     round: params.round,
     batch: params.batch,
-    model: 'unknown',
+    model,
     findingsCount: 0,
     candidatesCount: 0,
     rejectionsCount: 0,
     costUsd: 0,
-    durationMs: 0,
+    durationMs,
     effort: 'unknown',
     outputStatus: 'policy-refusal',
+    provider,
+    failureKind: failure?.kind ?? 'policy_refusal',
+    attemptCount,
   });
   issues.push({
     hunter: params.hunter,
     round: params.round,
     batch: params.batch,
-    model: 'unknown',
+    model,
     outputStatus: 'policy-refusal',
     invalidCandidates: 0,
-    normalizationWarnings: ['provider refused this defensive-review prompt; no hunter output was produced'],
+    normalizationWarnings: [detail],
     rawOutputChars: 0,
+    provider,
+    failureKind: failure?.kind ?? 'policy_refusal',
+    attemptCount,
   });
 }
 
@@ -234,9 +258,13 @@ export interface HunterRunResult {
   normalizationWarnings?: string[];
   rawOutputChars?: number;
   error?: string;
+  /** Roadmap §2.4 refusal accounting: set on provider-refusal/failure lanes. */
+  provider?: string;
+  failureKind?: string;
+  attemptCount?: number;
 }
 
-type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated' | 'policy-refusal';
+type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated' | 'policy-refusal' | 'empty-suspicious';
 
 export interface CandidateV2 {
   id: string;
@@ -316,6 +344,10 @@ export interface HunterOutputIssue {
   invalidCandidates: number;
   normalizationWarnings: string[];
   rawOutputChars: number;
+  /** Roadmap §2.4 refusal accounting: set on provider-refusal lanes. */
+  provider?: string;
+  failureKind?: string;
+  attemptCount?: number;
 }
 
 // Per-round parallel-call cap for the Anthropic provider. The default was 2,
@@ -863,7 +895,7 @@ function validateCandidateQuality(candidate: RawCandidate, warnings: string[]): 
 export function parseDirectHunterFindings(
   text: string,
   hunterType: string,
-  meta?: { stopReason?: string | null; outputTokens?: number },
+  meta?: { stopReason?: string | null; outputTokens?: number; toolCalls?: number },
 ): ParsedHunterOutput {
   if (meta?.stopReason === 'refusal' || isPolicyRefusalText(text)) {
     return {
@@ -879,14 +911,24 @@ export function parseDirectHunterFindings(
     const likelyTruncated =
       meta?.stopReason === 'max_tokens' ||
       (meta?.outputTokens ?? 0) >= 4000;
+    // Roadmap §2.4: empty/whitespace output on a NON-refusal, NON-truncated
+    // call (stopReason 'stop'/null, zero tool calls) is a provider-side
+    // anomaly, not a clean lane — a hunter was expected to emit JSON. It must
+    // surface in hunterOutputIssues and must NEVER read as `ok`.
+    const emptySuspicious =
+      !likelyTruncated &&
+      (meta?.stopReason === undefined || meta.stopReason === null || meta.stopReason === 'stop' || meta.stopReason === 'end_turn') &&
+      (meta?.toolCalls ?? 0) === 0;
     return {
       findings: [],
       candidates: [],
       invalidCandidates: 0,
       normalizationWarnings: likelyTruncated
         ? ['output: model exhausted output budget before emitting parseable JSON']
-        : [],
-      outputStatus: likelyTruncated ? 'truncated' : 'ok',
+        : emptySuspicious
+          ? [`output: provider returned empty text (stopReason=${meta?.stopReason ?? 'null'}, toolCalls=${meta?.toolCalls ?? 0}) — lane treated as degraded, not clean`]
+          : [],
+      outputStatus: likelyTruncated ? 'truncated' : emptySuspicious ? 'empty-suspicious' : 'ok',
     };
   }
 
@@ -1467,6 +1509,8 @@ export async function runCoordinator(
           hunter: hunterType || 'unknown',
           round: 0,
           batch: Number(taskIdxStr) || 0,
+          reason: settled.reason,
+          callName: `targeted_${hunterType}_${taskIdxStr}`,
         });
       } else {
         allHunterResults.push({
@@ -1684,6 +1728,8 @@ export async function runCoordinator(
             hunter: hunterType || 'unknown',
             round: roundNum,
             batch: Number(batchIdxStr) || 0,
+            reason: settled.reason,
+            callName: `hunter_${hunterType}_round${roundNum}_b${batchIdxStr}`,
           });
           continue;
         }
@@ -1932,6 +1978,8 @@ export async function runCoordinator(
               hunter: owner.hunterType,
               round: 0,
               batch: owner.batchIdx,
+              reason: settled.reason,
+              callName: `hunter_${owner.hunterType}_meta_b${owner.batchIdx}`,
             });
             continue;
           }
@@ -2070,6 +2118,8 @@ export async function runCoordinator(
             hunter: owner.hunterType,
             round: 0,
             batch: owner.batchIdx,
+            reason: settled.reason,
+            callName: `hunter_${owner.hunterType}_meta_b${owner.batchIdx}`,
           });
           continue;
         }
@@ -2407,6 +2457,7 @@ async function runMetaHunterCall(
     const parsedOutput = parseDirectHunterFindings(result.text, config.type, {
       stopReason: result.stopReason,
       outputTokens: result.usage.output_tokens,
+      toolCalls: result.toolCalls.length,
     });
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, 0),
@@ -2552,6 +2603,7 @@ async function runTargetedDiscoveryCall(
     const parsedOutput = parseDirectHunterFindings(result.text, config.type, {
       stopReason: result.stopReason,
       outputTokens: result.usage.output_tokens,
+      toolCalls: result.toolCalls.length,
     });
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, 0),
@@ -2748,6 +2800,7 @@ async function runSingleHunterCall(
     const parsedOutput = parseDirectHunterFindings(result.text, config.type, {
       stopReason: result.stopReason,
       outputTokens: result.usage.output_tokens,
+      toolCalls: result.toolCalls.length,
     });
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, round),

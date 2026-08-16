@@ -26,7 +26,9 @@ import { glob } from 'glob';
 
 // Engine
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, setRepositoryAccessPolicy, clearRepositoryAccessPolicy, type EffortLevel } from './engine/sdk-client.js';
-import { isPolicyRefusalStopReason } from './providers/refusal.js';
+import { AttemptLedger, clearAttemptLedger, getAttemptLedger, setAttemptLedger, summarizeAttemptLedger, type ProviderExecutionSummary } from './providers/attempt-ledger.js';
+import { errorFromFailure, extractProviderFailure, refusalFailureFromResult } from './providers/outcomes.js';
+import { isPolicyRefusalReason, isPolicyRefusalStopReason } from './providers/refusal.js';
 import { getRouter, initRouterFromEnv, loadConfigFromEnv, type ProviderName } from './providers/index.js';
 
 // Tracing (Phase 1)
@@ -814,7 +816,27 @@ async function runRecon(
       status: 'policy-refusal',
       cost_usd: result.costUsd,
     });
-    throw new Error('Recon was not completed because the model provider refused the request under its policy. No recon output was accepted.');
+    // Roadmap §2.4: typed terminal failure — the refusal kind must survive
+    // to the crash summary as `providerFailure.kind === 'policy_refusal'`,
+    // not be stringified into an untyped message. Provider identity comes
+    // from the attempt ledger record the runner just wrote for this call.
+    const reconProvider =
+      getAttemptLedger()?.getAll().filter((r) => r.callName === 'recon').at(-1)
+        ?.outcome.attempts.at(-1)?.provider ?? 'anthropic';
+    const reconModel = resolveModelForRole('recon');
+    const reconFailure = refusalFailureFromResult(reconProvider, reconModel, result) ?? {
+      kind: 'policy_refusal' as const,
+      provider: reconProvider,
+      model: reconModel,
+      message: '',
+      retryableSameProvider: false,
+      fallbackEligible: false,
+      rawStopReason: result.stopReason,
+      rawProviderStatus: result.providerStatus ?? null,
+    };
+    reconFailure.message =
+      'Recon was not completed because the model provider refused the request under its policy. No recon output was accepted.';
+    throw errorFromFailure(reconFailure);
   }
 
   // Parse the recon response
@@ -874,6 +896,11 @@ async function loadSynthesisExamples(): Promise<string> {
 /**
  * When no curated protocol entry matches well (confidence < 0.3), ask the LLM
  * to synthesize one from README + deps. Uses the recon model (fast, cheap).
+ *
+ * Roadmap §2.4: on failure the caller proceeds with the deterministic
+ * fallback AND marks the protocol context `contextDegraded: true` — the
+ * `failure` discriminant tells the caller whether the provider refused
+ * ('policy_refusal') or failed for another reason ('error').
  */
 async function synthesizeProtocolEntry(
   readmeSnippet: string,
@@ -882,7 +909,7 @@ async function synthesizeProtocolEntry(
   protocolHints: string[],
   tracer: Tracer,
   parentSpanId: string,
-): Promise<ProtocolEntry | null> {
+): Promise<{ entry: ProtocolEntry | null; failure: 'policy_refusal' | 'error' | null }> {
   try {
     const examples = await loadSynthesisExamples();
 
@@ -908,7 +935,23 @@ async function synthesizeProtocolEntry(
     );
 
     if (isPolicyRefusalStopReason(result.stopReason)) {
-      throw new Error('Protocol synthesis was not completed because the model provider refused the request under its policy.');
+      // Typed terminal refusal (roadmap §2.4) — the catch below classifies
+      // via the attached ProviderFailure, not string matching.
+      const synthesisProvider =
+        getAttemptLedger()?.getAll().filter((r) => r.callName === 'protocol-synthesis').at(-1)
+          ?.outcome.attempts.at(-1)?.provider ?? 'anthropic';
+      throw errorFromFailure(
+        refusalFailureFromResult(synthesisProvider, resolveModelForRole('recon'), result) ?? {
+          kind: 'policy_refusal',
+          provider: synthesisProvider,
+          model: resolveModelForRole('recon'),
+          message: 'Protocol synthesis was not completed because the model provider refused the request under its policy.',
+          retryableSameProvider: false,
+          fallbackEligible: false,
+          rawStopReason: result.stopReason,
+          rawProviderStatus: result.providerStatus ?? null,
+        },
+      );
     }
 
     const parsed = JSON.parse(extractAndRepairJSON(result.text)) as Record<string, unknown>;
@@ -931,11 +974,17 @@ async function synthesizeProtocolEntry(
       entry.id = `${entry.id}-synthetic`;
     }
 
-    return entry;
+    return { entry, failure: null };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    log(`[SYNTHESIS] Failed to synthesize protocol entry: ${msg}`);
-    return null;
+    const failureKind = extractProviderFailure(e)?.kind;
+    const refusal = failureKind === 'policy_refusal' || isPolicyRefusalReason(e);
+    log(
+      refusal
+        ? `[SYNTHESIS] Provider refused protocol synthesis — proceeding with degraded generic context`
+        : `[SYNTHESIS] Failed to synthesize protocol entry: ${msg}`,
+    );
+    return { entry: null, failure: refusal ? 'policy_refusal' : 'error' };
   }
 }
 
@@ -1026,6 +1075,18 @@ export function generateMarkdownReport(
     evidenceOnly: CandidateV2[];
     outOfScope: CandidateV2[];
   } = { evidenceOnly: [], outOfScope: [] },
+  /**
+   * Roadmap §2.5 provider-health reporting. When any provider call was
+   * refused/failed, any hunter lane produced an output issue, or the
+   * protocol context is degraded, a visible "Coverage & Provider Health"
+   * section is rendered so a degraded run can NEVER resemble a clean
+   * zero-finding audit.
+   */
+  providerHealth: {
+    execution: ProviderExecutionSummary | null;
+    hunterOutputIssues: HunterOutputIssue[];
+    protocolContextDegraded?: boolean;
+  } | null = null,
 ): string {
   const lines: string[] = [];
 
@@ -1048,6 +1109,7 @@ export function generateMarkdownReport(
     validatorError,
     validatorParseError,
     validatorInconclusive,
+    unassessed,
     disproved,
     excludedNotABug,
     excludedArtifact,
@@ -1077,7 +1139,7 @@ export function generateMarkdownReport(
     }
   }
   lines.push('');
-  lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${disproved.length + partitions.excludedDisproved.length} disproved, ${excludedNotABug.length} excluded (known-OOS / already-refuted — typed not_a_bug rule)`);
+  lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${unassessed.length + partitions.excludedUnassessed.length} unassessed (provider refusal/failure), ${disproved.length + partitions.excludedDisproved.length} disproved, ${excludedNotABug.length} excluded (known-OOS / already-refuted — typed not_a_bug rule)`);
   // Deployment-status counters. "Immediately submittable" intersects
   // deployment status with validation status — a failed-validation finding
   // is NOT submittable even on a deployed contract. local-only = real bug
@@ -1098,6 +1160,70 @@ export function generateMarkdownReport(
   lines.push(`**Discovery recall lane:** ${discoveryRecall.concreteCandidates} concrete candidate(s), ${discoveryRecall.harnessReadyCandidates} harness-ready, ${discoveryRecall.nonReportableConcreteCandidates} concrete non-reportable lead(s) preserved`);
   lines.push(`**Excluded after validation:** ${survivedExcluded.length} surviving findings excluded (${excludedArtifact.length} artifact/context, ${excludedBreaker.length} circuit breaker)`);
   lines.push('');
+
+  // ─── Roadmap §2.5: coverage / provider-health section ────────────────
+  // Rendered whenever ANY provider call was refused/failed, any hunter lane
+  // reported an output issue, findings were left unassessed by the
+  // falsifier, or protocol context is degraded. A run with incomplete
+  // hunter/falsifier coverage must never read as a clean zero-finding audit.
+  const healthRefusedFailed =
+    (providerHealth?.execution ? providerHealth.execution.refused + providerHealth.execution.failed : 0);
+  const healthHunterIssues = providerHealth?.hunterOutputIssues ?? [];
+  const unassessedTotal = unassessed.length + partitions.excludedUnassessed.length;
+  if (
+    healthRefusedFailed > 0 ||
+    healthHunterIssues.length > 0 ||
+    unassessedTotal > 0 ||
+    providerHealth?.protocolContextDegraded === true
+  ) {
+    lines.push(`## Coverage & Provider Health`);
+    lines.push('');
+    lines.push('⚠️ **This audit had degraded coverage.** Zero findings here does NOT mean the target is clean — the lanes listed below did not complete and their surface was not fully assessed.');
+    lines.push('');
+    if (providerHealth?.execution) {
+      const ex = providerHealth.execution;
+      lines.push(`**Provider calls:** ${ex.calls} logical (${ex.attempts} attempts) — ${ex.completed} completed, ${ex.refused} refused, ${ex.failed} failed, ${ex.retried} retried, ${ex.fallbackSucceeded} recovered via fallback`);
+      const kindEntries = Object.entries(ex.failuresByKind);
+      if (kindEntries.length > 0) {
+        lines.push(`**Failures by kind:** ${kindEntries.map(([kind, count]) => `${kind}×${count}`).join(', ')}`);
+      }
+      const degradedPhases = Object.entries(ex.byPhase).filter(([, bucket]) => bucket.refused + bucket.failed > 0);
+      if (degradedPhases.length > 0) {
+        lines.push(`**Degraded phases:** ${degradedPhases.map(([phase, bucket]) => `${phase} (${bucket.refused} refused, ${bucket.failed} failed of ${bucket.calls} call(s))`).join('; ')}`);
+      }
+      lines.push('');
+    }
+    if (healthHunterIssues.length > 0) {
+      lines.push(`**Hunter coverage gaps (${healthHunterIssues.length}):**`);
+      lines.push('');
+      for (const issue of healthHunterIssues.slice(0, 24)) {
+        const meta = [
+          issue.provider ? `provider=${issue.provider}` : '',
+          issue.model && issue.model !== 'unknown' ? `model=${issue.model}` : '',
+          issue.attemptCount ? `attempts=${issue.attemptCount}` : '',
+        ].filter(Boolean).join(', ');
+        lines.push(`- **${issue.hunter}** (round ${issue.round}, batch ${issue.batch}): ${issue.outputStatus}${meta ? ` — ${meta}` : ''}`);
+      }
+      lines.push('');
+    }
+    if (unassessedTotal > 0) {
+      lines.push(`**Falsifier coverage gap:** ${unassessedTotal} finding(s) were NEVER assessed because the provider refused or failed the falsification call (status: unassessed). They are not disproved and not negative evidence — rerun or review manually:`);
+      lines.push('');
+      for (const f of [...unassessed, ...partitions.excludedUnassessed].slice(0, 24)) {
+        lines.push(`- **${f.id}** (${f.type}, ${f.severity}) — ${f.falsification?.unassessedReason ?? 'unassessed'}`);
+      }
+      lines.push('');
+    }
+    const validatorGap = validatorError.length + validatorParseError.length + validatorInconclusive.length + failedValidation.length;
+    if (validatorGap > 0) {
+      lines.push(`**Validator issues:** ${validatorGap} finding(s) could not be conclusively validated (${validatorError.length} runtime error, ${validatorParseError.length} parse error, ${validatorInconclusive.length} inconclusive, ${failedValidation.length} failed validation). These are not negative evidence.`);
+      lines.push('');
+    }
+    if (providerHealth?.protocolContextDegraded) {
+      lines.push(`**Protocol context degraded:** protocol synthesis did not complete (provider refusal or failure); hunters ran against the generic fallback protocol profile. Protocol-specific invariants and not-a-bug rules may be incomplete.`);
+      lines.push('');
+    }
+  }
 
   if (discoveryRecall.entries.length > 0) {
     lines.push(`## Discovery Recall Lane (${discoveryRecall.entries.length})`);
@@ -1348,6 +1474,16 @@ export function generateMarkdownReport(
     lines.push('These findings received an inconclusive validator response and require rerun or manual review.');
     lines.push('');
     for (const f of validatorInconclusive) {
+      renderFinding(f, lines);
+    }
+  }
+
+  if (unassessed.length > 0) {
+    lines.push(`## Unassessed — Provider Refusal/Failure (${unassessed.length})`);
+    lines.push('');
+    lines.push('These findings were NEVER assessed: the provider refused or failed the falsification call (roadmap §2.4). They are not disproved, not confirmed, and not negative evidence. Rerun the audit or review manually before trusting coverage over their surface.');
+    lines.push('');
+    for (const f of unassessed) {
       renderFinding(f, lines);
     }
   }
@@ -1758,6 +1894,8 @@ export interface AuditResult {
     validatorError: FindingV2[];
     validatorParseError: FindingV2[];
     validatorInconclusive: FindingV2[];
+    /** Never assessed by the falsifier (provider refusal/failure, §2.4). */
+    unassessed: FindingV2[];
     disproved: FindingV2[];
     excludedConfirmed?: FindingV2[];
     excludedTriage?: FindingV2[];
@@ -1768,6 +1906,7 @@ export interface AuditResult {
     excludedValidatorError?: FindingV2[];
     excludedValidatorParseError?: FindingV2[];
     excludedValidatorInconclusive?: FindingV2[];
+    excludedUnassessed?: FindingV2[];
     excludedDisproved?: FindingV2[];
   };
   /**
@@ -1794,6 +1933,8 @@ export interface AuditResult {
     validatorError: number;
     validatorParseError: number;
     validatorInconclusive: number;
+    /** Never assessed by the falsifier (provider refusal/failure, §2.4). */
+    unassessed?: number;
     disproved: number;
     survivedTotal?: number;
     survivedExcluded?: number;
@@ -1806,6 +1947,8 @@ export interface AuditResult {
   };
   /** Hunter output issues that require review even if the run completed. */
   hunterOutputIssues: HunterOutputIssue[];
+  /** Provider-health aggregation over the attempt ledger (roadmap §2.5). */
+  providerExecution?: ProviderExecutionSummary;
   /** Path to the markdown report. */
   reportPath: string;
   /** The full markdown report content. */
@@ -2183,6 +2326,10 @@ export async function audit(
       excludedPaths,
     );
     setRepositoryAccessPolicy(repositoryAccessPolicy);
+    // Roadmap §2.2: install a fresh provider attempt ledger for this audit;
+    // every logical model call now records its typed outcome here (aggregated
+    // into providerExecution reporting by phase 2b).
+    setAttemptLedger(new AttemptLedger());
     // The policy is REBUILT once the evidence corpus is final (see below);
     // downstream consumers must use this binding, not the stale initial one.
     let activeRepositoryAccessPolicy = repositoryAccessPolicy;
@@ -2605,7 +2752,7 @@ export async function audit(
     // ─── Protocol Synthesis (low confidence → LLM-generated entry) ───────
     if (protocolMatch.confidence < 0.3) {
       log(`[SYNTHESIS] Low confidence match — synthesizing protocol entry from README + code...`);
-      const syntheticEntry = await synthesizeProtocolEntry(
+      const synthesis = await synthesizeProtocolEntry(
         deterministicCtx.readmeSnippet || '',
         deterministicCtx.dependencies,
         deterministicCtx.topLevelDirs,
@@ -2613,20 +2760,32 @@ export async function audit(
         tracer,
         rootSpanId,
       );
-      if (syntheticEntry) {
-        log(`[SYNTHESIS] Generated: ${syntheticEntry.id} (type=${syntheticEntry.type})`);
-        log(`[SYNTHESIS]   invariants: ${syntheticEntry.invariants.length}`);
-        log(`[SYNTHESIS]   notABug: ${syntheticEntry.notABug.length}`);
-        log(`[SYNTHESIS]   heuristics: ${syntheticEntry.auditorHeuristics.length}`);
+      if (synthesis.entry) {
+        log(`[SYNTHESIS] Generated: ${synthesis.entry.id} (type=${synthesis.entry.type})`);
+        log(`[SYNTHESIS]   invariants: ${synthesis.entry.invariants.length}`);
+        log(`[SYNTHESIS]   notABug: ${synthesis.entry.notABug.length}`);
+        log(`[SYNTHESIS]   heuristics: ${synthesis.entry.auditorHeuristics.length}`);
         protocolMatch = {
           ...protocolMatch,
-          entry: syntheticEntry,
+          entry: synthesis.entry,
           confidence: 0.2,
           matchReason: `${protocolMatch.matchReason}. Augmented with LLM-synthesized protocol context (DRAFT).`,
         };
         activeSurfaces = inferActiveProtocolSurfaces(protocolMatch.entry, loadedFiles);
       } else {
-        log(`[SYNTHESIS] Failed — proceeding with generic/unknown context`);
+        // Roadmap §2.4: deterministic fallback is fine, but downstream must
+        // KNOW the protocol context is degraded (esp. on provider refusal) —
+        // never let the run read as if synthesis succeeded.
+        protocolMatch = {
+          ...protocolMatch,
+          entry: { ...protocolMatch.entry, contextDegraded: true },
+          matchReason:
+            `${protocolMatch.matchReason}. Protocol synthesis ` +
+            (synthesis.failure === 'policy_refusal'
+              ? 'was REFUSED by the model provider — protocol context degraded to the generic fallback.'
+              : 'failed — protocol context degraded to the generic fallback.'),
+        };
+        log(`[SYNTHESIS] Failed (${synthesis.failure ?? 'error'}) — proceeding with generic/unknown context (contextDegraded=true)`);
       }
     }
 
@@ -3364,6 +3523,20 @@ export async function audit(
     // ─── Report Generation ───────────────────────────────────────────────
     log(`\n${chalk.bold('[REPORT]')} Generating report...`);
 
+    // Roadmap §2.5: aggregate the audit-scoped attempt ledger into the
+    // providerExecution health block consumed by the JSON report, the trace
+    // root span, the metrics file, and the markdown coverage section.
+    const providerExecution = summarizeAttemptLedger(getAttemptLedger());
+    const protocolContextDegraded = protocolMatch?.entry.contextDegraded === true;
+    if (providerExecution.refused + providerExecution.failed > 0) {
+      log(
+        `[REPORT] Provider health: ${providerExecution.calls} calls — ` +
+        `${providerExecution.completed} completed, ${providerExecution.refused} refused, ` +
+        `${providerExecution.failed} failed (${providerExecution.retried} retried, ` +
+        `${providerExecution.fallbackSucceeded} fallback-succeeded)`,
+      );
+    }
+
     const markdown = generateMarkdownReport(
       auditId,
       effectiveRepoPath,
@@ -3379,6 +3552,11 @@ export async function audit(
       {
         evidenceOnly: coordResult.evidenceOnlyCandidates ?? [],
         outOfScope: coordResult.outOfScopeCandidates ?? [],
+      },
+      {
+        execution: providerExecution,
+        hunterOutputIssues: coordResult.hunterOutputIssues,
+        protocolContextDegraded,
       },
     );
 
@@ -3409,6 +3587,7 @@ export async function audit(
       findings_validator_error: partitions.validatorError.length,
       findings_validator_parse_error: partitions.validatorParseError.length,
       findings_validator_inconclusive: partitions.validatorInconclusive.length,
+      findings_unassessed: partitions.unassessed.length + partitions.excludedUnassessed.length,
       findings_disproved: partitions.disproved.length + partitions.excludedDisproved.length,
       deployment_status_deployed: partitions.deploymentDeployed.length,
       deployment_status_local_only: partitions.deploymentLocalOnly.length,
@@ -3423,6 +3602,8 @@ export async function audit(
       invariant_probe_plans: invariantProbePlans.length,
       invariant_probe_results: invariantProbeResults.length,
       invariant_probe_artifacts: materializedProbeSet?.artifacts.length ?? 0,
+      // Roadmap §2.5 provider-health summary on the trace root span.
+      provider_execution: providerExecution,
     });
 
     // Build metrics
@@ -3443,6 +3624,7 @@ export async function audit(
       coordResult.totalCostUsd,
       verdictStore,
       breaker,
+      providerExecution,
     );
 
     // ─── Output ──────────────────────────────────────────────────────────
@@ -3460,8 +3642,10 @@ export async function audit(
       // protocol_type === protocol_id for every persisted finding, degenerating the
       // 0.25-weight type signal + all cross-protocol thresholds).
       protocolMatch: protocolMatch
-        ? { id: protocolMatch.entry.id, type: protocolMatch.entry.type, confidence: protocolMatch.confidence }
+        ? { id: protocolMatch.entry.id, type: protocolMatch.entry.type, confidence: protocolMatch.confidence, contextDegraded: protocolMatch.entry.contextDegraded === true }
         : null,
+      // Roadmap §2.5 provider-health aggregation over the attempt ledger.
+      providerExecution,
       summary: {
         raw: coordResult.totalFindingsRaw,
         deduped: enrichedFindings.length,
@@ -3474,6 +3658,9 @@ export async function audit(
         validator_error: partitions.validatorError.length,
         validator_parse_error: partitions.validatorParseError.length,
         validator_inconclusive: partitions.validatorInconclusive.length,
+        // Roadmap §2.4: falsifier never assessed these (provider refusal /
+        // failure) — tracked separately from disproved and validator errors.
+        unassessed: partitions.unassessed.length + partitions.excludedUnassessed.length,
         disproved: partitions.disproved.length + partitions.excludedDisproved.length,
         survived_total: partitions.survivedTotal.length,
         survived_excluded: partitions.survivedExcluded.length,
@@ -3517,6 +3704,7 @@ export async function audit(
         validator_error: partitions.validatorError.map(f => f.id),
         validator_parse_error: partitions.validatorParseError.map(f => f.id),
         validator_inconclusive: partitions.validatorInconclusive.map(f => f.id),
+        unassessed: partitions.unassessed.map(f => f.id),
         disproved: [...partitions.disproved, ...partitions.excludedDisproved].map(f => f.id),
         excluded_needs_context: partitions.excludedNeedsContext.map(f => f.id),
         excluded_needs_poc: partitions.excludedNeedsPoc.map(f => f.id),
@@ -3527,6 +3715,7 @@ export async function audit(
         excluded_validator_error: partitions.excludedValidatorError.map(f => f.id),
         excluded_validator_parse_error: partitions.excludedValidatorParseError.map(f => f.id),
         excluded_validator_inconclusive: partitions.excludedValidatorInconclusive.map(f => f.id),
+        excluded_unassessed: partitions.excludedUnassessed.map(f => f.id),
         excluded_artifact: partitions.excludedArtifact.map(f => f.id),
         excluded_breaker: partitions.excludedBreaker.map(f => f.id),
       },
@@ -3583,7 +3772,7 @@ export async function audit(
 
     log(`\n${chalk.bold('═'.repeat(60))}`);
     log(chalk.bold(`AUDIT COMPLETE`));
-    log(`Findings: ${activeConfirmed.length} proof-confirmed (${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
+    log(`Findings: ${activeConfirmed.length} proof-confirmed (${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.unassessed.length + partitions.excludedUnassessed.length} unassessed, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
     {
       const deployedButUnreviewed = (partitions.deploymentDeployed.length + partitions.deploymentBoth.length) - partitions.submittableNow.length;
       const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but not submittable after validation/exclusion]` : '';
@@ -3617,6 +3806,7 @@ export async function audit(
         validatorError: partitions.validatorError,
         validatorParseError: partitions.validatorParseError,
         validatorInconclusive: partitions.validatorInconclusive,
+        unassessed: partitions.unassessed,
         disproved: [...partitions.disproved, ...partitions.excludedDisproved],
         excludedConfirmed: partitions.excludedConfirmed,
         excludedTriage: partitions.excludedTriage,
@@ -3627,6 +3817,7 @@ export async function audit(
         excludedValidatorError: partitions.excludedValidatorError,
         excludedValidatorParseError: partitions.excludedValidatorParseError,
         excludedValidatorInconclusive: partitions.excludedValidatorInconclusive,
+        excludedUnassessed: partitions.excludedUnassessed,
         excludedDisproved: partitions.excludedDisproved,
       },
       findingsByDeploymentStatus: {
@@ -3647,6 +3838,7 @@ export async function audit(
         validatorError: partitions.validatorError.length,
         validatorParseError: partitions.validatorParseError.length,
         validatorInconclusive: partitions.validatorInconclusive.length,
+        unassessed: partitions.unassessed.length + partitions.excludedUnassessed.length,
         disproved: partitions.disproved.length + partitions.excludedDisproved.length,
         survivedTotal: partitions.survivedTotal.length,
         survivedExcluded: partitions.survivedExcluded.length,
@@ -3658,6 +3850,7 @@ export async function audit(
         deploymentStatusUnknown: partitions.deploymentUnknown.length,
       },
       hunterOutputIssues: coordResult.hunterOutputIssues,
+      providerExecution,
       reportPath: outputBase,
       reportMarkdown: markdown,
       totalCostUsd: coordResult.totalCostUsd,
@@ -3669,15 +3862,29 @@ export async function audit(
   } catch (err) {
     // Pipeline failed — end root span with error, flush trace for debugging
     const errorMsg = err instanceof Error ? err.message : String(err);
+    // Roadmap §2.4: when the crash IS a typed provider terminal failure
+    // (e.g. recon policy refusal), preserve the classification on the root
+    // span so the crash summary shows the refusal kind, not just a string.
+    const terminalFailure = extractProviderFailure(err);
     tracer.endSpan(rootSpanId, {
       target: repoPath,
       error: errorMsg,
+      ...(terminalFailure
+        ? {
+            provider_failure_kind: terminalFailure.kind,
+            provider_failure_provider: terminalFailure.provider,
+            provider_failure_model: terminalFailure.model,
+          }
+        : {}),
       duration_ms: Date.now() - startTime,
     });
 
     // Best-effort trace flush so partial spans are preserved for debugging.
     // If tracer was already flushed (error in post-flush output section),
     // skip — the trace is already saved at the normal path.
+    const failureSuffix = terminalFailure
+      ? ` [provider ${terminalFailure.kind}: ${terminalFailure.provider}/${terminalFailure.model}]`
+      : '';
     const hasSpans = tracer.getSpanCount() > 0;
     if (hasSpans) {
       const crashTracePath = outputPath
@@ -3689,14 +3896,14 @@ export async function audit(
           await mkdir(crashTraceDir, { recursive: true });
         }
         await tracer.flush(crashTracePath);
-        log(`\n[ERROR] Pipeline failed: ${errorMsg}`);
+        log(`\n[ERROR] Pipeline failed: ${errorMsg}${failureSuffix}`);
         log(`[ERROR] Partial trace saved: ${crashTracePath}`);
       } catch {
-        log(`\n[ERROR] Pipeline failed: ${errorMsg}`);
+        log(`\n[ERROR] Pipeline failed: ${errorMsg}${failureSuffix}`);
         log(`[ERROR] Could not save crash trace`);
       }
     } else {
-      log(`\n[ERROR] Pipeline failed: ${errorMsg}`);
+      log(`\n[ERROR] Pipeline failed: ${errorMsg}${failureSuffix}`);
       log(`[ERROR] Trace already flushed to normal output path`);
     }
 
@@ -3708,6 +3915,9 @@ export async function audit(
     // audit's scope. Argus supports one audit at a time per process; the
     // stale-root tripwire in agentCall/agentCallRouted backs this up.
     clearRepositoryAccessPolicy();
+    // Same lifetime as the access policy: the attempt ledger must not leak
+    // into a later audit or standalone call in this process.
+    clearAttemptLedger();
   }
 }
 

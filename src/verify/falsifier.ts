@@ -24,7 +24,9 @@ import { resolve } from 'path';
 import { jsonrepair } from 'jsonrepair';
 
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole } from '../engine/sdk-client.js';
-import { isPolicyRefusalStopReason } from '../providers/refusal.js';
+import { isPolicyRefusalReason, isPolicyRefusalStopReason } from '../providers/refusal.js';
+import { errorFromFailure, extractProviderFailure, refusalFailureFromResult } from '../providers/outcomes.js';
+import { getAttemptLedger } from '../providers/attempt-ledger.js';
 import type { CallGraph } from '../context/deterministic.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import { resolveCandidateProvenance } from '../context/source-provenance.js';
@@ -1464,7 +1466,27 @@ export async function falsifyFinding(
     );
 
     if (isPolicyRefusalStopReason(result.stopReason)) {
-      throw new Error('Falsification was not completed because the model provider refused the request under its policy.');
+      // Roadmap §2.4: throw a TYPED policy-refusal failure so the catch below
+      // buckets the finding as unassessed/provider-refusal via the attached
+      // ProviderFailure instead of message matching. Provider identity comes
+      // from the attempt ledger record the runner wrote for this call.
+      const falsifierProvider =
+        getAttemptLedger()?.getAll().filter((r) => r.callName === `falsify_${finding.id}`).at(-1)
+          ?.outcome.attempts.at(-1)?.provider ?? 'anthropic';
+      const falsifierModel = resolveModelForRole('falsifier');
+      const refusalFailure = refusalFailureFromResult(falsifierProvider, falsifierModel, result) ?? {
+        kind: 'policy_refusal' as const,
+        provider: falsifierProvider,
+        model: falsifierModel,
+        message: '',
+        retryableSameProvider: false,
+        fallbackEligible: false,
+        rawStopReason: result.stopReason,
+        rawProviderStatus: result.providerStatus ?? null,
+      };
+      refusalFailure.message =
+        'Falsification was not completed because the model provider refused the request under its policy.';
+      throw errorFromFailure(refusalFailure);
     }
 
     const parsedBeforeProofGate = applyProofState(
@@ -1549,6 +1571,47 @@ export async function falsifyFinding(
     });
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
+
+    // Roadmap §2.4: a provider REFUSAL (or typed provider/transport failure)
+    // means the finding was never assessed — it must land in the dedicated
+    // `unassessed` bucket, never as validator-error and NEVER as disproved.
+    const providerFailure = extractProviderFailure(err);
+    const isRefusal =
+      providerFailure?.kind === 'policy_refusal' || isPolicyRefusalReason(err);
+    if (isRefusal || providerFailure) {
+      const unassessedReason = isRefusal ? 'provider-refusal' : 'provider-error';
+      tracer.endSpan(spanId, {
+        finding_id: finding.id,
+        survived: false,
+        status: 'unassessed',
+        unassessed_reason: unassessedReason,
+        provider_failure_kind: providerFailure?.kind ?? 'policy_refusal',
+        attempts_count: 1,
+        error: errorMsg,
+      });
+
+      return attachProvenance({
+        ...finding,
+        falsification: {
+          finding_id: finding.id,
+          trace_id: spanId,
+          survived: false,
+          status: 'unassessed',
+          unassessedReason,
+          proofLevel: 'none',
+          attempts: [{
+            method: 'invariant_check',
+            description: isRefusal
+              ? 'Falsification not performed: provider refused the defensive-review request under its policy'
+              : `Falsification not performed: provider call failed (${providerFailure?.kind ?? 'unknown'})`,
+            result: 'inconclusive',
+            evidence: `Error: ${errorMsg}`,
+          }],
+          reportabilityBlocker: `${unassessedReason}: finding was never falsified; rerun the audit or review manually before trusting any verdict on it`,
+        },
+      });
+    }
+
     tracer.endSpan(spanId, {
       finding_id: finding.id,
       survived: false,
@@ -1651,14 +1714,34 @@ export async function falsifyAll(
     )
   ).length;
 
+  // Roadmap §2.4: `disproved` must count ONLY findings with an actual
+  // disproof outcome. The previous `findings.length - survived.length`
+  // aggregate folded validator errors, unassessed (provider refusal/failure),
+  // and not_a_bug exclusions into the disproved count — inflating the
+  // falsification rate with non-evidence buckets.
+  const disprovedCount = results.filter(
+    (f) => f.falsification?.status === 'disproved',
+  ).length;
+  const unassessedCount = results.filter(
+    (f) => f.falsification?.status === 'unassessed',
+  ).length;
+  const validatorIssueCount = results.filter((f) =>
+    f.falsification?.status === 'validator-error' ||
+    f.falsification?.status === 'validator-parse-error' ||
+    f.falsification?.status === 'validator-inconclusive' ||
+    f.falsification?.status === 'failed-validation',
+  ).length;
+
   tracer.endSpan(phaseSpanId, {
     total_findings: findings.length,
     survived: survived.length,
-    disproved: findings.length - survived.length,
+    disproved: disprovedCount,
+    unassessed: unassessedCount,
+    validator_issues: validatorIssueCount,
     pre_filtered_not_a_bug: preFiltered,
     concurrency,
     falsification_rate: findings.length > 0
-      ? ((findings.length - survived.length) / findings.length * 100).toFixed(1) + '%'
+      ? ((disprovedCount) / findings.length * 100).toFixed(1) + '%'
       : '0%',
   });
 

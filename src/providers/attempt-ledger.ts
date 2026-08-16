@@ -1,0 +1,193 @@
+/**
+ * Audit-Scoped Provider Attempt Ledger (roadmap §2.2, feeds §2.5)
+ *
+ * Records every logical provider call executed through the ProviderCallRunner
+ * together with all of its physical attempts and its single terminal outcome.
+ * Phase-2b reporting aggregates this ledger into the `providerExecution`
+ * report block; this module only captures and holds the records.
+ *
+ * LIFETIME: mirrors the repository access policy in engine/sdk-client.ts —
+ * the ledger is process-global, Argus supports ONE audit at a time per
+ * process, the orchestrator installs a fresh ledger at audit start and clears
+ * it in a `finally` via clearAttemptLedger() so a later standalone call never
+ * inherits a previous audit's records.
+ */
+
+import type {
+  CallIntent,
+  ProviderCallOutcome,
+  ProviderFailureKind,
+} from './types.js';
+
+export interface LogicalCallRecord {
+  callId: string;
+  callName: string;
+  intent: CallIntent;
+  /** ISO-8601 start time of the logical call. */
+  startedAt: string;
+  durationMs: number;
+  /** Terminal outcome; `attempts` retains every physical attempt. */
+  outcome: ProviderCallOutcome;
+}
+
+export class AttemptLedger {
+  private records: LogicalCallRecord[] = [];
+
+  record(entry: LogicalCallRecord): void {
+    this.records.push(entry);
+  }
+
+  getAll(): readonly LogicalCallRecord[] {
+    return this.records;
+  }
+
+  get size(): number {
+    return this.records.length;
+  }
+}
+
+let currentAttemptLedger: AttemptLedger | null = null;
+
+/**
+ * Set (or clear, with null) the attempt ledger recorded into by all
+ * subsequent provider calls in this process. Returns the previous ledger so
+ * the caller can stash/restore it in tests.
+ */
+export function setAttemptLedger(ledger: AttemptLedger | null): AttemptLedger | null {
+  const previous = currentAttemptLedger;
+  currentAttemptLedger = ledger;
+  return previous;
+}
+
+/** The currently installed audit-scoped ledger, if any. */
+export function getAttemptLedger(): AttemptLedger | null {
+  return currentAttemptLedger;
+}
+
+/**
+ * Clear the audit-scoped attempt ledger. Called by the orchestrator's
+ * `finally` path so standalone calls after an audit (or a crashed audit)
+ * never append to a previous audit's records.
+ */
+export function clearAttemptLedger(): void {
+  currentAttemptLedger = null;
+}
+
+// ─── Phase-2b Aggregation (roadmap §2.5) ────────────────────────────────────
+
+export interface ProviderExecutionBucket {
+  calls: number;
+  attempts: number;
+  completed: number;
+  refused: number;
+  failed: number;
+}
+
+/**
+ * Provider-health summary for one audit (roadmap §2.5). `retried` counts
+ * logical calls with more than one physical attempt; `fallbackSucceeded`
+ * counts logical calls that reached `completed` only after an earlier
+ * attempt on a DIFFERENT provider failed or was refused.
+ */
+export interface ProviderExecutionSummary {
+  calls: number;
+  attempts: number;
+  completed: number;
+  refused: number;
+  failed: number;
+  retried: number;
+  fallbackSucceeded: number;
+  byProvider: Record<string, ProviderExecutionBucket>;
+  byPhase: Record<string, ProviderExecutionBucket>;
+  failuresByKind: Partial<Record<ProviderFailureKind, number>>;
+}
+
+/**
+ * Phase attribution for a logical call. Finer than the router role where the
+ * call name carries a distinct phase (protocol-synthesis runs under the recon
+ * role, poc_generation under the hunter role); falls back to the intent role.
+ */
+export function inferCallPhase(callName: string, role: CallIntent['role']): string {
+  const lower = callName.toLowerCase();
+  if (lower.includes('synthesis')) return 'protocol-synthesis';
+  if (lower.startsWith('recon')) return 'recon';
+  if (lower.startsWith('hunter_') || lower.startsWith('targeted_')) return 'hunter';
+  if (lower.startsWith('falsify_') || lower.includes('valid')) return 'falsifier';
+  if (lower.startsWith('poc')) return 'poc';
+  return role;
+}
+
+function emptyBucket(): ProviderExecutionBucket {
+  return { calls: 0, attempts: 0, completed: 0, refused: 0, failed: 0 };
+}
+
+function addToBucket(bucket: ProviderExecutionBucket, record: LogicalCallRecord): void {
+  bucket.calls++;
+  bucket.attempts += record.outcome.attempts.length;
+  if (record.outcome.kind === 'completed') bucket.completed++;
+  else if (record.outcome.kind === 'refused') bucket.refused++;
+  else bucket.failed++;
+}
+
+/** Aggregate the audit-scoped ledger into the §2.5 providerExecution block. */
+export function summarizeAttemptLedger(
+  ledger: Pick<AttemptLedger, 'getAll'> | null,
+): ProviderExecutionSummary {
+  const summary: ProviderExecutionSummary = {
+    calls: 0,
+    attempts: 0,
+    completed: 0,
+    refused: 0,
+    failed: 0,
+    retried: 0,
+    fallbackSucceeded: 0,
+    byProvider: {},
+    byPhase: {},
+    failuresByKind: {},
+  };
+  if (!ledger) return summary;
+
+  for (const record of ledger.getAll()) {
+    const { outcome } = record;
+    summary.calls++;
+    summary.attempts += outcome.attempts.length;
+    if (outcome.kind === 'completed') summary.completed++;
+    else if (outcome.kind === 'refused') summary.refused++;
+    else summary.failed++;
+
+    if (outcome.attempts.length > 1) summary.retried++;
+    if (outcome.kind === 'completed') {
+      const terminal = outcome.attempts[outcome.attempts.length - 1];
+      const recoveredFromOtherProvider = outcome.attempts
+        .slice(0, -1)
+        .some((attempt) =>
+          (attempt.outcome === 'failed' || attempt.outcome === 'refused') &&
+          attempt.provider !== terminal?.provider,
+        );
+      if (recoveredFromOtherProvider) summary.fallbackSucceeded++;
+    }
+
+    for (const attempt of outcome.attempts) {
+      if (attempt.failure) {
+        const kind = attempt.failure.kind;
+        summary.failuresByKind[kind] = (summary.failuresByKind[kind] ?? 0) + 1;
+      }
+    }
+
+    // Attribute the logical call to the provider of its TERMINAL attempt (or
+    // the failure provider when routing failed before any attempt), so
+    // sum(byProvider.calls) === calls. Per-attempt failure detail stays
+    // visible via failuresByKind.
+    const terminalProvider =
+      outcome.attempts[outcome.attempts.length - 1]?.provider ??
+      (outcome.kind !== 'completed' ? outcome.failure.provider : undefined);
+    if (terminalProvider) {
+      addToBucket(summary.byProvider[terminalProvider] ??= emptyBucket(), record);
+    }
+
+    const phase = inferCallPhase(record.callName, record.intent.role);
+    addToBucket(summary.byPhase[phase] ??= emptyBucket(), record);
+  }
+
+  return summary;
+}

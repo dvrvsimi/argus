@@ -159,6 +159,13 @@ export interface ProtocolEntry {
   historicalExploitClasses: string[];
   notABug: string[];
   /**
+   * Roadmap §2.4: set when low-confidence protocol SYNTHESIS was attempted
+   * but the provider refused/failed, so the audit proceeded on the generic
+   * deterministic fallback. Downstream reporting must treat protocol context
+   * as degraded rather than silently complete.
+   */
+  contextDegraded?: boolean;
+  /**
    * Typed notABug rules — structured siblings of `notABug: string[]`.
    * The prose entries are matched fuzzily by falsifier:matchesNotABug.
    * Typed rules carry explicit `appliesTo` constraints + verdict, so they

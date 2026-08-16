@@ -89,6 +89,8 @@ const VERDICT_MODIFIER: Record<string, number> = {
   'validator-error': 0.4,
   'validator-parse-error': 0.4,
   'validator-inconclusive': 0.4,
+  // Provider refusal/failure (roadmap §2.4) — never assessed, same low weight.
+  'unassessed': 0.4,
   // Default.
   unknown: 0.5,
 };

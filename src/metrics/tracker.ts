@@ -10,6 +10,7 @@ import type { VerdictStats } from '../feedback/verdicts.js';
 import type { VerdictStore } from '../feedback/store.js';
 import type { CircuitBreaker } from '../breaker/rules.js';
 import type { HunterRunResult } from '../agents/coordinator.js';
+import type { ProviderExecutionSummary } from '../providers/attempt-ledger.js';
 
 // ─── Audit Metrics ───────────────────────────────────────────────────────────
 
@@ -40,6 +41,9 @@ export interface AuditMetrics {
     demoted_breaker: number;
   };
 
+  /** Provider-health aggregation (roadmap §2.5) from the attempt ledger. */
+  provider_execution?: ProviderExecutionSummary;
+
   /** Cumulative verdict stats (across all audits). */
   verdicts?: VerdictStats;
 
@@ -66,6 +70,7 @@ export async function buildAuditMetrics(
   totalCostUsd?: number,
   verdictStore?: VerdictStore,
   breaker?: CircuitBreaker,
+  providerExecution?: ProviderExecutionSummary,
 ): Promise<AuditMetrics> {
   const verdicts = verdictStore ? await verdictStore.getStats() : undefined;
   const traceSummary = tracer.getSummary();
@@ -91,6 +96,7 @@ export async function buildAuditMetrics(
       demoted_breaker: findingsDemotedBreaker,
     },
     verdicts,
+    provider_execution: providerExecution,
     breaker_demoted: breaker?.getDemotedTypes() ?? [],
   };
 }
