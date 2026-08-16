@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CandidateV2 } from '../../src/agents/coordinator.js';
+import { buildRepositoryAccessPolicy } from '../../src/context/repository-access-policy.js';
+import { hashFileContent } from '../../src/context/source-provenance.js';
 import { isPromotableCandidate, promoteHighEvidenceCandidates } from '../../src/phases/candidate-promotion.js';
 import type { AuditContext, FileContent, FindingV2 } from '../../src/types/index.js';
 
@@ -58,7 +60,7 @@ const context = {
 
 describe('candidate promotion phase', () => {
   it('promotes high-evidence implementation candidates into falsifiable findings', () => {
-    const promoted = promoteHighEvidenceCandidates([candidate()], [], context, files);
+    const promoted = promoteHighEvidenceCandidates([candidate()], [], context, files).promoted;
 
     expect(promoted).toHaveLength(1);
     expect(promoted[0].id).toBe('candidate-cand-1');
@@ -74,11 +76,11 @@ describe('candidate promotion phase', () => {
     expect(isPromotableCandidate(candidate({ file: 'test/Vault.t.sol' }))).toBe(false);
 
     const existing: FindingV2[] = [{
-      ...promoteHighEvidenceCandidates([candidate()], [], context, files)[0],
+      ...promoteHighEvidenceCandidates([candidate()], [], context, files).promoted[0],
       id: 'existing',
     }];
 
-    expect(promoteHighEvidenceCandidates([candidate()], existing, context, files)).toHaveLength(0);
+    expect(promoteHighEvidenceCandidates([candidate()], existing, context, files).promoted).toHaveLength(0);
   });
 
   it('preserves distinct vulnerable spans in the same invariant and function', () => {
@@ -91,7 +93,7 @@ describe('candidate promotion phase', () => {
       rootCause: 'the transfer sink is reachable without reserving liabilities',
     });
 
-    const promoted = promoteHighEvidenceCandidates([first, second], [], context, files);
+    const promoted = promoteHighEvidenceCandidates([first, second], [], context, files).promoted;
     expect(promoted.map((finding) => finding.originalFindingId).sort()).toEqual([
       'CAND-FIRST',
       'CAND-SECOND',
@@ -99,7 +101,7 @@ describe('candidate promotion phase', () => {
   });
 
   it('suppresses an existing semantic duplicate when candidate line evidence is absent', () => {
-    const existing = promoteHighEvidenceCandidates([candidate()], [], context, files)[0];
+    const existing = promoteHighEvidenceCandidates([candidate()], [], context, files).promoted[0];
     const duplicate = candidate({
       id: 'CAND-NO-LINES',
       lines: undefined,
@@ -107,19 +109,19 @@ describe('candidate promotion phase', () => {
       evidence: 'The withdraw path checks totalBalance and transfers token principal despite outstanding liabilities.',
     });
 
-    expect(promoteHighEvidenceCandidates([duplicate], [existing], context, files)).toHaveLength(0);
+    expect(promoteHighEvidenceCandidates([duplicate], [existing], context, files).promoted).toHaveLength(0);
   });
 
   it('suppresses overlapping source ranges for an existing promotion path', () => {
-    const existing = promoteHighEvidenceCandidates([candidate()], [], context, files)[0];
+    const existing = promoteHighEvidenceCandidates([candidate()], [], context, files).promoted[0];
     const duplicate = candidate({ id: 'CAND-OVERLAP', lines: [12, 20] });
 
-    expect(promoteHighEvidenceCandidates([duplicate], [existing], context, files)).toHaveLength(0);
+    expect(promoteHighEvidenceCandidates([duplicate], [existing], context, files).promoted).toHaveLength(0);
   });
 
   it('deduplicates semantic candidate paths before promotion when one lacks lines', () => {
     const withoutLines = candidate({ id: 'CAND-NO-LINES', lines: undefined });
-    const promoted = promoteHighEvidenceCandidates([candidate(), withoutLines], [], context, files);
+    const promoted = promoteHighEvidenceCandidates([candidate(), withoutLines], [], context, files).promoted;
     expect(promoted).toHaveLength(1);
   });
 
@@ -133,8 +135,135 @@ describe('candidate promotion phase', () => {
           overlapRatio: 0.6,
         },
       }),
-    ], [], context, files);
+    ], [], context, files).promoted;
 
     expect(promoted).toHaveLength(0);
+  });
+});
+
+// ─── Scoped provenance gate (roadmap §1.3, Phase 1) ─────────────────────────
+//
+// Under a scoped repository access policy, promotion requires
+// corpusRole === 'primary'. Evidence-cited candidates stay visible as
+// `evidenceOnlyCandidates`, undeclared/excluded citations as
+// `outOfScopeCandidates` — nothing is silently dropped. Whole-repo audits
+// keep the legacy loaded-set behavior.
+
+const EVIDENCE_CONTENT = 'library Helper { function totalSupply() external {} }\n';
+
+function scopedPolicy(overrides: { primary?: string[]; evidence?: string[] } = {}) {
+  return buildRepositoryAccessPolicy('/repo', {
+    primaryFiles: overrides.primary ?? ['contracts/Vault.sol'],
+    evidenceFiles: overrides.evidence ?? ['docs/Helper.sol'],
+    excludedFiles: [],
+    declaration: {
+      source: 'test-scope',
+      kind: 'caller-globs',
+      platform: 'unknown',
+      includes: [],
+      excludes: [],
+      authoritative: true,
+    },
+    diagnostics: [],
+  }, new Set());
+}
+
+const evidenceContents = new Map([['docs/Helper.sol', EVIDENCE_CONTENT]]);
+
+describe('candidate promotion source-provenance gate (scoped policy)', () => {
+  it('promotes primary-cited candidates with content-hashed provenance attached', () => {
+    const cand = candidate();
+    const result = promoteHighEvidenceCandidates([cand], [], context, files, {
+      policy: scopedPolicy(),
+      evidenceContents,
+    });
+
+    expect(result.promoted).toHaveLength(1);
+    expect(result.evidenceOnlyCandidates).toHaveLength(0);
+    expect(result.outOfScopeCandidates).toHaveLength(0);
+
+    // Provenance propagates candidate → finding, and the hash matches the
+    // exact loaded bytes.
+    const expected = {
+      path: 'contracts/Vault.sol',
+      corpusRole: 'primary',
+      contentHash: hashFileContent(files[0].content),
+      scopeSource: 'test-scope',
+    };
+    expect(result.promoted[0].provenance).toEqual(expected);
+    expect(cand.provenance).toEqual(expected);
+  });
+
+  it('does not promote evidence-cited candidates — visible as evidenceOnlyCandidates', () => {
+    const cand = candidate({ id: 'CAND-EVIDENCE', file: 'docs/Helper.sol' });
+    const result = promoteHighEvidenceCandidates([cand], [], context, files, {
+      policy: scopedPolicy(),
+      evidenceContents,
+    });
+
+    expect(result.promoted).toHaveLength(0);
+    expect(result.evidenceOnlyCandidates).toEqual([cand]);
+    expect(result.outOfScopeCandidates).toHaveLength(0);
+    // Evidence provenance is still recorded (hash of the loaded evidence bytes).
+    expect(cand.provenance).toEqual({
+      path: 'docs/Helper.sol',
+      corpusRole: 'evidence',
+      contentHash: hashFileContent(EVIDENCE_CONTENT),
+      scopeSource: 'test-scope',
+    });
+    expect(cand.promotionReason).toContain('supporting-evidence');
+  });
+
+  it('does not promote undeclared-cited candidates — visible as outOfScopeCandidates', () => {
+    const cand = candidate({ id: 'CAND-UNDECLARED', file: 'other/Phantom.sol' });
+    const result = promoteHighEvidenceCandidates([cand], [], context, files, {
+      policy: scopedPolicy(),
+      evidenceContents,
+    });
+
+    expect(result.promoted).toHaveLength(0);
+    expect(result.evidenceOnlyCandidates).toHaveLength(0);
+    expect(result.outOfScopeCandidates).toEqual([cand]);
+    // Bytes were never loaded → provenance omitted (no opportunistic disk read).
+    expect(cand.provenance).toBeUndefined();
+    expect(cand.promotionReason).toContain('outside the declared audit scope');
+  });
+
+  it('treats primary-declared but never-loaded files as not promotable (visible, no fabricated hash)', () => {
+    const cand = candidate({ id: 'CAND-UNLOADED', file: 'contracts/Unloaded.sol' });
+    const result = promoteHighEvidenceCandidates([cand], [], context, files, {
+      policy: scopedPolicy({ primary: ['contracts/Vault.sol', 'contracts/Unloaded.sol'] }),
+      evidenceContents,
+    });
+
+    expect(result.promoted).toHaveLength(0);
+    expect(result.outOfScopeCandidates).toEqual([cand]);
+    expect(cand.provenance).toBeUndefined();
+    expect(cand.promotionReason).toContain('never loaded');
+  });
+
+  it('keeps whole-repo (unscoped) promotion behavior unchanged', () => {
+    const wholeRepoPolicy = buildRepositoryAccessPolicy('/repo', null, new Set());
+    const loaded = candidate({ id: 'CAND-LOADED' });
+    const missing = candidate({ id: 'CAND-MISSING', file: 'contracts/Other.sol' });
+
+    const result = promoteHighEvidenceCandidates([loaded, missing], [], context, files, {
+      policy: wholeRepoPolicy,
+      evidenceContents,
+    });
+
+    // Legacy semantics: loaded file promotes without provenance; the missing
+    // file takes the old droppedByMissingFile path (not the typed buckets).
+    expect(result.promoted).toHaveLength(1);
+    expect(result.promoted[0].provenance).toBeUndefined();
+    expect(loaded.provenance).toBeUndefined();
+    expect(result.evidenceOnlyCandidates).toHaveLength(0);
+    expect(result.outOfScopeCandidates).toHaveLength(0);
+  });
+
+  it('keeps no-context callers (legacy signature) unchanged', () => {
+    const result = promoteHighEvidenceCandidates([candidate()], [], context, files);
+    expect(result.promoted).toHaveLength(1);
+    expect(result.promoted[0].provenance).toBeUndefined();
   });
 });

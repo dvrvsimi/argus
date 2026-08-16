@@ -18,14 +18,14 @@
 
 import 'dotenv/config';
 import { readFile, readdir, mkdir } from 'fs/promises';
-import { resolve, join, relative, dirname, basename, isAbsolute, posix } from 'path';
-import { existsSync, realpathSync, statSync } from 'fs';
+import { resolve, join, relative, dirname, basename } from 'path';
+import { existsSync } from 'fs';
 import { randomUUID } from 'crypto';
 import chalk from 'chalk';
 import { glob } from 'glob';
 
 // Engine
-import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, type EffortLevel } from './engine/sdk-client.js';
+import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, setRepositoryAccessPolicy, clearRepositoryAccessPolicy, type EffortLevel } from './engine/sdk-client.js';
 import { isPolicyRefusalStopReason } from './providers/refusal.js';
 import { getRouter, initRouterFromEnv, loadConfigFromEnv, type ProviderName } from './providers/index.js';
 
@@ -98,6 +98,26 @@ import {
 import { expandContext } from './context/context-expander.js';
 import { detectSemantics, generateHypotheses } from './context/semantic-detector.js';
 import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, type DetectedScope } from './context/scope-detector.js';
+import {
+  resolveScopeDeclaration,
+  ScopeResolutionError,
+  BUILD_ARTIFACT_GLOBS,
+  isBuildArtifactOrDependencyPath,
+  isContainedRegularFile,
+  normalizeContainedRepoPath,
+  type ResolvedScope,
+  type ScopeDeclaration,
+  type ScopePlatform,
+} from './context/scope-resolver.js';
+import { buildRepositoryAccessPolicy } from './context/repository-access-policy.js';
+
+// Shared containment/artifact helpers live in context/scope-resolver.ts (the
+// single scope-resolution pipeline, roadmap §1.1). Re-exported here for
+// existing callers that import them from the orchestrator.
+export {
+  isBuildArtifactOrDependencyPath,
+  normalizeContainedRepoPath,
+} from './context/scope-resolver.js';
 import { prepareImmunefiCodebase } from './acquisition/immunefi.js';
 import { resolveManifestScope, describeManifestScope } from './acquisition/acquisition-manifest.js';
 import { filterScope } from './scope-filter.js';
@@ -280,37 +300,6 @@ async function getAllFiles(dir: string, base: string = dir): Promise<string[]> {
     }
   }
   return files;
-}
-
-/** Normalize a file selector and reject traversal outside the audited repository. */
-export function normalizeContainedRepoPath(repoPath: string, value: string): string | null {
-  if (!value || value.includes('\0') || isAbsolute(value)) return null;
-  const slashPath = value.replace(/\\/g, '/');
-  const normalized = posix.normalize(slashPath);
-  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
-  const root = resolve(repoPath);
-  const candidate = resolve(root, normalized);
-  const fromRoot = relative(root, candidate);
-  if (!fromRoot || fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
-    return null;
-  }
-  return fromRoot.replace(/\\/g, '/');
-}
-
-function isContainedRegularFile(repoPath: string, value: string): boolean {
-  const normalized = normalizeContainedRepoPath(repoPath, value);
-  if (!normalized) return false;
-  try {
-    const rootReal = realpathSync(repoPath);
-    const candidateReal = realpathSync(resolve(repoPath, normalized));
-    const fromRoot = relative(rootReal, candidateReal);
-    if (fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
-      return false;
-    }
-    return statSync(candidateReal).isFile();
-  } catch {
-    return false;
-  }
 }
 
 // FileContent imported from types/index.ts
@@ -984,7 +973,44 @@ function buildCodebaseProfile(recon: ReconResult): CodebaseProfile {
 
 // ─── Report Generation ───────────────────────────────────────────────────────
 
-function generateMarkdownReport(
+/**
+ * JSON report scope metadata (roadmap §1.1/§1.3). `evidence_files` reports
+ * the ACTUAL final evidence corpus (resolver-declared + acquisition import
+ * closure + general evidence selection + explicit-scope auxiliary
+ * insertions) — identical to the refreshed access policy's evidence set
+ * under a scoped audit. `detectedScope.resolved.evidenceFiles` alone would
+ * omit every late-arriving evidence file.
+ *
+ * Exported for tests.
+ */
+export function buildScopeReportMetadata(
+  detectedScope: DetectedScope | null,
+  evidenceFiles: ReadonlyArray<{ path: string }>,
+): {
+  source: string;
+  platform: ScopePlatform;
+  explicit: boolean;
+  declaration_kind: ScopeDeclaration['kind'] | null;
+  in_scope: string[];
+  out_of_scope: string[];
+  evidence_files: string[];
+  diagnostics: ResolvedScope['diagnostics'];
+} | null {
+  if (!detectedScope) return null;
+  return {
+    source: detectedScope.source,
+    platform: detectedScope.platform,
+    explicit: detectedScope.explicit,
+    declaration_kind: detectedScope.resolved?.declaration.kind ?? null,
+    in_scope: detectedScope.inScope,
+    out_of_scope: detectedScope.outOfScope,
+    evidence_files: evidenceFiles.map((file) => file.path),
+    diagnostics: detectedScope.resolved?.diagnostics ?? [],
+  };
+}
+
+// Exported for tests (candidate-ledger / withheld-bucket rendering).
+export function generateMarkdownReport(
   auditId: string,
   target: string,
   findings: FindingV2[],
@@ -996,6 +1022,10 @@ function generateMarkdownReport(
   invariantProbeResults: InvariantExecutionProbeResult[] = [],
   materializedProbeSet: MaterializedProbeSet | null = null,
   pocResults: PoCResult[] = [],
+  scopeWithheldCandidates: {
+    evidenceOnly: CandidateV2[];
+    outOfScope: CandidateV2[];
+  } = { evidenceOnly: [], outOfScope: [] },
 ): string {
   const lines: string[] = [];
 
@@ -1062,6 +1092,9 @@ function generateMarkdownReport(
   lines.push(`**Invariant targets:** ${invariantTargets.length} normalized safety propert${invariantTargets.length === 1 ? 'y' : 'ies'} used as search work items`);
   lines.push(`**Invariant probe coverage:** ${invariantProbePlans.filter((plan) => plan.executable).length} executable plan(s), ${invariantProbePlans.filter((plan) => !plan.executable).length} generated recipe/static plan(s), ${invariantProbeResults.length} executed`);
   lines.push(`**Candidate ledger:** ${candidates.length} unconfirmed attack path${candidates.length === 1 ? '' : 's'} preserved for follow-up`);
+  if (scopeWithheldCandidates.evidenceOnly.length > 0 || scopeWithheldCandidates.outOfScope.length > 0) {
+    lines.push(`**Scope gate:** ${scopeWithheldCandidates.evidenceOnly.length} evidence-only + ${scopeWithheldCandidates.outOfScope.length} out-of-scope candidate(s) withheld from promotion (visible below — never reportable primary findings)`);
+  }
   lines.push(`**Discovery recall lane:** ${discoveryRecall.concreteCandidates} concrete candidate(s), ${discoveryRecall.harnessReadyCandidates} harness-ready, ${discoveryRecall.nonReportableConcreteCandidates} concrete non-reportable lead(s) preserved`);
   lines.push(`**Excluded after validation:** ${survivedExcluded.length} surviving findings excluded (${excludedArtifact.length} artifact/context, ${excludedBreaker.length} circuit breaker)`);
   lines.push('');
@@ -1119,17 +1152,49 @@ function generateMarkdownReport(
     lines.push('');
   }
 
+  if (scopeWithheldCandidates.evidenceOnly.length > 0 || scopeWithheldCandidates.outOfScope.length > 0) {
+    lines.push(`## Withheld by Scope Gate (${scopeWithheldCandidates.evidenceOnly.length + scopeWithheldCandidates.outOfScope.length})`);
+    lines.push('');
+    lines.push('These promotable candidates were withheld by the primary-only promotion gate (roadmap §1.3): excluded/evidence-only files can never become reportable primary findings. They remain visible here as scope risk / supporting context, with the reason and the cited file\'s provenance.');
+    lines.push('');
+    for (const [bucket, list] of [
+      ['evidence-only', scopeWithheldCandidates.evidenceOnly],
+      ['out-of-scope', scopeWithheldCandidates.outOfScope],
+    ] as const) {
+      for (const c of list) {
+        const prov = c.provenance
+          ? ` | provenance: ${c.provenance.corpusRole} sha256:${c.provenance.contentHash.slice(0, 12)}… (scope: ${c.provenance.scopeSource})`
+          : ' | provenance: none (bytes never loaded)';
+        lines.push(`- **${c.id}** [${bucket}] (${c.hunter}_r${c.round}): ${c.file}${c.function ? `:${c.function}` : ''}${prov}`);
+        if (c.promotionReason) lines.push(`  - withheld reason: ${c.promotionReason}`);
+      }
+    }
+    lines.push('');
+  }
+
   if (candidates.length > 0) {
+    // Withheld candidates keep their ledger entries too, annotated with the
+    // gate outcome so the ledger alone explains why they never promoted.
+    const withheldById = new Map<string, string>();
+    for (const c of scopeWithheldCandidates.evidenceOnly) withheldById.set(c.id, 'evidence-only');
+    for (const c of scopeWithheldCandidates.outOfScope) withheldById.set(c.id, 'out-of-scope');
     lines.push(`## Candidate Ledger (${candidates.length})`);
     lines.push('');
     lines.push('These are concrete attack paths or near-misses that hunters could not yet promote to confirmed findings. They are preserved so later rounds and manual review can deepen, mutate, or falsify them instead of losing the trail.');
     lines.push('');
     for (const c of candidates) {
       const sev = c.severityGuess ? ` | severity guess: ${c.severityGuess}` : '';
-      lines.push(`### ${c.id}: ${c.type} (${c.status}${sev})`);
+      const withheld = withheldById.get(c.id);
+      lines.push(`### ${c.id}: ${c.type} (${c.status}${sev}${withheld ? ` | WITHHELD: ${withheld}` : ''})`);
       lines.push('');
       lines.push(`**File:** ${c.file}${c.function ? ` | **Function:** ${c.function}` : ''}`);
       lines.push(`**Hunter:** ${c.hunter}_r${c.round} | **Batch:** ${c.batch}`);
+      if (c.provenance) {
+        lines.push(`**Provenance:** ${c.provenance.corpusRole} | sha256: \`${c.provenance.contentHash}\` | scope: ${c.provenance.scopeSource}`);
+      }
+      if (c.promotionReason) {
+        lines.push(`**Promotion Gate:** ${c.promotionReason}`);
+      }
       if (c.lifecycleStage || c.invariantTargetId) {
         lines.push(`**Lifecycle:** ${c.lifecycleStage ?? 'candidate'}${c.invariantTargetId ? ` | **Invariant Target:** ${c.invariantTargetId}${typeof c.invariantScore === 'number' ? ` (${c.invariantScore})` : ''}` : ''}`);
       }
@@ -1575,40 +1640,14 @@ function scanSiblingPatternCandidates(
 }
 
 /**
- * Path segments that mark a build artifact or a vendored/embedded dependency
- * tree. Anything under these is never a PRIMARY hunt target — forge writes
- * `out/`/`cache/`, foundry vendors deps under `lib/`, hardhat/JS emit
- * `artifacts/`, and verified-source snapshots embed solady/openzeppelin/
- * forge-std/uma sub-trees. These pollute the scope (the Polymarket parent:
- * 1323 .sol, only ~30-80 in-scope) and break the slot-graph compile.
- *
- * Used both as glob `ignore` patterns and as a path predicate so an explicit
- * file list can be reduced to its in-scope subset. NOT applied to a caller's
- * explicit `--exclude` (the caller's intent is authoritative there).
+ * Build-artifact / vendored-dependency handling (BUILD_ARTIFACT_GLOBS,
+ * isBuildArtifactOrDependencyPath) lives in context/scope-resolver.ts and is
+ * imported above — forge writes `out/`/`cache/`, foundry vendors deps under
+ * `lib/`, hardhat/JS emit `artifacts/`, and verified-source snapshots embed
+ * solady/openzeppelin/forge-std/uma sub-trees. These pollute the scope (the
+ * Polymarket parent: 1323 .sol, only ~30-80 in-scope) and break the
+ * slot-graph compile.
  */
-const BUILD_ARTIFACT_GLOBS = [
-  '**/node_modules/**', '**/.git/**', '**/dist/**', '**/build/**', '**/target/**',
-  '**/out/**', '**/lib/**', '**/artifacts/**', '**/cache/**',
-];
-
-/** Embedded-dependency path markers — a `.sol` whose path contains any of
- * these is a vendored copy (e.g. inside a verified-source tree) and belongs
- * in evidence, not the primary hunt set. */
-const EMBEDDED_DEPENDENCY_MARKERS = [
-  '/solady/', '/openzeppelin/', '/openzeppelin-contracts/', '/forge-std/',
-  '/solmate/', '/uma/', '/@openzeppelin/', '/@solady/',
-];
-
-/** True when a repo-relative path is a build artifact, vendored dep, or an
- * embedded-dependency tree — i.e. not a primary in-scope source file. */
-export function isBuildArtifactOrDependencyPath(path: string): boolean {
-  const norm = '/' + path.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (/\/(node_modules|out|lib|artifacts|cache|dist|build|target)\//.test(norm)) return true;
-  if (EMBEDDED_DEPENDENCY_MARKERS.some((m) => norm.includes(m))) return true;
-  // import-prefix dirs like `@openzeppelin/...` at any depth.
-  if (/\/@[^/]+\//.test(norm)) return true;
-  return false;
-}
 
 async function resolveGlobs(repoPath: string, patterns: string[]): Promise<string[]> {
   if (patterns.length === 0) return [];
@@ -1633,14 +1672,27 @@ export interface ExplicitScopeFileResolution {
   includePatterns: string[];
   /** Normalized negated entries, retained for actionable error messages. */
   excludePatterns: string[];
+  /**
+   * The full unified resolution behind this scope (primary / evidence /
+   * excluded + per-pattern diagnostics). Threaded onto DetectedScope so
+   * positive docs/config entries land in the authorized evidence corpus
+   * and diagnostics surface in the audit trail instead of disappearing.
+   */
+  resolved: ResolvedScope;
 }
 
 /**
  * Resolve an explicit scope-file as a set of positive and negative globs.
  *
- * Keeping this separate from file loading makes the authorization boundary
- * deterministic: unmatched/stale entries are not treated as primary files,
- * and negations are applied before the orchestrator can choose a fallback.
+ * Adapter over the unified resolver (roadmap §1.1): the caller-file source is
+ * reduced to a ScopeDeclaration and resolved by resolveScopeDeclaration(), so
+ * containment validation, exclusion subtraction, and the zero-primary
+ * fail-closed rule are identical to every other scope source. Keeping this
+ * separate from file loading makes the authorization boundary deterministic:
+ * unmatched/stale entries are not treated as primary files, and negations are
+ * applied before the orchestrator can choose a fallback.
+ *
+ * @throws {ScopeResolutionError} when the file resolves zero primary files.
  */
 export async function resolveExplicitScopeFile(
   repoPath: string,
@@ -1649,32 +1701,24 @@ export async function resolveExplicitScopeFile(
   source?: string,
 ): Promise<ExplicitScopeFileResolution> {
   const parsed = parseScopeTxt(content);
-  const [includedPaths, scopeFileExcludedPaths] = await Promise.all([
-    resolveGlobs(repoPath, parsed.inScope),
-    resolveGlobs(repoPath, parsed.outOfScope),
-  ]);
-  const excluded = new Set([...callerExcludedPaths, ...scopeFileExcludedPaths]);
-  const resolution = {
-    inScope: includedPaths.filter((file) => !excluded.has(file)),
-    outOfScope: [...excluded].sort(),
+  const declaration: ScopeDeclaration = {
+    source: source ?? 'explicit scope file',
+    kind: 'caller-file',
+    platform: 'unknown',
+    includes: parsed.inScope,
+    excludes: parsed.outOfScope,
+    authoritative: true,
+  };
+  const resolved = await resolveScopeDeclaration(repoPath, declaration, {
+    callerExcludes: callerExcludedPaths,
+  });
+  return {
+    inScope: resolved.primaryFiles,
+    outOfScope: resolved.excludedFiles,
     includePatterns: parsed.inScope,
     excludePatterns: parsed.outOfScope,
+    resolved,
   };
-
-  if (resolution.inScope.length === 0) {
-    const includes = resolution.includePatterns.length > 0
-      ? resolution.includePatterns.join(', ')
-      : '<none>';
-    const excludes = resolution.excludePatterns.length > 0
-      ? `\nNegated patterns: ${resolution.excludePatterns.join(', ')}`
-      : '';
-    throw new Error(
-      `Explicit scope file${source ? ` ${source}` : ''} resolved zero primary files; refusing whole-repository fallback.\n` +
-      `Positive patterns: ${includes}${excludes}`,
-    );
-  }
-
-  return resolution;
 }
 
 // applyExclusions removed — V2 pipeline applies exclusions directly against
@@ -1687,6 +1731,18 @@ export interface AuditResult {
   findings: FindingV2[];
   /** Concrete unconfirmed attack paths preserved from hunter rounds. */
   candidates: CandidateV2[];
+  /**
+   * Promotable candidates withheld by the primary-only promotion gate
+   * (roadmap §1.3): cited file resolves to the evidence corpus. Visible,
+   * never reportable. Empty on whole-repo audits.
+   */
+  evidenceOnlyCandidates: CandidateV2[];
+  /**
+   * Promotable candidates withheld because the cited file is outside the
+   * declared scope (undeclared/excluded) or primary-declared but never
+   * loaded. Visible as scope risk, never reportable.
+   */
+  outOfScopeCandidates: CandidateV2[];
   /** Durable discovery leads from hunters and deterministic detectors. */
   leadQueue: LeadQueueEntry[];
   /** Findings that survived falsification and aren't demoted. */
@@ -1981,24 +2037,30 @@ export async function audit(
       log(`\n[SCOPE] Using caller-specified scope globs (${detectedScope.inScope.length} files)`);
     } else if (_options?.immunefiUrl && !detectedScope) {
       log(`\n[SCOPE] Fetching Immunefi scope from: ${_options.immunefiUrl}`);
+      // Immunefi scope was explicitly requested, so it is an authoritative
+      // declaration: a fetch failure or a zero-match result fails closed
+      // (ScopeResolutionError) instead of silently widening to whole-repo
+      // deterministic selection (roadmap §1.2).
+      let immunefiScope: DetectedScope;
       try {
-        detectedScope = await createImmunefiScope(_options.immunefiUrl, effectiveRepoPath);
-        if (detectedScope.inScope.length > 0) {
-          detectedScope.inScope = detectedScope.inScope.filter((file) => !excludedPaths.has(file));
-          detectedScope.outOfScope = [...new Set([...detectedScope.outOfScope, ...excludedPaths])];
-          log(`[SCOPE] Matched ${detectedScope.inScope.length} scoped files from Immunefi scope`);
-        } else {
-          log(`[SCOPE] WARNING: Immunefi scope fetched but matched 0 files in the scoped repo.`);
-          log(`[SCOPE] This usually means contract names from the bounty page do not match shipped source, ABI, or config artifacts in the repo.`);
-          log(`[SCOPE] Falling through to deterministic file selection — audit may be broader than intended.`);
-          detectedScope = null;
-        }
+        immunefiScope = await createImmunefiScope(_options.immunefiUrl, effectiveRepoPath);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        log(`[SCOPE] ERROR: Immunefi scope fetch failed: ${msg}`);
-        log(`[SCOPE] Falling through to deterministic file selection.`);
-        detectedScope = null;
+        throw new ScopeResolutionError(
+          `Immunefi scope fetch failed for ${_options.immunefiUrl}: ${msg}. Refusing whole-repository fallback.`,
+        );
       }
+      if (immunefiScope.inScope.length === 0) {
+        throw new ScopeResolutionError(
+          `Immunefi scope from ${_options.immunefiUrl} matched 0 files in the scoped repo ` +
+          `(contract names from the bounty page do not match shipped source, ABI, or config artifacts). ` +
+          `Refusing whole-repository fallback.`,
+        );
+      }
+      immunefiScope.inScope = immunefiScope.inScope.filter((file) => !excludedPaths.has(file));
+      immunefiScope.outOfScope = [...new Set([...immunefiScope.outOfScope, ...excludedPaths])];
+      detectedScope = immunefiScope;
+      log(`[SCOPE] Matched ${detectedScope.inScope.length} scoped files from Immunefi scope`);
     } else if (_options?.scopeFile) {
       let content: string;
       try {
@@ -2024,6 +2086,11 @@ export async function audit(
         inScope: resolvedScope.inScope,
         outOfScope: resolvedScope.outOfScope,
         explicit: true,
+        // Thread the full unified resolution through: positive docs/config
+        // entries land in the authorized evidence corpus (merged into
+        // manifestEvidencePaths below) and diagnostics reach the report,
+        // instead of being discarded and re-derived as caller-globs.
+        resolved: resolvedScope.resolved,
       };
       log(`\n[SCOPE] Using explicit scope file: ${_options.scopeFile} (${detectedScope.inScope.length} files)`);
     } else if (!detectedScope) {
@@ -2064,6 +2131,61 @@ export async function audit(
         );
       }
     }
+
+    // Surface unified-resolution diagnostics (unmatched / unsafe / ambiguous /
+    // non-primary patterns) and route resolver-classified evidence files
+    // (docs/config named by an authoritative declaration) into the evidence
+    // corpus — context, never primary hunt targets.
+    const scopeDiagnostics = detectedScope?.resolved?.diagnostics ?? [];
+    const notableDiagnostics = scopeDiagnostics.filter((d) => d.status !== 'matched');
+    if (notableDiagnostics.length > 0) {
+      log(`[SCOPE] ${notableDiagnostics.length} scope pattern diagnostic(s):`);
+      for (const d of notableDiagnostics.slice(0, 10)) {
+        log(`  • [${d.status}] ${d.polarity} '${d.pattern}'${d.reason ? ` — ${d.reason}` : ''}`);
+      }
+      if (notableDiagnostics.length > 10) log(`  ... and ${notableDiagnostics.length - 10} more`);
+    }
+    if (detectedScope?.resolved && detectedScope.resolved.evidenceFiles.length > 0) {
+      manifestEvidencePaths = [
+        ...manifestEvidencePaths,
+        ...detectedScope.resolved.evidenceFiles.filter((p) => !excludedPaths.has(p)),
+      ];
+    }
+
+    // ─── Repository access policy (roadmap §1.3) ─────────────────────────
+    // Scope now binds model filesystem tools, not just the prompt. Every
+    // embedded audit call (recon, hunters, falsifier) inherits this policy
+    // through sdk-client; providers replace unrestricted repo tools with
+    // scope-enforcing Argus-owned Read/Grep/Glob (or a staged mirror for
+    // native Codex). Explicit scopes that don't carry a unified resolution
+    // (caller globs, acquisition manifest, Immunefi) are reduced to the same
+    // ResolvedScope shape so enforcement is identical. No scope declared ⇒
+    // whole-repo policy: only exclusions (and traversal checks) are enforced.
+    const policyScope: ResolvedScope | null = detectedScope?.explicit
+      ? (detectedScope.resolved ?? {
+          primaryFiles: detectedScope.inScope,
+          evidenceFiles: manifestEvidencePaths,
+          excludedFiles: detectedScope.outOfScope,
+          declaration: {
+            source: detectedScope.source,
+            kind: 'caller-globs',
+            platform: detectedScope.platform,
+            includes: detectedScope.inScope,
+            excludes: detectedScope.outOfScope,
+            authoritative: true,
+          },
+          diagnostics: [],
+        })
+      : null;
+    const repositoryAccessPolicy = buildRepositoryAccessPolicy(
+      effectiveRepoPath,
+      policyScope,
+      excludedPaths,
+    );
+    setRepositoryAccessPolicy(repositoryAccessPolicy);
+    // The policy is REBUILT once the evidence corpus is final (see below);
+    // downstream consumers must use this binding, not the stale initial one.
+    let activeRepositoryAccessPolicy = repositoryAccessPolicy;
 
     // ─── Step 1: Filesystem Enumeration (deterministic, no LLM) ────────────
     // Enumerate every file in the repo BEFORE any LLM runs.
@@ -2597,6 +2719,42 @@ export async function audit(
       }
     }
 
+    // ─── Policy refresh (roadmap §1.3, release-blocking) ──────────────────
+    // The initial policy was built BEFORE the evidence corpus existed: it
+    // only knew resolver-declared / manifest evidence. General evidence
+    // selection and explicit-scope auxiliary insertion ran above, so the
+    // actual evidence corpus is now final. Rebuild the policy against it so
+    // every loaded evidence file classifies as 'evidence' (content-hashed
+    // provenance, scoped-tool reads allowed, codex mirror inclusion,
+    // falsifier evidence labeling) instead of 'undeclared'. The final
+    // policy's evidence set IS the evidence corpus used downstream.
+    if (policyScope) {
+      const finalEvidencePaths = evidenceFiles.map((file) => file.path);
+      const finalEvidenceSet = new Set(finalEvidencePaths);
+      const refreshedScope: ResolvedScope = {
+        // Files demoted out of the primary hunt set (recon narrowing) were
+        // re-loaded as evidence; they must classify as evidence now, not
+        // linger as primary-but-unloaded.
+        primaryFiles: policyScope.primaryFiles.filter((p) => !finalEvidenceSet.has(p)),
+        evidenceFiles: finalEvidencePaths,
+        excludedFiles: policyScope.excludedFiles,
+        declaration: policyScope.declaration,
+        diagnostics: policyScope.diagnostics,
+      };
+      activeRepositoryAccessPolicy = buildRepositoryAccessPolicy(
+        effectiveRepoPath,
+        refreshedScope,
+        excludedPaths,
+      );
+      setRepositoryAccessPolicy(activeRepositoryAccessPolicy);
+      if (activeRepositoryAccessPolicy.evidence.size !== repositoryAccessPolicy.evidence.size) {
+        log(
+          `[SCOPE] Repository access policy refreshed with final evidence corpus: ` +
+          `${repositoryAccessPolicy.evidence.size} declared → ${activeRepositoryAccessPolicy.evidence.size} loaded evidence file(s) authorized`,
+        );
+      }
+    }
+
     // ─── Context Expansion (no API call) ─────────────────────────────────
     const expansion = await expandContext(
       loadedFiles,
@@ -3077,12 +3235,29 @@ export async function audit(
       coordResult.candidates = enrichCandidatesWithInvariantLinks(coordResult.candidates, bugFindingInvariantTargets);
     }
     log(`[LEADS] ${leadQueue.length} durable lead(s), ${leadInvariantTargets.length} lead-derived probe target(s)`);
-    const promotedCandidateFindings = promoteHighEvidenceCandidates(
+    // Promotion runs under the repository access policy (roadmap §1.3):
+    // primary-only promotion when scoped, with evidence-cited and
+    // out-of-scope-cited candidates surfaced as VISIBLE typed outcomes on
+    // the coordinator result instead of the old silent missing-file drop.
+    const candidatePromotion = promoteHighEvidenceCandidates(
       coordResult.candidates,
       coordResult.findings,
       context,
       loadedFiles,
+      {
+        policy: activeRepositoryAccessPolicy,
+        evidenceContents: new Map(evidenceFiles.map((file) => [file.path, file.content])),
+      },
     );
+    const promotedCandidateFindings = candidatePromotion.promoted;
+    coordResult.evidenceOnlyCandidates = candidatePromotion.evidenceOnlyCandidates;
+    coordResult.outOfScopeCandidates = candidatePromotion.outOfScopeCandidates;
+    if (candidatePromotion.evidenceOnlyCandidates.length > 0 || candidatePromotion.outOfScopeCandidates.length > 0) {
+      log(
+        `[HUNT] Scope gate: ${candidatePromotion.evidenceOnlyCandidates.length} evidence-only, ` +
+        `${candidatePromotion.outOfScopeCandidates.length} out-of-scope candidate(s) withheld from promotion (visible in report)`
+      );
+    }
     if (promotedCandidateFindings.length > 0) {
       coordResult.findings.push(...promotedCandidateFindings);
       coordResult.totalFindingsRaw += promotedCandidateFindings.length;
@@ -3173,6 +3348,8 @@ export async function audit(
       reconInvariants: recon.invariants,
       protocolRuntimeSignals: protocolMatch?.runtimeSignals,
       allowTargetExecution: _options?.allowTargetExecution,
+      accessPolicy: activeRepositoryAccessPolicy,
+      evidenceFiles,
     });
     const {
       enrichedFindings,
@@ -3199,6 +3376,10 @@ export async function audit(
       invariantProbeResults,
       materializedProbeSet,
       pocResults,
+      {
+        evidenceOnly: coordResult.evidenceOnlyCandidates ?? [],
+        outOfScope: coordResult.outOfScopeCandidates ?? [],
+      },
     );
 
     // Build severity and type breakdowns
@@ -3270,6 +3451,10 @@ export async function audit(
       audit_id: auditId,
       target: repoPath,
       timestamp: new Date().toISOString(),
+      // Unified scope resolution metadata (roadmap §1.1): which declaration
+      // drove scope, what it resolved to, and per-pattern diagnostics
+      // (unmatched / unsafe / ambiguous / non-primary) for the audit trail.
+      scope: buildScopeReportMetadata(detectedScope, evidenceFiles),
       // [CORR-1] Serialize the protocol match so memory's inferProtocolType reads a real
       // protocol_type instead of falling back to normalizeProtocolId(target) (which made
       // protocol_type === protocol_id for every persisted finding, degenerating the
@@ -3296,6 +3481,11 @@ export async function audit(
         demoted_artifact: partitions.excludedArtifact.length,
         demoted_breaker: partitions.excludedBreaker.length,
         candidates: coordResult.candidates.length,
+        // Scoped-promotion accounting (roadmap §1.3): candidates withheld
+        // by the primary-only promotion gate, kept VISIBLE — never silently
+        // dropped. Zero on whole-repo audits.
+        evidence_only_candidates: coordResult.evidenceOnlyCandidates?.length ?? 0,
+        out_of_scope_candidates: coordResult.outOfScopeCandidates?.length ?? 0,
         discovery_concrete_candidates: discoveryRecall.concreteCandidates,
         discovery_harness_ready_candidates: discoveryRecall.harnessReadyCandidates,
         discovery_non_reportable_concrete_candidates: discoveryRecall.nonReportableConcreteCandidates,
@@ -3356,6 +3546,14 @@ export async function audit(
       },
       findings: enrichedFindings,
       candidates: coordResult.candidates,
+      // Lists behind the summary counters above: which candidates the
+      // primary-only promotion gate withheld, and why (promotionReason).
+      evidence_only_candidates: (coordResult.evidenceOnlyCandidates ?? []).map((c) => ({
+        id: c.id, file: c.file, hunter: c.hunter, reason: c.promotionReason,
+      })),
+      out_of_scope_candidates: (coordResult.outOfScopeCandidates ?? []).map((c) => ({
+        id: c.id, file: c.file, hunter: c.hunter, reason: c.promotionReason,
+      })),
       hunters: coordResult.hunterResults,
       hunter_output_issues: coordResult.hunterOutputIssues,
       poc_results: pocResults,
@@ -3405,6 +3603,8 @@ export async function audit(
       auditId,
       findings: enrichedFindings,
       candidates: coordResult.candidates,
+      evidenceOnlyCandidates: coordResult.evidenceOnlyCandidates ?? [],
+      outOfScopeCandidates: coordResult.outOfScopeCandidates ?? [],
       leadQueue,
       confirmedFindings: activeConfirmed,
       findingsByStatus: {
@@ -3501,6 +3701,13 @@ export async function audit(
     }
 
     throw err; // re-throw so CLI exit code is non-zero
+  } finally {
+    // The repository access policy is process-global (sdk-client). Clear it
+    // on EVERY exit path — success, handled error, crash — so a later audit
+    // or standalone model call in this process can never inherit this
+    // audit's scope. Argus supports one audit at a time per process; the
+    // stale-root tripwire in agentCall/agentCallRouted backs this up.
+    clearRepositoryAccessPolicy();
   }
 }
 

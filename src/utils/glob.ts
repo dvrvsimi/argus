@@ -43,6 +43,7 @@ export async function glob(
   cwd: string,
   limit: number,
   abortSignal: AbortSignal,
+  extraIgnoreGlobs: string[] = [],
 ): Promise<{ files: string[]; truncated: boolean }> {
   let searchDir = cwd;
   let searchPattern = pattern;
@@ -73,6 +74,11 @@ export async function glob(
     '--glob', '!**/target/**',
     '--glob', '!**/coverage/**',
   ];
+  // Policy-driven exclusions come LAST so they override the include pattern
+  // (ripgrep's glob override matcher applies later rules on top).
+  for (const ignore of extraIgnoreGlobs) {
+    args.push('--glob', ignore);
+  }
 
   const paths = await ripGrep(args, searchDir, abortSignal);
   const absolutePaths = paths.map((path) =>

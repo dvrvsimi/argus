@@ -1,4 +1,6 @@
 import type { CandidateV2 } from '../agents/coordinator.js';
+import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
+import { resolveCandidateProvenance } from '../context/source-provenance.js';
 import type { AuditContext, FileContent, FindingV2 } from '../types/index.js';
 import { detectSourceNotLoadedSelfAck, runSourceReadGate } from '../verify/source-read-gate.js';
 
@@ -177,6 +179,10 @@ function promoteCandidateToFinding(
     },
     invariantTargetId: candidate.invariantTargetId,
     invariantTarget: candidate.invariantTarget,
+    // Roadmap §1.3: provenance resolved at the promotion gate propagates
+    // onto the finding so reportability can always be traced back to the
+    // scoped corpus role + content hash of the cited file.
+    ...(candidate.provenance ? { provenance: candidate.provenance } : {}),
   };
 
   finding.rootCauseKey = `${type}::${candidate.file}::${candidate.function ?? ''}::${slugify(candidate.rootCause ?? candidate.invariantTarget ?? candidate.hypothesis).slice(0, 96)}`;
@@ -280,12 +286,40 @@ function candidatesDescribeSamePath(left: CandidateV2, right: CandidateV2): bool
   ) >= 0.6;
 }
 
+export interface CandidatePromotionScopeContext {
+  /**
+   * Repository access policy for this audit. The primary-only promotion
+   * gate (roadmap §1.3) applies only when `policy.scoped` is true;
+   * whole-repo audits keep the legacy loaded-set behavior.
+   */
+  policy?: RepositoryAccessPolicy | null;
+  /** Orchestrator-loaded evidence corpus (path → content), used to hash evidence-cited provenance. */
+  evidenceContents?: ReadonlyMap<string, string>;
+}
+
+export interface CandidatePromotionResult {
+  promoted: FindingV2[];
+  /**
+   * Promotable candidates whose cited file resolves to the EVIDENCE corpus
+   * under a scoped policy. Visible, never promotable — evidence can
+   * strengthen or disprove a primary claim but cannot originate one.
+   */
+  evidenceOnlyCandidates: CandidateV2[];
+  /**
+   * Promotable candidates whose cited file is outside the declared scope
+   * (undeclared/excluded), or primary-declared but never loaded. Visible
+   * as scope risk, never promotable.
+   */
+  outOfScopeCandidates: CandidateV2[];
+}
+
 export function promoteHighEvidenceCandidates(
   candidates: CandidateV2[],
   existingFindings: FindingV2[],
   context: AuditContext,
   files: FileContent[],
-): FindingV2[] {
+  scopeContext?: CandidatePromotionScopeContext,
+): CandidatePromotionResult {
   const existingKeys = new Set(existingFindings.map(findingPromotionPathKey));
   const bestByInvariantPath = new Map<string, CandidateV2>();
   const huntersByKey = new Map<string, Set<string>>();
@@ -315,9 +349,38 @@ export function promoteHighEvidenceCandidates(
   const droppedBySelfAck: Array<{ candidate: CandidateV2; quote: string }> = [];
   const fileContentMap = new Map<string, string>(files.map((f) => [f.path, f.content]));
   const droppedByMissingFile: CandidateV2[] = [];
+  // PRIMARY-ONLY PROMOTION GATE (roadmap §1.3, release-blocking invariant:
+  // "excluded/evidence-only files can never become reportable primary
+  // findings"). Active only under a scoped policy; whole-repo audits keep
+  // the legacy behavior below (drop when the cited file wasn't loaded).
+  const scopedPolicy = scopeContext?.policy?.scoped ? scopeContext.policy : null;
+  const evidenceContents = scopeContext?.evidenceContents ?? new Map<string, string>();
+  const evidenceOnlyCandidates: CandidateV2[] = [];
+  const outOfScopeCandidates: CandidateV2[] = [];
   for (const candidate of candidates) {
     if (!isPromotableCandidate(candidate)) continue;
-    if (!fileContentMap.has(candidate.file)) {
+    if (scopedPolicy) {
+      const resolution = resolveCandidateProvenance(
+        candidate.file,
+        scopedPolicy,
+        fileContentMap,
+        evidenceContents,
+      );
+      if (resolution.provenance) candidate.provenance = resolution.provenance;
+      if (resolution.corpusRole === 'evidence') {
+        candidate.promotionReason =
+          'Cited file is supporting-evidence under the declared scope — evidence cannot originate a reportable primary finding.';
+        evidenceOnlyCandidates.push(candidate);
+        continue;
+      }
+      if (resolution.corpusRole !== 'primary' || !resolution.provenance) {
+        candidate.promotionReason = resolution.corpusRole === 'primary'
+          ? 'Cited file is primary under the declared scope but its bytes were never loaded — provenance unavailable, not promoted.'
+          : 'Cited file is outside the declared audit scope (undeclared/excluded) — visible as scope risk, not promoted.';
+        outOfScopeCandidates.push(candidate);
+        continue;
+      }
+    } else if (!fileContentMap.has(candidate.file)) {
       droppedByMissingFile.push(candidate);
       continue;
     }
@@ -356,6 +419,22 @@ export function promoteHighEvidenceCandidates(
       `[PROMOTE] Dropped ${droppedByMissingFile.length} candidate(s) pre-promotion ` +
       `because the cited file was not loaded/present in scope. First missing file: ` +
       `${droppedByMissingFile[0].file}`
+    );
+  }
+
+  if (evidenceOnlyCandidates.length > 0) {
+    console.error(
+      `[PROMOTE] ${evidenceOnlyCandidates.length} candidate(s) cite supporting-evidence files ` +
+      `under the declared scope — visible but NOT promotable (evidence cannot originate a ` +
+      `reportable primary finding). First: ${evidenceOnlyCandidates[0].file}`
+    );
+  }
+
+  if (outOfScopeCandidates.length > 0) {
+    console.error(
+      `[PROMOTE] ${outOfScopeCandidates.length} candidate(s) cite files outside the declared ` +
+      `audit scope (or primary files never loaded) — visible as scope risk, NOT promotable. ` +
+      `First: ${outOfScopeCandidates[0].file}`
     );
   }
 
@@ -444,5 +523,5 @@ export function promoteHighEvidenceCandidates(
     );
   }
 
-  return promoted;
+  return { promoted, evidenceOnlyCandidates, outOfScopeCandidates };
 }

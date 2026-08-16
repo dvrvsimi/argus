@@ -866,6 +866,23 @@ export interface FalsificationResult {
   deploymentEvidence?: string;
 }
 
+// ─── Source Provenance (roadmap §1.3) ────────────────────────────────────────
+
+/**
+ * Where the code a candidate/finding cites came from, relative to the audit
+ * scope. `corpusRole === 'primary'` is REQUIRED for promotion to a reportable
+ * finding — evidence may strengthen or disprove a primary claim but can never
+ * originate one. `contentHash` is sha256 of the file bytes as loaded by the
+ * orchestrator; when a cited file's bytes were never loaded, provenance is
+ * omitted entirely rather than read from disk opportunistically.
+ */
+export interface SourceProvenance {
+  path: string;
+  corpusRole: 'primary' | 'evidence';
+  contentHash: string;
+  scopeSource: string;
+}
+
 // ─── V2 Finding Extension ────────────────────────────────────────────────────
 // Extends the base Finding with tracing, reasoning, and falsification data.
 
@@ -934,6 +951,12 @@ export interface FindingV2 extends Finding {
    * outside pre-loaded scope set — likely pre-deployment regression").
    */
   deploymentEvidence?: string;
+  /**
+   * Source provenance of the cited file (roadmap §1.3). Present only when
+   * the audit ran under a scoped repository access policy AND the cited
+   * file's bytes were loaded; omitted otherwise.
+   */
+  provenance?: SourceProvenance;
 }
 
 export type EvidenceClass = 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';

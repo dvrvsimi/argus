@@ -1,0 +1,354 @@
+/**
+ * Unified scope resolution (roadmap Phase 1.1).
+ *
+ * Every scope source — caller globs, caller scope files, auto-detected
+ * text/Markdown scope files, contest.json, acquisition manifests, Immunefi —
+ * is reduced by an adapter to a {@link ScopeDeclaration} and resolved through
+ * the single {@link resolveScopeDeclaration} pipeline below, so every format
+ * gets IDENTICAL semantics:
+ *
+ *   - containment validation (normalized POSIX paths, traversal/absolute
+ *     rejection, realpath-based symlink escape checks);
+ *   - positive/negative glob expansion with exclusion subtraction;
+ *   - primary-file classification (auditable code vs docs/config evidence);
+ *   - per-pattern diagnostics (unmatched / unsafe / ambiguous / non-primary).
+ *
+ * Fail-closed rule: an AUTHORITATIVE declaration that is unreadable,
+ * malformed, unsafe-only, or resolves to zero auditable primary files throws
+ * {@link ScopeResolutionError} BEFORE recon — never a silent fallback to
+ * whole-repository selection. Non-authoritative declarations resolve
+ * best-effort and let the caller decide.
+ */
+
+import { existsSync, realpathSync, statSync } from 'fs';
+import { isAbsolute, posix, relative, resolve } from 'path';
+import { glob } from 'glob';
+
+// ─── Types (roadmap §1.1) ────────────────────────────────────────────────────
+
+export type ScopePlatform = 'code4rena' | 'sherlock' | 'codehawks' | 'immunefi' | 'unknown';
+
+export type ScopeSourceKind =
+  | 'caller-globs'
+  | 'caller-file'
+  | 'auto-text'
+  | 'auto-markdown'
+  | 'contest-json'
+  | 'acquisition-manifest'
+  | 'immunefi';
+
+export interface ScopeDeclaration {
+  source: string;
+  kind: ScopeSourceKind;
+  platform: ScopePlatform;
+  includes: string[];
+  excludes: string[];
+  authoritative: boolean;
+}
+
+export interface ScopePatternDiagnostic {
+  pattern: string;
+  polarity: 'include' | 'exclude';
+  matches: string[];
+  status: 'matched' | 'unmatched' | 'unsafe' | 'ambiguous' | 'non-primary';
+  reason?: string;
+}
+
+export interface ResolvedScope {
+  primaryFiles: string[];
+  evidenceFiles: string[];
+  excludedFiles: string[];
+  declaration: ScopeDeclaration;
+  diagnostics: ScopePatternDiagnostic[];
+}
+
+/**
+ * Thrown when a scope declaration cannot be honored and continuing would
+ * silently widen the audit beyond the declared boundary. Always a hard stop
+ * before recon/model calls — never caught and downgraded to a fallback.
+ */
+export class ScopeResolutionError extends Error {
+  readonly declaration?: ScopeDeclaration;
+  readonly diagnostics: ScopePatternDiagnostic[];
+
+  constructor(
+    message: string,
+    opts: { declaration?: ScopeDeclaration; diagnostics?: ScopePatternDiagnostic[] } = {},
+  ) {
+    super(message);
+    this.name = 'ScopeResolutionError';
+    this.declaration = opts.declaration;
+    this.diagnostics = opts.diagnostics ?? [];
+  }
+}
+
+// ─── Shared repo-path / artifact helpers ─────────────────────────────────────
+//
+// Extracted from orchestrator-v2.ts / acquisition-manifest.ts so every scope
+// adapter enforces the same containment and artifact rules (re-exported from
+// orchestrator-v2 for existing callers).
+
+/** Normalize a file selector and reject traversal outside the audited repository. */
+export function normalizeContainedRepoPath(repoPath: string, value: string): string | null {
+  if (!value || value.includes('\0') || isAbsolute(value)) return null;
+  const slashPath = value.replace(/\\/g, '/');
+  const normalized = posix.normalize(slashPath);
+  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
+  const root = resolve(repoPath);
+  const candidate = resolve(root, normalized);
+  const fromRoot = relative(root, candidate);
+  if (!fromRoot || fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
+    return null;
+  }
+  return fromRoot.replace(/\\/g, '/');
+}
+
+/** True when `value` (repo-relative) is an existing regular file whose
+ * REAL path stays inside the repo root — i.e. symlink escapes are rejected. */
+export function isContainedRegularFile(repoPath: string, value: string): boolean {
+  const normalized = normalizeContainedRepoPath(repoPath, value);
+  if (!normalized) return false;
+  try {
+    const rootReal = realpathSync(repoPath);
+    const candidateReal = realpathSync(resolve(repoPath, normalized));
+    const fromRoot = relative(rootReal, candidateReal);
+    if (fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
+      return false;
+    }
+    return statSync(candidateReal).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build-artifact / vendored-dependency glob ignores.
+ *
+ * Used as glob `ignore` patterns and as a path predicate so an explicit
+ * file list can be reduced to its in-scope subset. NOT applied to a caller's
+ * explicit `--exclude` (the caller's intent is authoritative there), and an
+ * ignore is dropped per-pattern when an EXPLICIT declaration names that
+ * directory directly (see {@link ignoreGlobsForPattern}).
+ */
+export const BUILD_ARTIFACT_GLOBS = [
+  '**/node_modules/**', '**/.git/**', '**/dist/**', '**/build/**', '**/target/**',
+  '**/out/**', '**/lib/**', '**/artifacts/**', '**/cache/**',
+];
+
+/** Scope-source kinds that represent an EXPLICIT operator/authoritative
+ * declaration (as opposed to auto-discovered repo files). Only explicit
+ * declarations may override build-artifact ignores by naming the directory
+ * directly — auto-detection never gets that trust. */
+const EXPLICIT_SCOPE_KINDS: ReadonlySet<ScopeSourceKind> = new Set([
+  'caller-globs',
+  'caller-file',
+  'contest-json',
+  'acquisition-manifest',
+  'immunefi',
+]);
+
+/**
+ * True when the scope-source kind is an EXPLICIT operator/authoritative
+ * declaration (as opposed to auto-discovered repo files). Only explicit
+ * declarations may override categorical build-artifact/test-path rejection.
+ */
+export function isExplicitScopeKind(kind: ScopeSourceKind | undefined): boolean {
+  return kind !== undefined && EXPLICIT_SCOPE_KINDS.has(kind);
+}
+
+/**
+ * Compute the glob ignore list for one include/exclude pattern.
+ *
+ * Default: all {@link BUILD_ARTIFACT_GLOBS}. But when an EXPLICIT declaration
+ * (operator scope file, caller globs, contest.json, manifest, Immunefi)
+ * names an artifact directory DIRECTLY — as a literal path segment, e.g.
+ * `lib/forge-std/src/Script.sol` or a `lib/` glob — that directory's ignore
+ * is dropped for this pattern. An explicit declaration is the operator's
+ * statement of authorization; categorically dropping `lib/` trees would
+ * silently rewrite it. Auto-detected declarations keep the full ignore list.
+ */
+export function ignoreGlobsForPattern(
+  pattern: string,
+  declarationKind: ScopeSourceKind,
+): string[] {
+  if (!EXPLICIT_SCOPE_KINDS.has(declarationKind)) return BUILD_ARTIFACT_GLOBS;
+  const segments = pattern.split('/').filter((s) => s.length > 0);
+  return BUILD_ARTIFACT_GLOBS.filter((ignore) => {
+    const dirName = /^\*\*\/(.+)\/\*\*$/.exec(ignore)?.[1];
+    // Only a literal (non-glob) segment counts as "named directly".
+    return !(dirName && segments.some((seg) => seg === dirName));
+  });
+}
+
+/** Embedded-dependency path markers — a `.sol` whose path contains any of
+ * these is a vendored copy (e.g. inside a verified-source tree) and belongs
+ * in evidence, not the primary hunt set. */
+export const EMBEDDED_DEPENDENCY_MARKERS = [
+  '/solady/', '/openzeppelin/', '/openzeppelin-contracts/', '/forge-std/',
+  '/solmate/', '/uma/', '/@openzeppelin/', '/@solady/',
+];
+
+/** True when a repo-relative path is a build artifact, vendored dep, or an
+ * embedded-dependency tree — i.e. not a primary in-scope source file. */
+export function isBuildArtifactOrDependencyPath(path: string): boolean {
+  const norm = '/' + path.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (/\/(node_modules|out|lib|artifacts|cache|dist|build|target)\//.test(norm)) return true;
+  if (EMBEDDED_DEPENDENCY_MARKERS.some((m) => norm.includes(m))) return true;
+  // import-prefix dirs like `@openzeppelin/...` at any depth.
+  if (/\/@[^/]+\//.test(norm)) return true;
+  return false;
+}
+
+/** Extensions that count as auditable smart-contract source (primary files). */
+const CODE_FILE_EXTENSIONS = ['.sol', '.rs', '.vy'];
+
+/** True when a path is auditable contract source (vs docs/config evidence). */
+export function isPrimaryCodeFile(path: string): boolean {
+  return CODE_FILE_EXTENSIONS.some((ext) => path.endsWith(ext));
+}
+
+// ─── The one resolver ────────────────────────────────────────────────────────
+
+function hasGlobMagic(pattern: string): boolean {
+  return /[*?[\]{}]/.test(pattern);
+}
+
+/**
+ * Resolve a scope declaration against a repository root.
+ *
+ * Exact paths are matched exactly — a missing exact path is NEVER silently
+ * re-anchored across monorepo subtrees (it becomes an `unmatched`
+ * diagnostic). Patterns escaping the audit root (traversal, absolute paths,
+ * symlink escapes) become `unsafe` diagnostics and are dropped.
+ *
+ * @throws {ScopeResolutionError} when an authoritative declaration resolves
+ *         to zero auditable primary files (no match, only docs/config, or
+ *         only unsafe patterns) — fail closed, never fall back to whole-repo.
+ */
+export async function resolveScopeDeclaration(
+  repoPath: string,
+  declaration: ScopeDeclaration,
+  opts: { callerExcludes?: Iterable<string> } = {},
+): Promise<ResolvedScope> {
+  const diagnostics: ScopePatternDiagnostic[] = [];
+
+  const expandPatterns = async (
+    patterns: string[],
+    polarity: 'include' | 'exclude',
+  ): Promise<{ codeFiles: Set<string>; otherFiles: Set<string> }> => {
+    const codeFiles = new Set<string>();
+    const otherFiles = new Set<string>();
+
+    for (const rawPattern of patterns) {
+      const pattern = normalizeContainedRepoPath(repoPath, rawPattern);
+      if (!pattern) {
+        diagnostics.push({
+          pattern: rawPattern,
+          polarity,
+          matches: [],
+          status: 'unsafe',
+          reason: 'path escapes the audit root (absolute path, traversal, or NUL byte)',
+        });
+        continue;
+      }
+
+      let matches: string[];
+      if (hasGlobMagic(pattern)) {
+        const globbed = await glob(pattern, {
+          cwd: repoPath,
+          nodir: true,
+          dot: false,
+          ignore: ignoreGlobsForPattern(pattern, declaration.kind),
+          posix: true,
+        });
+        // Re-validate every match: realpath containment rejects symlink escapes.
+        matches = globbed.filter((m) => isContainedRegularFile(repoPath, m));
+      } else if (isContainedRegularFile(repoPath, pattern)) {
+        matches = [pattern];
+      } else if (existsSync(resolve(repoPath, pattern))) {
+        // Exists lexically but fails realpath containment / regular-file check.
+        diagnostics.push({
+          pattern: rawPattern,
+          polarity,
+          matches: [],
+          status: 'unsafe',
+          reason: 'resolves through a symlink escaping the audit root or is not a regular file',
+        });
+        continue;
+      } else {
+        // No silent re-anchoring (`**/${pattern}`) across monorepo subtrees and
+        // no keep-and-warn: unmatched exact paths are diagnostics, not files.
+        diagnostics.push({
+          pattern: rawPattern,
+          polarity,
+          matches: [],
+          status: 'unmatched',
+          reason: 'not found on disk (exact paths are not re-anchored)',
+        });
+        continue;
+      }
+
+      const codeMatches = matches.filter(isPrimaryCodeFile);
+      for (const m of matches) {
+        (isPrimaryCodeFile(m) ? codeFiles : otherFiles).add(m);
+      }
+      diagnostics.push({
+        pattern: rawPattern,
+        polarity,
+        matches,
+        status:
+          polarity === 'include' && matches.length > 0 && codeMatches.length === 0
+            ? 'non-primary'
+            : 'matched',
+        ...(polarity === 'include' && matches.length > 0 && codeMatches.length === 0
+          ? { reason: 'matched only documentation/configuration files (no auditable source)' }
+          : {}),
+      });
+    }
+
+    return { codeFiles, otherFiles };
+  };
+
+  const included = await expandPatterns(declaration.includes, 'include');
+  const excluded = await expandPatterns(declaration.excludes, 'exclude');
+  const callerExcluded = await expandPatterns([...opts.callerExcludes ?? []], 'exclude');
+
+  const excludedFiles = new Set<string>([
+    ...excluded.codeFiles,
+    ...excluded.otherFiles,
+    ...callerExcluded.codeFiles,
+    ...callerExcluded.otherFiles,
+  ]);
+
+  const primaryFiles = [...included.codeFiles].filter((f) => !excludedFiles.has(f)).sort();
+  const evidenceFiles = [...included.otherFiles].filter((f) => !excludedFiles.has(f)).sort();
+
+  if (declaration.authoritative && primaryFiles.length === 0) {
+    const includes = declaration.includes.length > 0 ? declaration.includes.join(', ') : '<none>';
+    const excludes = declaration.excludes.length > 0
+      ? `\nNegated patterns: ${declaration.excludes.join(', ')}`
+      : '';
+    const unsafeCount = diagnostics.filter((d) => d.polarity === 'include' && d.status === 'unsafe').length;
+    const nonPrimaryCount = diagnostics.filter((d) => d.status === 'non-primary').length;
+    let reason: string;
+    if (unsafeCount > 0 && included.codeFiles.size === 0 && included.otherFiles.size === 0) {
+      reason = `Scope declaration from ${declaration.source} contained no safe repository-relative paths; refusing whole-repository fallback.`;
+    } else if (included.codeFiles.size === 0 && nonPrimaryCount > 0) {
+      reason = `Scope declaration from ${declaration.source} resolved only documentation/configuration files (no auditable source); refusing whole-repository fallback.`;
+    } else {
+      reason = `Scope declaration from ${declaration.source} resolved zero primary files; refusing whole-repository fallback.`;
+    }
+    throw new ScopeResolutionError(
+      `${reason}\nPositive patterns: ${includes}${excludes}`,
+      { declaration, diagnostics },
+    );
+  }
+
+  return {
+    primaryFiles,
+    evidenceFiles,
+    excludedFiles: [...excludedFiles].sort(),
+    declaration,
+    diagnostics,
+  };
+}

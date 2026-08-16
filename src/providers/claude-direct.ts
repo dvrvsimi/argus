@@ -42,7 +42,7 @@ import type {
   ToolDefinition,
   ToolResult,
 } from './types.js';
-import { createFileTools } from '../utils/file-tools.js';
+import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
 import type { Tracer } from '../trace/tracer.js';
 import { normalizeSchemaForCodex } from './transport-helpers.js';
 
@@ -435,7 +435,13 @@ export class ClaudeDirectProvider implements ModelProvider {
 
     const allTools: ToolDefinition[] = [...(options.tools ?? [])];
     if (options.cwd) {
-      allTools.push(...createFileTools(options.cwd));
+      // Roadmap §1.3: a scoped access policy replaces the unrestricted
+      // whole-repo tools with the scope-enforcing variants.
+      allTools.push(
+        ...(options.accessPolicy
+          ? createScopedFileTools(options.accessPolicy)
+          : createFileTools(options.cwd)),
+      );
     }
 
     const allowedToolSet = options.allowedTools

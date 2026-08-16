@@ -31,6 +31,83 @@ import {
   type ToolDefinition,
 } from '../providers/index.js';
 import { normalizePolicyStopReason } from '../providers/refusal.js';
+import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
+
+// ─── Audit-Scoped Repository Access Policy (roadmap §1.3) ────────────────────
+//
+// Module-level policy set by the orchestrator immediately after scope
+// resolution, mirroring the other audit-scoped singletons in this module
+// (provider instance, research-context cache). Every embedded audit model
+// call — recon, hunters, falsifier — flows through agentCall/agentCallRouted
+// below and inherits the policy, so providers can enforce scope in their
+// filesystem tools without each call site threading it through.
+//
+// LIFETIME: the policy is process-global, and Argus supports ONE audit at a
+// time per process. The orchestrator clears it in a `finally` via
+// clearRepositoryAccessPolicy() so a later standalone call can never inherit
+// a previous audit's scope. As a tripwire for missed cleanup (and for
+// concurrent-audit misuse, which is NOT supported), agentCall/agentCallRouted
+// throw when the attached policy's root does not match the call's cwd.
+
+let currentAccessPolicy: RepositoryAccessPolicy | null = null;
+
+/**
+ * Set (or clear, with null) the repository access policy applied to model
+ * filesystem tools for all subsequent audit calls in this process.
+ */
+export function setRepositoryAccessPolicy(policy: RepositoryAccessPolicy | null): void {
+  currentAccessPolicy = policy;
+}
+
+/**
+ * Clear the audit-scoped repository access policy. Called by the
+ * orchestrator's `finally` path so standalone calls after an audit (or a
+ * crashed audit) never inherit stale scope state.
+ */
+export function clearRepositoryAccessPolicy(): void {
+  currentAccessPolicy = null;
+}
+
+/** Visible for tests/diagnostics: the currently attached policy, if any. */
+export function getRepositoryAccessPolicy(): RepositoryAccessPolicy | null {
+  return currentAccessPolicy;
+}
+
+/**
+ * Resolve the policy for one call, rejecting cross-root staleness. A policy
+ * whose root neither contains nor is contained by the call's cwd belongs to
+ * a DIFFERENT audit target — attaching it would classify paths against the
+ * wrong repository (failing closed in the wrong places and open in others).
+ * That only happens when cleanup was skipped or two audits share a process;
+ * both are bugs, so we fail loudly instead of silently mis-scoping.
+ *
+ * Exported for tests.
+ */
+export function resolveAccessPolicyForCall(
+  options: Pick<AgentCallOptions, 'cwd' | 'callName'>,
+): RepositoryAccessPolicy | undefined {
+  const policy = currentAccessPolicy;
+  if (!policy) return undefined;
+  if (options.cwd) {
+    const callRoot = resolve(options.cwd);
+    const policyRoot = resolve(policy.root);
+    const contained =
+      callRoot === policyRoot ||
+      callRoot.startsWith(`${policyRoot}/`) ||
+      policyRoot.startsWith(`${callRoot}/`);
+    if (!contained) {
+      const message =
+        `[SCOPE] Stale repository access policy detected: attached policy is rooted at ` +
+        `${policyRoot} but call '${options.callName}' runs with cwd ${callRoot}. ` +
+        `This means a previous audit's policy was never cleared (or two audits share ` +
+        `this process, which is not supported). Refusing to run the call under the ` +
+        `wrong scope.`;
+      console.error(message);
+      throw new Error(message);
+    }
+  }
+  return policy;
+}
 
 // Re-export for consumers that import from sdk-client
 export type { EffortLevel, ToolCallRecord };
@@ -364,6 +441,9 @@ export async function agentCall(
   tracer?: Tracer,
   parentSpanId?: string,
 ): Promise<AgentCallResult> {
+  // Stale-policy tripwire BEFORE any provider instantiation (fix: process-
+  // global policy must never leak across audit roots).
+  const accessPolicy = resolveAccessPolicyForCall(options);
   const provider = getAnthropicProvider();
 
   // Map AgentCallOptions to ModelCallOptions
@@ -388,6 +468,7 @@ export async function agentCall(
       allowedTools: allAllowedTools,
       maxTurns: normalizeMaxTurns(options),
       cwd: options.cwd,
+      accessPolicy,
       effort: options.effort,
       resume: options.resume,
       maxBudgetUsd: options.maxBudgetUsd,
@@ -460,6 +541,7 @@ export async function agentCallRouted(
 ): Promise<AgentCallResult> {
   // getRouter() reuses the existing singleton. initRouterFromEnv() should be
   // called once at startup (in the orchestrator), not on every call.
+  const accessPolicy = resolveAccessPolicyForCall(options);
   const router = getRouter();
   const role = inferRole(options.callName);
 
@@ -484,6 +566,7 @@ export async function agentCallRouted(
       allowedTools: allAllowedTools,
       maxTurns: normalizeMaxTurns(options),
       cwd: options.cwd,
+      accessPolicy,
       effort: options.effort,
       resume: options.resume,
       maxBudgetUsd: options.maxBudgetUsd,

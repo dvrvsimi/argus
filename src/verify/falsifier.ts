@@ -26,6 +26,8 @@ import { jsonrepair } from 'jsonrepair';
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole } from '../engine/sdk-client.js';
 import { isPolicyRefusalStopReason } from '../providers/refusal.js';
 import type { CallGraph } from '../context/deterministic.js';
+import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
+import { resolveCandidateProvenance } from '../context/source-provenance.js';
 import { preserveForTrace, type Tracer } from '../trace/tracer.js';
 import { envPositiveInt } from '../utils/env.js';
 import type { DeploymentStatus, FindingV2, FalsificationResult, FalsificationAttempt, ProofLevel } from '../types/index.js';
@@ -110,6 +112,20 @@ export interface FalsificationContext {
    * node ids not present in the actual graph (invented-graph-citation gate).
    */
   relationalGraph?: import('../types/index.js').RelationalGraph;
+  /**
+   * Scoped repository access policy (roadmap §1.3). When present and
+   * scoped, the static gate turns evidence-only / out-of-scope citations
+   * into a typed `needs-context` outcome instead of the legacy on-disk
+   * fail-open, and deployment-status tagging reserves `local-only` for
+   * primary-scoped files.
+   */
+  accessPolicy?: RepositoryAccessPolicy | null;
+  /**
+   * Orchestrator-loaded evidence corpus (path → content). Used only to
+   * attach content-hashed provenance to evidence-cited findings; never
+   * read from disk as a substitute.
+   */
+  evidenceContentMap?: Map<string, string>;
 }
 
 let validatorPromptPromise: Promise<string> | null = null;
@@ -883,10 +899,34 @@ export async function falsifyFinding(
   // categorically out-of-scope paths (tests/, mocks/, build/) this still
   // ends up as `unknown`, which is correct: we never want to surface them
   // as `local-only` (they aren't legitimate pre-deployment regressions).
+  // Under a scoped access policy, `local-only` is additionally reserved for
+  // primary-scoped files — evidence/undeclared citations tag `unknown`.
   const deployment = detectDeploymentStatus(finding, {
     fileContentMap: ctx.fileContentMap,
     repoPath: ctx.repoPath,
+    accessPolicy: ctx.accessPolicy,
   });
+
+  // Roadmap §1.3: resolve source provenance against the scoped policy so a
+  // finding stopped by the scope-provenance gate still records WHERE its
+  // cited file lives (corpus role + content hash) whenever the bytes were
+  // loaded. No scoped policy or unloaded bytes ⇒ no provenance, never a
+  // disk read.
+  const provenance = ctx.accessPolicy?.scoped
+    ? resolveCandidateProvenance(
+        finding.file,
+        ctx.accessPolicy,
+        ctx.fileContentMap,
+        ctx.evidenceContentMap,
+      ).provenance
+    : undefined;
+
+  // Every return path below MUST carry the provenance record when the cited
+  // file's bytes were loaded — reportability of any outcome (validated,
+  // disproved, gated, or errored) has to be traceable back to the corpus
+  // role + content hash, not just the early static-failure branch.
+  const attachProvenance = (result: FindingV2): FindingV2 =>
+    provenance ? { ...result, provenance } : result;
 
   const staticFailure = runStaticFindingChecks(
     finding,
@@ -898,6 +938,10 @@ export async function falsifyFinding(
       // transitive imports via the Read tool — the pre-loaded set is a
       // subset of the audit-relevant surface, not the whole surface).
       repoPath: ctx.repoPath,
+      // Under a scoped policy the fail-open above applies only to
+      // primary-scoped files; evidence-only / out-of-scope citations
+      // become a typed needs-context outcome (roadmap §1.3).
+      accessPolicy: ctx.accessPolicy,
     },
     spanId,
   );
@@ -909,7 +953,7 @@ export async function falsifyFinding(
     };
     tracer.endSpan(spanId, {
       finding_id: finding.id,
-      survived: false,
+      survived: staticFailure.survived,
       status: staticFailure.status,
       method: 'deterministic_static_gate',
       evidence: preserveForTrace(staticFailure.attempts[0]?.evidence),
@@ -920,6 +964,7 @@ export async function falsifyFinding(
       falsification: staticFailureWithDeployment,
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
+      ...(provenance ? { provenance } : {}),
       reasoning: finding.reasoning
         ? {
             ...finding.reasoning,
@@ -927,8 +972,12 @@ export async function falsifyFinding(
               ...finding.reasoning.evidence_against,
               staticFailure.attempts[0]?.evidence ?? 'deterministic static gate failed',
             ],
-            resolution: 'rejected_by_falsifier',
-            resolution_reason: staticFailure.attempts[0]?.description ?? 'deterministic static gate failed',
+            // The scope-provenance gate's typed outcome SURVIVES as
+            // needs-context — only true failures are rejections.
+            resolution: staticFailure.survived ? 'reported' : 'rejected_by_falsifier',
+            resolution_reason: staticFailure.reportabilityBlocker
+              ?? staticFailure.attempts[0]?.description
+              ?? 'deterministic static gate failed',
           }
         : undefined,
     };
@@ -953,7 +1002,7 @@ export async function falsifyFinding(
       evidence: preserveForTrace(citationFailure.attempts[0]?.evidence),
       deployment_status: deployment.status,
     });
-    return {
+    return attachProvenance({
       ...finding,
       falsification: failureWithDeployment,
       deploymentStatus: deployment.status,
@@ -969,7 +1018,7 @@ export async function falsifyFinding(
             resolution_reason: 'failed-validation: invented-graph-citation',
           }
         : undefined,
-    };
+    });
   }
 
   // Source-read deterministic gate. Reads the candidate's own cited file
@@ -998,7 +1047,7 @@ export async function falsifyFinding(
       evidence: preserveForTrace(sourceReadFailure.attempts[0]?.evidence),
       deployment_status: deployment.status,
     });
-    return {
+    return attachProvenance({
       ...finding,
       falsification: failureWithDeployment,
       deploymentStatus: deployment.status,
@@ -1014,7 +1063,7 @@ export async function falsifyFinding(
             resolution_reason: sourceReadFailure.attempts[0]?.description ?? 'source-read gate',
           }
         : undefined,
-    };
+    });
   }
 
   // CATEGORICAL pre-filter: program-published out-of-scope attack classes.
@@ -1041,7 +1090,7 @@ export async function falsifyFinding(
         method: 'out_of_scope_attack_class_filter',
         excluded_class: excluded.label,
       });
-      return {
+      return attachProvenance({
         ...finding,
         falsification: {
           finding_id: finding.id,
@@ -1059,7 +1108,7 @@ export async function falsifyFinding(
         proofStatus: 'disproved',
         proofLevel: 'static',
         reportabilityBlocker: `Out-of-scope attack class (${excluded.label}): ${preserveForTrace(excluded.evidence)}`,
-      };
+      });
     }
   }
 
@@ -1095,7 +1144,7 @@ export async function falsifyFinding(
       overlap_ratio: historicalMatch.overlapRatio,
       deployment_status: deployment.status,
     });
-    return {
+    return attachProvenance({
       ...finding,
       falsification: {
         finding_id: finding.id,
@@ -1129,7 +1178,7 @@ export async function falsifyFinding(
             resolution_reason: `Audit re-discovery (historical exploit class match)`,
           }
         : undefined,
-    };
+    });
   }
 
   // TWO-TIER notABug DEMOTION.
@@ -1188,7 +1237,7 @@ export async function falsifyFinding(
       matched_fields: killTypedMatch.matchedFields,
       deployment_status: deployment.status,
     });
-    return {
+    return attachProvenance({
       ...finding,
       falsification: {
         finding_id: finding.id,
@@ -1222,7 +1271,7 @@ export async function falsifyFinding(
             resolution_reason: `Auto-demoted: typed not_a_bug rule '${killTypedMatch.rule.id}' (verdict=kill)`,
           }
         : undefined,
-    };
+    });
   }
 
   const proseRules = protocolEntry?.notABug ?? [];
@@ -1269,7 +1318,7 @@ export async function falsifyFinding(
           phrase_hits: tightPhraseHits,
           overlap_ratio: tightOverlap.ratio,
         });
-        return {
+        return attachProvenance({
           ...finding,
           falsification: {
             finding_id: finding.id,
@@ -1287,7 +1336,7 @@ export async function falsifyFinding(
           proofStatus: 'disproved',
           proofLevel: 'static',
           reportabilityBlocker: `Documented design (auto-rejected): ${preserveForTrace(matchedRule)}`,
-        };
+        });
       }
     }
 
@@ -1313,13 +1362,13 @@ export async function falsifyFinding(
         method: 'not_a_bug_context_downgrade',
         matched_rule: preserveForTrace(matchedRule),
       });
-      return {
+      return attachProvenance({
         ...finding,
         falsification: result,
         proofStatus: result.status,
         proofLevel: result.proofLevel,
         reportabilityBlocker: result.reportabilityBlocker,
-      };
+      });
     }
 
     tracer.endSpan(spanId, {
@@ -1328,7 +1377,7 @@ export async function falsifyFinding(
       method: 'not_a_bug_pre_filter',
       matched_rule: preserveForTrace(matchedRule),
     });
-    return {
+    return attachProvenance({
       ...finding,
       falsification: {
         finding_id: finding.id,
@@ -1354,7 +1403,7 @@ export async function falsifyFinding(
             resolution_reason: `Matches protocol library not_a_bug rule`,
           }
         : undefined,
-    };
+    });
   }
 
   const deploymentDisproval = buildDeploymentContextDisproval(finding, ctx);
@@ -1364,7 +1413,7 @@ export async function falsifyFinding(
       survived: false,
       method: 'deployment_context_pre_filter',
     });
-    return {
+    return attachProvenance({
       ...finding,
       falsification: deploymentDisproval,
       reasoning: finding.reasoning
@@ -1378,7 +1427,7 @@ export async function falsifyFinding(
             resolution_reason: deploymentDisproval.attempts[0].description,
           }
         : undefined,
-    };
+    });
   }
 
   const taintTrace = analyzeTaintTrace(finding, ctx.callGraph);
@@ -1460,7 +1509,7 @@ export async function falsifyFinding(
       cost_usd: result.costUsd,
     });
 
-    return {
+    return attachProvenance({
       ...finding,
       ...(validatedSeverity ? { severity: validatedSeverity } : {}),
       falsification: parsed,
@@ -1497,7 +1546,7 @@ export async function falsifyFinding(
                   .join('; '),
           }
         : undefined,
-    };
+    });
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     tracer.endSpan(spanId, {
@@ -1508,7 +1557,7 @@ export async function falsifyFinding(
       error: errorMsg,
     });
 
-    return {
+    return attachProvenance({
       ...finding,
       falsification: buildValidationIssueResult(
         finding,
@@ -1517,7 +1566,7 @@ export async function falsifyFinding(
         'Validator execution failed due to provider/runtime error',
         `Error: ${errorMsg}`,
       ),
-    };
+    });
   }
 }
 
@@ -1564,7 +1613,7 @@ export async function falsifyAll(
   const results: FindingV2[] = settled.map((s, i) => {
     if (s.status === 'fulfilled') return s.value;
     // Defensive: should never reach here, but if it does, finding is not confirmed.
-    return {
+    const failed: FindingV2 = {
       ...findings[i],
       falsification: buildValidationIssueResult(
         findings[i],
@@ -1574,6 +1623,17 @@ export async function falsifyAll(
         s.reason instanceof Error ? s.reason.message : String(s.reason),
       ),
     };
+    // Keep provenance attached even on the defensive error path when the
+    // cited file's bytes were loaded under a scoped policy.
+    const provenance = ctx.accessPolicy?.scoped
+      ? resolveCandidateProvenance(
+          findings[i].file,
+          ctx.accessPolicy,
+          ctx.fileContentMap,
+          ctx.evidenceContentMap,
+        ).provenance
+      : undefined;
+    return provenance ? { ...failed, provenance } : failed;
   });
 
   const survived = results.filter((f) => {

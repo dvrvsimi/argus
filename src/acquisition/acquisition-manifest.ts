@@ -33,6 +33,7 @@
 import { readFile, readdir } from 'fs/promises';
 import { existsSync, realpathSync, statSync, type Dirent } from 'fs';
 import { isAbsolute, join, posix, relative } from 'path';
+import { ScopeResolutionError } from '../context/scope-resolver.js';
 
 /** One acquisition-manifest entry: an in-scope deployed contract. */
 export interface AcquisitionManifestEntry {
@@ -91,22 +92,47 @@ function isManifestEntry(value: unknown): value is AcquisitionManifestEntry {
   return typeof v.entry === 'string' && v.entry.length > 0;
 }
 
-/** Parse a manifest file's bytes into entries. Returns [] on any error so a
- * malformed manifest degrades gracefully rather than killing the audit. */
-function parseManifest(raw: string): AcquisitionManifestEntry[] {
+/** Parse a manifest file's bytes into entries.
+ *
+ * Fail-closed (roadmap Phase 1.1/1.2): a FOUND manifest is an authoritative
+ * scope declaration, so malformed bytes (invalid JSON, non-array payload, an
+ * EMPTY array, or an array with no usable entries) throw
+ * {@link ScopeResolutionError} instead of degrading to a silent whole-repo
+ * fallback. Individual entries missing `entry` are dropped (tolerant of
+ * extra/partial fields); entries pointing at stale or escaping paths are
+ * skipped later during resolution. */
+function parseManifest(raw: string, manifestPath: string): AcquisitionManifestEntry[] {
   let data: unknown;
   try {
     data = JSON.parse(raw);
-  } catch {
-    return [];
+  } catch (e) {
+    throw new ScopeResolutionError(
+      `Acquisition manifest ${manifestPath} is malformed (invalid JSON): ${e instanceof Error ? e.message : String(e)}`,
+    );
   }
-  if (!Array.isArray(data)) return [];
-  return data.filter(isManifestEntry).map((e) => ({
+  if (!Array.isArray(data)) {
+    throw new ScopeResolutionError(
+      `Acquisition manifest ${manifestPath} is malformed: expected a JSON array of {contract, address, entry} entries`,
+    );
+  }
+  const entries = data.filter(isManifestEntry).map((e) => ({
     contract: typeof e.contract === 'string' ? e.contract : '',
     address: typeof e.address === 'string' ? e.address : '',
     files: typeof e.files === 'number' ? e.files : undefined,
     entry: e.entry,
   }));
+  if (entries.length === 0) {
+    // A found-but-empty manifest (`[]`, or an array where no entry has a
+    // usable `entry` path) is indistinguishable from "no manifest" if we
+    // silently skip it — that fails OPEN into whole-repo selection even
+    // though an authoritative declaration exists on disk. Fail closed.
+    throw new ScopeResolutionError(
+      data.length === 0
+        ? `Acquisition manifest ${manifestPath} is malformed: manifest is an empty array (found-but-empty manifests are not a valid scope declaration)`
+        : `Acquisition manifest ${manifestPath} is malformed: no entry has a usable \`entry\` path`,
+    );
+  }
+  return entries;
 }
 
 /**
@@ -121,14 +147,20 @@ export async function discoverManifests(rootPath: string): Promise<DiscoveredMan
   const tryDir = async (absDir: string, dirRel: string): Promise<void> => {
     const manifestPath = join(absDir, MANIFEST_FILENAME);
     if (!existsSync(manifestPath)) return;
+    // A discovered manifest is an authoritative scope declaration: unreadable
+    // or malformed bytes fail closed (ScopeResolutionError propagates) rather
+    // than silently falling back to broad whole-repo behavior.
+    let raw: string;
     try {
-      const raw = await readFile(manifestPath, 'utf-8');
-      const entries = parseManifest(raw);
-      if (entries.length > 0) {
-        found.push({ dirRel, manifestPath, entries });
-      }
-    } catch {
-      // unreadable manifest — skip, fall back to broad behavior
+      raw = await readFile(manifestPath, 'utf-8');
+    } catch (e) {
+      throw new ScopeResolutionError(
+        `Acquisition manifest ${manifestPath} exists but is unreadable: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+    const entries = parseManifest(raw, manifestPath);
+    if (entries.length > 0) {
+      found.push({ dirRel, manifestPath, entries });
     }
   };
 

@@ -2,6 +2,12 @@ import { existsSync } from 'fs';
 import { isAbsolute, join, resolve, sep } from 'path';
 
 import type { CallGraph } from '../context/deterministic.js';
+import {
+  classifyPolicyPath,
+  type PolicyPathClass,
+  type RepositoryAccessPolicy,
+} from '../context/repository-access-policy.js';
+import { isExplicitScopeKind } from '../context/scope-resolver.js';
 import type {
   DeploymentStatus,
   FalsificationResult,
@@ -116,7 +122,10 @@ export interface DeploymentStatusResult {
  *   - file on disk but NOT in fileContentMap → `local-only` (the file
  *     exists in the local repo / `main` branch but is outside the
  *     pre-loaded scope — typical for upcoming-but-unshipped code; this
- *     is the F1-class pre-deployment regression case)
+ *     is the F1-class pre-deployment regression case). Under a SCOPED
+ *     access policy this applies only to primary-scoped files;
+ *     evidence-only / undeclared citations are `unknown` (scope risk),
+ *     never `local-only`.
  *   - file neither in map nor on disk under repoPath → `unknown` (we
  *     can't make a deployment claim; the static gate will reject for
  *     other reasons, but this keeps the deployment tag honest)
@@ -131,12 +140,44 @@ export interface DeploymentStatusResult {
  */
 export function detectDeploymentStatus(
   finding: FindingV2,
-  ctx: { fileContentMap: Map<string, string>; repoPath?: string },
+  ctx: {
+    fileContentMap: Map<string, string>;
+    repoPath?: string;
+    /**
+     * Scoped repository access policy (roadmap §1.3). When present and
+     * scoped, only PRIMARY-scoped files keep the `local-only`
+     * pre-deployment-regression semantics; evidence-only and undeclared
+     * citations are scope risk and are tagged `unknown` instead — they must
+     * never be laundered through the pre-deployment-regression bucket.
+     */
+    accessPolicy?: RepositoryAccessPolicy | null;
+  },
 ): DeploymentStatusResult {
   if (ctx.fileContentMap.has(finding.file)) {
     return {
       status: 'deployed',
       evidence: `file is in pre-loaded scope set (treated as deployed surface): ${finding.file}`,
+    };
+  }
+  if (ctx.accessPolicy?.scoped) {
+    const cls = classifyPolicyPath(ctx.accessPolicy, finding.file);
+    if (cls !== 'primary') {
+      return {
+        status: 'unknown',
+        evidence: `cited file is ${cls === 'evidence' ? 'supporting-evidence only' : `outside the declared audit scope (${cls})`} — not part of the reportable primary surface (file: ${finding.file})`,
+      };
+    }
+    // Primary-scoped but not pre-loaded (recon narrowing / transitive
+    // import follow): the legitimate F1-class pre-deployment case.
+    if (ctx.repoPath && fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
+      return {
+        status: 'local-only',
+        evidence: `primary-scoped file exists on disk outside pre-loaded scope set — likely pre-deployment regression (file: ${finding.file})`,
+      };
+    }
+    return {
+      status: 'unknown',
+      evidence: `primary-scoped file not pre-loaded and not present on disk under repoPath: ${finding.file}`,
     };
   }
   if (ctx.repoPath && fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
@@ -168,6 +209,51 @@ function failedStaticResult(finding: FindingV2, traceId: string, reasons: string
   };
 }
 
+/**
+ * Typed outcome for findings whose cited file is evidence-only, outside
+ * the declared scope, or primary-declared but never loaded under a SCOPED
+ * repository access policy (roadmap §1.3): NOT reportable, but not a
+ * validation failure either — the finding survives as `needs-context` with
+ * the scope classification recorded in the reportability blocker, so it
+ * stays visible as scope risk instead of being laundered through the
+ * pre-deployment-regression bucket or silently passing through the old
+ * on-disk-existence warning.
+ *
+ * `primary-unloaded` (roadmap §1.3, primary-only promotion invariant): the
+ * cited file IS declared primary, but its bytes were never loaded, so no
+ * content-hashed provenance can exist. Without provenance the claim must
+ * not proceed as reportable — this is the same typed outcome family as
+ * evidence/undeclared citations, and it mirrors the candidate-promotion
+ * gate so a claim cannot be blocked as a candidate yet accepted via
+ * report_finding.
+ */
+function scopeCitationResult(
+  finding: FindingV2,
+  traceId: string,
+  policyClass: PolicyPathClass | 'primary-unloaded',
+  scopeSource: string,
+): FalsificationResult {
+  const blocker = policyClass === 'evidence'
+    ? `cited file is supporting-evidence only under the declared scope ('${scopeSource}') — evidence can strengthen or disprove a primary claim but cannot originate a reportable primary finding: ${finding.file}`
+    : policyClass === 'primary-unloaded'
+      ? `cited file is declared primary under the declared scope ('${scopeSource}') but its bytes were never loaded — no content-hashed provenance exists, so the claim cannot proceed as reportable: ${finding.file}`
+      : `cited file is outside the declared audit scope ('${scopeSource}', classification: ${policyClass}) — cannot originate a reportable primary finding: ${finding.file}`;
+  return {
+    finding_id: finding.id,
+    trace_id: traceId,
+    survived: true,
+    status: 'needs-context',
+    proofLevel: 'none',
+    reportabilityBlocker: blocker,
+    attempts: [{
+      method: 'invariant_check',
+      description: 'Deterministic scope-provenance gate',
+      result: 'inconclusive',
+      evidence: blocker,
+    }],
+  };
+}
+
 export function runStaticFindingChecks(
   finding: FindingV2,
   ctx: {
@@ -182,6 +268,16 @@ export function runStaticFindingChecks(
      * findings on that basis throws away real cross-file bugs.
      */
     repoPath?: string;
+    /**
+     * Scoped repository access policy (roadmap §1.3). When present and
+     * scoped, the on-disk-existence fail-open above NO LONGER applies:
+     * evidence-only and undeclared/excluded citations become a typed
+     * `needs-context` outcome ({@link scopeCitationResult}), and a
+     * primary-declared file whose bytes were never loaded is routed to the
+     * same typed family (`primary-unloaded`) because no content-hashed
+     * provenance can exist for it.
+     */
+    accessPolicy?: RepositoryAccessPolicy | null;
   },
   traceId: string,
 ): FalsificationResult | null {
@@ -199,21 +295,49 @@ export function runStaticFindingChecks(
     //   (b) the cited path doesn't exist on disk under the repo root at all.
     // Anything else is a warning, not a blocker — the finding still goes
     // through to the LLM falsifier, which can read the file itself.
-    if (isCategoricallyOutOfScope(finding.file)) {
+    //
+    // Roadmap §1.3 refinement: under a SCOPED access policy, (b)'s fail-open
+    // is removed entirely. Evidence-only and undeclared/excluded citations
+    // are a typed needs-context outcome, and a PRIMARY-declared file whose
+    // bytes were never loaded can never carry content-hashed provenance —
+    // it is routed to the same typed needs-context family rather than
+    // proceeding as reportable on a bare on-disk-existence check. (The
+    // explicit lib/-style declaration override only decides whether the
+    // categorical rejection applies; it does NOT resurrect the fail-open.)
+    const policyClass = ctx.accessPolicy?.scoped
+      ? classifyPolicyPath(ctx.accessPolicy, finding.file)
+      : null;
+    // Fix (explicit lib/ override): an EXPLICIT operator/authoritative scope
+    // declaration (caller globs, scope file, contest.json, manifest,
+    // Immunefi) that names the file as primary — even a lib/ or test-like
+    // path — is the operator's statement of authorization and overrides the
+    // categorical build-artifact/test-path rejection. Auto-detected scopes
+    // and undeclared citations keep the categorical rejection.
+    const explicitPrimary =
+      policyClass === 'primary' && isExplicitScopeKind(ctx.accessPolicy?.scopeKind);
+    if (!explicitPrimary && isCategoricallyOutOfScope(finding.file)) {
       reasons.push(`finding references file in categorically out-of-scope path: ${finding.file} (test/mock/external/build artifact)`);
-    } else if (ctx.repoPath) {
-      // We have a repoPath — verify the file is on disk. Missing-on-disk is
-      // a hard reject (hunter cited a path that doesn't exist).
-      if (!fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
-        reasons.push(`finding references file not present on disk: ${finding.file}`);
-      } else {
-        warnings.push(`finding references file outside pre-loaded scope set (${finding.file}) — file exists on disk; hunter likely followed a transitive import`);
-      }
     } else {
-      // No repoPath — preserve legacy behavior so old call sites stay safe.
-      // The orchestrator threads repoPath through; only fixtures / unit
-      // tests hit this branch.
-      reasons.push(`finding references file not loaded in audit scope: ${finding.file}`);
+      if (policyClass === 'primary') {
+        return scopeCitationResult(finding, traceId, 'primary-unloaded', ctx.accessPolicy!.scopeSource);
+      }
+      if (policyClass) {
+        return scopeCitationResult(finding, traceId, policyClass, ctx.accessPolicy!.scopeSource);
+      }
+      if (ctx.repoPath) {
+        // We have a repoPath — verify the file is on disk. Missing-on-disk is
+        // a hard reject (hunter cited a path that doesn't exist).
+        if (!fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
+          reasons.push(`finding references file not present on disk: ${finding.file}`);
+        } else {
+          warnings.push(`finding references file outside pre-loaded scope set (${finding.file}) — file exists on disk; hunter likely followed a transitive import`);
+        }
+      } else {
+        // No repoPath — preserve legacy behavior so old call sites stay safe.
+        // The orchestrator threads repoPath through; only fixtures / unit
+        // tests hit this branch.
+        reasons.push(`finding references file not loaded in audit scope: ${finding.file}`);
+      }
     }
   }
 

@@ -12,6 +12,15 @@
  *          code matched (hunters with Read access legitimately follow
  *          transitive imports).
  *
+ * SEMANTICS CHANGE (roadmap Phase 1, §1.3 — "source provenance + primary-only
+ * promotion"): the BUG-3 fail-open (accept any on-disk file outside the
+ * pre-loaded set) now applies UNCONDITIONALLY only to whole-repo audits.
+ * Under a SCOPED repository access policy it is reserved for PRIMARY-scoped
+ * files; evidence-only and undeclared citations become a typed
+ * `needs-context` outcome (visible scope risk, never reportable) and are no
+ * longer laundered through the `local-only` / pre-deployment-regression
+ * bucket. The tests below pin BOTH halves of that contract.
+ *
  * Each test pins the post-fix contract so a future change has to actively
  * re-introduce the bug, not silently. Fixtures live under temp dirs so the
  * suite stays self-contained and doesn't depend on the Graph vendored repo
@@ -34,6 +43,11 @@ import {
 import { detectDeploymentStatus, runStaticFindingChecks } from '../../src/verify/static-checks.js';
 import { applyPoCResultsToFindings, partitionFindings } from '../../src/phases/post-hunt.js';
 import { findClaimBoundPoCObservation, type PoCFinding } from '../../src/poc/poc-generator.js';
+import {
+  buildRepositoryAccessPolicy,
+  type RepositoryAccessPolicy,
+} from '../../src/context/repository-access-policy.js';
+import type { ScopeSourceKind } from '../../src/context/scope-resolver.js';
 import type { DeterministicContext } from '../../src/context/deterministic.js';
 import type { FindingV2 } from '../../src/types/index.js';
 
@@ -70,6 +84,33 @@ function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
     },
     ...overrides,
   };
+}
+
+// ─── Scoped policy fixture (roadmap §1.3) ───────────────────────────────────
+//
+// Builds a SCOPED repository access policy over a temp repo — the shape the
+// orchestrator installs after scope resolution. Used by the rewritten
+// BUG-3/BUG-4 tests to pin the Phase 1 semantics: primary-only promotion and
+// typed needs-context outcomes for evidence/out-of-scope citations.
+
+function scopedPolicy(
+  repo: string,
+  sets: { primary?: string[]; evidence?: string[]; excluded?: string[]; kind?: ScopeSourceKind } = {},
+): RepositoryAccessPolicy {
+  return buildRepositoryAccessPolicy(repo, {
+    primaryFiles: sets.primary ?? [],
+    evidenceFiles: sets.evidence ?? [],
+    excludedFiles: sets.excluded ?? [],
+    declaration: {
+      source: 'test-scope',
+      kind: sets.kind ?? 'caller-globs',
+      platform: 'unknown',
+      includes: [],
+      excludes: [],
+      authoritative: true,
+    },
+    diagnostics: [],
+  }, new Set());
 }
 
 // ─── BUG-1: Scope resolver prefers contracts/ over build/ ───────────────────
@@ -262,9 +303,17 @@ describe('BUG-2: protocol matcher honors Immunefi slug', () => {
   });
 });
 
-// ─── BUG-3: Falsifier accepts findings whose file exists on disk ────────────
+// ─── BUG-3: Falsifier and findings whose file exists on disk ────────────────
+//
+// Phase 1 semantics change (roadmap §1.3): the original BUG-3 fix accepted
+// ANY finding whose cited file exists on disk under repoPath, even when a
+// declared scope said the file was evidence-only or undeclared. That
+// fail-open laundered out-of-scope citations into reportable findings.
+// Under a scoped policy the fail-open is now reserved for PRIMARY-scoped
+// files; evidence/undeclared citations become a typed needs-context outcome.
+// Whole-repo audits (no scoped policy) keep the original BUG-3 behavior.
 
-describe('BUG-3: falsifier static gate uses on-disk existence, not pre-loaded set', () => {
+describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', () => {
   let repo: string | undefined;
 
   afterEach(async () => {
@@ -272,11 +321,12 @@ describe('BUG-3: falsifier static gate uses on-disk existence, not pre-loaded se
     repo = undefined;
   });
 
-  it('accepts findings whose cited file exists on disk but is not in pre-loaded map', async () => {
+  it('accepts findings whose cited file exists on disk but is not in pre-loaded map (whole-repo, no scoped policy)', async () => {
     // Recreate the F1 scenario: hunter read AllocationHandler.sol via the
     // Read tool, cited a real bug in it, but the file wasn't in the
     // pre-loaded fileContentMap. Pre-fix this auto-rejected at the static
     // gate. Post-fix it passes (file is on disk, not in test/mock dir).
+    // With NO scoped policy (whole-repo audit) this behavior is unchanged.
     repo = await mkdtemp(join(tmpdir(), 'argus-falsifier-bug3-'));
     const allocHandler = 'packages/subgraph-service/contracts/libraries/AllocationHandler.sol';
     await mkdir(join(repo, 'packages/subgraph-service/contracts/libraries'), { recursive: true });
@@ -301,6 +351,92 @@ describe('BUG-3: falsifier static gate uses on-disk existence, not pre-loaded se
     // Pre-fix: would return failed-validation with 'file not loaded' blocker.
     // Post-fix: returns null (no static failure) so the LLM falsifier runs.
     expect(result).toBeNull();
+  });
+
+  it('under a scoped policy, an undeclared-cited finding becomes needs-context (not reportable, visible as scope risk)', async () => {
+    // PHASE 1 SEMANTICS CHANGE: pre-Phase-1 this finding passed the gate on
+    // on-disk existence alone. Under a declared scope the cited file is
+    // undeclared, so it can never become a reportable primary finding — it
+    // survives as needs-context with the scope classification recorded.
+    repo = await mkdtemp(join(tmpdir(), 'argus-falsifier-bug3-undeclared-'));
+    const helper = 'packages/foo/contracts/Helper.sol';
+    await mkdir(join(repo, 'packages/foo/contracts'), { recursive: true });
+    await writeFile(join(repo, helper), 'library Helper {}', 'utf-8');
+
+    const result = runStaticFindingChecks(
+      finding({ file: helper }),
+      {
+        fileContentMap: new Map(),
+        repoPath: repo,
+        accessPolicy: scopedPolicy(repo, { primary: ['contracts/InScope.sol'] }),
+      },
+      'trace',
+    );
+
+    expect(result?.status).toBe('needs-context');
+    expect(result?.survived).toBe(true);
+    expect(result?.reportabilityBlocker).toContain('outside the declared audit scope');
+    expect(result?.reportabilityBlocker).toContain(helper);
+  });
+
+  it('under a scoped policy, an evidence-cited finding becomes needs-context (evidence cannot originate a primary finding)', async () => {
+    repo = await mkdtemp(join(tmpdir(), 'argus-falsifier-bug3-evidence-'));
+    const evidenceFile = 'packages/foo/docs/AttackNotes.sol';
+    await mkdir(join(repo, 'packages/foo/docs'), { recursive: true });
+    await writeFile(join(repo, evidenceFile), 'library AttackNotes {}', 'utf-8');
+
+    const result = runStaticFindingChecks(
+      finding({ file: evidenceFile }),
+      {
+        fileContentMap: new Map(),
+        repoPath: repo,
+        accessPolicy: scopedPolicy(repo, {
+          primary: ['contracts/InScope.sol'],
+          evidence: [evidenceFile],
+        }),
+      },
+      'trace',
+    );
+
+    expect(result?.status).toBe('needs-context');
+    expect(result?.survived).toBe(true);
+    expect(result?.reportabilityBlocker).toContain('supporting-evidence');
+    expect(result?.reportabilityBlocker).toContain('cannot originate a reportable primary finding');
+  });
+
+  it('under a scoped policy, a PRIMARY-scoped file whose bytes were never loaded becomes needs-context (no provenance ⇒ not reportable)', async () => {
+    // SEMANTICS CHANGE (review fix, roadmap §1.3 primary-only invariant):
+    // pre-fix this case passed the static gate on on-disk existence alone
+    // ("legitimate transitive-import case"). But a primary-declared file
+    // whose bytes were never loaded can never carry content-hashed
+    // provenance, and the candidate-promotion gate blocks the same claim —
+    // so report_finding must not accept what promotion rejects. The finding
+    // survives as a typed needs-context outcome instead of proceeding as
+    // reportable.
+    repo = await mkdtemp(join(tmpdir(), 'argus-falsifier-bug3-primary-'));
+    const allocHandler = 'packages/subgraph-service/contracts/libraries/AllocationHandler.sol';
+    await mkdir(join(repo, 'packages/subgraph-service/contracts/libraries'), { recursive: true });
+    await writeFile(
+      join(repo, allocHandler),
+      'library AllocationHandler { function presentPOI() external {} }',
+      'utf-8',
+    );
+
+    const result = runStaticFindingChecks(
+      finding({ file: allocHandler }),
+      {
+        fileContentMap: new Map(),
+        repoPath: repo,
+        accessPolicy: scopedPolicy(repo, { primary: [allocHandler] }),
+      },
+      'trace',
+    );
+
+    expect(result?.status).toBe('needs-context');
+    expect(result?.survived).toBe(true);
+    expect(result?.reportabilityBlocker).toContain('declared primary');
+    expect(result?.reportabilityBlocker).toContain('bytes were never loaded');
+    expect(result?.reportabilityBlocker).toContain(allocHandler);
   });
 
   it('still rejects findings whose cited file truly does not exist on disk', async () => {
@@ -332,14 +468,44 @@ describe('BUG-3: falsifier static gate uses on-disk existence, not pre-loaded se
       {
         fileContentMap: new Map(),
         repoPath: repo,
+        // An AUTO-DETECTED scope that (wrongly) declared the test file
+        // primary must not rescue it — the categorical rejection runs first.
+        // Only EXPLICIT operator declarations override it (see next test).
+        accessPolicy: scopedPolicy(repo, { primary: [testPath], kind: 'auto-text' }),
       },
       'trace',
     );
 
     // Categorical reject even though the file exists — test/ is always
-    // out of scope. Same set as scope-detector.ts SCOPE_IGNORE.
+    // out of scope for auto-detected declarations.
     expect(result?.status).toBe('failed-validation');
     expect(result?.attempts[0].evidence).toContain('categorically out-of-scope');
+  });
+
+  it('an EXPLICIT declaration naming a test/lib path as primary overrides the categorical rejection (but unloaded bytes still gate to needs-context)', async () => {
+    // Roadmap §1.3 explicit-override: an operator scope file that names a
+    // lib/ (or test/) path directly is the operator's statement of
+    // authorization — the static gate must NOT categorically reject it.
+    // The file's bytes were never loaded here, so the claim still cannot
+    // proceed as reportable: typed primary-unloaded needs-context.
+    repo = await mkdtemp(join(tmpdir(), 'argus-falsifier-bug3-explicit-lib-'));
+    const libPath = 'packages/foo/lib/forge-std/src/Script.sol';
+    await mkdir(join(repo, 'packages/foo/lib/forge-std/src'), { recursive: true });
+    await writeFile(join(repo, libPath), 'contract Script {}', 'utf-8');
+
+    const result = runStaticFindingChecks(
+      finding({ file: libPath }),
+      {
+        fileContentMap: new Map(),
+        repoPath: repo,
+        accessPolicy: scopedPolicy(repo, { primary: [libPath], kind: 'caller-file' }),
+      },
+      'trace',
+    );
+
+    expect(result?.status).toBe('needs-context');
+    expect(result?.reportabilityBlocker).toContain('declared primary');
+    expect(result?.reportabilityBlocker).not.toContain('categorically out-of-scope');
   });
 
   it('rejects findings in build/ even when the file exists there (BUG-1 + BUG-3 interaction)', async () => {
@@ -438,6 +604,12 @@ describe('BUG-3: falsifier static gate uses on-disk existence, not pre-loaded se
 // with a distinct `deploymentStatus: 'local-only'` tag AND get routed to the
 // dedicated `pre-deployment-regression` falsification bucket so it isn't
 // conflated with generic needs-context noise.
+//
+// PHASE 1 SEMANTICS CHANGE (roadmap §1.3): under a scoped access policy the
+// `local-only` tag is reserved for PRIMARY-scoped files that weren't
+// pre-loaded. Evidence-only and undeclared citations tag `unknown` — they
+// are scope risk, never pre-deployment regressions. Whole-repo audits keep
+// the original on-disk ⇒ local-only semantics.
 
 describe('BUG-4: deployment status tag separates F1-class from generic needs-context', () => {
   let repo: string | undefined;
@@ -462,12 +634,14 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     expect(status.evidence).toContain(allocHandler);
   });
 
-  it('tags a finding citing a file that exists on disk but is OUTSIDE the pre-loaded scope as `local-only` (F1 case)', async () => {
+  it('tags a finding citing a file that exists on disk but is OUTSIDE the pre-loaded scope as `local-only` (F1 case, whole-repo)', async () => {
     // F1 reproduction: AllocationHandler.sol on disk (it's on the `main`
     // branch in the repo), but the orchestrator did not pre-load it because
     // the deployed proxy implementation is at a different file. Pre-fix:
     // there was no way to distinguish this from a generic needs-context
     // finding. Post-fix: deploymentStatus=local-only.
+    // NOTE: this pins WHOLE-REPO semantics (no scoped policy). Scoped
+    // audits refine this per roadmap §1.3 — see the scoped tests below.
     repo = await mkdtemp(join(tmpdir(), 'argus-deploy-bug4-local-'));
     const allocHandler = 'packages/subgraph-service/contracts/libraries/AllocationHandler.sol';
     await mkdir(join(repo, 'packages/subgraph-service/contracts/libraries'), { recursive: true });
@@ -485,6 +659,66 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     expect(status.status).toBe('local-only');
     expect(status.evidence).toContain('pre-deployment regression');
     expect(status.evidence).toContain(allocHandler);
+  });
+
+  it('under a scoped policy, keeps `local-only` for PRIMARY-scoped files that were not pre-loaded (F1 preserved)', async () => {
+    // The legitimate pre-deployment-regression case Phase 1 preserves: the
+    // cited file IS declared primary scope, the orchestrator just didn't
+    // load it (recon narrowing) — locally-present vs deployed distinction
+    // stays meaningful here.
+    repo = await mkdtemp(join(tmpdir(), 'argus-deploy-bug4-scoped-local-'));
+    const allocHandler = 'packages/subgraph-service/contracts/libraries/AllocationHandler.sol';
+    await mkdir(join(repo, 'packages/subgraph-service/contracts/libraries'), { recursive: true });
+    await writeFile(
+      join(repo, allocHandler),
+      'library AllocationHandler { function presentPOI() external {} }',
+      'utf-8',
+    );
+
+    const status = detectDeploymentStatus(
+      finding({ file: allocHandler }),
+      {
+        fileContentMap: new Map(),
+        repoPath: repo,
+        accessPolicy: scopedPolicy(repo, { primary: [allocHandler] }),
+      },
+    );
+
+    expect(status.status).toBe('local-only');
+    expect(status.evidence).toContain('pre-deployment regression');
+  });
+
+  it('under a scoped policy, NEVER launders evidence/undeclared citations through `local-only`', async () => {
+    // Phase 1 release-blocking invariant: out-of-scope and evidence-only
+    // citations are scope risk, not F1-class pre-deployment regressions.
+    // They tag `unknown` with the scope classification recorded.
+    repo = await mkdtemp(join(tmpdir(), 'argus-deploy-bug4-scoped-oos-'));
+    const undeclared = 'packages/foo/contracts/Helper.sol';
+    const evidenceFile = 'packages/foo/docs/Notes.sol';
+    await mkdir(join(repo, 'packages/foo/contracts'), { recursive: true });
+    await mkdir(join(repo, 'packages/foo/docs'), { recursive: true });
+    await writeFile(join(repo, undeclared), 'library Helper {}', 'utf-8');
+    await writeFile(join(repo, evidenceFile), 'library Notes {}', 'utf-8');
+
+    const policy = scopedPolicy(repo, {
+      primary: ['contracts/InScope.sol'],
+      evidence: [evidenceFile],
+    });
+
+    const undeclaredStatus = detectDeploymentStatus(
+      finding({ file: undeclared }),
+      { fileContentMap: new Map(), repoPath: repo, accessPolicy: policy },
+    );
+    expect(undeclaredStatus.status).toBe('unknown');
+    expect(undeclaredStatus.status).not.toBe('local-only');
+    expect(undeclaredStatus.evidence).toContain('outside the declared audit scope');
+
+    const evidenceStatus = detectDeploymentStatus(
+      finding({ file: evidenceFile }),
+      { fileContentMap: new Map(), repoPath: repo, accessPolicy: policy },
+    );
+    expect(evidenceStatus.status).toBe('unknown');
+    expect(evidenceStatus.evidence).toContain('supporting-evidence only');
   });
 
   it('tags a finding whose file is neither in scope nor on disk as `unknown`', async () => {
@@ -512,13 +746,14 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     expect(status.evidence).toContain('no repoPath supplied');
   });
 
-  it('preserves the F1 case end-to-end: static gate passes AND deployment tag is `local-only`', async () => {
-    // Composite check: this is the exact F1 flow. The hunter cited
-    // AllocationHandler.sol; the file is on disk; the orchestrator did
-    // NOT pre-load it. The static gate must let the finding flow through
-    // (BUG-3) AND the deployment detector must label it local-only so
-    // downstream code can promote the survivor to pre-deployment-regression
-    // instead of leaving it in needs-context.
+  it('F1 case end-to-end under a scoped policy after the provenance fix: static gate routes to needs-context AND deployment tag is `local-only`', async () => {
+    // SEMANTICS CHANGE (review fix): pre-fix, the F1 flow passed the static
+    // gate on on-disk existence and could be promoted to
+    // pre-deployment-regression after LLM validation. Post-fix the static
+    // gate routes primary-declared-but-never-loaded citations to the typed
+    // needs-context family (no content-hashed provenance ⇒ not reportable,
+    // matching the candidate-promotion gate). The deployment detector still
+    // labels the file local-only so the scope risk stays honestly tagged.
     repo = await mkdtemp(join(tmpdir(), 'argus-deploy-bug4-composite-'));
     const allocHandler = 'packages/subgraph-service/contracts/libraries/AllocationHandler.sol';
     await mkdir(join(repo, 'packages/subgraph-service/contracts/libraries'), { recursive: true });
@@ -529,16 +764,47 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     );
 
     const fileContentMap = new Map<string, string>();
-    const ctx = { fileContentMap, repoPath: repo };
+    const ctx = {
+      fileContentMap,
+      repoPath: repo,
+      accessPolicy: scopedPolicy(repo, { primary: [allocHandler] }),
+    };
     const f = finding({ file: allocHandler });
 
     const staticResult = runStaticFindingChecks(f, ctx, 'trace');
     const deploymentResult = detectDeploymentStatus(f, ctx);
 
-    // Static gate: PASSES (BUG-3 contract)
-    expect(staticResult).toBeNull();
-    // Deployment tag: local-only (BUG-4 contract)
+    // Static gate: typed needs-context (primary-unloaded — no provenance)
+    expect(staticResult?.status).toBe('needs-context');
+    expect(staticResult?.survived).toBe(true);
+    expect(staticResult?.reportabilityBlocker).toContain('bytes were never loaded');
+    // Deployment tag: local-only (BUG-4 contract preserved)
     expect(deploymentResult.status).toBe('local-only');
+  });
+
+  it('under a scoped policy, an undeclared citation gets needs-context from the static gate AND `unknown` deployment tag', async () => {
+    // Composite scope-risk flow: the reverse of the F1 case. The cited file
+    // exists on disk but is undeclared — pre-Phase-1 this passed the gate
+    // and tagged local-only. Now: typed needs-context + unknown.
+    repo = await mkdtemp(join(tmpdir(), 'argus-deploy-bug4-composite-oos-'));
+    const helper = 'packages/foo/contracts/Helper.sol';
+    await mkdir(join(repo, 'packages/foo/contracts'), { recursive: true });
+    await writeFile(join(repo, helper), 'library Helper {}', 'utf-8');
+
+    const ctx = {
+      fileContentMap: new Map<string, string>(),
+      repoPath: repo,
+      accessPolicy: scopedPolicy(repo, { primary: ['contracts/InScope.sol'] }),
+    };
+    const f = finding({ file: helper });
+
+    const staticResult = runStaticFindingChecks(f, ctx, 'trace');
+    const deploymentResult = detectDeploymentStatus(f, ctx);
+
+    expect(staticResult?.status).toBe('needs-context');
+    expect(staticResult?.survived).toBe(true);
+    expect(staticResult?.reportabilityBlocker).toContain('outside the declared audit scope');
+    expect(deploymentResult.status).toBe('unknown');
   });
 
   it('does not surface categorically out-of-scope paths (tests/, mocks/) as `local-only`', async () => {

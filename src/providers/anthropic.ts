@@ -12,7 +12,8 @@
  * MCP servers, session resume, abort control, and structured outputs.
  */
 
-import { AbortError, query, type Query } from '@anthropic-ai/claude-agent-sdk';
+import { AbortError, createSdkMcpServer, query, tool as sdkTool, type Query } from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
 import type {
   ModelProvider,
   ModelCallOptions,
@@ -20,6 +21,8 @@ import type {
   ToolCallRecord,
 } from './types.js';
 import { joinCacheableUserPrompt } from './transport-helpers.js';
+import { createScopedFileTools } from '../utils/file-tools.js';
+import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { Tracer } from '../trace/tracer.js';
 import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
 
@@ -170,6 +173,73 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+// ─── Scoped file-tool MCP server (roadmap §1.3) ─────────────────────────────
+//
+// When an access policy is attached to the call, the unrestricted SDK
+// built-in Read/Grep/Glob are DISABLED and the Argus-owned scope-enforcing
+// variants (utils/file-tools.ts createScopedFileTools) are exposed instead
+// through an in-process SDK MCP server — the same mechanism engine/tools.ts
+// uses for report_finding. Tool policy logic lives in the file-tools layer;
+// this is only the SDK-shaped wiring.
+
+const SCOPED_FILE_TOOL_SERVER = 'argus_scope';
+const SCOPED_FILE_TOOL_NAMES = ['Read', 'Grep', 'Glob'].map(
+  (name) => `mcp__${SCOPED_FILE_TOOL_SERVER}__${name}`,
+);
+
+const ScopedReadShape = {
+  file_path: z.string().describe('Path to the file to read.'),
+  offset: z.number().optional().describe('1-indexed line number to start reading from.'),
+  limit: z.number().optional().describe('Maximum number of lines to read (max 2000).'),
+};
+
+const ScopedGrepShape = {
+  pattern: z.string().describe('Regex pattern to search for.'),
+  path: z.string().optional().describe('File or directory to search in.'),
+  glob: z.string().optional().describe('Glob filter for files.'),
+  output_mode: z
+    .enum(['content', 'files_with_matches', 'count'])
+    .optional()
+    .describe('Whether to return matching lines, matching file paths, or counts.'),
+  head_limit: z.number().optional().describe('Maximum number of results to return. Use 0 for unlimited.'),
+  offset: z.number().optional().describe('Number of leading results to skip.'),
+  '-i': z.boolean().optional().describe('Case-insensitive search.'),
+  '-n': z.boolean().optional().describe('Show line numbers in content mode.'),
+};
+
+const ScopedGlobShape = {
+  pattern: z.string().describe('Glob pattern to match.'),
+  path: z.string().optional().describe('Directory to search in.'),
+};
+
+function createScopedFileToolServer(policy: RepositoryAccessPolicy) {
+  const defs = createScopedFileTools(policy);
+  const shapes = {
+    Read: ScopedReadShape,
+    Grep: ScopedGrepShape,
+    Glob: ScopedGlobShape,
+  } as const;
+  const tools = defs.map((def) =>
+    sdkTool(
+      def.name,
+      def.description,
+      shapes[def.name as keyof typeof shapes],
+      async (args) => {
+        const result = await def.handler(args as Record<string, unknown>);
+        return {
+          content: result.content.map((c) => ({ type: 'text' as const, text: c.text })),
+          ...(result.isError ? { isError: true } : {}),
+        };
+      },
+    ),
+  );
+  return createSdkMcpServer({
+    name: SCOPED_FILE_TOOL_SERVER,
+    version: '1.0.0',
+    tools,
+  });
+}
+
 // ─── Anthropic Provider ─────────────────────────────────────────────────────
 
 export class AnthropicProvider implements ModelProvider {
@@ -230,22 +300,38 @@ export class AnthropicProvider implements ModelProvider {
     // Hoisted out of the loop: same closure every attempt, just different
     // AbortController per attempt.
     const consumeResult = async (abortController: AbortController): Promise<void> => {
-      // Built-in tools to enable when cwd is set
-      const builtInTools = options.cwd ? ['Read', 'Grep', 'Glob'] : [];
+      // Scope enforcement (roadmap §1.3): when an access policy is attached,
+      // the unrestricted SDK built-in Read/Grep/Glob are replaced by the
+      // Argus-owned scoped tools, served over an in-process MCP server.
+      // No policy ⇒ today's whole-repo built-in behavior (non-orchestrator
+      // call paths).
+      const scopedServer =
+        options.accessPolicy && options.cwd
+          ? createScopedFileToolServer(options.accessPolicy)
+          : null;
+      const scopedToolNames = scopedServer ? SCOPED_FILE_TOOL_NAMES : [];
+
+      // Built-in tools to enable when cwd is set (skipped when scoped tools
+      // are active — the built-ins have no per-path scope restriction).
+      const builtInTools = options.cwd && !scopedServer ? ['Read', 'Grep', 'Glob'] : [];
 
       // allowedTools is constructed by sdk-client and passed here.
       // We add built-in tools since they also need to be in the allowlist.
       const allAllowedTools = [
         ...(options.allowedTools ?? []),
         ...builtInTools,
+        ...scopedToolNames,
       ];
 
       // MCP servers are passed directly from options.
       // Type assertion needed because ModelCallOptions.mcpServers is
       // Record<string, unknown> but SDK expects specific McpServerConfig
       // types. Callers provide correctly typed configs.
-      const hasMcpServers =
-        options.mcpServers && Object.keys(options.mcpServers).length > 0;
+      const mcpServers = {
+        ...(options.mcpServers ?? {}),
+        ...(scopedServer ? { [SCOPED_FILE_TOOL_SERVER]: scopedServer } : {}),
+      };
+      const hasMcpServers = Object.keys(mcpServers).length > 0;
 
       const effectiveMaxTurns = options.maxTurns ?? 1;
       if (process.env.ARGUS_DEBUG_TURNS === 'true') {
@@ -291,7 +377,7 @@ export class AnthropicProvider implements ModelProvider {
           // needed for these embedded model calls.
           settingSources: [],
           tools: builtInTools,
-          mcpServers: hasMcpServers ? (options.mcpServers as any) : undefined,
+          mcpServers: hasMcpServers ? (mcpServers as any) : undefined,
           allowedTools: allAllowedTools,
           maxTurns: effectiveMaxTurns,
           permissionMode: 'dontAsk',

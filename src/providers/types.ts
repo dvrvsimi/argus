@@ -6,6 +6,7 @@
  */
 
 import type { Tracer } from '../trace/tracer.js';
+import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 
 // ─── Effort Levels ──────────────────────────────────────────────────────────
 
@@ -75,6 +76,15 @@ export interface ModelCallOptions {
   maxTurns?: number;
   /** Working directory — enables built-in file tools when set. */
   cwd?: string;
+  /**
+   * Repository access policy (roadmap §1.3). When set alongside `cwd`,
+   * providers replace unrestricted repo file tools with Argus-owned
+   * scope-enforcing Read/Grep/Glob (or a staged mirror for native Codex):
+   * excluded paths are denied, undeclared paths are denied when a scope was
+   * declared, and evidence reads are tagged `supporting-evidence`. When
+   * unset, providers keep their whole-repo behavior.
+   */
+  accessPolicy?: RepositoryAccessPolicy;
   /** Effort level for this call. */
   effort?: EffortLevel;
   /** Progress callback for long-running operations. */

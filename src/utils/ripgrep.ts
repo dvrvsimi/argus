@@ -56,7 +56,7 @@ function ripGrepRaw(
   rgPath: string,
   rgArgs: string[],
   args: string[],
-  target: string,
+  target: string | string[],
   abortSignal: AbortSignal,
   callback: (
     error: ExecFileException | null,
@@ -66,7 +66,8 @@ function ripGrepRaw(
   singleThread = false,
 ): void {
   const threadArgs = singleThread ? ['-j', '1'] : [];
-  const fullArgs = [...rgArgs, ...threadArgs, ...args, target];
+  const targets = Array.isArray(target) ? target : [target];
+  const fullArgs = [...rgArgs, ...threadArgs, ...args, ...targets];
 
   execFile(
     rgPath,
@@ -84,7 +85,7 @@ function ripGrepRaw(
 
 export async function ripGrep(
   args: string[],
-  target: string,
+  target: string | string[],
   abortSignal: AbortSignal,
 ): Promise<string[]> {
   const { rgPath, rgArgs } = await ripgrepCommand();
@@ -170,4 +171,40 @@ export async function ripGrep(
       handleResult(error, stdout, stderr, false);
     });
   });
+}
+
+let cachedTypeGlobs: Promise<Map<string, string[]>> | null = null;
+
+/**
+ * Resolve ripgrep's `--type-list` into a type-name → glob-patterns map.
+ * Used by the scoped file tools to apply `--type` filtering IN-PROCESS:
+ * when ripgrep is given explicit file targets (scope-constrained search),
+ * it does not apply type/glob filters to them, so the scoped Grep tool
+ * filters the allowed candidate set itself. Cached process-wide.
+ */
+export function ripgrepTypeGlobs(): Promise<Map<string, string[]>> {
+  if (!cachedTypeGlobs) {
+    cachedTypeGlobs = (async () => {
+      const { rgPath } = await ripgrepCommand();
+      const stdout = await new Promise<string>((resolve, reject) => {
+        execFile(
+          rgPath,
+          ['--type-list'],
+          { maxBuffer: 5_000_000 },
+          (error, out) => (error ? reject(error) : resolve(out)),
+        );
+      });
+      const map = new Map<string, string[]>();
+      for (const line of stdout.split('\n')) {
+        const match = /^([^:]+):\s*(.+)$/.exec(line.trim());
+        if (!match) continue;
+        map.set(
+          match[1],
+          match[2].split(',').map((glob) => glob.trim()).filter(Boolean),
+        );
+      }
+      return map;
+    })();
+  }
+  return cachedTypeGlobs;
 }

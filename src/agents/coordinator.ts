@@ -64,7 +64,7 @@ import { auditEffortDefaults } from '../config/audit-effort.js';
 import { getRouter } from '../providers/index.js';
 import { CandidateSchema, FindingSchema, type RawCandidate, type RawFinding } from '../engine/tools.js';
 import type { Tracer } from '../trace/tracer.js';
-import type { AuditContext, FindingV2 } from '../types/index.js';
+import type { AuditContext, FindingV2, SourceProvenance } from '../types/index.js';
 import { inferReasoningFromRawFinding } from '../reasoning/chains.js';
 import { capSeverity } from '../memory/store.js';
 import { citedGraphNodes } from '../verify/static-checks.js';
@@ -193,6 +193,20 @@ function logChainHunterCitations(
 export interface CoordinatorResult {
   findings: FindingV2[];
   candidates: CandidateV2[];
+  /**
+   * Scoped-audit promotion outcome (roadmap §1.3): promotable candidates
+   * whose cited file resolves to the EVIDENCE corpus. Visible, never
+   * promoted — evidence can support a primary claim but cannot originate
+   * a reportable primary finding. Populated by the orchestrator after
+   * candidate promotion; undefined for whole-repo audits.
+   */
+  evidenceOnlyCandidates?: CandidateV2[];
+  /**
+   * Scoped-audit promotion outcome: promotable candidates citing files
+   * outside the declared scope (undeclared/excluded, or primary-declared
+   * but never loaded). Visible as scope risk, never promoted.
+   */
+  outOfScopeCandidates?: CandidateV2[];
   /** Pre-dedup count (sum across all rounds). */
   totalFindingsRaw: number;
   hunterResults: HunterRunResult[];
@@ -284,6 +298,13 @@ export interface CandidateV2 {
     score: number;
     confidence: string;
   };
+  /**
+   * Source provenance of the cited file (roadmap §1.3), resolved at
+   * promotion time against the repository access policy. Optional for
+   * backward compatibility: candidates constructed outside a scoped audit
+   * (tests, whole-repo runs) carry none.
+   */
+  provenance?: SourceProvenance;
 }
 
 export interface HunterOutputIssue {

@@ -30,7 +30,7 @@ import {
   normalizeJsonSchemaForOpenAI,
 } from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
-import { createFileTools } from '../utils/file-tools.js';
+import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
 
 // ─── Types for OpenAI Chat Completions API ─────────────────────────────────
 
@@ -259,8 +259,12 @@ export class OpenAIProvider implements ModelProvider {
   private buildTools(options: ModelCallOptions): ToolDefinition[] {
     const allTools: ToolDefinition[] = [...(options.tools ?? [])];
     if (options.cwd) {
+      // Roadmap §1.3: a scoped access policy replaces the unrestricted
+      // whole-repo tools with the scope-enforcing variants.
       allTools.push(
-        ...createFileTools(options.cwd),
+        ...(options.accessPolicy
+          ? createScopedFileTools(options.accessPolicy)
+          : createFileTools(options.cwd)),
       );
     }
     return allTools;

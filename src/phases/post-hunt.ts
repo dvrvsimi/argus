@@ -17,6 +17,7 @@ import {
 } from '../poc/poc-generator.js';
 import type { Tracer } from '../trace/tracer.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
+import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { MemoryStore } from '../memory/store.js';
 import type { CallGraph } from '../context/deterministic.js';
 import type {
@@ -190,6 +191,9 @@ export interface ExecutePostHuntInput {
   }>;
   protocolRuntimeSignals?: string[];
   allowTargetExecution?: boolean;
+  /** Scoped repository access policy + loaded evidence corpus (roadmap §1.3). */
+  accessPolicy?: RepositoryAccessPolicy | null;
+  evidenceFiles?: FileContent[];
 }
 
 export interface ExecutePostHuntResult {
@@ -244,6 +248,8 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     memoryStore: input.memoryStore,
     immunefiUrl: input.immunefiUrl,
     relationalGraph: input.relationalGraph,
+    accessPolicy: input.accessPolicy,
+    evidenceFiles: input.evidenceFiles,
     logger: input.logger,
   });
 

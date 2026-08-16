@@ -25,6 +25,10 @@ import {
 import type { Tracer } from '../trace/tracer.js';
 import { isPolicyRefusalStopReason, isPolicyRefusalText } from './refusal.js';
 import { sanitizedCodexEnv } from '../utils/child-env.js';
+import {
+  createScopedAccessMirror,
+  type ScopedAccessMirror,
+} from '../context/repository-access-policy.js';
 
 interface WrappedToolCall {
   name: string;
@@ -746,6 +750,37 @@ function maybeParseProgressLine(
   if (status) state.providerStatus = status;
 }
 
+/**
+ * Decide what filesystem root a Codex invocation should see.
+ *
+ * Scope enforcement (roadmap §1.3) applies whenever a scoped access policy
+ * exists AND the call would otherwise receive the repository as `-C` —
+ * regardless of whether native repo inspection is enabled:
+ *
+ *   - 'none':     the call gets no checkout root at all. Tool-protocol calls
+ *                 (custom tools like report_finding) only need Codex to emit
+ *                 JSON tool_calls — the tools themselves execute in-process
+ *                 (invokeLocalTools) with handlers that close over their own
+ *                 cwd — so handing Codex the checkout would be pure scope
+ *                 exposure with zero benefit.
+ *   - 'mirror':   a scoped policy is active and Codex does get a working
+ *                 root: stage the scoped-access mirror (primary + approved
+ *                 evidence only) and pass THAT as `-C`, never the checkout.
+ *   - 'checkout': whole-repo policy (no scope declared) — legacy behavior.
+ */
+export type CodexWorkingRootPlan = 'none' | 'mirror' | 'checkout';
+
+export function planCodexWorkingRoot(
+  options: Pick<ModelCallOptions, 'cwd' | 'tools' | 'accessPolicy'>,
+): CodexWorkingRootPlan {
+  if (!options.cwd) return 'none';
+  // Same predicate as shouldWrapWithToolProtocol, inlined so this planner
+  // can accept a Pick<> of ModelCallOptions.
+  if ((options.tools?.length ?? 0) > 0) return 'none';
+  if (options.accessPolicy?.scoped) return 'mirror';
+  return 'checkout';
+}
+
 async function invokeCodexAttempt(
   options: ModelCallOptions,
   prompt: string,
@@ -756,6 +791,19 @@ async function invokeCodexAttempt(
   const tempDir = await mkdtemp(join(tmpdir(), 'argus-codex-'));
   const outputPath = join(tempDir, 'last-message.txt');
   const schemaPath = schema ? join(tempDir, 'output-schema.json') : null;
+
+  // Scope enforcement (roadmap §1.3): see planCodexWorkingRoot. The mirror
+  // is staged whenever a scoped policy is active and Codex receives a
+  // working root at all — native-inspection mode is NOT a precondition.
+  let mirror: ScopedAccessMirror | null = null;
+  const rootPlan = planCodexWorkingRoot(options);
+  let effectiveCwd = options.cwd;
+  if (rootPlan === 'none') {
+    effectiveCwd = undefined;
+  } else if (rootPlan === 'mirror') {
+    mirror = await createScopedAccessMirror(options.accessPolicy!);
+    effectiveCwd = mirror.root;
+  }
 
   try {
     if (schema && schemaPath) {
@@ -782,8 +830,8 @@ async function invokeCodexAttempt(
       outputPath,
     ];
 
-    if (options.cwd) {
-      args.push('-C', options.cwd);
+    if (effectiveCwd) {
+      args.push('-C', effectiveCwd);
     }
     if (options.model) {
       args.push('--model', options.model);
@@ -798,7 +846,7 @@ async function invokeCodexAttempt(
     args.push('-');
 
     const child = spawn('codex', args, {
-      cwd: options.cwd,
+      cwd: effectiveCwd,
       env: sanitizedCodexEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -1092,6 +1140,7 @@ async function invokeCodexAttempt(
       metadata: buildMetadata(),
     };
   } finally {
+    if (mirror) await mirror.cleanup().catch(() => {});
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 }

@@ -2,6 +2,7 @@ import { basename } from 'path';
 
 import type { CallGraph } from '../context/deterministic.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
+import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import {
   assessScopeSufficiency,
   classifyEvidenceClass,
@@ -48,6 +49,14 @@ export interface BuildFalsificationContextInput {
    * attack-class filter is populated for the falsifier pre-filter.
    */
   immunefiUrl?: string;
+  /**
+   * Scoped repository access policy (roadmap §1.3) + the loaded evidence
+   * corpus. Forwarded into the falsification context so the static gate can
+   * type evidence-only / out-of-scope citations as needs-context and attach
+   * provenance.
+   */
+  accessPolicy?: RepositoryAccessPolicy | null;
+  evidenceFiles?: FileContent[];
   logger?: (message: string) => void;
 }
 
@@ -106,6 +115,10 @@ export async function buildFalsificationContext(
     excludedAttackClasses,
     ledgerModel: extractLedgerModel(input.files),
     relationalGraph: input.relationalGraph,
+    accessPolicy: input.accessPolicy ?? undefined,
+    evidenceContentMap: input.evidenceFiles?.length
+      ? new Map(input.evidenceFiles.map((file) => [file.path, file.content]))
+      : undefined,
   };
 
   const protocolId = normalizeProtocolIdFromTarget(input.repoPath);

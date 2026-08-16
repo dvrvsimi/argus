@@ -15,10 +15,17 @@ import { readFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import { glob } from 'glob';
+import {
+  resolveScopeDeclaration,
+  ScopeResolutionError,
+  type ResolvedScope,
+  type ScopeDeclaration,
+  type ScopePlatform,
+} from './scope-resolver.js';
+
+export type { ScopePlatform } from './scope-resolver.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
-
-export type ScopePlatform = 'code4rena' | 'sherlock' | 'codehawks' | 'immunefi' | 'unknown';
 
 export interface ImmunefiProgramAsset {
   id?: string;
@@ -89,6 +96,21 @@ export interface DetectedScope {
   inScope: string[];        // file paths (relative to repo root)
   outOfScope: string[];     // explicitly excluded paths
   explicit: boolean;        // true if from scope file, false if guessed
+  /** Unified resolution behind this scope (primary/evidence/excluded +
+   * per-pattern diagnostics). Present for every adapter-resolved scope. */
+  resolved?: ResolvedScope;
+}
+
+/**
+ * Result of parsing a recognized scope file, before glob resolution.
+ * `ambiguous` holds include-paths lifted from Markdown code blocks OUTSIDE
+ * any in-scope/out-of-scope section — they keep the legacy include behavior
+ * but are surfaced as `ambiguous` diagnostics (roadmap §1.2).
+ */
+interface ParsedScopeFile {
+  inScope: string[];
+  outOfScope: string[];
+  ambiguous?: string[];
 }
 
 function normalizeScopePath(rawPath: string): string {
@@ -105,65 +127,124 @@ function normalizeScopePath(rawPath: string): string {
 /**
  * Detect scope from repo files. Checks for scope.txt, SCOPE.md, contest.json.
  * Returns null if no scope file found (recon will decide).
+ *
+ * Fail-closed (roadmap Phase 1.1/1.2): a RECOGNIZED scope file that is
+ * unreadable, malformed, unsafe, or resolves to zero auditable primary files
+ * throws ScopeResolutionError — it never falls through to a lower-priority
+ * source or to whole-repository selection.
  */
 export async function detectScope(repoPath: string): Promise<DetectedScope | null> {
   // Priority order: more specific files first
   const checks: Array<{
     file: string;
     platform: ScopePlatform;
-    parser: (content: string) => { inScope: string[]; outOfScope: string[] };
+    kind: ScopeDeclaration['kind'];
+    parser: (content: string) => ParsedScopeFile;
   }> = [
-    { file: 'scope.txt', platform: 'code4rena', parser: parseScopeTxt },
-    { file: 'SCOPE.md', platform: 'sherlock', parser: parseScopeMd },
-    { file: 'Scope.md', platform: 'sherlock', parser: parseScopeMd },
-    { file: '.scope', platform: 'unknown', parser: parseScopeTxt },
+    { file: 'scope.txt', platform: 'code4rena', kind: 'auto-text', parser: parseScopeTxt },
+    { file: 'SCOPE.md', platform: 'sherlock', kind: 'auto-markdown', parser: parseScopeMd },
+    { file: 'Scope.md', platform: 'sherlock', kind: 'auto-markdown', parser: parseScopeMd },
+    { file: '.scope', platform: 'unknown', kind: 'auto-text', parser: parseScopeTxt },
   ];
 
   for (const check of checks) {
     const filePath = join(repoPath, check.file);
-    if (existsSync(filePath)) {
-      try {
-        const content = await readFile(filePath, 'utf-8');
-        const parsed = check.parser(content);
+    if (!existsSync(filePath)) continue;
 
-        // Expand globs to actual files
-        const [expanded, expandedExclusions] = await Promise.all([
-          expandScopeGlobs(parsed.inScope, repoPath),
-          expandScopeGlobs(parsed.outOfScope, repoPath),
-        ]);
-        const excluded = new Set(expandedExclusions);
+    let content: string;
+    try {
+      content = await readFile(filePath, 'utf-8');
+    } catch (e) {
+      // Recognized but unreadable authoritative declaration — stop before
+      // recon instead of silently falling to a lower-priority source.
+      throw new ScopeResolutionError(
+        `Recognized scope file ${check.file} exists but is unreadable: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
 
-        return {
-          platform: check.platform,
-          source: filePath,
-          inScope: expanded.filter((path) => !excluded.has(path)),
-          outOfScope: expandedExclusions,
-          explicit: true,
-        };
-      } catch (e) {
-        console.warn(`[SCOPE] Failed to parse ${check.file}:`, e);
+    const parsed = check.parser(content);
+    const declaration: ScopeDeclaration = {
+      source: filePath,
+      kind: check.kind,
+      platform: check.platform,
+      includes: parsed.inScope,
+      excludes: parsed.outOfScope,
+      authoritative: true,
+    };
+    const resolved = await resolveScopeDeclaration(repoPath, declaration);
+
+    // Markdown section provenance: paths lifted from code blocks OUTSIDE any
+    // in-scope/out-of-scope section keep the legacy include behavior but are
+    // surfaced as ambiguous in diagnostics.
+    if (parsed.ambiguous && parsed.ambiguous.length > 0) {
+      const ambiguousSet = new Set(parsed.ambiguous);
+      for (const d of resolved.diagnostics) {
+        if (d.polarity === 'include' && d.status === 'matched' && ambiguousSet.has(d.pattern)) {
+          d.status = 'ambiguous';
+          d.reason = 'declared outside any in-scope/out-of-scope section; treated as in-scope';
+        }
       }
     }
+
+    return {
+      platform: check.platform,
+      source: filePath,
+      inScope: resolved.primaryFiles,
+      outOfScope: resolved.excludedFiles,
+      explicit: true,
+      resolved,
+    };
   }
 
   // Check for contest.json (Code4rena v2 format)
   const contestJson = join(repoPath, 'contest.json');
   if (existsSync(contestJson)) {
+    let content: { scope?: unknown; outOfScope?: unknown };
     try {
-      const content = JSON.parse(await readFile(contestJson, 'utf-8'));
-      if (content.scope && Array.isArray(content.scope)) {
-        const expanded = await expandScopeGlobs(content.scope, repoPath);
-        return {
-          platform: 'code4rena',
-          source: contestJson,
-          inScope: expanded,
-          outOfScope: content.outOfScope || [],
-          explicit: true,
-        };
-      }
+      content = JSON.parse(await readFile(contestJson, 'utf-8'));
     } catch (e) {
-      console.warn('[SCOPE] Failed to parse contest.json:', e);
+      throw new ScopeResolutionError(
+        `Recognized scope file contest.json exists but is malformed: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
+    if (Array.isArray(content.scope)) {
+      const declaration: ScopeDeclaration = {
+        source: contestJson,
+        kind: 'contest-json',
+        platform: 'code4rena',
+        includes: content.scope.filter((p): p is string => typeof p === 'string'),
+        // outOfScope entries are expanded and subtracted exactly like every
+        // other exclusion source (previously passed raw and never matched).
+        excludes: Array.isArray(content.outOfScope)
+          ? content.outOfScope.filter((p): p is string => typeof p === 'string')
+          : [],
+        authoritative: true,
+      };
+      const resolved = await resolveScopeDeclaration(repoPath, declaration);
+      return {
+        platform: 'code4rena',
+        source: contestJson,
+        inScope: resolved.primaryFiles,
+        outOfScope: resolved.excludedFiles,
+        explicit: true,
+        resolved,
+      };
+    }
+    if (content.scope !== undefined) {
+      // A `scope` key of the wrong shape is a recognized-but-malformed
+      // authoritative declaration — fail closed, never fall through.
+      throw new ScopeResolutionError(
+        'Recognized scope file contest.json is malformed: `scope` must be an array of path/glob strings',
+      );
+    }
+    // A contest.json that exists but carries no `scope` key at all yields
+    // zero usable in-scope entries. Silently ignoring it (the old behavior)
+    // fails OPEN into whole-repository selection even though an
+    // authoritative declaration file is present — fail closed like every
+    // other malformed authoritative declaration.
+    throw new ScopeResolutionError(
+      'Recognized scope file contest.json exists but declares no `scope` array (zero usable in-scope entries); refusing whole-repository fallback',
+    );
   }
 
   return null;
@@ -176,7 +257,7 @@ export async function detectScope(repoPath: string): Promise<DetectedScope | nul
  * Format: one file path per line, # for comments, empty lines ignored.
  * Lines starting with ! are out-of-scope.
  */
-export function parseScopeTxt(content: string): { inScope: string[]; outOfScope: string[] } {
+export function parseScopeTxt(content: string): ParsedScopeFile {
   const inScope: string[] = [];
   const outOfScope: string[] = [];
 
@@ -199,26 +280,69 @@ export function parseScopeTxt(content: string): { inScope: string[]; outOfScope:
  * Parse Sherlock SCOPE.md format.
  * Format: markdown with tables containing file paths.
  * Looks for | File | or | Contract | columns.
+ *
+ * Section provenance (roadmap §1.2): paths lifted from fenced code blocks
+ * inside an out-of-scope section are EXCLUDES, not includes (previously every
+ * fenced .sol/.rs path-like line entered inScope regardless of the section it
+ * appeared in). Code blocks in an in-scope section are includes; code blocks
+ * outside any scope section keep the legacy include behavior but are recorded
+ * in `ambiguous` so the resolver surfaces them in diagnostics.
  */
-function parseScopeMd(content: string): { inScope: string[]; outOfScope: string[] } {
+function parseScopeMd(content: string): ParsedScopeFile {
   const inScope: string[] = [];
   const outOfScope: string[] = [];
+  const ambiguous: string[] = [];
 
-  // Find markdown tables and extract file paths
   const lines = content.split('\n');
   let inTable = false;
   let fileColumnIndex = -1;
-  let isOutOfScopeSection = false;
+  // 'in' = in-scope section, 'out' = out-of-scope section, null = no or
+  // unrelated section. A new non-scope header ends the current section.
+  let section: 'in' | 'out' | null = null;
+  let inCodeBlock = false;
 
   for (const line of lines) {
     const lower = line.toLowerCase();
 
-    // Track section headers
-    if (lower.includes('out of scope') || lower.includes('out-of-scope')) {
-      isOutOfScopeSection = true;
-    } else if (lower.includes('in scope') || lower.includes('in-scope') ||
-               (lower.startsWith('#') && !lower.includes('out'))) {
-      isOutOfScopeSection = false;
+    // Fenced code blocks — section headers do not apply inside them, so the
+    // block inherits the section it appeared in.
+    if (line.trimStart().startsWith('```')) {
+      inCodeBlock = !inCodeBlock;
+      inTable = false;
+      fileColumnIndex = -1;
+      continue;
+    }
+
+    if (inCodeBlock) {
+      const trimmed = line.trim();
+      if (trimmed && (trimmed.endsWith('.sol') || trimmed.endsWith('.rs') || trimmed.includes('/'))) {
+        if (section === 'out') {
+          if (!outOfScope.includes(trimmed)) outOfScope.push(trimmed);
+        } else {
+          if (!inScope.includes(trimmed) && !outOfScope.includes(trimmed)) {
+            inScope.push(trimmed);
+          }
+          if (section !== 'in' && !ambiguous.includes(trimmed)) {
+            ambiguous.push(trimmed);
+          }
+        }
+      }
+      continue;
+    }
+
+    // Track section headers. ONLY markdown headings (`#`/`##`/... lines)
+    // change section state — ordinary prose containing the words "in scope"
+    // or "out of scope" (e.g. "This attack is out of scope because…") must
+    // NOT flip the section, or table rows / code blocks that follow would be
+    // misclassified as excludes.
+    if (lower.startsWith('#')) {
+      if (lower.includes('out of scope') || lower.includes('out-of-scope')) {
+        section = 'out';
+      } else if (lower.includes('in scope') || lower.includes('in-scope')) {
+        section = 'in';
+      } else {
+        section = null;
+      }
     }
 
     // Detect table header
@@ -252,7 +376,7 @@ function parseScopeMd(content: string): { inScope: string[]; outOfScope: string[
           !path.startsWith('-') &&
           (path.includes('/') || path.endsWith('.sol') || path.endsWith('.rs'))
         ) {
-          if (isOutOfScopeSection) {
+          if (section === 'out') {
             outOfScope.push(path);
           } else {
             inScope.push(path);
@@ -268,23 +392,7 @@ function parseScopeMd(content: string): { inScope: string[]; outOfScope: string[
     }
   }
 
-  // Also look for code blocks with file lists
-  const codeBlockMatch = content.match(/```[^\n]*\n([\s\S]*?)```/g);
-  if (codeBlockMatch) {
-    for (const block of codeBlockMatch) {
-      const blockContent = block.replace(/```[^\n]*\n/, '').replace(/```$/, '');
-      for (const line of blockContent.split('\n')) {
-        const trimmed = line.trim();
-        if (trimmed && (trimmed.endsWith('.sol') || trimmed.endsWith('.rs') || trimmed.includes('/'))) {
-          if (!inScope.includes(trimmed) && !outOfScope.includes(trimmed)) {
-            inScope.push(trimmed);
-          }
-        }
-      }
-    }
-  }
-
-  return { inScope, outOfScope };
+  return { inScope, outOfScope, ambiguous };
 }
 
 // ─── Immunefi Support ────────────────────────────────────────────────────────
@@ -1290,48 +1398,6 @@ export async function completeScopedContractFamilies(
   }
 
   return [...matched];
-}
-
-// ─── Glob Expansion ──────────────────────────────────────────────────────────
-
-/**
- * Expand glob patterns in scope list to actual file paths.
- */
-async function expandScopeGlobs(patterns: string[], repoPath: string): Promise<string[]> {
-  const expanded: string[] = [];
-
-  for (const pattern of patterns) {
-    const normalizedPattern = normalizeScopePath(pattern);
-    // Check if it's a glob pattern
-    if (normalizedPattern.includes('*') || normalizedPattern.includes('?')) {
-      const matches = await glob(normalizedPattern, {
-        cwd: repoPath,
-        ignore: ['node_modules/**', 'lib/**', 'forge-std/**'],
-      });
-      expanded.push(...matches.map(normalizeScopePath));
-    } else {
-      // Direct file path — verify it exists
-      const fullPath = join(repoPath, normalizedPattern);
-      if (existsSync(fullPath)) {
-        expanded.push(normalizedPattern);
-      } else {
-        // Maybe it's relative from a subdir, try to find it
-        const found = await glob(`**/${normalizedPattern}`, {
-          cwd: repoPath,
-          ignore: ['node_modules/**', 'lib/**', 'forge-std/**'],
-        });
-        if (found.length > 0) {
-          expanded.push(...found.map(normalizeScopePath));
-        } else {
-          // Keep it anyway — might be created later or typo in scope file
-          console.warn(`[SCOPE] File not found: ${normalizedPattern}`);
-          expanded.push(normalizedPattern);
-        }
-      }
-    }
-  }
-
-  return [...new Set(expanded)];
 }
 
 // ─── Formatting for Prompts ──────────────────────────────────────────────────

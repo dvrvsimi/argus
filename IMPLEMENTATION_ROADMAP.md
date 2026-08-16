@@ -127,7 +127,7 @@ interface ScopedReadResult {
 }
 ```
 
-Disable unrestricted built-in repository tools for embedded audit calls and expose Argus-owned scoped `Read`, `Grep`, and `Glob` implementations. For native Codex, create an Argus-owned staged mirror containing only primary and approved evidence files and use that mirror as `-C`.
+Disable unrestricted built-in repository tools for embedded audit calls and expose Argus-owned scoped `Read`, `Grep`, and `Glob` implementations. Scoped search constrains traversal itself (explicit allowed-file targets for Grep, in-process matching for Glob) so excluded/undeclared files are never opened or enumerated. For Codex, whenever a scoped policy exists and the call would receive the repository as `-C` at all, create an Argus-owned staged mirror containing only primary and approved evidence files and use that mirror as `-C` (not just in native-inspection mode); tool-protocol calls that only emit JSON `tool_calls` receive no checkout root. The access policy is process-global for one audit at a time, rebuilt once the evidence corpus is final, and cleared in the orchestrator's `finally`.
 
 Every candidate/finding must carry source provenance:
 
