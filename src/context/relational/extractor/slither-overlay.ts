@@ -1,4 +1,3 @@
-import { spawn } from 'child_process';
 import { readdirSync, readFileSync } from 'fs';
 import { mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
@@ -12,6 +11,7 @@ import {
   reanchorScopeFile,
 } from '../../../static-analysis/slot-graph-loader.js';
 import { sanitizedTargetEnv } from '../../../utils/child-env.js';
+import { runTargetProcess } from '../../../utils/subprocess.js';
 
 export async function extractRepoCallGraph(
   options: SlitherOverlayOptions,
@@ -64,13 +64,13 @@ export async function extractRepoCallGraph(
     }
   }
 
-  const outputDir = await mkdtemp(join(tmpdir(), 'argus-slither-callgraph-'));
+  const outputDir = await mkdtemp(join(options.executionContext?.tempDir ?? tmpdir(), 'argus-slither-callgraph-'));
   try {
     // Run the printer from a scratch directory and point Slither at the
     // absolute repo. Call-graph DOT output is therefore never written into
     // or deleted from the audited clone.
     const args = [repoAbs, '--print', 'call-graph', '--disable-color'];
-    const { code, stderr } = await runProcess(exec, args, outputDir, timeoutMs);
+    const { code, stderr } = await runProcess(exec, args, outputDir, timeoutMs, options.executionContext);
     const dotFiles = listDot(outputDir);
     if (dotFiles.length === 0) {
       return {
@@ -257,29 +257,30 @@ interface ProcessResult {
   code: number | null;
 }
 
-function runProcess(
+/**
+ * Roadmap §3.3 hardened wrapper: absolute executable resolution, hard
+ * deadline with process-group kill, and bounded output tails. Timeout
+ * rejects (callers treat it as a non-fatal overlay failure).
+ */
+async function runProcess(
   cmd: string,
   args: string[],
   cwd: string,
   timeoutMs: number,
+  executionContext?: SlitherOverlayOptions['executionContext'],
 ): Promise<ProcessResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, env: sanitizedTargetEnv() });
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error(`process ${cmd} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    child.stdout.on('data', (data) => (stdout += data.toString()));
-    child.stderr.on('data', (data) => (stderr += data.toString()));
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ stdout, stderr, code });
-    });
+  const result = await runTargetProcess({
+    command: cmd,
+    args,
+    cwd,
+    env: executionContext?.envFor('slither') ?? sanitizedTargetEnv(),
+    timeoutMs,
   });
+  if (result.status === 'timeout' || result.status === 'startup-timeout') {
+    throw new Error(`process ${cmd} timed out after ${timeoutMs}ms`);
+  }
+  if (result.status === 'spawn-error') {
+    throw new Error(result.error ?? `failed to spawn ${cmd}`);
+  }
+  return { stdout: result.stdout, stderr: result.stderr, code: result.code };
 }

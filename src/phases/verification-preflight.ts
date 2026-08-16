@@ -11,6 +11,7 @@ import {
   type ExecutionProbeResult,
   type InvariantExecutionProbeRun,
 } from '../verify/execution.js';
+import type { TargetExecutionContext } from '../utils/execution-context.js';
 
 export interface VerificationPreflightInput {
   auditId: string;
@@ -23,6 +24,8 @@ export interface VerificationPreflightInput {
   allRepoFiles?: string[];
   generatedProbeOutputDir?: string;
   allowTargetExecution?: boolean;
+  /** Audit-scoped execution context (roadmap §3.1) for probe subprocesses. */
+  executionContext?: TargetExecutionContext;
   logger?: (message: string) => void;
 }
 
@@ -45,6 +48,7 @@ export async function runVerificationPreflight(
     input.chain,
     input.framework,
     input.allowTargetExecution,
+    input.executionContext,
   );
   log(input, `[EXEC] ${executionProbe.tool}: ${executionProbe.status}${executionProbe.reason ? ` (${executionProbe.reason})` : ''}`);
 
@@ -59,6 +63,7 @@ export async function runVerificationPreflight(
       files: input.files,
       allRepoFiles: input.allRepoFiles,
       allowTargetExecution: input.allowTargetExecution,
+      executionContext: input.executionContext,
     },
   );
 

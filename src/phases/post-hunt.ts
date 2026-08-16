@@ -34,6 +34,7 @@ import type { InvariantExecutionProbeResult } from '../verify/execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
 import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
 import { generatedProbesDir } from '../runtime/paths.js';
+import type { TargetExecutionContext } from '../utils/execution-context.js';
 
 export interface FindingPartitions {
   confirmed: FindingV2[];
@@ -199,6 +200,8 @@ export interface ExecutePostHuntInput {
   }>;
   protocolRuntimeSignals?: string[];
   allowTargetExecution?: boolean;
+  /** Audit-scoped execution context (roadmap §3.1) for probe/PoC subprocesses. */
+  executionContext?: TargetExecutionContext;
   /** Scoped repository access policy + loaded evidence corpus (roadmap §1.3). */
   accessPolicy?: RepositoryAccessPolicy | null;
   evidenceFiles?: FileContent[];
@@ -231,6 +234,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     files: input.files,
     allRepoFiles: input.allRepoFiles,
     allowTargetExecution: input.allowTargetExecution,
+    executionContext: input.executionContext,
     logger: input.logger,
   });
 
@@ -319,6 +323,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
         pocFindings,
         pocConfig,
         createPoCClientAdapter() as Parameters<typeof generateAllPoCs>[2],
+        input.executionContext,
       );
       input.logger(`[POC] ${pocResults.filter((result) => result.success).length}/${pocResults.length} PoC(s) passed`);
       const pocChanges = applyPoCResultsToFindings(enrichedFindings, pocResults);

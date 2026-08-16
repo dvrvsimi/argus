@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -27,6 +26,8 @@ import {
   validateRepoScopeFiles,
 } from '../../../static-analysis/slot-graph-loader.js';
 import { envPositiveInt } from '../../../utils/env.js';
+import { runTargetProcess } from '../../../utils/subprocess.js';
+import type { TargetExecutionContext } from '../../../utils/execution-context.js';
 
 const SCRIPT_REL_PATH = 'scripts/slither-semantic.py';
 const SUPPORTED_SCHEMA = '1.0';
@@ -38,6 +39,8 @@ export interface SlitherSemanticOptions {
   pythonBin?: string;
   timeoutMs?: number;
   skipApiProbe?: boolean;
+  /** Audit-scoped execution context (roadmap §3.1). */
+  executionContext?: TargetExecutionContext;
 }
 
 export interface SlitherSemanticResult {
@@ -135,7 +138,7 @@ export async function extractRepoSemanticGraph(
 
   const pythonBin = await detectPythonBin(options.pythonBin);
   if (!options.skipApiProbe) {
-    const probe = await runApiProbe(pythonBin);
+    const probe = await runApiProbe(pythonBin, options.executionContext);
     if (!probe.ok) {
       return {
         succeeded: false,
@@ -266,22 +269,42 @@ async function runSemanticExtractor(options: RunSemanticExtractorOptions): Promi
   let tempDir: string | undefined;
   try {
     if (options.scopeFiles && options.scopeFiles.length > 0) {
-      tempDir = await mkdtemp(resolve(tmpdir(), 'argus-semantic-'));
+      // Scope sidecar lives in the per-audit scratch dir when an execution
+      // context exists; the finally below removes it on every terminal path.
+      tempDir = await mkdtemp(resolve(options.executionContext?.tempDir ?? tmpdir(), 'argus-semantic-'));
       const scopeFile = resolve(tempDir, 'scope-files.json');
       await writeFile(scopeFile, JSON.stringify(options.scopeFiles.map(toPosix)), 'utf-8');
       args.push('--scope-file', scopeFile);
     }
-    const extractorEnv = await buildSlitherEnv();
+    const extractorEnv = await buildSlitherEnv(options.executionContext);
     const [slitherVersion, solcVersion, processResult] = await Promise.all([
       detectSlitherVersion(options.pythonBin),
       detectSolcVersion(),
-      runProcess(options.pythonBin, args, options.repoRoot, timeoutMs, extractorEnv),
+      // Roadmap §3.3: absolute resolution, hard deadline with process-group
+      // kill, bounded capped capture (stdout carries the artifact JSON).
+      runTargetProcess({
+        command: options.pythonBin,
+        args,
+        cwd: options.repoRoot,
+        env: extractorEnv,
+        timeoutMs,
+        capture: 'full',
+      }),
     ]);
+    if (processResult.status === 'timeout' || processResult.status === 'startup-timeout') {
+      return { succeeded: false, note: `semantic extractor exceeded ${timeoutMs}ms` };
+    }
+    if (processResult.status === 'spawn-error') {
+      return { succeeded: false, note: `semantic extractor failed to start: ${processResult.error ?? options.pythonBin}` };
+    }
     if (processResult.code !== 0) {
       return {
         succeeded: false,
         note: parseExtractorFailure(processResult.stderr, processResult.code),
       };
+    }
+    if (processResult.stdoutTruncated) {
+      return { succeeded: false, note: `semantic extractor stdout exceeded the capture bound (${processResult.stdoutBytes} bytes)` };
     }
     const parsed = JSON.parse(processResult.stdout) as unknown;
     if (!isSemanticArtifact(parsed)) {
@@ -305,38 +328,6 @@ async function runSemanticExtractor(options: RunSemanticExtractorOptions): Promi
       }
     }
   }
-}
-
-function runProcess(
-  cmd: string,
-  args: string[],
-  cwd: string,
-  timeoutMs: number,
-  env: NodeJS.ProcessEnv,
-): Promise<{ stdout: string; stderr: string; code: number | null }> {
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error(`semantic extractor exceeded ${timeoutMs}ms`));
-    }, timeoutMs);
-    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolvePromise({
-        stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf-8'),
-        code,
-      });
-    });
-  });
 }
 
 function parseExtractorFailure(stderr: string, code: number | null): string {

@@ -43,6 +43,7 @@ import {
 } from './relational/quality.js';
 import { buildRelationalContext } from './relational/rendering.js';
 import { type RankableHunter } from './relational-rank.js';
+import type { TargetExecutionContext } from '../utils/execution-context.js';
 
 export interface PipelineOptions {
   /** Absolute path to the repo root (for Slither cwd + cache key computation). */
@@ -59,6 +60,8 @@ export interface PipelineOptions {
   forceFallback?: boolean;
   /** Permit compiler-backed analysis that may execute target build configuration. */
   allowTargetExecution?: boolean;
+  /** Audit-scoped execution context (roadmap §3.1) for slither subprocesses. */
+  executionContext?: TargetExecutionContext;
   /** Reachability BFS depth for augmentation. Defaults to 4. */
   reachabilityDepth?: number;
   /**
@@ -173,6 +176,7 @@ export async function runRelationalPipeline(
       const semantic = await extractRepoSemanticGraph({
         repoRoot: options.repoRoot,
         scopeFiles: solFiles.map((file) => file.path),
+        executionContext: options.executionContext,
       });
       const stats = applySlitherSemanticOverlay(merged, semantic);
       semanticNote = semantic.succeeded
@@ -194,6 +198,7 @@ export async function runRelationalPipeline(
       const overlay = await extractRepoCallGraph({
         repoRoot: options.repoRoot,
         scopeFiles: solFiles.map((file) => file.path),
+        executionContext: options.executionContext,
       });
       const stats = applySlitherOverlay(merged, overlay);
       slitherNote = overlay.succeeded

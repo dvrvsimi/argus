@@ -11,7 +11,7 @@
  * caller falls back to the existing chain-hunter / relational-graph path.
  */
 
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -596,96 +596,92 @@ async function runExtractor(
   }
   const pythonBin = pythonBinOverride ?? await detectPythonBin(opts.pythonBin);
   const timeoutMs = opts.timeoutMs ?? 10 * 60 * 1000;
-  const extractorEnv = await buildSlitherEnv();
+  const extractorEnv = await buildSlitherEnv(opts.executionContext);
 
-  return new Promise<LoaderOutcome>((resolvePromise) => {
-    const startedAt = Date.now();
-    const child = spawn(pythonBin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: extractorEnv });
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, timeoutMs);
-
-    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
-
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      // ENOENT means `python3` wasn't found at all.
-      const msg = (err as NodeJS.ErrnoException).code === 'ENOENT'
-        ? `${pythonBin} not found on PATH`
-        : err.message;
-      resolvePromise({
-        ok: false,
-        failure: { reason: 'extractor-failed', detail: msg },
-      });
-    });
-
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (timedOut) {
-        resolvePromise({
-          ok: false,
-          failure: { reason: 'timeout', detail: `extractor exceeded ${timeoutMs}ms` },
-        });
-        return;
-      }
-      const stderr = Buffer.concat(stderrChunks).toString('utf-8');
-      if (code !== 0) {
-        // The script emits its structured-error JSON on stderr; if we can
-        // parse it we surface the typed reason. Otherwise it's generic.
-        let detail = stderr.trim() || `extractor exited with code ${code}`;
-        let reason: LoadFailure['reason'] = 'extractor-failed';
-        try {
-          const errObj = JSON.parse(stderr) as { error?: string; detail?: string };
-          if (errObj.error === 'slither-not-installed') {
-            reason = 'slither-not-installed';
-            detail = errObj.detail ?? 'slither python package not importable';
-          } else if (errObj.detail) {
-            detail = errObj.detail;
-          }
-        } catch {
-          // not JSON — leave the raw stderr.
-        }
-        resolvePromise({ ok: false, failure: { reason, detail, stderr } });
-        return;
-      }
-      const stdout = Buffer.concat(stdoutChunks).toString('utf-8');
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(stdout);
-      } catch (e) {
-        resolvePromise({
-          ok: false,
-          failure: {
-            reason: 'invalid-artifact',
-            detail: `JSON parse failed: ${(e as Error).message}`,
-            stderr,
-          },
-        });
-        return;
-      }
-      if (!isValidArtifact(parsed)) {
-        resolvePromise({
-          ok: false,
-          failure: {
-            reason: 'invalid-artifact',
-            detail: 'extractor output did not match SlotGraphArtifact schema',
-            stderr,
-          },
-        });
-        return;
-      }
-      const elapsed = Date.now() - startedAt;
-      resolvePromise({
-        ok: true,
-        result: { artifact: parsed, cacheHit: false, extractionMs: elapsed },
-      });
-    });
+  // Roadmap §3.3: absolute executable resolution, hard deadline with
+  // process-group kill (the extractor spawns solc children), and bounded
+  // capture — stdout carries the artifact JSON, so it uses the capped `full`
+  // mode rather than the rolling diagnostic tail.
+  const startedAt = Date.now();
+  const proc = await runTargetProcess({
+    command: pythonBin,
+    args,
+    env: extractorEnv,
+    timeoutMs,
+    capture: 'full',
   });
+
+  if (proc.status === 'spawn-error' || proc.status === 'startup-timeout') {
+    // spawn-error means the resolved python wasn't found/executable at all.
+    return {
+      ok: false,
+      failure: { reason: 'extractor-failed', detail: proc.error ?? `${pythonBin} not found on PATH` },
+    };
+  }
+  if (proc.status === 'timeout') {
+    return {
+      ok: false,
+      failure: { reason: 'timeout', detail: `extractor exceeded ${timeoutMs}ms` },
+    };
+  }
+  const stderr = proc.stderr;
+  if (proc.code !== 0) {
+    // The script emits its structured-error JSON on stderr; if we can
+    // parse it we surface the typed reason. Otherwise it's generic.
+    let detail = stderr.trim() || `extractor exited with code ${proc.code}`;
+    let reason: LoadFailure['reason'] = 'extractor-failed';
+    try {
+      const errObj = JSON.parse(stderr) as { error?: string; detail?: string };
+      if (errObj.error === 'slither-not-installed') {
+        reason = 'slither-not-installed';
+        detail = errObj.detail ?? 'slither python package not importable';
+      } else if (errObj.detail) {
+        detail = errObj.detail;
+      }
+    } catch {
+      // not JSON — leave the raw stderr.
+    }
+    return { ok: false, failure: { reason, detail, stderr } };
+  }
+  if (proc.stdoutTruncated) {
+    return {
+      ok: false,
+      failure: {
+        reason: 'invalid-artifact',
+        detail: `extractor stdout exceeded the capture bound (${proc.stdoutBytes} bytes)`,
+        stderr,
+      },
+    };
+  }
+  const stdout = proc.stdout;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch (e) {
+    return {
+      ok: false,
+      failure: {
+        reason: 'invalid-artifact',
+        detail: `JSON parse failed: ${(e as Error).message}`,
+        stderr,
+      },
+    };
+  }
+  if (!isValidArtifact(parsed)) {
+    return {
+      ok: false,
+      failure: {
+        reason: 'invalid-artifact',
+        detail: 'extractor output did not match SlotGraphArtifact schema',
+        stderr,
+      },
+    };
+  }
+  const elapsed = Date.now() - startedAt;
+  return {
+    ok: true,
+    result: { artifact: parsed, cacheHit: false, extractionMs: elapsed },
+  };
 }
 
 /**
@@ -727,7 +723,7 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
   // match what the extractor reads; running anyway would produce
   // silently-wrong artifacts (the regression I shipped last session).
   if (!effectiveOpts.skipApiProbe) {
-    const probe = await runApiProbe(pythonBin);
+    const probe = await runApiProbe(pythonBin, effectiveOpts.executionContext);
     if (!probe.ok) {
       const failingAssertions = probe.assertions
         .filter((a) => !a.passed)

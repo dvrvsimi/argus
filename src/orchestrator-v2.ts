@@ -55,6 +55,10 @@ import { writeAuditOutputs } from './report/output.js';
 import { promoteHighEvidenceCandidates } from './phases/candidate-promotion.js';
 import { summarizeDiscoveryRecall } from './phases/discovery-recall.js';
 import { envNonNegativeInt, envNonNegativeNumber } from './utils/env.js';
+import {
+  createTargetExecutionContext,
+  type TargetExecutionContext,
+} from './utils/execution-context.js';
 import { auditEffortDefaults, type AuditEffort } from './config/audit-effort.js';
 import {
   buildLeadQueue,
@@ -2002,8 +2006,17 @@ export async function audit(
 
   // Wrap the entire pipeline in try/catch — if any phase throws, we still
   // end the root span and flush the tracer so partial output is preserved.
+  // Roadmap §3.1: the audit-scoped execution context is declared here so the
+  // finally below can dispose it on every exit path.
+  let executionContext: TargetExecutionContext | undefined;
   try {
     await ensureRuntimeScaffold();
+
+    // Roadmap §3.1: one isolated execution context per audit. Every
+    // target-affected subprocess (forge, slither, cargo/npm/anchor probes)
+    // runs with writable tool homes redirected into this context and
+    // credential-bearing host config roots withheld.
+    executionContext = await createTargetExecutionContext();
 
     const memorySnapshot = await memoryStore.syncFromReports(memoryEnabled ? verdictStore : undefined);
     log(memoryEnabled
@@ -3105,6 +3118,7 @@ export async function audit(
         logger: log,
         tokenBudget: graphTokenBudget,
         allowTargetExecution: targetExecutionEnabled,
+        executionContext,
         // Memory-driven personalization: boost prior confirmed-finding
         // locations, suppress prior notABug/disproved locations. Runs
         // AFTER extraction so it can resolve (file, function) pairs from
@@ -3260,6 +3274,7 @@ export async function audit(
           repoPath: effectiveRepoPath,
           cacheDir: runtimePath('cache', 'slot-graph'),
           scopeFiles,
+          executionContext,
           // Fallback globs apply only when scopeFiles is empty (e.g. a
           // non-Solidity audit where the orchestrator didn't load .sol).
           scopeGlobs: scopeFiles.length === 0 ? ['src/**/*.sol', '**/*.sol'] : undefined,
@@ -3507,6 +3522,7 @@ export async function audit(
       reconInvariants: recon.invariants,
       protocolRuntimeSignals: protocolMatch?.runtimeSignals,
       allowTargetExecution: _options?.allowTargetExecution,
+      executionContext,
       accessPolicy: activeRepositoryAccessPolicy,
       evidenceFiles,
     });
@@ -3918,6 +3934,10 @@ export async function audit(
     // Same lifetime as the access policy: the attempt ledger must not leak
     // into a later audit or standalone call in this process.
     clearAttemptLedger();
+    // Roadmap §3.1: remove the audit-scoped execution context (per-audit
+    // HOME/scratch and any tool caches target builds wrote) on every exit
+    // path. Best-effort: disposal failure must not mask a pipeline error.
+    if (executionContext) await executionContext.dispose().catch(() => {});
   }
 }
 
