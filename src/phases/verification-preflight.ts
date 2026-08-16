@@ -22,6 +22,7 @@ export interface VerificationPreflightInput {
   files?: FileContent[];
   allRepoFiles?: string[];
   generatedProbeOutputDir?: string;
+  allowTargetExecution?: boolean;
   logger?: (message: string) => void;
 }
 
@@ -39,7 +40,12 @@ export async function runVerificationPreflight(
   input: VerificationPreflightInput,
 ): Promise<VerificationPreflightResult> {
   log(input, '[EXEC] Running bounded repository execution probe...');
-  const executionProbe = await runRepositoryExecutionProbe(input.repoPath, input.chain, input.framework);
+  const executionProbe = await runRepositoryExecutionProbe(
+    input.repoPath,
+    input.chain,
+    input.framework,
+    input.allowTargetExecution,
+  );
   log(input, `[EXEC] ${executionProbe.tool}: ${executionProbe.status}${executionProbe.reason ? ` (${executionProbe.reason})` : ''}`);
 
   log(input, '[INVARIANTS] Running protocol invariant probes...');
@@ -52,6 +58,7 @@ export async function runVerificationPreflight(
       framework: input.framework,
       files: input.files,
       allRepoFiles: input.allRepoFiles,
+      allowTargetExecution: input.allowTargetExecution,
     },
   );
 
@@ -77,7 +84,7 @@ export async function runVerificationPreflight(
   }
 
   if (invariantProbeRun.results.length === 0) {
-    log(input, '[INVARIANTS] no executable invariant probes selected');
+    log(input, `[INVARIANTS] ${invariantProbeRun.executionSkippedReason ?? 'no executable invariant probes selected'}`);
   } else {
     for (const probe of invariantProbeRun.results) {
       log(input, `[INVARIANTS] ${probe.name}: ${probe.status} (${probe.command.join(' ')})`);

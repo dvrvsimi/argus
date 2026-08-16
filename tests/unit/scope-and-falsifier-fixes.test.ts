@@ -32,7 +32,8 @@ import {
   matchProtocol,
 } from '../../src/context/protocol-context.js';
 import { detectDeploymentStatus, runStaticFindingChecks } from '../../src/verify/static-checks.js';
-import { partitionFindings } from '../../src/phases/post-hunt.js';
+import { applyPoCResultsToFindings, partitionFindings } from '../../src/phases/post-hunt.js';
+import { findClaimBoundPoCObservation, type PoCFinding } from '../../src/poc/poc-generator.js';
 import type { DeterministicContext } from '../../src/context/deterministic.js';
 import type { FindingV2 } from '../../src/types/index.js';
 
@@ -667,5 +668,111 @@ describe('BUG-4: report summary counters by deployment status', () => {
     expect(partitions.excludedConfirmed).toEqual([excluded]);
     expect(partitions.survivedTotal).toEqual([active]);
     expect(partitions.submittableNow).toEqual([active]);
+  });
+});
+
+describe('proof-first PoC lifecycle', () => {
+  it('promotes a needs-poc finding after a successful executable PoC', () => {
+    const pending = finding({
+      falsification: {
+        finding_id: 'F-poc', trace_id: 'trace', survived: true,
+        status: 'needs-poc', proofLevel: 'static',
+        reportabilityBlocker: 'Executable proof required', attempts: [],
+      },
+      proofStatus: 'needs-poc',
+      proofLevel: 'static',
+      reportabilityBlocker: 'Executable proof required',
+    });
+
+    const testSource = `contract T { function testExploit() public {
+      uint256 beforeBalance = token.balanceOf(attacker);
+      allocation.presentPOI();
+      uint256 afterBalance = token.balanceOf(attacker);
+      assertGt(afterBalance, beforeBalance);
+    } }`;
+    const pocFinding: PoCFinding = {
+      id: pending.id,
+      type: pending.type,
+      severity: pending.severity,
+      location: { file: pending.file, line: pending.lines[0], function: pending.function },
+      evidence: {},
+      brokenAssumption: pending.brokenAssumption ?? '',
+      exploit_path: {
+        entry_point: 'AllocationHandler.presentPOI',
+        data_flow: [{ step: 1, function_signature: 'presentPOI', location: `${pending.file}:1`, attacker_control: 'partial', state_change: pending.brokenAssumption ?? '' }],
+        sink_reached: false,
+        sink_operation: 'GraphToken.mint',
+        attacker_control_at_sink: 'partial',
+        path_broken_at: null,
+        economic_model: null,
+      },
+    };
+    const observationProof = findClaimBoundPoCObservation(testSource, pocFinding);
+    expect(observationProof).not.toBeNull();
+    const changes = applyPoCResultsToFindings([pending], [{
+      findingId: pending.id,
+      success: true,
+      compilerRounds: [],
+      testSource,
+      execution: { passed: true, output: '1 passed', gasUsed: 1, balanceDeltas: [] },
+      observationProof: observationProof!,
+    }]);
+
+    expect(changes).toEqual({ promoted: 1, demoted: 0 });
+    expect(pending.falsification?.status).toBe('confirmed');
+    expect(pending.proofLevel).toBe('executable');
+    expect(pending.reportabilityBlocker).toBeUndefined();
+  });
+
+  it('refuses to promote a vacuous passing PoC', () => {
+    const pending = finding({
+      falsification: {
+        finding_id: 'F-poc-vacuous', trace_id: 'trace', survived: true,
+        status: 'needs-poc', proofLevel: 'static',
+        reportabilityBlocker: 'Executable proof required', attempts: [],
+      },
+      proofStatus: 'needs-poc',
+      proofLevel: 'static',
+      reportabilityBlocker: 'Executable proof required',
+    });
+
+    const changes = applyPoCResultsToFindings([pending], [{
+      findingId: pending.id,
+      success: true,
+      compilerRounds: [],
+      testSource: 'contract T { function testExploit() public { uint256 x = 1; } }',
+      execution: { passed: true, output: '1 passed', balanceDeltas: [] },
+    }]);
+
+    expect(changes).toEqual({ promoted: 0, demoted: 0 });
+    expect(pending.falsification?.status).toBe('needs-poc');
+    expect(pending.proofLevel).toBe('static');
+    expect(pending.falsification?.attempts.at(-1)?.result).toBe('inconclusive');
+  });
+
+  it('does not demote a confirmed finding for inconclusive PoC lifecycle failures', () => {
+    const categories = ['reasoning', 'syntactic', 'harness', 'invariant', 'timeout', 'foundry-missing'] as const;
+    for (const failureCategory of categories) {
+      const confirmed = finding({
+        falsification: {
+          finding_id: `F-${failureCategory}`, trace_id: 'trace', survived: true,
+          status: 'confirmed', proofLevel: 'deterministic', attempts: [],
+        },
+        proofStatus: 'confirmed',
+        proofLevel: 'deterministic',
+      });
+      const changes = applyPoCResultsToFindings([confirmed], [{
+        findingId: confirmed.id,
+        success: false,
+        compilerRounds: [],
+        failureCategory,
+        failureReason: 'inconclusive lifecycle failure',
+      }]);
+
+      expect(changes).toEqual({ promoted: 0, demoted: 0 });
+      expect(confirmed.falsification?.status).toBe('confirmed');
+      expect(confirmed.proofLevel).toBe('deterministic');
+      expect(confirmed.falsification?.attempts.at(-1)?.result).toBe('inconclusive');
+    }
   });
 });

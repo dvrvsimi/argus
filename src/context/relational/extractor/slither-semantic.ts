@@ -24,7 +24,9 @@ import {
   resolveScriptPath,
   runApiProbe,
   toPosix,
+  validateRepoScopeFiles,
 } from '../../../static-analysis/slot-graph-loader.js';
+import { envPositiveInt } from '../../../utils/env.js';
 
 const SCRIPT_REL_PATH = 'scripts/slither-semantic.py';
 const SUPPORTED_SCHEMA = '1.0';
@@ -115,6 +117,15 @@ interface SemanticFunction {
 export async function extractRepoSemanticGraph(
   options: SlitherSemanticOptions,
 ): Promise<SlitherSemanticResult> {
+  const scope = await validateRepoScopeFiles(options.repoRoot, options.scopeFiles);
+  if (scope.invalid.length > 0) {
+    return {
+      succeeded: false,
+      note: `scope files must be repo-relative and contained by the repository: ${scope.invalid.slice(0, 3).join(', ')}`,
+    };
+  }
+  options = { ...options, scopeFiles: scope.files };
+
   const scriptPath = resolveScriptPath(SCRIPT_REL_PATH);
   try {
     await stat(scriptPath);
@@ -249,7 +260,7 @@ interface RunSemanticExtractorOptions extends SlitherSemanticOptions {
 }
 
 async function runSemanticExtractor(options: RunSemanticExtractorOptions): Promise<SlitherSemanticResult> {
-  const timeoutMs = options.timeoutMs ?? Number(process.env.ARGUS_SEMANTIC_GRAPH_TIMEOUT_MS || 180_000);
+  const timeoutMs = options.timeoutMs ?? envPositiveInt('ARGUS_SEMANTIC_GRAPH_TIMEOUT_MS') ?? 180_000;
   const args = [options.scriptPath, options.repoRoot];
   for (const glob of options.scopeGlobs ?? []) args.push('--scope-glob', glob);
   let tempDir: string | undefined;

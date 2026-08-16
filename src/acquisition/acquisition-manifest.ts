@@ -31,8 +31,8 @@
  */
 
 import { readFile, readdir } from 'fs/promises';
-import { existsSync, type Dirent } from 'fs';
-import { join, posix } from 'path';
+import { existsSync, realpathSync, statSync, type Dirent } from 'fs';
+import { isAbsolute, join, posix, relative } from 'path';
 
 /** One acquisition-manifest entry: an in-scope deployed contract. */
 export interface AcquisitionManifestEntry {
@@ -270,6 +270,29 @@ function toAuditRootRel(dirRel: string, treeRelPath: string): string {
   return posix.normalize(joined);
 }
 
+function safeTreeRelativePath(value: string): string | null {
+  if (!value || value.includes('\0')) return null;
+  const slashPath = value.replace(/\\/g, '/');
+  if (slashPath.startsWith('/')) return null;
+  const normalized = posix.normalize(slashPath);
+  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
+  return normalized;
+}
+
+function isContainedRegularFile(rootPath: string, candidatePath: string): boolean {
+  try {
+    const rootReal = realpathSync(rootPath);
+    const candidateReal = realpathSync(candidatePath);
+    const fromRoot = relative(rootReal, candidateReal);
+    if (fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
+      return false;
+    }
+    return statSync(candidateReal).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolve manifest-driven scope for an audit root.
  *
@@ -299,9 +322,10 @@ export async function resolveManifestScope(
 
     for (const entry of manifest.entries) {
       contractCount++;
-      const entryTreeRel = posix.normalize(entry.entry.split('\\').join('/'));
+      const entryTreeRel = safeTreeRelativePath(entry.entry);
+      if (!entryTreeRel) continue;
       const entryAbs = join(treeAbsDir, entryTreeRel);
-      if (!existsSync(entryAbs)) continue; // stale manifest entry — skip
+      if (!isContainedRegularFile(treeAbsDir, entryAbs)) continue; // stale/escaping entry — skip
       const auditRel = toAuditRootRel(manifest.dirRel, entryTreeRel);
       if (excludedPaths.has(auditRel)) continue;
       primary.add(auditRel);

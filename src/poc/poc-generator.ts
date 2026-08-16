@@ -28,14 +28,21 @@
  *   - Quimera (2025): Execution trace as LLM feedback signal
  */
 
-import { execSync } from 'child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'fs';
+import { homedir } from 'os';
+import { join, parse, resolve } from 'path';
 import type { AnthropicLike } from '../providers/types.js';
 import { selectTemplate, type TemplateParams, type ContractRef, type TokenRef } from './templates.js';
 import { sanitizeSoliditySource } from './sanitizer.js';
+import { sanitizedTargetEnv } from '../utils/child-env.js';
 
 // ─── Rate Limit Retry ───────────────────────────────────────────────────────
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 const MAX_RETRIES = 5;
 const INITIAL_BACKOFF_MS = 30000;
@@ -66,7 +73,7 @@ export interface PoCConfig {
   blockNumber: number;
   /** Chain ID (1=mainnet, 42161=Arbitrum, 10=Optimism, etc.) */
   chainId: number;
-  /** Working directory for Foundry project (default: .argus-poc in repo root) */
+  /** Working directory for Foundry project (defaults to the Argus runtime directory) */
   workDir: string;
   /** Contract addresses — keyed by human-readable name */
   addresses: Record<string, string>;
@@ -144,17 +151,90 @@ export interface PoCResult {
   failureReason?: string;
   /** ReX failure taxonomy for analytics */
   failureCategory?: 'syntactic' | 'harness' | 'invariant' | 'reasoning' | 'timeout' | 'foundry-missing';
+  /** Executed assertion bound to the finding's claimed call and observed state. */
+  observationProof?: PoCObservationProof;
+  /** Fork trace evidence that the configured deployed target executed the claimed method. */
+  executionProof?: PoCExecutionProof;
+}
+
+export interface PoCObservationProof {
+  findingId: string;
+  sourceHash: string;
+  targetInteraction: string;
+  observation: string;
+  assertion: string;
+}
+
+export interface PoCExecutionProof {
+  chainId: number;
+  blockNumber: number;
+  targetAddress: string;
+  method: string;
+  traceHash: string;
 }
 
 // ─── Model ──────────────────────────────────────────────────────────────────
 
 const POC_MODEL = 'claude-sonnet-4-20250514';
 
+const SOLIDITY_RESERVED_WORDS = new Set([
+  'address', 'after', 'alias', 'apply', 'auto', 'case', 'catch', 'constant', 'contract',
+  'default', 'define', 'delete', 'event', 'external', 'false', 'function', 'immutable',
+  'import', 'indexed', 'interface', 'internal', 'library', 'mapping', 'memory', 'modifier',
+  'new', 'override', 'payable', 'private', 'public', 'pure', 'receive', 'return', 'returns',
+  'revert', 'storage', 'struct', 'super', 'this', 'true', 'try', 'type', 'using', 'view',
+]);
+
 // ─── Logging ────────────────────────────────────────────────────────────────
 
 function log(msg: string): void {
   const ts = new Date().toISOString().slice(11, 19);
   console.error(`[${ts}] ${msg}`);
+}
+
+export function validatePoCConfig(config: PoCConfig): string | null {
+  if (!config.rpcUrl?.trim()) return 'No RPC URL provided (--rpc-url required for PoC generation)';
+  try {
+    const parsed = new URL(config.rpcUrl);
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) {
+      return 'RPC URL must use http, https, ws, or wss';
+    }
+  } catch {
+    return 'RPC URL is not a valid URL';
+  }
+  if (!Number.isSafeInteger(config.blockNumber) || config.blockNumber < 0) {
+    return 'Fork block number must be a non-negative safe integer';
+  }
+  if (!Number.isSafeInteger(config.chainId) || config.chainId <= 0) {
+    return 'Chain ID must be a positive safe integer';
+  }
+  if (!config.workDir?.trim()) return 'PoC working directory must not be empty';
+  const resolvedWorkDir = resolve(config.workDir);
+  if (resolvedWorkDir === parse(resolvedWorkDir).root || resolvedWorkDir === resolve(homedir())) {
+    return 'PoC working directory must not be a filesystem root or home directory';
+  }
+  if (config.maxIterations !== undefined && (!Number.isSafeInteger(config.maxIterations) || config.maxIterations < 1)) {
+    return 'PoC compiler iterations must be a positive integer';
+  }
+  if (config.forgeTimeout !== undefined && (!Number.isFinite(config.forgeTimeout) || config.forgeTimeout <= 0)) {
+    return 'Forge timeout must be a positive finite number';
+  }
+  for (const [name, address] of Object.entries(config.addresses)) {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(address)) {
+      return `PoC address ${JSON.stringify(name)} must be a 20-byte hex EVM address`;
+    }
+  }
+  return null;
+}
+
+function uniqueSolidityIdentifier(value: string, used: Set<string>, prefix: string): string {
+  let identifier = value.replace(/[^A-Za-z0-9_]/g, '_').replace(/^([0-9])/, '_$1');
+  if (!identifier || SOLIDITY_RESERVED_WORDS.has(identifier.toLowerCase())) identifier = `${prefix}_${identifier || 'target'}`;
+  let unique = identifier;
+  let suffix = 2;
+  while (used.has(unique)) unique = `${identifier}_${suffix++}`;
+  used.add(unique);
+  return unique;
 }
 
 // ─── Foundry Detection ──────────────────────────────────────────────────────
@@ -165,7 +245,7 @@ function log(msg: string): void {
  */
 export function detectFoundry(): string | null {
   try {
-    const version = execSync('forge --version', {
+    const version = execFileSync('forge', ['--version'], {
       encoding: 'utf-8',
       timeout: 10000,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -183,8 +263,53 @@ export function detectFoundry(): string | null {
  * if it doesn't already exist. Uses `forge init --no-git` to avoid
  * nested git repos.
  */
-function ensureFoundryProject(workDir: string): void {
-  if (existsSync(join(workDir, 'foundry.toml'))) return;
+function existingFoundryConfigError(workDir: string): string | null {
+  const configPath = join(workDir, 'foundry.toml');
+  if (!existsSync(configPath)) return null;
+  let content: string;
+  try {
+    content = readFileSync(configPath, 'utf-8');
+  } catch (error) {
+    return `Could not read existing foundry.toml: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (/^\s*ffi\s*=\s*true\b/im.test(content)) {
+    return 'Existing Foundry project enables ffi; refusing to execute generated PoC code';
+  }
+  if (/^\s*fs_permissions\s*=/im.test(content)) {
+    return 'Existing Foundry project grants filesystem permissions; refusing to execute generated PoC code';
+  }
+  const solcSetting = content.match(/^\s*solc\s*=\s*["']([^"']+)["']/im)?.[1];
+  if (solcSetting && /[\\/]/.test(solcSetting)) {
+    return 'Existing Foundry project selects a path-based compiler; refusing to execute target-controlled binaries';
+  }
+  return null;
+}
+
+function ensureFoundryProject(workDir: string): string | null {
+  if (existsSync(workDir)) {
+    try {
+      const resolved = realpathSync(workDir);
+      if (resolved === parse(resolved).root || resolved === realpathSync(homedir())) {
+        return 'Refusing to use a filesystem root or home directory as the PoC project';
+      }
+    } catch (error) {
+      return `Could not resolve PoC working directory: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+
+  if (existsSync(join(workDir, 'foundry.toml'))) {
+    const configError = existingFoundryConfigError(workDir);
+    if (configError) return configError;
+    mkdirSync(join(workDir, 'test'), { recursive: true });
+    return null;
+  }
+
+  if (existsSync(workDir)) {
+    const entries = readdirSync(workDir).filter((name) => name !== '.DS_Store');
+    if (entries.length > 0) {
+      return 'PoC working directory is non-empty but is not a Foundry project; refusing to overwrite it';
+    }
+  }
 
   mkdirSync(workDir, { recursive: true });
 
@@ -205,8 +330,9 @@ mainnet = "\${RPC_URL}"
 
   // Install forge-std
   try {
-    execSync('forge install foundry-rs/forge-std --no-git --no-commit', {
+    execFileSync('forge', ['install', 'foundry-rs/forge-std', '--no-git', '--no-commit'], {
       cwd: workDir,
+      env: sanitizedTargetEnv(),
       encoding: 'utf-8',
       timeout: 60000,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -221,6 +347,7 @@ mainnet = "\${RPC_URL}"
 
   // Write remappings
   writeFileSync(join(workDir, 'remappings.txt'), 'forge-std/=lib/forge-std/src/\n');
+  return null;
 }
 
 // ─── Exploit Path Serialization ─────────────────────────────────────────────
@@ -255,17 +382,19 @@ function buildTemplateParams(
   finding: PoCFinding,
   config: PoCConfig,
 ): TemplateParams {
+  const usedContractNames = new Set<string>();
   // Extract contract references from addresses config
   const contracts: ContractRef[] = Object.entries(config.addresses).map(([name, address]) => ({
-    name,
+    name: uniqueSolidityIdentifier(name, usedContractNames, 'target'),
     address,
   }));
 
   // Extract tokens from addresses — keys containing 'token' or known ERC20 patterns
+  const usedTokenSymbols = new Set<string>();
   const tokens: TokenRef[] = Object.entries(config.addresses)
     .filter(([name]) => /token|erc20|usdc|usdt|dai|weth|wbtc/i.test(name))
     .map(([name, address]) => ({
-      symbol: name.toUpperCase().replace(/[^A-Z0-9]/g, ''),
+      symbol: uniqueSolidityIdentifier(name.toUpperCase(), usedTokenSymbols, 'TOKEN'),
       address,
       interfaceName: 'IERC20',
     }));
@@ -297,7 +426,10 @@ ROLE: Fill in exploit logic inside a provided Foundry test template.
 
 CONSTRAINTS:
 - ONLY write Solidity code. No explanations, no markdown.
-- Do NOT modify setUp(), balance tracking, or assertion sections.
+- Do NOT modify setUp() or balance tracking.
+- Replace the assertion placeholder with at least one explicit forge-std assertion that proves the claimed broken invariant.
+- Record the same claim-relevant target state before and after the exploit call, and assert over those observations (or a delta derived from them).
+- Bind the observed state to the claimed sink/affected asset; unrelated local variables do not prove the finding.
 - Do NOT add new imports (the template has everything needed).
 - Write the MINIMAL code needed to demonstrate the exploit.
 - Use concrete values, not placeholders. Compute actual amounts.
@@ -392,6 +524,294 @@ Common issues:
 Return ONLY the complete corrected Solidity file. No explanations.`;
 }
 
+function testBodies(source: string): string[] {
+  const code = maskSolidityCommentsAndStrings(source);
+  const signature = /\bfunction\s+test[A-Za-z0-9_]*\s*\([^)]*\)[^{;]*\{/g;
+  const bodies: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = signature.exec(code))) {
+    const open = code.indexOf('{', match.index);
+    let depth = 0;
+    for (let index = open; index < code.length; index++) {
+      if (code[index] === '{') depth++;
+      else if (code[index] === '}') depth--;
+      if (depth !== 0) continue;
+      bodies.push(code.slice(open + 1, index));
+      signature.lastIndex = index + 1;
+      break;
+    }
+  }
+  return bodies;
+}
+
+function isObviouslyVacuousAssertion(name: string, rawArgs: string): boolean {
+  const args = rawArgs.split(',').map((arg) => arg.replace(/\s+/g, '')).filter(Boolean);
+  if (name === 'assertTrue' && args[0] === 'true') return true;
+  if (name === 'assertFalse' && args[0] === 'false') return true;
+  if (name === 'assertEq' && args.length >= 2 && args[0] === args[1]) return true;
+  if ((name === 'assert' || name === 'assertTrue') && /^([A-Za-z_]\w*)==\1$/.test(args[0] ?? '')) return true;
+  const literal = /^(?:true|false|0x[0-9a-f]+|\d+(?:e\d+)?)$/i;
+  if (/^assert(?:Eq|NotEq|Gt|Ge|Lt|Le)$/.test(name) && args.length >= 2 && literal.test(args[0]) && literal.test(args[1])) {
+    return true;
+  }
+  return false;
+}
+
+/** A passing test without a non-tautological vulnerability assertion is vacuous. */
+export function hasExplicitPoCAssertion(source: string): boolean {
+  for (const body of testBodies(source)) {
+    const assertion = /\b(assert(?:Eq|NotEq|Gt|Ge|Lt|Le|True|False|ApproxEqAbs|ApproxEqRel)?)\s*\(([^;\n]*)\)/g;
+    let match: RegExpExecArray | null;
+    while ((match = assertion.exec(body))) {
+      if (!isObviouslyVacuousAssertion(match[1], match[2])) return true;
+    }
+  }
+  return false;
+}
+
+/** Require the test to call something other than Foundry/console helpers and template balance reads. */
+export function hasPoCTargetInteraction(source: string): boolean {
+  for (const body of testBodies(source)) {
+    const memberCall = /(?:(\b[A-Za-z_]\w*)|\))\s*\.\s*([A-Za-z_]\w*)\s*\(/g;
+    let match: RegExpExecArray | null;
+    while ((match = memberCall.exec(body))) {
+      const receiver = match[1]?.toLowerCase() ?? '';
+      const method = match[2].toLowerCase();
+      if (['vm', 'console', 'console2', 'abi', 'this'].includes(receiver)) continue;
+      if (method === 'balanceof') continue; // emitted by the untouched template
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasExecutablePoCProofStructure(source: string): boolean {
+  return hasExplicitPoCAssertion(source) && hasPoCTargetInteraction(source);
+}
+
+const OBSERVATION_HELPERS = new Set([
+  'balanceof', 'allowance', 'ownerof', 'totalassets', 'totalsupply', 'totalshares',
+  'previewdeposit', 'previewmint', 'previewwithdraw', 'previewredeem',
+]);
+
+function identifiers(value: string): Set<string> {
+  return new Set(value.match(/\b[A-Za-z_]\w*\b/g) ?? []);
+}
+
+function claimMethods(finding: PoCFinding): Set<string> {
+  const methods = new Set<string>();
+  const addSignature = (value: string): void => {
+    const callable = value.match(/\b([A-Za-z_]\w*)\s*\(/);
+    if (callable) {
+      methods.add(callable[1].toLowerCase());
+      return;
+    }
+    const dotted = value.match(/(?:^|\.)([A-Za-z_]\w*)\s*$/);
+    if (dotted) methods.add(dotted[1].toLowerCase());
+  };
+  addSignature(finding.exploit_path.entry_point);
+  for (const step of finding.exploit_path.data_flow) addSignature(step.function_signature);
+  return methods;
+}
+
+export function sourceBindsConfiguredFork(source: string, config: PoCConfig): boolean {
+  const code = maskSolidityCommentsAndStrings(source);
+  const forkAtBlock = new RegExp(
+    `\\bvm\\s*\\.\\s*createSelectFork\\s*\\([\\s\\S]{0,500},\\s*${config.blockNumber}\\s*\\)`,
+  ).test(code);
+  const chainCheck = new RegExp(
+    `\\brequire\\s*\\(\\s*block\\s*\\.\\s*chainid\\s*==\\s*${config.chainId}\\b`,
+  ).test(code);
+  // State-forging cheatcodes can make a configured address behave like a
+  // local mock. Such harnesses may be useful diagnostically but cannot grant
+  // automatic live-target proof.
+  const mutatesForkState = /\bvm\s*\.\s*(?:etch|mockCall|mockCallRevert|store)\s*\(/.test(code);
+  return forkAtBlock && chainCheck && !mutatesForkState;
+}
+
+export function findExecutedClaimInteraction(
+  execution: ExecutionResult | undefined,
+  finding: PoCFinding,
+  config: PoCConfig,
+): PoCExecutionProof | null {
+  if (!execution?.passed) return null;
+  const trace = execution.trace ?? execution.output;
+  if (!trace.trim()) return null;
+  const methods = claimMethods(finding);
+  if (methods.size === 0) return null;
+  const configuredAddresses = Object.values(config.addresses).map((address) => address.toLowerCase());
+  for (const line of trace.split(/\r?\n/)) {
+    const lower = line.toLowerCase();
+    const targetAddress = configuredAddresses.find((address) => lower.includes(address));
+    if (!targetAddress) continue;
+    const method = [...methods].find((candidate) =>
+      new RegExp(`(?:\\.|::)${escapeRegExp(candidate)}\\s*\\(`, 'i').test(line),
+    );
+    if (!method) continue;
+    return {
+      chainId: config.chainId,
+      blockNumber: config.blockNumber,
+      targetAddress,
+      method,
+      traceHash: createHash('sha256').update(trace).digest('hex'),
+    };
+  }
+  return null;
+}
+
+interface SourceAssignment {
+  name: string;
+  expression: string;
+  offset: number;
+}
+
+function sourceAssignments(body: string): SourceAssignment[] {
+  const assignments: SourceAssignment[] = [];
+  const pattern = /\b(?:u?int(?:8|16|32|64|128|256)?|address|bool|bytes\d*|[A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*=\s*([^;]+);/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(body))) {
+    assignments.push({ name: match[1], expression: match[2], offset: match.index });
+  }
+  return assignments;
+}
+
+function expandedDependencies(seed: Set<string>, assignments: SourceAssignment[]): Set<string> {
+  const dependencies = new Set(seed);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const assignment of assignments) {
+      if (!dependencies.has(assignment.name)) continue;
+      for (const dependency of identifiers(assignment.expression)) {
+        if (!dependencies.has(dependency)) {
+          dependencies.add(dependency);
+          changed = true;
+        }
+      }
+    }
+  }
+  return dependencies;
+}
+
+/**
+ * Locate an asserted before/after observation around a claim-relevant call.
+ * This is deliberately stricter than the structural integrity check: local
+ * arithmetic and unrelated calls cannot grant executable proof.
+ */
+export function findClaimBoundPoCObservation(
+  source: string,
+  finding: PoCFinding,
+): PoCObservationProof | null {
+  const methods = claimMethods(finding);
+  const claimText = [
+    finding.type,
+    finding.brokenAssumption,
+    finding.exploit_path.sink_operation,
+    ...finding.exploit_path.data_flow.map((step) => step.state_change),
+  ].join(' ').toLowerCase();
+  const allowsEconomicObservation = /balance|asset|token|fund|value|profit|loss|transfer|mint|burn|withdraw|deposit|share|collateral|debt|fee/.test(claimText);
+
+  for (const body of testBodies(source)) {
+    const assignments = sourceAssignments(body);
+    const allCalls: Array<{ method: string; text: string; offset: number }> = [];
+    const callPattern = /\b([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\([^;]*?\)/g;
+    let call: RegExpExecArray | null;
+    while ((call = callPattern.exec(body))) {
+      const receiver = call[1].toLowerCase();
+      const method = call[2].toLowerCase();
+      if (['vm', 'console', 'console2', 'abi', 'this'].includes(receiver)) continue;
+      allCalls.push({ method, text: call[0], offset: call.index });
+    }
+    const calls = allCalls.filter(({ method }) =>
+      methods.has(method) || (/reentran/.test(claimText) && ['attack', 'trigger'].includes(method)),
+    );
+
+    const assertionPattern = /\b(assert(?:Eq|NotEq|Gt|Ge|Lt|Le|True|False|ApproxEqAbs|ApproxEqRel)?)\s*\(([^;\n]*)\)/g;
+    let assertion: RegExpExecArray | null;
+    while ((assertion = assertionPattern.exec(body))) {
+      if (isObviouslyVacuousAssertion(assertion[1], assertion[2])) continue;
+      const dependencies = expandedDependencies(identifiers(assertion[2]), assignments);
+      for (const interaction of calls.filter((candidate) => candidate.offset < assertion!.index)) {
+        const before = assignments.filter((item) => item.offset < interaction.offset && dependencies.has(item.name));
+        const after = assignments.filter((item) => item.offset > interaction.offset && item.offset < assertion!.index && dependencies.has(item.name));
+        for (const finalObservation of after) {
+          const observationCall = finalObservation.expression.match(/\b([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(([^)]*)\)/);
+          if (!observationCall) continue;
+          const observationMethod = observationCall[2].toLowerCase();
+          const matchingBefore = before.find((initial) => {
+            const initialCall = initial.expression.match(/\b([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(([^)]*)\)/);
+            return initialCall !== null &&
+              initialCall[1].toLowerCase() === observationCall[1].toLowerCase() &&
+              initialCall[2].toLowerCase() === observationMethod &&
+              initialCall[3].replace(/\s+/g, '') === observationCall[3].replace(/\s+/g, '');
+          });
+          if (!matchingBefore) continue;
+          if (allCalls.some((candidate) =>
+            candidate.offset > interaction.offset && candidate.offset < finalObservation.offset
+          )) continue;
+          const assertionArgs = assertion[2].split(',').map((part) => part.replace(/\s+/g, ''));
+          const beforeName = matchingBefore.name;
+          const afterName = finalObservation.name;
+          const assertionName = assertion[1];
+          const provesStrictChange =
+            /(?:NotEq|Gt|Lt|ApproxEqAbs|ApproxEqRel)$/.test(assertionName) ||
+            (assertionName === 'assertEq' && assertionArgs.some((arg) =>
+              arg.includes(beforeName) && arg !== beforeName && /[+\-*/]/.test(arg)
+            )) ||
+            (assertionName === 'assert' || assertionName === 'assertTrue') &&
+              new RegExp(`(?:${escapeRegExp(afterName)}\\s*(?:!=|>|<)\\s*${escapeRegExp(beforeName)}|${escapeRegExp(beforeName)}\\s*(?:!=|>|<)\\s*${escapeRegExp(afterName)})`).test(assertion[2]);
+          if (!provesStrictChange) continue;
+          const claimBoundObserver = methods.has(observationMethod) ||
+            (OBSERVATION_HELPERS.has(observationMethod) && allowsEconomicObservation) ||
+            (observationMethod === 'reentrycount' && /reentran/.test(claimText)) ||
+            claimText.includes(observationMethod);
+          if (!claimBoundObserver) continue;
+          return {
+            findingId: finding.id,
+            sourceHash: createHash('sha256').update(source).digest('hex'),
+            targetInteraction: interaction.text,
+            observation: finalObservation.expression,
+            assertion: assertion[0],
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function maskSolidityCommentsAndStrings(source: string): string {
+  let out = '';
+  let mode: 'code' | 'line-comment' | 'block-comment' | 'string' = 'code';
+  let quote = '';
+  let escaped = false;
+  for (let index = 0; index < source.length; index++) {
+    const ch = source[index];
+    const next = source[index + 1];
+    if (mode === 'line-comment') {
+      if (ch === '\n') { mode = 'code'; out += ch; } else out += ' ';
+      continue;
+    }
+    if (mode === 'block-comment') {
+      if (ch === '*' && next === '/') { out += '  '; index++; mode = 'code'; }
+      else out += ch === '\n' ? '\n' : ' ';
+      continue;
+    }
+    if (mode === 'string') {
+      out += ch === '\n' ? '\n' : ' ';
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) mode = 'code';
+      continue;
+    }
+    if (ch === '/' && next === '/') { out += '  '; index++; mode = 'line-comment'; continue; }
+    if (ch === '/' && next === '*') { out += '  '; index++; mode = 'block-comment'; continue; }
+    if (ch === '"' || ch === "'") { out += ' '; mode = 'string'; quote = ch; continue; }
+    out += ch;
+  }
+  return out;
+}
+
 // ─── LLM Interaction ────────────────────────────────────────────────────────
 
 /**
@@ -429,17 +849,30 @@ function isStackTooDeepCompileFailure(text: string): boolean {
   return /\bstack too deep\b/i.test(text) && /\bvia-ir\b|\bviaIR\b/i.test(text);
 }
 
+/** Build forge arguments without passing configurable values through a shell. */
+export function forgeBuildArgs(workDir: string, viaIr = false): string[] {
+  return ['build', ...(viaIr ? ['--via-ir'] : []), '--root', workDir];
+}
+
+/** Build forge test arguments without passing paths or RPC URLs through a shell. */
+export function forgeTestArgs(workDir: string, testFile: string, rpcUrl: string): string[] {
+  // -vvvv is required even for passing tests: promotion consumes the call
+  // trace to prove that the configured deployed target actually executed.
+  return ['test', '--root', workDir, '--match-path', testFile, '-vvvv', '--fork-url', rpcUrl];
+}
+
 /**
  * Attempt to compile a Solidity test file using forge build.
  * Returns structured errors if compilation fails.
  */
 function compileTest(workDir: string, _testFile: string, timeout: number): { success: boolean; errors: string[] } {
   try {
-    execSync(`forge build --root "${workDir}"`, {
+    execFileSync('forge', forgeBuildArgs(workDir), {
       encoding: 'utf-8',
       timeout,
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd: workDir,
+      env: sanitizedTargetEnv(),
     });
     return { success: true, errors: [] };
   } catch (err: unknown) {
@@ -450,11 +883,12 @@ function compileTest(workDir: string, _testFile: string, timeout: number): { suc
 
     if (isStackTooDeepCompileFailure(output)) {
       try {
-        execSync(`forge build --via-ir --root "${workDir}"`, {
+        execFileSync('forge', forgeBuildArgs(workDir, true), {
           encoding: 'utf-8',
           timeout,
           stdio: ['pipe', 'pipe', 'pipe'],
           cwd: workDir,
+          env: sanitizedTargetEnv(),
         });
         return { success: true, errors: [] };
       } catch (retryErr: unknown) {
@@ -500,14 +934,15 @@ function executeTest(
   timeout: number,
 ): ExecutionResult {
   try {
-    const output = execSync(
-      `forge test --root "${workDir}" --match-path "${_testFile}" -vvv --fork-url "${rpcUrl}"`,
+    const output = execFileSync(
+      'forge',
+      forgeTestArgs(workDir, _testFile, rpcUrl),
       {
         encoding: 'utf-8',
         timeout,
         stdio: ['pipe', 'pipe', 'pipe'],
         cwd: workDir,
-        env: { ...process.env, RPC_URL: rpcUrl },
+        env: sanitizedTargetEnv({ RPC_URL: rpcUrl }),
       },
     );
 
@@ -586,6 +1021,17 @@ export async function generatePoC(
   const forgeTimeout = config.forgeTimeout ?? 120_000;
   const compilerRounds: CompilerFeedback[] = [];
 
+  const configError = validatePoCConfig(config);
+  if (configError) {
+    return {
+      findingId: finding.id,
+      success: false,
+      compilerRounds,
+      failureReason: configError,
+      failureCategory: 'harness',
+    };
+  }
+
   log(`[PoC] Generating for finding ${finding.id} (${finding.type})`);
 
   // ─── Step 1: Select template and populate ──────────────────
@@ -630,9 +1076,30 @@ export async function generatePoC(
   }
   source = sanitized;
 
+  if (!hasExecutablePoCProofStructure(source)) {
+    return {
+      findingId: finding.id,
+      success: false,
+      compilerRounds,
+      failureReason: 'Generated PoC lacks a non-vacuous assertion or target interaction; refusing vacuous executable proof',
+      failureCategory: 'reasoning',
+    };
+  }
+
   // ─── Step 4: Ensure Foundry project ────────────────────────
-  ensureFoundryProject(config.workDir);
-  const testFileName = `Exploit_${finding.id.replace(/[^a-zA-Z0-9]/g, '_')}.t.sol`;
+  const projectError = ensureFoundryProject(config.workDir);
+  if (projectError) {
+    return {
+      findingId: finding.id,
+      success: false,
+      compilerRounds,
+      failureReason: projectError,
+      failureCategory: 'harness',
+    };
+  }
+  const findingSlug = finding.id.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 80) || 'finding';
+  const findingDigest = createHash('sha256').update(finding.id).digest('hex').slice(0, 10);
+  const testFileName = `Exploit_${findingSlug}_${findingDigest}.t.sol`;
   const testPath = join('test', testFileName);
   const testFullPath = join(config.workDir, testPath);
 
@@ -677,6 +1144,17 @@ export async function generatePoC(
       );
       const reSanitized = sanitizeSoliditySource(source);
       source = reSanitized.sanitized;
+      if (!hasExecutablePoCProofStructure(source)) {
+        return {
+          findingId: finding.id,
+          success: false,
+          testSource: source,
+          testPath: testFullPath,
+          compilerRounds,
+          failureReason: 'Compiler repair removed the assertion or target interaction required for executable proof',
+          failureCategory: 'reasoning',
+        };
+      }
     } catch {
       return {
         findingId: finding.id,
@@ -694,7 +1172,8 @@ export async function generatePoC(
   log(`[PoC] Executing test...`);
   let execution = executeTest(config.workDir, testPath, config.rpcUrl, forgeTimeout);
 
-  if (execution.passed) {
+  let observationProof = findClaimBoundPoCObservation(source, finding);
+  if (execution.passed && observationProof) {
     log(`[PoC] SUCCESS — test passed for finding ${finding.id}`);
     return {
       findingId: finding.id,
@@ -703,6 +1182,19 @@ export async function generatePoC(
       testPath: testFullPath,
       compilerRounds,
       execution,
+      observationProof,
+    };
+  }
+  if (execution.passed) {
+    return {
+      findingId: finding.id,
+      success: false,
+      testSource: source,
+      testPath: testFullPath,
+      compilerRounds,
+      execution,
+      failureReason: 'Passing PoC lacks an asserted before/after observation bound to the claimed target interaction',
+      failureCategory: 'reasoning',
     };
   }
 
@@ -718,13 +1210,27 @@ export async function generatePoC(
       const reSanitized = sanitizeSoliditySource(source);
       source = reSanitized.sanitized;
 
+      if (!hasExecutablePoCProofStructure(source)) {
+        return {
+          findingId: finding.id,
+          success: false,
+          testSource: source,
+          testPath: testFullPath,
+          compilerRounds,
+          execution,
+          failureReason: 'Trace repair removed the assertion or target interaction required for executable proof',
+          failureCategory: 'reasoning',
+        };
+      }
+
       writeFileSync(testFullPath, source, 'utf-8');
 
       // Recompile
       const recompile = compileTest(config.workDir, testPath, forgeTimeout);
       if (recompile.success) {
         execution = executeTest(config.workDir, testPath, config.rpcUrl, forgeTimeout);
-        if (execution.passed) {
+        observationProof = findClaimBoundPoCObservation(source, finding);
+        if (execution.passed && observationProof) {
           log(`[PoC] SUCCESS after trace feedback — test passed for finding ${finding.id}`);
           return {
             findingId: finding.id,
@@ -733,6 +1239,19 @@ export async function generatePoC(
             testPath: testFullPath,
             compilerRounds,
             execution,
+            observationProof,
+          };
+        }
+        if (execution.passed) {
+          return {
+            findingId: finding.id,
+            success: false,
+            testSource: source,
+            testPath: testFullPath,
+            compilerRounds,
+            execution,
+            failureReason: 'Passing repaired PoC lacks an asserted before/after observation bound to the claimed target interaction',
+            failureCategory: 'reasoning',
           };
         }
       }
@@ -773,6 +1292,19 @@ export async function generateAllPoCs(
   config: PoCConfig,
   client: AnthropicLike,
 ): Promise<PoCResult[]> {
+  if (findings.length === 0) return [];
+
+  const configError = validatePoCConfig(config);
+  if (configError) {
+    return findings.map((finding) => ({
+      findingId: finding.id,
+      success: false,
+      compilerRounds: [],
+      failureReason: configError,
+      failureCategory: 'harness' as const,
+    }));
+  }
+
   // Pre-flight: detect Foundry
   const forgeVersion = detectFoundry();
   if (!forgeVersion) {
@@ -786,27 +1318,6 @@ export async function generateAllPoCs(
     }));
   }
   log(`[PoC] Foundry detected: ${forgeVersion}`);
-
-  // Pre-flight: validate config
-  if (!config.rpcUrl) {
-    return findings.map(f => ({
-      findingId: f.id,
-      success: false,
-      compilerRounds: [],
-      failureReason: 'No RPC URL provided (--rpc-url required for PoC generation)',
-      failureCategory: 'harness' as const,
-    }));
-  }
-
-  if (!config.blockNumber) {
-    return findings.map(f => ({
-      findingId: f.id,
-      success: false,
-      compilerRounds: [],
-      failureReason: 'No fork block number provided (--fork-block required for PoC generation)',
-      failureCategory: 'harness' as const,
-    }));
-  }
 
   // Filter to findings with complete exploit paths
   const eligible = findings.filter(f =>

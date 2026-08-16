@@ -58,6 +58,33 @@ describe('lead queue', () => {
     expect(queue[0].duplicateRisk).toBe('Known historical issue shape');
   });
 
+  it('keeps low-severity concrete arithmetic boundary discoveries as probe targets', () => {
+    const queue = buildLeadQueue({} as AuditContext, [
+      candidate({
+        id: 'PB-CAND-002',
+        type: 'precision-boundaries',
+        status: 'likely-qa',
+        severityGuess: 'low',
+        file: 'src/VaultBridgeToken.sol',
+        function: '_simulateWithdraw',
+        lines: [621, 621],
+        hypothesis: '_simulateWithdraw can divide by zero when maxWithdraw_ is zero in the public preview/max view path.',
+        evidence: 'Math.mulDiv uses maxWithdraw_ as denominator after the reserve-insufficient branch.',
+        nextProbe: 'Write a Foundry unit test with downstream maxWithdraw returning zero and assert public preview/max paths do not Panic(0x12).',
+        rootCause: 'denominator-sensitive view arithmetic is not dominated by a maxWithdraw_ > 0 guard',
+        invariant: 'Public preview/max views must return bounded values or domain errors instead of division-by-zero panics.',
+        impactAsset: undefined,
+        actor: undefined,
+      }),
+    ]);
+    const targets = leadQueueToInvariantTargets(queue);
+
+    expect(queue).toHaveLength(1);
+    expect(targets).toHaveLength(1);
+    expect(targets[0].breakSignals).toContain('view-zero-denominator');
+    expect(targets[0].expectedProbeType).toBe('unit');
+  });
+
   it('converts deterministic structural leads into probe targets', () => {
     const context = {
       guardAsymmetryLeads: [{

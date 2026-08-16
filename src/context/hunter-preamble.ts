@@ -273,17 +273,11 @@ ${renderItems(e.invariants, '    ')}
          Common excluded classes (the runtime extractor reads the
          program's actual text — these are the most common):
          - FRONTRUN / BACKRUN / SANDWICH (mempool ordering attacks)
-         - CURATION-MECHANISM stakeholder losses (signal-price dilution,
-           bonding-curve dynamics, reward dilution via curation balance,
-           any attack where the impact is "curators get less than they
-           expected because of how curation works")
-         - TOKEN-PRICE-IMPACT attacks (anything operating via GRT or
-           signal-token price discovery / manipulation)
+         - TOKEN-PRICE-IMPACT attacks (anything operating only through
+           secondary-market token price discovery / manipulation)
          - SOCIAL ENGINEERING / MITM / VICTIM-MACHINE-ACCESS
          - THIRD-PARTY SERVICE misconfigurations
          - BEST-PRACTICE critiques
-         - INDEXER-PORT misconfigurations (anything about indexer endpoint
-           URLs / geohash being malformed)
          - TESTNET assets
          - PURE DENIAL-OF-SERVICE without fund-loss
 

@@ -24,7 +24,10 @@ import {
   resolveManifestScope,
   discoverManifests,
 } from '../../src/acquisition/acquisition-manifest.js';
-import { isBuildArtifactOrDependencyPath } from '../../src/orchestrator-v2.js';
+import {
+  isBuildArtifactOrDependencyPath,
+  normalizeContainedRepoPath,
+} from '../../src/orchestrator-v2.js';
 
 const TMP_ROOT = resolve(tmpdir(), 'argus-manifest-scope-tests');
 
@@ -195,6 +198,26 @@ describe('resolveManifestScope', () => {
     expect(result.found).toBe(false);
     expect(result.primaryFiles).toHaveLength(0);
   });
+
+  it('ignores manifest entries that traverse or resolve through symlinks outside the audit root', async () => {
+    const root = join(TMP_ROOT, 'escaping-manifest');
+    const outside = join(TMP_ROOT, 'Outside.sol');
+    await write(outside, 'contract Outside {}');
+    await write(
+      join(root, 'argus-acquisition.json'),
+      JSON.stringify([
+        { contract: 'Traversal', address: '0x1', entry: '../Outside.sol' },
+        { contract: 'Symlink', address: '0x2', entry: 'src/Linked.sol' },
+        { contract: 'Safe', address: '0x3', entry: 'src/Safe.sol' },
+      ]),
+    );
+    await write(join(root, 'src/Safe.sol'), 'contract Safe {}');
+    const { symlink } = await import('node:fs/promises');
+    await symlink(outside, join(root, 'src/Linked.sol'));
+
+    const result = await resolveManifestScope(root);
+    expect(result.primaryFiles).toEqual(['src/Safe.sol']);
+  });
 });
 
 describe('isBuildArtifactOrDependencyPath (FIX 2 predicate)', () => {
@@ -223,5 +246,14 @@ describe('isBuildArtifactOrDependencyPath (FIX 2 predicate)', () => {
     ]) {
       expect(isBuildArtifactOrDependencyPath(p), p).toBe(false);
     }
+  });
+});
+
+describe('audit root path containment', () => {
+  it('accepts normalized repository paths and rejects absolute or escaping selectors', () => {
+    const root = join(TMP_ROOT, 'repo-root');
+    expect(normalizeContainedRepoPath(root, 'src/../contracts/Vault.sol')).toBe('contracts/Vault.sol');
+    expect(normalizeContainedRepoPath(root, '../outside.sol')).toBeNull();
+    expect(normalizeContainedRepoPath(root, resolve(TMP_ROOT, 'outside.sol'))).toBeNull();
   });
 });

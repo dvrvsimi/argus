@@ -223,6 +223,32 @@ export const GENERIC_PROBE_RECIPES: GenericProbeRecipe[] = [
     ],
     standardProperties: ['ERC4626-013', 'ERC4626-014', 'ERC4626-019', 'ERC4626-020', 'ERC4626-021', 'ERC4626-022', 'ERC4626-033'],
   },
+  {
+    id: 'bounded-view-arithmetic',
+    title: 'Bounded view/preview arithmetic does not panic at zero-capacity boundaries',
+    kind: 'generated-unit-test',
+    expectedProbeType: 'unit',
+    invariantKeywords: ['preview', 'previewwithdraw', 'previewredeem', 'maxwithdraw', 'maxredeem', 'view', 'denominator', 'divisor', 'muldiv', 'panic'],
+    breakSignals: ['view-zero-denominator', 'precision-boundary'],
+    runnerHints: ['foundry', 'hardhat'],
+    setup: [
+      'Drive public view/preview/max entrypoints around zero-capacity and depleted-reserve states.',
+      'Mock or configure the dependent vault/provider so the denominator returned to Math.mulDiv/division is zero while the caller supplies a positive requested amount.',
+      'Exercise both reserve-sufficient and reserve-insufficient branches so the failing branch cannot hide behind a normal liquidity path.',
+    ],
+    assertions: [
+      'Public view and preview functions must not panic with division-by-zero for reachable boundary states.',
+      'The function must return a bounded value or revert with an intentional domain-specific error before denominator-sensitive arithmetic.',
+      'Actual state-changing withdraw/redeem behavior must remain consistent with the preview/max result around the same boundary.',
+    ],
+    predicateShape: 'for every externally reachable view/preview/max path: denominator-sensitive arithmetic is dominated by denominator > 0 OR the path exits with an intentional domain error; no Panic(0x12) leaks from public preview/max methods.',
+    expectedGuard: [
+      'explicit denominator > 0 guard before Math.mulDiv or division',
+      'early return / domain revert when dependent maxWithdraw/maxRedeem/preview denominator is zero',
+      'preview/max consistency check around reserve-depleted and zero-capacity states',
+    ],
+    standardProperties: ['ERC4626-011', 'ERC4626-012', 'ERC4626-021', 'ERC4626-022', 'ERC4626-029'],
+  },
   // ── Recent-hack recipes (2026). Catalog of record: knowledge/exploit-classes.ts.
   //    Each carries ONLY its unique break signal and is appended last, so it wins selection
   //    only when that signal fires (ties resolve to the earlier/existing recipes). ──

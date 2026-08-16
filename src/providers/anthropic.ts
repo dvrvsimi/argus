@@ -21,6 +21,7 @@ import type {
 } from './types.js';
 import { joinCacheableUserPrompt } from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
+import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
 
 // ─── Retry / Timeout Configuration ──────────────────────────────────────────
 //
@@ -49,8 +50,8 @@ import type { Tracer } from '../trace/tracer.js';
 // per-token, so there's no prompt-cache TTL to preserve across retries.
 // Faster recovery beats slower.
 
-const IDLE_TIMEOUT_MS = Number(process.env.ARGUS_IDLE_TIMEOUT_MS) || 300_000; // 5 min baseline (low/medium effort)
-const HARD_CEILING_MS = Number(process.env.ARGUS_HARD_CEILING_MS) || 2_700_000; // 45 min absolute
+const IDLE_TIMEOUT_MS = envPositiveInt('ARGUS_IDLE_TIMEOUT_MS') ?? 300_000; // 5 min baseline (low/medium effort)
+const HARD_CEILING_MS = envPositiveInt('ARGUS_HARD_CEILING_MS') ?? 2_700_000; // 45 min absolute
 // Meta-hunters (chain-hunter / path-hunter / slot-graph / adversarial) run at
 // max effort with generous turn headroom (metaHunterMaxTurns ≈ 70). A thrashing
 // chain-hunter can otherwise burn the full 45-min global ceiling for zero
@@ -68,10 +69,10 @@ const HARD_CEILING_MS = Number(process.env.ARGUS_HARD_CEILING_MS) || 2_700_000; 
 // genuinely-long-but-progressing meta call room to finish while staying below
 // the 45-min global net (a meta call that needs >40 min is almost certainly
 // stuck and the global ceiling still catches it).
-const META_HARD_CEILING_MS = Number(process.env.ARGUS_META_HARD_CEILING_MS) || 2_400_000; // 40 min
-const MAX_RATE_LIMIT_RETRIES = Number(process.env.ARGUS_RATE_LIMIT_RETRIES) || 3;
-const MAX_NETWORK_RETRIES = Number(process.env.ARGUS_NETWORK_RETRIES) || 1;
-const INITIAL_BACKOFF_MS = Number(process.env.ARGUS_INITIAL_BACKOFF_MS) || 5_000;
+const META_HARD_CEILING_MS = envPositiveInt('ARGUS_META_HARD_CEILING_MS') ?? 2_400_000; // 40 min
+const MAX_RATE_LIMIT_RETRIES = envNonNegativeInt('ARGUS_RATE_LIMIT_RETRIES') ?? 3;
+const MAX_NETWORK_RETRIES = envNonNegativeInt('ARGUS_NETWORK_RETRIES') ?? 1;
+const INITIAL_BACKOFF_MS = envPositiveInt('ARGUS_INITIAL_BACKOFF_MS') ?? 5_000;
 
 /**
  * Scale the idle-streaming timeout by effort. High/xhigh/max engage deep
@@ -282,6 +283,13 @@ export class AnthropicProvider implements ModelProvider {
           abortController,
           model: options.model,
           systemPrompt: options.systemPrompt,
+          // The SDK's query() default loads user/project/local settings,
+          // including CLAUDE.md from `cwd`. Audit repositories are untrusted
+          // evidence and must not be allowed to inject developer guidance or
+          // hooks into the hunter. Argus supplies its complete system prompt,
+          // tools, and permissions explicitly, so filesystem settings are not
+          // needed for these embedded model calls.
+          settingSources: [],
           tools: builtInTools,
           mcpServers: hasMcpServers ? (options.mcpServers as any) : undefined,
           allowedTools: allAllowedTools,

@@ -330,7 +330,7 @@ describe('verification gates', () => {
       chmodSync(forgePath, 0o755);
       process.env.PATH = `${bin}${delimiter}${oldPath ?? ''}`;
 
-      const result = await runRepositoryExecutionProbe(repo, 'evm', 'foundry');
+      const result = await runRepositoryExecutionProbe(repo, 'evm', 'foundry', true);
 
       expect(result.status).toBe('passed');
       expect(result.failureKind).toBe('none');

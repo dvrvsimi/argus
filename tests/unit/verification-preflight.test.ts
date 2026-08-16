@@ -74,6 +74,7 @@ describe('verification preflight phase', () => {
       chain: 'evm',
       invariantTargets: [target],
       protocolMatch: protocolMatch([process.execPath, '-e', 'console.log("invariant ok")']),
+      allowTargetExecution: true,
       logger: (message) => messages.push(message),
     });
 

@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'fs/promises';
+import { mkdir, readFile } from 'fs/promises';
 import { existsSync } from 'fs';
 import { basename, join } from 'path';
 
@@ -12,6 +12,7 @@ import type { AuditBankCase } from '../knowledge/audit-bank.js';
 import { retrieveAuditBankCases } from '../knowledge/audit-bank.js';
 import { AttackMemoryStore } from './attack-memory.js';
 import { listKnownReportJsonPaths } from '../report/registry.js';
+import { writeFileAtomically } from '../utils/atomic-file.js';
 import { memoryDir, repoRoot } from '../runtime/paths.js';
 
 export interface MemoryFindingRecord {
@@ -858,12 +859,34 @@ export function formatValidationMemoryContext(bundle: MemoryRetrieval): string {
 export class MemoryStore {
   private dir = memoryDir();
 
+  constructor(private readonly enabled = true) {}
+
+  private emptySnapshot(): MemorySnapshot {
+    return { findings: [], lessons: [], hunterStats: [], contextStats: [] };
+  }
+
+  private cleanRoomRetrieval(
+    query: MemoryQuery,
+    limits: { exploit?: number; filters?: number } = {},
+  ): MemoryRetrieval {
+    return {
+      lessons: [],
+      findings: [],
+      hunterStats: [],
+      // The bundled public casebook is static product knowledge, not
+      // target-specific history. Preserve it in clean-room mode while
+      // excluding prior reports, verdicts, and learned routing.
+      auditBankCases: retrieveAuditBankCases(query, limits),
+    };
+  }
+
   private findingsPath(): string { return join(this.dir, 'findings.ndjson'); }
   private lessonsPath(): string { return join(this.dir, 'lessons.ndjson'); }
   private hunterStatsPath(): string { return join(this.dir, 'hunter-stats.json'); }
   private contextStatsPath(): string { return join(this.dir, 'context-stats.json'); }
 
   async syncFromReports(verdictStore?: VerdictStore): Promise<MemorySnapshot> {
+    if (!this.enabled) return this.emptySnapshot();
     await mkdir(this.dir, { recursive: true });
 
     const verdictEntries = verdictStore ? await verdictStore.getVerdicts() : [];
@@ -896,10 +919,10 @@ export class MemoryStore {
     const manualLessons = await parseLearningsLessons();
     const lessons = [...extractedLessons, ...manualLessons].sort((a, b) => b.weight - a.weight);
 
-    await writeFile(this.findingsPath(), toNdjson(normalizedFindings), 'utf-8');
-    await writeFile(this.lessonsPath(), toNdjson(lessons), 'utf-8');
-    await writeFile(this.hunterStatsPath(), JSON.stringify(hunterStats, null, 2), 'utf-8');
-    await writeFile(this.contextStatsPath(), JSON.stringify(contextStats, null, 2), 'utf-8');
+    await writeFileAtomically(this.findingsPath(), toNdjson(normalizedFindings));
+    await writeFileAtomically(this.lessonsPath(), toNdjson(lessons));
+    await writeFileAtomically(this.hunterStatsPath(), JSON.stringify(hunterStats, null, 2));
+    await writeFileAtomically(this.contextStatsPath(), JSON.stringify(contextStats, null, 2));
     await new AttackMemoryStore().sync();
 
     return {
@@ -911,6 +934,7 @@ export class MemoryStore {
   }
 
   private async loadSnapshot(): Promise<MemorySnapshot> {
+    if (!this.enabled) return this.emptySnapshot();
     await mkdir(this.dir, { recursive: true });
     const findings = existsSync(this.findingsPath())
       ? readNdjsonLines<MemoryFindingRecord>(await readFile(this.findingsPath(), 'utf-8'))
@@ -940,6 +964,7 @@ export class MemoryStore {
   }
 
   async retrieveForHunt(query: MemoryQuery): Promise<MemoryRetrieval> {
+    if (!this.enabled) return this.cleanRoomRetrieval(query);
     const snapshot = await this.loadSnapshot();
     const auditBankCases = retrieveAuditBankCases(query, {}, {
       hunterStats: snapshot.hunterStats,
@@ -989,6 +1014,7 @@ export class MemoryStore {
   }
 
   async retrieveForFalsification(query: MemoryQuery): Promise<MemoryRetrieval> {
+    if (!this.enabled) return this.cleanRoomRetrieval(query, { exploit: 3, filters: 4 });
     const snapshot = await this.loadSnapshot();
     const auditBankCases = retrieveAuditBankCases(query, { exploit: 3, filters: 4 }, {
       hunterStats: snapshot.hunterStats,
@@ -1015,6 +1041,18 @@ export class MemoryStore {
   }
 
   async derivePolicy(query: MemoryQuery): Promise<MemoryPolicyAdjustment> {
+    if (!this.enabled) {
+      return {
+        policy: {
+          suppressedHunters: [],
+          boostedHunters: [],
+          cappedHunters: [],
+          disabledMetaHunters: [],
+          hunterSeverityCaps: {},
+        },
+        reasons: [],
+      };
+    }
     const snapshot = await this.loadSnapshot();
     const candidateRecords = snapshot.findings.filter((record) =>
       (!query.chain || record.chain === query.chain) &&

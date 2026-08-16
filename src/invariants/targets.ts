@@ -136,6 +136,10 @@ function inferAccountingVariables(text: string): string[] {
     /\bdebt\b/g,
     /\bnonce\b/g,
     /\bclaim(?:ed|able)?\b/g,
+    /\bdenominator\b/g,
+    /\bdivisor\b/g,
+    /\bmax(?:Withdraw|Redeem)\b/g,
+    /\bpreview(?:Withdraw|Redeem)\b/g,
   ];
   for (const pattern of patterns) {
     for (const match of text.matchAll(pattern)) {
@@ -155,6 +159,7 @@ function inferEntryPoints(text: string, profile: CodebaseProfile): string[] {
 
 function inferProbeType(text: string, critical: boolean): InvariantProbeType {
   const lower = text.toLowerCase();
+  if (/(maxwithdraw|maxredeem|previewwithdraw|previewredeem|preview|view).{0,80}(zero|denominator|divisor|divide|division|muldiv|panic|revert)|((zero|denominator|divisor|divide|division|muldiv|panic).{0,80}(maxwithdraw|maxredeem|previewwithdraw|previewredeem|preview|view))/.test(lower)) return 'unit';
   if (/oracle|price|liquidat|collateral|debt|share|balance|asset|reserve|liabilit|withdraw|redeem/.test(lower)) return 'invariant';
   if (/cross-chain|bridge|message|nonce|replay|payload/.test(lower)) return 'fork';
   if (/rounding|precision|decimal/.test(lower)) return 'fuzz';
@@ -173,6 +178,7 @@ function inferBreakSignals(text: string): string[] {
   add(/nonce|replay|message|payload|execute.*once/, 'replay-or-duplicate-execution');
   add(/owner|role|admin|authority|signer|permission/, 'authority-boundary');
   add(/rounding|precision|decimal|truncat/, 'precision-boundary');
+  add(/(maxwithdraw|maxredeem|previewwithdraw|previewredeem|preview|view).{0,80}(zero|denominator|divisor|divide|division|muldiv|panic|revert)|((zero|denominator|divisor|divide|division|muldiv|panic).{0,80}(maxwithdraw|maxredeem|previewwithdraw|previewredeem|preview|view))/, 'view-zero-denominator');
   add(/debt|collateral|liquidat|solvency/, 'solvency-boundary');
   // Recent-hack classes (2026) — see knowledge/exploit-classes.ts. Patterns kept specific so
   // they fire on the class, not generic prose, and only tip recipe selection when the
@@ -297,6 +303,16 @@ function overlapScore(left: string, right: string): number {
   return hits / Math.min(leftTokens.size, rightTokens.size);
 }
 
+function clamp01(value: number): number {
+  return Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
+}
+
+function isSelfDerivedLeadTarget(candidate: CandidateV2, target: InvariantTarget): boolean {
+  if (target.source !== 'lead' || !target.leadId) return false;
+  const candidateLeadPrefix = `cand-${slugify(candidate.id).slice(0, 80)}`;
+  return target.leadId === candidateLeadPrefix || target.leadId.startsWith(`${candidateLeadPrefix}-`);
+}
+
 export function linkCandidateToInvariant(
   candidate: CandidateV2,
   targets: InvariantTarget[],
@@ -314,6 +330,7 @@ export function linkCandidateToInvariant(
   let best: InvariantTarget | null = null;
   let bestScore = 0;
   for (const target of targets) {
+    if (isSelfDerivedLeadTarget(candidate, target)) continue;
     const targetText = [
       target.id,
       target.type,
@@ -326,6 +343,7 @@ export function linkCandidateToInvariant(
     let score = overlapScore(candidateText, targetText);
     if (candidate.invariantTargetId && candidate.invariantTargetId === target.id) score += 0.5;
     if (candidate.invariant && overlapScore(candidate.invariant, target.property) > 0.35) score += 0.25;
+    score = clamp01(score);
     if (score > bestScore) {
       best = target;
       bestScore = score;

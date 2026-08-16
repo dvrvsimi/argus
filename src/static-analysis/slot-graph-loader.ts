@@ -2,7 +2,7 @@
  * Loads a SlotGraphArtifact for a given repo path.
  *
  * Strategy:
- *   1. Compute a cache key from (repo path + scope globs + script hash).
+ *   1. Compute a cache key from source/config bytes, scope, toolchain, and script hash.
  *   2. If a cached artifact exists, return it.
  *   3. Otherwise spawn `python3 scripts/slither-slot-graph.py <repo>` and
  *      cache the result.
@@ -15,8 +15,8 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { mkdir, readFile, readdir, writeFile, stat } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { mkdir, readFile, readdir, realpath, writeFile, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -25,6 +25,9 @@ import {
   type SlotGraphArtifact,
 } from './slot-graph-types.js';
 import { mergeSlotGraphs, type CrossTreeOptions } from './cross-tree-slot-graph.js';
+import { runtimePath } from '../runtime/paths.js';
+import { writeFileAtomically } from '../utils/atomic-file.js';
+import { sanitizedTargetEnv } from '../utils/child-env.js';
 
 const SCRIPT_REL_PATH = 'scripts/slither-slot-graph.py';
 const PROBE_REL_PATH = 'scripts/slither-api-probe.py';
@@ -175,8 +178,7 @@ export async function resolveHostSolcVersion(): Promise<string> {
  * when one is resolvable. Leaves the env untouched otherwise. */
 export async function buildSlitherEnv(): Promise<NodeJS.ProcessEnv> {
   const solc = await resolveHostSolcVersion();
-  if (!solc) return process.env;
-  return { ...process.env, SOLC_VERSION: solc };
+  return sanitizedTargetEnv(solc ? { SOLC_VERSION: solc } : {});
 }
 
 /** Best-effort slither version via `slither --version`. */
@@ -308,7 +310,7 @@ export interface LoadOptions {
    * scopeGlobs when set — strict allow-list, written to a scope file
    * the Python extractor reads. */
   scopeFiles?: string[];
-  /** Cache directory. Defaults to `<repoPath>/.argus-cache/slot-graph`. */
+  /** Cache directory. Defaults to the Argus runtime cache, outside the target repo. */
   cacheDir?: string;
   /** When true, ignore an existing cache entry and re-extract. */
   forceRefresh?: boolean;
@@ -337,6 +339,7 @@ export interface LoadFailure {
     | 'slither-not-installed'
     | 'extractor-failed'
     | 'invalid-artifact'
+    | 'invalid-scope'
     | 'timeout'
     | 'api-probe-failed';
   detail: string;
@@ -354,10 +357,96 @@ export type LoaderOutcome =
   | { ok: true; result: LoadResult }
   | { ok: false; failure: LoadFailure };
 
-/** Compute the stable cache key for a (repo, scope, toolchain) tuple.
+/** Normalize a strict scope entry and reject anything outside the repository. */
+export function normalizeRepoRelativeScopeFile(repoPath: string, value: string): string | null {
+  if (!value || value.includes('\0') || isAbsolute(value)) return null;
+  const normalized = toPosix(value);
+  const root = resolve(repoPath);
+  const candidate = resolve(root, normalized);
+  const fromRoot = relative(root, candidate);
+  if (!fromRoot || fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
+    return null;
+  }
+  return toPosix(fromRoot);
+}
+
+function normalizedScopeFiles(opts: LoadOptions): { files?: string[]; invalid: string[] } {
+  if (!opts.scopeFiles) return { files: undefined, invalid: [] };
+  const files: string[] = [];
+  const invalid: string[] = [];
+  for (const value of opts.scopeFiles) {
+    const normalized = normalizeRepoRelativeScopeFile(opts.repoPath, value);
+    if (normalized) files.push(normalized);
+    else invalid.push(value);
+  }
+  return { files: [...new Set(files)], invalid };
+}
+
+/** Reject existing scope paths that resolve through symlinks outside the repo. */
+export async function validateRepoScopeFiles(
+  repoPath: string,
+  values: string[] | undefined,
+): Promise<{ files?: string[]; invalid: string[] }> {
+  const lexical = normalizedScopeFiles({ repoPath, scopeFiles: values });
+  if (!lexical.files || lexical.invalid.length > 0) return lexical;
+
+  const invalid = [...lexical.invalid];
+  let rootReal: string;
+  try {
+    rootReal = await realpath(repoPath);
+  } catch {
+    return { files: lexical.files, invalid };
+  }
+
+  for (const file of lexical.files) {
+    try {
+      const candidateReal = await realpath(resolve(repoPath, file));
+      const fromRoot = relative(rootReal, candidateReal);
+      const outside = fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot);
+      const candidateStat = await stat(candidateReal);
+      if (outside || !candidateStat.isFile()) invalid.push(file);
+    } catch (error) {
+      // A missing scope path cannot be read or escape containment. Preserve it
+      // so callers receive the extractor's ordinary missing-source diagnostic.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') invalid.push(file);
+    }
+  }
+  return { files: lexical.files, invalid: [...new Set(invalid)] };
+}
+
+async function sourceInputsForCache(opts: LoadOptions): Promise<string[]> {
+  const sources: string[] = [];
+  const walk = async (absDir: string, relDir: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith('.') || NON_SOURCE_SUBTREE_DIRS.has(entry.name)) continue;
+        await walk(resolve(absDir, entry.name), rel);
+      } else if (entry.isFile() && /\.sol$/i.test(entry.name)) {
+        sources.push(toPosix(rel));
+      }
+    }
+  };
+  await walk(opts.repoPath, '');
+  // Hash the full Solidity compilation tree, not only primary audit targets.
+  // A changed imported library/remapping dependency can alter Slither IR while
+  // the explicitly scoped entry files remain byte-identical.
+  return [...new Set([...sources, ...(opts.scopeFiles ?? []).map(toPosix)])].sort();
+}
+
+/** Compute the stable cache key for a (repo, source, scope, toolchain) tuple.
  *
  * Includes:
  *   - Repo path + scope (globs + scopeFiles set)
+ *   - Every scoped Solidity source byte
+ *   - Compiler/build configuration bytes that can change resolution
  *   - Extractor script bytes (hand-edit invalidates cache)
  *   - Slither version (different slither = potentially different IR shape)
  *   - Active solc version (different solc = different node positions /
@@ -383,9 +472,27 @@ async function computeCacheKey(
     h.update('|');
   }
   h.update('\0scope-files\0');
-  for (const f of (opts.scopeFiles ?? []).slice().sort()) {
+  const sourceInputs = await sourceInputsForCache(opts);
+  for (const f of sourceInputs) {
     h.update(f);
-    h.update('|');
+    h.update('\0');
+    try {
+      h.update(await readFile(resolve(opts.repoPath, f)));
+    } catch {
+      h.update('<missing>');
+    }
+    h.update('\0');
+  }
+  h.update('\0build-config\0');
+  for (const config of ['foundry.toml', 'remappings.txt', 'hardhat.config.ts', 'hardhat.config.js', 'package.json']) {
+    h.update(config);
+    h.update('\0');
+    try {
+      h.update(await readFile(resolve(opts.repoPath, config)));
+    } catch {
+      h.update('<missing>');
+    }
+    h.update('\0');
   }
   h.update('\0toolchain\0');
   h.update(slitherVersion);
@@ -401,7 +508,7 @@ async function computeCacheKey(
 }
 
 function cachePath(opts: LoadOptions, key: string): string {
-  const root = opts.cacheDir ?? resolve(opts.repoPath, '.argus-cache', 'slot-graph');
+  const root = opts.cacheDir ?? runtimePath('cache', 'slot-graph');
   return resolve(root, `artifact-${key}.json`);
 }
 
@@ -435,8 +542,7 @@ export function isValidArtifact(value: unknown): value is SlotGraphArtifact {
 }
 
 async function writeCache(path: string, artifact: SlotGraphArtifact): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, JSON.stringify(artifact, null, 2), 'utf-8');
+  await writeFileAtomically(path, JSON.stringify(artifact, null, 2));
 }
 
 /** Spawn the python extractor and capture its stdout. Returns the parsed
@@ -458,7 +564,11 @@ async function runExtractor(
   let scopeFilePath: string | undefined;
   if (opts.scopeFiles && opts.scopeFiles.length > 0) {
     await mkdir(cacheDirAbs, { recursive: true });
-    scopeFilePath = resolve(cacheDirAbs, 'scope-files.json');
+    const scopeDigest = createHash('sha256')
+      .update(opts.scopeFiles.map(toPosix).sort().join('\n'))
+      .digest('hex')
+      .slice(0, 16);
+    scopeFilePath = resolve(cacheDirAbs, `scope-files-${scopeDigest}.json`);
     await writeFile(
       scopeFilePath,
       JSON.stringify(opts.scopeFiles.map((p) => p.replace(/\\/g, '/'))),
@@ -568,6 +678,17 @@ async function runExtractor(
  * silently-broken results when slither's IR shape drifts.
  */
 export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
+  const scope = await validateRepoScopeFiles(opts.repoPath, opts.scopeFiles);
+  if (scope.invalid.length > 0) {
+    return {
+      ok: false,
+      failure: {
+        reason: 'invalid-scope',
+        detail: `scopeFiles must be repo-relative and contained by the repository: ${scope.invalid.slice(0, 3).join(', ')}`,
+      },
+    };
+  }
+  const effectiveOpts: LoadOptions = { ...opts, scopeFiles: scope.files };
   const scriptPath = resolveScriptPath();
   try {
     await stat(scriptPath);
@@ -581,13 +702,13 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
     };
   }
 
-  const pythonBin = await detectPythonBin(opts.pythonBin);
+  const pythonBin = await detectPythonBin(effectiveOpts.pythonBin);
 
   // API probe — gates EVERY extraction. Process-cached, so the cost is
   // one-shot for an install. A failing probe means slither's IR doesn't
   // match what the extractor reads; running anyway would produce
   // silently-wrong artifacts (the regression I shipped last session).
-  if (!opts.skipApiProbe) {
+  if (!effectiveOpts.skipApiProbe) {
     const probe = await runApiProbe(pythonBin);
     if (!probe.ok) {
       const failingAssertions = probe.assertions
@@ -615,9 +736,9 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
     detectSolcVersion(),
   ]);
 
-  const key = await computeCacheKey(opts, scriptPath, slitherVersion, solcVersion);
-  const cachedPath = cachePath(opts, key);
-  if (!opts.forceRefresh) {
+  const key = await computeCacheKey(effectiveOpts, scriptPath, slitherVersion, solcVersion);
+  const cachedPath = cachePath(effectiveOpts, key);
+  if (!effectiveOpts.forceRefresh) {
     const t0 = Date.now();
     const cached = await readCache(cachedPath);
     if (cached) {
@@ -628,7 +749,7 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
     }
   }
 
-  const outcome = await runExtractor(opts, scriptPath, dirname(cachedPath), pythonBin);
+  const outcome = await runExtractor(effectiveOpts, scriptPath, dirname(cachedPath), pythonBin);
   if (!outcome.ok) return outcome;
   // Surface toolchain on the artifact diagnostics for audit trail.
   outcome.result.artifact.diagnostics.push({
@@ -699,38 +820,48 @@ export function toPosix(p: string): string {
  * whole slot-graph dies. Each subtree IS a framework project, so we detect
  * them and analyze each individually.
  *
- * Returns immediate subdirectories that (a) are framework roots and (b)
- * contain at least one in-scope file. When `scopeFiles` is empty, every
- * framework subtree is returned (scope is the whole repo).
+ * Returns nested subdirectories that (a) are framework roots and (b) contain
+ * at least one in-scope file. When `scopeFiles` is empty, every framework
+ * subtree is returned (scope is the whole repo).
  */
 export async function discoverFrameworkSubtrees(
   rootPath: string,
   scopeFiles: string[],
 ): Promise<string[]> {
-  let entries;
-  try {
-    entries = await readdir(rootPath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const scopeByTopDir = new Map<string, number>();
-  for (const f of scopeFiles) {
-    const top = toPosix(f).split('/')[0];
-    scopeByTopDir.set(top, (scopeByTopDir.get(top) ?? 0) + 1);
-  }
   const subtrees: string[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    if (entry.name.startsWith('.')) continue;
-    // Skip build-output / dependency / cache dirs — never source subtrees,
-    // even if a stray foundry.toml/out makes them look like a framework root.
-    if (NON_SOURCE_SUBTREE_DIRS.has(entry.name)) continue;
-    const abs = resolve(rootPath, entry.name);
-    if (!isFrameworkRoot(abs)) continue;
-    // When a scope is given, only analyze subtrees that hold in-scope files.
-    if (scopeFiles.length > 0 && !(scopeByTopDir.get(entry.name) ?? 0)) continue;
-    subtrees.push(entry.name);
-  }
+  const normalizedScope = scopeFiles.map(toPosix);
+
+  const intersectsScope = (rel: string): boolean => {
+    if (normalizedScope.length === 0) return true;
+    const prefix = rel ? `${toPosix(rel)}/` : '';
+    return normalizedScope.some((file) => file.startsWith(prefix));
+  };
+
+  const walk = async (rel: string, depth: number): Promise<void> => {
+    if (depth > 4) return;
+    const abs = resolve(rootPath, rel);
+    let entries;
+    try {
+      entries = await readdir(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.')) continue;
+      if (NON_SOURCE_SUBTREE_DIRS.has(entry.name)) continue;
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (!intersectsScope(childRel)) continue;
+      const childAbs = resolve(rootPath, childRel);
+      if (isFrameworkRoot(childAbs)) {
+        subtrees.push(toPosix(childRel));
+        continue;
+      }
+      await walk(childRel, depth + 1);
+    }
+  };
+
+  await walk('', 0);
   return subtrees.sort();
 }
 
@@ -811,6 +942,17 @@ export function combineArtifacts(
 export async function loadSlotGraphMultiTree(
   opts: LoadOptions & { onLog?: (msg: string) => void; crossTreeOptions?: CrossTreeOptions },
 ): Promise<LoaderOutcome> {
+  const scopeValidation = await validateRepoScopeFiles(opts.repoPath, opts.scopeFiles);
+  if (scopeValidation.invalid.length > 0) {
+    return {
+      ok: false,
+      failure: {
+        reason: 'invalid-scope',
+        detail: `scopeFiles must be repo-relative and contained by the repository: ${scopeValidation.invalid.slice(0, 3).join(', ')}`,
+      },
+    };
+  }
+  opts = { ...opts, scopeFiles: scopeValidation.files };
   const onLog = opts.onLog ?? (() => {});
   const scopeFiles = opts.scopeFiles ?? [];
 

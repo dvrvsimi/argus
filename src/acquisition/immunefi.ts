@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'fs/promises';
 import { existsSync } from 'fs';
-import { basename, dirname, join, resolve } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
+import { posix } from 'path';
 
 import {
   completeScopedContractFamilies,
@@ -571,9 +572,31 @@ async function fetchVerifiedExplorerBundle(asset: ImmunefiProgramAsset): Promise
 }
 
 async function writeCorpusFile(root: string, relativePath: string, content: string): Promise<void> {
-  const fullPath = join(root, relativePath);
+  const normalized = normalizeAcquisitionRelativePath(relativePath);
+  if (!normalized) {
+    throw new Error(`Refusing acquisition path outside corpus: ${JSON.stringify(relativePath)}`);
+  }
+  const rootAbs = resolve(root);
+  const fullPath = resolve(rootAbs, normalized);
+  const fromRoot = relative(rootAbs, fullPath);
+  if (!fromRoot || fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
+    throw new Error(`Refusing acquisition path outside corpus: ${JSON.stringify(relativePath)}`);
+  }
   await mkdir(dirname(fullPath), { recursive: true });
   await writeFile(fullPath, content, 'utf-8');
+}
+
+/** Normalize an explorer/local source path while keeping it inside its corpus root. */
+export function normalizeAcquisitionRelativePath(value: string): string | null {
+  if (!value || value.includes('\0')) return null;
+  // Explorer metadata occasionally emits source-root paths with a leading
+  // slash. Treat those as corpus-relative, but never permit parent traversal.
+  const slashPath = value.replace(/\\/g, '/').replace(/^\/+/, '');
+  const normalized = posix.normalize(slashPath);
+  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
+    return null;
+  }
+  return normalized;
 }
 
 async function copyLocalFilesToCorpus(
@@ -583,11 +606,16 @@ async function copyLocalFilesToCorpus(
 ): Promise<string[]> {
   const copied: string[] = [];
   for (const relativePath of unique(paths)) {
-    const sourcePath = join(repoPath, relativePath);
+    const normalized = normalizeAcquisitionRelativePath(relativePath);
+    if (!normalized) continue;
+    const repoAbs = resolve(repoPath);
+    const sourcePath = resolve(repoAbs, normalized);
+    const fromRepo = relative(repoAbs, sourcePath);
+    if (!fromRepo || fromRepo === '..' || fromRepo.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRepo)) continue;
     if (!existsSync(sourcePath)) continue;
     const content = await readFile(sourcePath, 'utf-8');
-    await writeCorpusFile(corpusRoot, relativePath, content);
-    copied.push(relativePath);
+    await writeCorpusFile(corpusRoot, normalized, content);
+    copied.push(normalized);
   }
   return copied;
 }
@@ -601,10 +629,15 @@ async function materializeRemoteBundle(
   const root = join('remote', assetSlug);
   const written: string[] = [];
   for (const file of bundle.files) {
-    const normalized = file.relativePath.replace(/^\/+/, '');
+    const normalized = normalizeAcquisitionRelativePath(file.relativePath);
+    if (!normalized) continue;
     const relativePath = join(root, normalized);
     await writeCorpusFile(corpusRoot, relativePath, file.content);
     written.push(relativePath);
+  }
+
+  if (written.length === 0) {
+    throw new Error(`Verified source bundle for ${assetDisplayName(asset)} contained no safe source paths`);
   }
 
   const metadataPath = join(root, 'argus-acquisition.metadata.json');
@@ -621,7 +654,7 @@ async function materializeRemoteBundle(
   written.push(metadataPath);
 
   if (bundle.abi) {
-    const abiPath = join(root, `${bundle.contractName || 'Contract'}.abi.json`);
+    const abiPath = join(root, `${slugify(bundle.contractName || 'contract')}.abi.json`);
     await writeCorpusFile(corpusRoot, abiPath, bundle.abi);
     written.push(abiPath);
   }

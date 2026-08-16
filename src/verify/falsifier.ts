@@ -24,8 +24,10 @@ import { resolve } from 'path';
 import { jsonrepair } from 'jsonrepair';
 
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole } from '../engine/sdk-client.js';
+import { isPolicyRefusalStopReason } from '../providers/refusal.js';
 import type { CallGraph } from '../context/deterministic.js';
 import { preserveForTrace, type Tracer } from '../trace/tracer.js';
+import { envPositiveInt } from '../utils/env.js';
 import type { DeploymentStatus, FindingV2, FalsificationResult, FalsificationAttempt, ProofLevel } from '../types/index.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { InvariantTarget } from '../invariants/targets.js';
@@ -1412,6 +1414,10 @@ export async function falsifyFinding(
       spanId,
     );
 
+    if (isPolicyRefusalStopReason(result.stopReason)) {
+      throw new Error('Falsification was not completed because the model provider refused the request under its policy.');
+    }
+
     const parsedBeforeProofGate = applyProofState(
       finding,
       appendInvariantProbeAttempt(
@@ -1531,10 +1537,7 @@ export async function falsifyAll(
   // Default raised 3 → 6. Falsification calls are independent per finding; the
   // real ceiling is the Anthropic-tier rate limit, not this number. Override:
   // ARGUS_FALSIFIER_CONCURRENCY.
-  const concurrency = Math.max(
-    1,
-    Math.floor(Number(process.env.ARGUS_FALSIFIER_CONCURRENCY) || 6),
-  );
+  const concurrency = envPositiveInt('ARGUS_FALSIFIER_CONCURRENCY') ?? 6;
 
   const settled: PromiseSettledResult<FindingV2>[] = new Array(findings.length);
   let nextIndex = 0;

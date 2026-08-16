@@ -138,6 +138,7 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
               ? 'payable'
               : undefined;
         const modifiers = extractModifiers(fullHeader);
+        const returnTypes = extractReturnTypes(fullHeader);
         const node: RelationalNode = {
           id,
           file: filePath,
@@ -151,6 +152,7 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
             extractor: 'fallback',
           },
           signature,
+          returnTypes,
           visibility,
           mutability,
           modifiers,
@@ -407,6 +409,8 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
     ) {
       const completed = structStack.pop()!;
       structTypes.set(completed.name, completed.fields);
+      graph.structTypes ??= {};
+      graph.structTypes[completed.name] = Object.fromEntries(completed.fields);
     }
     while (
       contractStack.length > 0 &&
@@ -438,6 +442,32 @@ export function fallbackExtract(filePath: string, source: string): RelationalGra
   }
 
   return graph;
+}
+
+function extractReturnTypes(header: string): string[] | undefined {
+  const returnsIdx = header.search(/\breturns\b/);
+  if (returnsIdx < 0) return undefined;
+  const openIdx = header.indexOf('(', returnsIdx);
+  if (openIdx < 0) return undefined;
+  let depth = 0;
+  let closeIdx = -1;
+  for (let idx = openIdx; idx < header.length; idx++) {
+    const ch = header[idx];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        closeIdx = idx;
+        break;
+      }
+    }
+  }
+  if (closeIdx <= openIdx) return undefined;
+  const returnList = header.slice(openIdx + 1, closeIdx);
+  const returnTypes = splitParamsAtDepth0(returnList)
+    .map((part) => extractReferenceTypeFromDeclaration(`${part} __ret`) ?? extractReceiverTypeKey(part))
+    .filter((type): type is string => Boolean(type));
+  return returnTypes.length > 0 ? [...new Set(returnTypes)] : undefined;
 }
 
 function parseStateVariableDeclaration(line: string): { declType: string; name: string } | null {

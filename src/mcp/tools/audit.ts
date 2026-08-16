@@ -6,6 +6,7 @@
 
 import type { FindingV2 } from '../../types/index.js';
 import type { AuditOptions } from '../../orchestrator-v2.js';
+import { resolve } from 'path';
 import {
   getPersistedAuditReport,
   listPersistedAuditIds,
@@ -59,16 +60,59 @@ export async function getAuditFromCacheOrDisk(auditId: string): Promise<AuditCac
 }
 
 export function mapMcpAuditArgsToOptions(args: {
+  provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex';
   chain?: 'evm' | 'solana' | 'stellar';
   scope?: string[];
   exclude?: string[];
   effort?: 'fast' | 'balanced' | 'thorough';
+  memory?: boolean;
+  recon_narrow?: boolean;
+  slot_graph_refresh?: boolean;
+  execute_target?: boolean;
+  scope_file?: string;
+  immunefi_url?: string;
+  rpc_url?: string;
+  fork_block?: number;
+  chain_id?: number;
+  poc_work_dir?: string;
+  poc_addresses?: Record<string, string>;
 }): AuditOptions {
+  const hasPocOption = args.rpc_url !== undefined
+    || args.fork_block !== undefined
+    || args.chain_id !== undefined
+    || args.poc_work_dir !== undefined
+    || args.poc_addresses !== undefined;
+  if (hasPocOption && (!args.rpc_url || args.fork_block === undefined || args.chain_id === undefined)) {
+    throw new Error('rpc_url, fork_block, and chain_id are required together for PoC generation');
+  }
+  if (args.fork_block !== undefined && (!Number.isSafeInteger(args.fork_block) || args.fork_block < 0)) {
+    throw new Error('fork_block must be a non-negative safe integer');
+  }
+  if (args.chain_id !== undefined && (!Number.isSafeInteger(args.chain_id) || args.chain_id <= 0)) {
+    throw new Error('chain_id must be a positive safe integer');
+  }
+
   return {
+    provider: args.provider,
     preferredChain: args.chain,
     scope: args.scope,
     exclude: args.exclude,
     effortProfile: args.effort ?? 'balanced',
+    memoryMode: args.memory === false ? 'off' : args.memory === true ? 'on' : undefined,
+    reconNarrow: args.recon_narrow,
+    slotGraphRefresh: args.slot_graph_refresh,
+    allowTargetExecution: args.execute_target,
+    scopeFile: args.scope_file ? resolve(args.scope_file) : undefined,
+    immunefiUrl: args.immunefi_url,
+    ...(hasPocOption ? {
+      poc: {
+        rpcUrl: args.rpc_url!,
+        blockNumber: args.fork_block!,
+        chainId: args.chain_id!,
+        addresses: args.poc_addresses ?? {},
+        ...(args.poc_work_dir ? { workDir: resolve(args.poc_work_dir) } : {}),
+      },
+    } : {}),
   };
 }
 
@@ -80,6 +124,12 @@ const auditCodebaseSchema = {
     path: {
       type: 'string',
       description: 'Absolute path to the smart contract codebase',
+    },
+    provider: {
+      type: 'string',
+      enum: ['auto', 'anthropic', 'claude-direct', 'openai', 'codex'],
+      default: 'auto',
+      description: 'Model provider; auto uses credential-aware routing.',
     },
     chain: {
       type: 'string',
@@ -101,6 +151,21 @@ const auditCodebaseSchema = {
       enum: ['fast', 'balanced', 'thorough'],
       default: 'balanced',
       description: 'Audit depth: fast=quick scan, balanced=standard audit, thorough=deep analysis',
+    },
+    memory: { type: 'boolean', description: 'Use historical audit memory and circuit-breaker policy; thorough defaults to clean-room mode.' },
+    recon_narrow: { type: 'boolean', description: 'Allow recon to reduce the primary hunt set.' },
+    slot_graph_refresh: { type: 'boolean', description: 'Force fresh slot-graph extraction.' },
+    execute_target: { type: 'boolean', description: 'Run target build/tests and compiler-backed analyzers; enable only for trusted or externally sandboxed clones.' },
+    scope_file: { type: 'string', description: 'Explicit scope.txt-compatible file.' },
+    immunefi_url: { type: 'string', description: 'Immunefi bounty URL used to acquire and enforce scope.' },
+    rpc_url: { type: 'string', description: 'EVM RPC URL for executable Foundry PoCs.' },
+    fork_block: { type: 'integer', minimum: 0, description: 'Fork block for executable Foundry PoCs.' },
+    chain_id: { type: 'integer', minimum: 1, description: 'EVM chain ID for executable Foundry PoCs.' },
+    poc_work_dir: { type: 'string', description: 'Optional generated PoC working directory.' },
+    poc_addresses: {
+      type: 'object',
+      additionalProperties: { type: 'string' },
+      description: 'Optional symbolic-name to deployed-address mapping for PoC templates.',
     },
   },
   required: ['path'],
@@ -133,10 +198,22 @@ Progress phases:
 
   async handler(args: {
     path: string;
+    provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex';
     chain?: 'evm' | 'solana' | 'stellar';
     scope?: string[];
     exclude?: string[];
     effort?: 'fast' | 'balanced' | 'thorough';
+    memory?: boolean;
+    recon_narrow?: boolean;
+    slot_graph_refresh?: boolean;
+    execute_target?: boolean;
+    scope_file?: string;
+    immunefi_url?: string;
+    rpc_url?: string;
+    fork_block?: number;
+    chain_id?: number;
+    poc_work_dir?: string;
+    poc_addresses?: Record<string, string>;
   }): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
     const startTime = Date.now();
 

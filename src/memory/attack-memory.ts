@@ -1,10 +1,11 @@
-import { mkdir, readdir, readFile, writeFile } from 'fs/promises';
+import { mkdir, readdir, readFile } from 'fs/promises';
 import { existsSync } from 'fs';
 import { basename, join } from 'path';
 
 import type { ChainType } from '../types/index.js';
 import { listKnownReportJsonPaths } from '../report/registry.js';
 import { manualRunDir, memoryDir } from '../runtime/paths.js';
+import { writeFileAtomically } from '../utils/atomic-file.js';
 
 function normalizeIdentifier(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'unknown';
@@ -880,6 +881,26 @@ export class AttackMemoryStore {
   private dir = memoryDir();
   private blackboardDir = join(memoryDir(), 'blackboards');
 
+  constructor(private readonly enabled = true) {}
+
+  private emptySnapshot(): AttackMemorySnapshot {
+    return {
+      attackPatterns: [], probeRecipes: [], candidateLedger: [], falsifications: [],
+      runtimeAssumptions: [], severityRules: [], stillSmells: [], duplicateRisks: [],
+    };
+  }
+
+  private cleanRoomSnapshot(): AttackMemorySnapshot {
+    const timestamp = new Date(0).toISOString();
+    return {
+      ...this.emptySnapshot(),
+      // These seeds ship with Argus and do not contain prior target data.
+      attackPatterns: seedAttackPatterns(timestamp),
+      probeRecipes: seedProbeRecipes(timestamp),
+      severityRules: seedSeverityRules(timestamp),
+    };
+  }
+
   private path(name: string): string { return join(this.dir, name); }
 
   private async readNdjson<T>(name: string): Promise<T[]> {
@@ -889,10 +910,11 @@ export class AttackMemoryStore {
 
   private async writeNdjson(name: string, records: unknown[]): Promise<void> {
     await mkdir(this.dir, { recursive: true });
-    await writeFile(this.path(name), toNdjson(records), 'utf-8');
+    await writeFileAtomically(this.path(name), toNdjson(records));
   }
 
   async sync(): Promise<AttackMemorySnapshot> {
+    if (!this.enabled) return this.cleanRoomSnapshot();
     await mkdir(this.dir, { recursive: true });
     const now = new Date().toISOString();
 
@@ -994,6 +1016,7 @@ export class AttackMemoryStore {
   }
 
   async loadSnapshot(): Promise<AttackMemorySnapshot> {
+    if (!this.enabled) return this.cleanRoomSnapshot();
     await mkdir(this.dir, { recursive: true });
     return {
       attackPatterns: await this.readNdjson<AttackPattern>('attack-patterns.ndjson'),
@@ -1091,6 +1114,7 @@ export class AttackMemoryStore {
   }
 
   async loadBlackboard(target: string): Promise<AttackBlackboard | undefined> {
+    if (!this.enabled) return undefined;
     const path = this.blackboardPath(target);
     if (!existsSync(path)) return undefined;
     try {
@@ -1122,6 +1146,14 @@ export class AttackMemoryStore {
       exclusionReason?: string;
     }>;
   }): Promise<AttackBlackboard> {
+    if (!this.enabled) {
+      return {
+        target: input.target,
+        last_audit_ids: [], survivors: [], still_smells: [], falsified: [],
+        runtime_dependencies: [], severity_risks: [], duplicate_risks: [],
+        next_run_focus: [], updated_at: new Date().toISOString(),
+      };
+    }
     await mkdir(this.blackboardDir, { recursive: true });
     const existing = await this.loadBlackboard(input.target);
     const now = new Date().toISOString();
@@ -1186,7 +1218,7 @@ export class AttackMemoryStore {
     blackboard.duplicate_risks = uniq(blackboard.duplicate_risks);
     blackboard.next_run_focus = uniq(blackboard.next_run_focus);
     blackboard.updated_at = now;
-    await writeFile(this.blackboardPath(input.target), JSON.stringify(blackboard, null, 2), 'utf-8');
+    await writeFileAtomically(this.blackboardPath(input.target), JSON.stringify(blackboard, null, 2));
     return blackboard;
   }
 }

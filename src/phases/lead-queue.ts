@@ -6,6 +6,7 @@ import {
 } from '../context/relational/call-resolution.js';
 import type { InvariantTarget, InvariantProbeType } from '../invariants/targets.js';
 import type { AuditContext, RelationalGraph, RelationalNode } from '../types/index.js';
+import { envPositiveInt } from '../utils/env.js';
 
 export type LeadSource =
   | 'hunter-candidate'
@@ -573,13 +574,14 @@ function buildSemanticDepthLeads(graph: RelationalGraph | undefined): LeadQueueE
 }
 
 function fromCandidate(candidate: CandidateV2): LeadQueueEntry | null {
-  if (!['critical', 'high', 'medium'].includes(candidate.severityGuess ?? '')) return null;
+  const lowConcreteDiscovery = isConcreteLowSeverityDiscovery(candidate);
+  if (!['critical', 'high', 'medium'].includes(candidate.severityGuess ?? '') && !lowConcreteDiscovery) return null;
   return {
     id: `cand-${slugify(candidate.id).slice(0, 80)}`,
     source: 'hunter-candidate',
     lifecycle: lifecycleForCandidate(candidate),
     severityGuess: candidate.severityGuess,
-    confidence: clamp01(severityConfidence(candidate.severityGuess) + (candidate.invariantScore ?? 0) * 0.1),
+    confidence: clamp01(severityConfidence(candidate.severityGuess) + (candidate.invariantScore ?? 0) * 0.1 + (lowConcreteDiscovery ? 0.18 : 0)),
     file: candidate.file,
     function: candidate.function,
     hypothesis: candidate.hypothesis,
@@ -600,6 +602,24 @@ function fromCandidate(candidate: CandidateV2): LeadQueueEntry | null {
       status: candidate.status,
     },
   };
+}
+
+function isConcreteLowSeverityDiscovery(candidate: CandidateV2): boolean {
+  const text = [
+    candidate.type,
+    candidate.hypothesis,
+    candidate.evidence,
+    candidate.rootCause,
+    candidate.invariant,
+    candidate.nextProbe,
+  ].filter(Boolean).join(' ').toLowerCase();
+  return Boolean(candidate.file) &&
+    Boolean(candidate.function || candidate.lines) &&
+    /(test|poc|fuzz|invariant|forge|foundry|hardhat|simulate|assert|reproduce|expectrevert)/i.test(candidate.nextProbe) &&
+    (
+      /(zero|0|empty).{0,40}(denominator|divisor)|denominator.{0,40}(zero|0)|divide[- ]?by[- ]?zero|division by zero|panic\(0x12\)/i.test(text) ||
+      /(round|precision|scale|decimal|muldiv|truncate|cast|uint\d+|int\d+)/i.test(text)
+    );
 }
 
 export function buildLeadQueue(context: AuditContext, candidates: CandidateV2[]): LeadQueueEntry[] {
@@ -630,6 +650,7 @@ export function buildLeadQueue(context: AuditContext, candidates: CandidateV2[])
         { kind: 'guard-dominance', status: 'partially-supported', question: 'Prove the strong sibling guard is required and absent on the weak path.', evidence: lead.missingGuards.join(', ') },
         ...(lead.inlineGuards?.length ? [{ kind: 'inline-guard-review' as const, status: 'partially-supported' as const, question: 'Review pre-sink inline guards before treating this as missing authorization.', evidence: inlineGuardEvidence(lead.inlineGuards) }] : []),
         { kind: 'path-feasibility', status: 'unchecked', question: 'Show an unprivileged caller can reach the weak path and the sink in the same execution.' },
+        { kind: 'actor-control', status: 'unchecked', question: 'Identify the caller, controlled inputs, and whether the weak path can affect another user or protocol state.' },
         { kind: 'value-movement', status: 'unchecked', question: 'Show the sink changes value, authority, balances, or durable protocol state.' },
       ],
       sourceRef: lead as unknown as Record<string, unknown>,
@@ -675,6 +696,7 @@ export function buildLeadQueue(context: AuditContext, candidates: CandidateV2[])
       invariant: 'Asset, collateral, fee, debt, share, and settlement movement must be restricted to intended actors and protocol phases.',
       proofObligations: [
         { kind: 'value-movement', status: 'partially-supported', question: 'Show the weak path reaches a concrete value movement sink.', evidence: lead.movementSink },
+        { kind: 'actor-control', status: lead.controlEvidence?.length ? 'partially-supported' : 'unchecked', question: 'Identify caller control over sender, recipient, quantity, asset, or state used by the movement path.', evidence: lead.controlEvidence?.map((item) => item.reason).join(' | ') },
         { kind: 'guard-dominance', status: 'partially-supported', question: 'Prove sibling guard(s) are absent or weaker on the weak path.', evidence: lead.missingGuards.join(', ') },
         ...(lead.inlineGuards?.length ? [{ kind: 'inline-guard-review' as const, status: 'partially-supported' as const, question: 'Review pre-movement inline guards before treating this as missing authorization.', evidence: inlineGuardEvidence(lead.inlineGuards) }] : []),
         { kind: 'path-feasibility', status: 'unchecked', question: 'Show an unprivileged actor can reach the weak movement path with useful inputs.' },
@@ -921,18 +943,31 @@ function breakSignalsForLead(entry: LeadQueueEntry): string[] {
     if (obligation.kind === 'post-call-consumption') signals.add('accounting-drift');
     if (obligation.kind === 'inline-guard-review') signals.add('authority-boundary');
   }
+  const text = [entry.hypothesis, entry.evidence, entry.rootCause, entry.invariant, entry.nextProbe].filter(Boolean).join(' ');
+  if (
+    /(zero|0|empty).{0,40}(denominator|divisor)|denominator.{0,40}(zero|0)|divide[- ]?by[- ]?zero|division by zero|panic\(0x12\)/i.test(text) &&
+    /(previewwithdraw|previewredeem|maxwithdraw|maxredeem|preview|muldiv|view)/i.test(text)
+  ) {
+    signals.add('view-zero-denominator');
+  }
   if (/call target|approval|transferFrom/i.test(entry.hypothesis + entry.evidence)) signals.add('arbitrary-call-target');
   return [...signals].slice(0, 8);
 }
 
-function envPositiveInt(name: string, fallback: number): number {
-  const parsed = Number(process.env[name] ?? '');
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+function isConcreteLowBoundaryLead(entry: LeadQueueEntry): boolean {
+  const text = [entry.hypothesis, entry.evidence, entry.rootCause, entry.invariant, entry.nextProbe].filter(Boolean).join(' ');
+  return entry.source === 'hunter-candidate' &&
+    (entry.severityGuess === 'low' || entry.severityGuess === 'info') &&
+    /(test|poc|fuzz|invariant|forge|foundry|hardhat|simulate|assert|reproduce|expectrevert)/i.test(entry.nextProbe) &&
+    (
+      /(zero|0|empty).{0,40}(denominator|divisor)|denominator.{0,40}(zero|0)|divide[- ]?by[- ]?zero|division by zero|panic\(0x12\)/i.test(text) ||
+      /(round|precision|scale|decimal|muldiv|truncate|cast|uint\d+|int\d+)/i.test(text)
+    );
 }
 
 function rankDiverseLeads(entries: LeadQueueEntry[], maxTargets: number): LeadQueueEntry[] {
-  const maxPerSource = envPositiveInt('ARGUS_MAX_LEAD_TARGETS_PER_SOURCE', 3);
-  const maxPerFile = envPositiveInt('ARGUS_MAX_LEAD_TARGETS_PER_FILE', 2);
+  const maxPerSource = envPositiveInt('ARGUS_MAX_LEAD_TARGETS_PER_SOURCE') ?? 3;
+  const maxPerFile = envPositiveInt('ARGUS_MAX_LEAD_TARGETS_PER_FILE') ?? 2;
   const bySource = new Map<string, number>();
   const byFile = new Map<string, number>();
   const byFunction = new Set<string>();
@@ -969,10 +1004,10 @@ function rankDiverseLeads(entries: LeadQueueEntry[], maxTargets: number): LeadQu
 }
 
 export function leadQueueToInvariantTargets(entries: LeadQueueEntry[], maxTargets = 12): InvariantTarget[] {
-  const effectiveMax = envPositiveInt('ARGUS_MAX_LEAD_PROBE_TARGETS', maxTargets);
+  const effectiveMax = envPositiveInt('ARGUS_MAX_LEAD_PROBE_TARGETS') ?? maxTargets;
   return rankDiverseLeads(entries
     .filter((entry) => entry.lifecycle !== 'annotated-known-risk')
-    .filter((entry) => (entry.discoveryScore ?? entry.confidence) >= 0.5), effectiveMax)
+    .filter((entry) => (entry.discoveryScore ?? entry.confidence) >= 0.5 || isConcreteLowBoundaryLead(entry)), effectiveMax)
     .map((entry, index) => {
       const property = [
         entry.invariant ?? entry.hypothesis,

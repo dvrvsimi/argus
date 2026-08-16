@@ -18,19 +18,20 @@
 
 import 'dotenv/config';
 import { readFile, readdir, mkdir } from 'fs/promises';
-import { resolve, join, relative, dirname, basename } from 'path';
-import { existsSync } from 'fs';
+import { resolve, join, relative, dirname, basename, isAbsolute, posix } from 'path';
+import { existsSync, realpathSync, statSync } from 'fs';
 import { randomUUID } from 'crypto';
 import chalk from 'chalk';
 import { glob } from 'glob';
 
 // Engine
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, type EffortLevel } from './engine/sdk-client.js';
-import { initRouterFromEnv } from './providers/index.js';
+import { isPolicyRefusalStopReason } from './providers/refusal.js';
+import { getRouter, initRouterFromEnv, loadConfigFromEnv, type ProviderName } from './providers/index.js';
 
 // Tracing (Phase 1)
 import { Tracer } from './trace/tracer.js';
-import { ensureRuntimeScaffold, reportsDir } from './runtime/paths.js';
+import { ensureRuntimeScaffold, reportsDir, runtimePath } from './runtime/paths.js';
 
 // Feedback (Phase 2)
 import { VerdictStore } from './feedback/store.js';
@@ -50,6 +51,9 @@ import { MemoryStore, formatHuntMemoryContext } from './memory/store.js';
 import { AttackMemoryStore, formatAttackMemoryContext } from './memory/attack-memory.js';
 import { writeAuditOutputs } from './report/output.js';
 import { promoteHighEvidenceCandidates } from './phases/candidate-promotion.js';
+import { summarizeDiscoveryRecall } from './phases/discovery-recall.js';
+import { envNonNegativeInt, envNonNegativeNumber } from './utils/env.js';
+import { auditEffortDefaults, type AuditEffort } from './config/audit-effort.js';
 import {
   buildLeadQueue,
   leadQueueToInvariantTargets,
@@ -266,6 +270,7 @@ async function getAllFiles(dir: string, base: string = dir): Promise<string[]> {
   const entries = await readdir(dir, { withFileTypes: true });
   const files: string[] = [];
   for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
     const fullPath = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue;
@@ -275,6 +280,37 @@ async function getAllFiles(dir: string, base: string = dir): Promise<string[]> {
     }
   }
   return files;
+}
+
+/** Normalize a file selector and reject traversal outside the audited repository. */
+export function normalizeContainedRepoPath(repoPath: string, value: string): string | null {
+  if (!value || value.includes('\0') || isAbsolute(value)) return null;
+  const slashPath = value.replace(/\\/g, '/');
+  const normalized = posix.normalize(slashPath);
+  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
+  const root = resolve(repoPath);
+  const candidate = resolve(root, normalized);
+  const fromRoot = relative(root, candidate);
+  if (!fromRoot || fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
+    return null;
+  }
+  return fromRoot.replace(/\\/g, '/');
+}
+
+function isContainedRegularFile(repoPath: string, value: string): boolean {
+  const normalized = normalizeContainedRepoPath(repoPath, value);
+  if (!normalized) return false;
+  try {
+    const rootReal = realpathSync(repoPath);
+    const candidateReal = realpathSync(resolve(repoPath, normalized));
+    const fromRoot = relative(rootReal, candidateReal);
+    if (fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
+      return false;
+    }
+    return statSync(candidateReal).isFile();
+  } catch {
+    return false;
+  }
 }
 
 // FileContent imported from types/index.ts
@@ -766,7 +802,7 @@ async function runRecon(
     preferredChain,
   });
 
-  const reconEffort: EffortLevel = effortProfile === 'thorough' ? 'medium' : DEFAULT_EFFORT.recon;
+  const reconEffort: EffortLevel = auditEffortDefaults(effortProfile).reconEffort;
 
   const result = await agentCallAuto(
     {
@@ -783,6 +819,14 @@ async function runRecon(
     tracer,
     spanId,
   );
+
+  if (isPolicyRefusalStopReason(result.stopReason)) {
+    tracer.endSpan(spanId, {
+      status: 'policy-refusal',
+      cost_usd: result.costUsd,
+    });
+    throw new Error('Recon was not completed because the model provider refused the request under its policy. No recon output was accepted.');
+  }
 
   // Parse the recon response
   let text = result.text.trim();
@@ -873,6 +917,10 @@ async function synthesizeProtocolEntry(
       tracer,
       parentSpanId,
     );
+
+    if (isPolicyRefusalStopReason(result.stopReason)) {
+      throw new Error('Protocol synthesis was not completed because the model provider refused the request under its policy.');
+    }
 
     const parsed = JSON.parse(extractAndRepairJSON(result.text)) as Record<string, unknown>;
 
@@ -983,6 +1031,7 @@ function generateMarkdownReport(
   } = partitions;
 
   // Summary
+  const discoveryRecall = summarizeDiscoveryRecall(candidates, findings);
   const bySeverity: Record<string, number> = {};
   for (const f of confirmed) {
     bySeverity[f.severity] = (bySeverity[f.severity] || 0) + 1;
@@ -1013,8 +1062,20 @@ function generateMarkdownReport(
   lines.push(`**Invariant targets:** ${invariantTargets.length} normalized safety propert${invariantTargets.length === 1 ? 'y' : 'ies'} used as search work items`);
   lines.push(`**Invariant probe coverage:** ${invariantProbePlans.filter((plan) => plan.executable).length} executable plan(s), ${invariantProbePlans.filter((plan) => !plan.executable).length} generated recipe/static plan(s), ${invariantProbeResults.length} executed`);
   lines.push(`**Candidate ledger:** ${candidates.length} unconfirmed attack path${candidates.length === 1 ? '' : 's'} preserved for follow-up`);
+  lines.push(`**Discovery recall lane:** ${discoveryRecall.concreteCandidates} concrete candidate(s), ${discoveryRecall.harnessReadyCandidates} harness-ready, ${discoveryRecall.nonReportableConcreteCandidates} concrete non-reportable lead(s) preserved`);
   lines.push(`**Excluded after validation:** ${survivedExcluded.length} surviving findings excluded (${excludedArtifact.length} artifact/context, ${excludedBreaker.length} circuit breaker)`);
   lines.push('');
+
+  if (discoveryRecall.entries.length > 0) {
+    lines.push(`## Discovery Recall Lane (${discoveryRecall.entries.length})`);
+    lines.push('');
+    lines.push('These entries are concrete discoveries that improve recall even when they are not reportable findings yet, usually because severity/status blocks promotion or proof is incomplete.');
+    lines.push('');
+    for (const entry of discoveryRecall.entries.slice(0, 20)) {
+      lines.push(`- **${entry.id}** (${entry.kind}, ${entry.family}, ${entry.status ?? 'unknown'}): ${entry.file}${entry.function ? `:${entry.function}` : ''} — ${entry.reason}`);
+    }
+    lines.push('');
+  }
 
   if (invariantProbePlans.length > 0 || invariantProbeResults.length > 0 || materializedProbeSet) {
     const resultByPlan = new Map(invariantProbeResults.map((result) => [result.plan.id, result]));
@@ -1394,6 +1455,8 @@ function renderFinding(f: FindingV2, lines: string[]): void {
 // ─── Main Audit Function ────────────────────────────────────────────────────
 
 export interface AuditOptions {
+  /** Model provider. `auto` performs credential-aware router selection. */
+  provider?: ProviderName;
   /** PoC generation options. */
   poc?: {
     rpcUrl: string;
@@ -1414,9 +1477,15 @@ export interface AuditOptions {
   exclude?: string[];
   /** Audit depth profile. */
   effortProfile?: AuditEffort;
+  /** Disable historical reports, learned routing, and circuit-breaker demotion. */
+  memoryMode?: 'on' | 'off';
+  /** Override recon narrowing. Explicit scopes default to no narrowing. */
+  reconNarrow?: boolean;
+  /** Force a fresh slot-graph extraction. Thorough mode enables this by default. */
+  slotGraphRefresh?: boolean;
+  /** Execute target-provided build/test code. Disabled by default for untrusted clones. */
+  allowTargetExecution?: boolean;
 }
-
-type AuditEffort = 'fast' | 'balanced' | 'thorough';
 
 function buildEvmRuntimeProtocolSignals(
   loadedFiles: FileContent[],
@@ -1555,6 +1624,59 @@ async function resolveGlobs(repoPath: string, patterns: string[]): Promise<strin
   return [...new Set(matched)].sort();
 }
 
+export interface ExplicitScopeFileResolution {
+  /** Existing files matched by positive entries after all exclusions. */
+  inScope: string[];
+  /** Existing files matched by scope-file negations or caller exclusions. */
+  outOfScope: string[];
+  /** Normalized positive entries, retained for actionable error messages. */
+  includePatterns: string[];
+  /** Normalized negated entries, retained for actionable error messages. */
+  excludePatterns: string[];
+}
+
+/**
+ * Resolve an explicit scope-file as a set of positive and negative globs.
+ *
+ * Keeping this separate from file loading makes the authorization boundary
+ * deterministic: unmatched/stale entries are not treated as primary files,
+ * and negations are applied before the orchestrator can choose a fallback.
+ */
+export async function resolveExplicitScopeFile(
+  repoPath: string,
+  content: string,
+  callerExcludedPaths: Iterable<string> = [],
+  source?: string,
+): Promise<ExplicitScopeFileResolution> {
+  const parsed = parseScopeTxt(content);
+  const [includedPaths, scopeFileExcludedPaths] = await Promise.all([
+    resolveGlobs(repoPath, parsed.inScope),
+    resolveGlobs(repoPath, parsed.outOfScope),
+  ]);
+  const excluded = new Set([...callerExcludedPaths, ...scopeFileExcludedPaths]);
+  const resolution = {
+    inScope: includedPaths.filter((file) => !excluded.has(file)),
+    outOfScope: [...excluded].sort(),
+    includePatterns: parsed.inScope,
+    excludePatterns: parsed.outOfScope,
+  };
+
+  if (resolution.inScope.length === 0) {
+    const includes = resolution.includePatterns.length > 0
+      ? resolution.includePatterns.join(', ')
+      : '<none>';
+    const excludes = resolution.excludePatterns.length > 0
+      ? `\nNegated patterns: ${resolution.excludePatterns.join(', ')}`
+      : '';
+    throw new Error(
+      `Explicit scope file${source ? ` ${source}` : ''} resolved zero primary files; refusing whole-repository fallback.\n` +
+      `Positive patterns: ${includes}${excludes}`,
+    );
+  }
+
+  return resolution;
+}
+
 // applyExclusions removed — V2 pipeline applies exclusions directly against
 // selectedPaths before loading, so recon's fileSelection is never mutated.
 
@@ -1651,13 +1773,24 @@ export async function audit(
   const startTime = Date.now();
 
   // Initialize infrastructure
-  initRouterFromEnv(); // Load provider config from env once — reused for all calls
+  if (_options?.provider) {
+    getRouter({ ...loadConfigFromEnv(), defaultProvider: _options.provider });
+    process.env.ARGUS_USE_ROUTER = 'true';
+  } else {
+    initRouterFromEnv(); // Load provider config from env once — reused for all calls
+  }
+  const effortProfile = _options?.effortProfile ?? 'balanced';
+  const effortDefaults = auditEffortDefaults(effortProfile);
+  const memoryEnabled = _options?.memoryMode
+    ? _options.memoryMode === 'on'
+    : process.env.ARGUS_MEMORY_MODE
+      ? process.env.ARGUS_MEMORY_MODE !== 'off'
+      : effortDefaults.useHistoricalMemory;
   const tracer = new Tracer();
   const verdictStore = new VerdictStore();
-  const memoryStore = new MemoryStore();
-  const attackMemoryStore = new AttackMemoryStore();
+  const memoryStore = new MemoryStore(memoryEnabled);
+  const attackMemoryStore = new AttackMemoryStore(memoryEnabled);
   const breaker = new CircuitBreaker();
-  const effortProfile = _options?.effortProfile ?? 'balanced';
 
   // Root span
   const rootSpanId = tracer.startSpan('audit', `audit_${auditId}`);
@@ -1673,13 +1806,17 @@ export async function audit(
   try {
     await ensureRuntimeScaffold();
 
-    const memorySnapshot = await memoryStore.syncFromReports(verdictStore);
-    log(`\n[MEMORY] Synced ${memorySnapshot.findings.length} finding memories, ${memorySnapshot.lessons.length} lessons`);
+    const memorySnapshot = await memoryStore.syncFromReports(memoryEnabled ? verdictStore : undefined);
+    log(memoryEnabled
+      ? `\n[MEMORY] Synced ${memorySnapshot.findings.length} finding memories, ${memorySnapshot.lessons.length} lessons`
+      : '\n[MEMORY] Clean-room mode: historical memory and circuit-breaker demotion disabled');
     const attackMemorySnapshot = await attackMemoryStore.loadSnapshot();
-    log(`[MEMORY] Synced attack memory: ${attackMemorySnapshot.attackPatterns.length} patterns, ${attackMemorySnapshot.probeRecipes.length} recipes, ${attackMemorySnapshot.candidateLedger.length} candidates, ${attackMemorySnapshot.stillSmells.length} smells`);
+    if (memoryEnabled) {
+      log(`[MEMORY] Synced attack memory: ${attackMemorySnapshot.attackPatterns.length} patterns, ${attackMemorySnapshot.probeRecipes.length} recipes, ${attackMemorySnapshot.candidateLedger.length} candidates, ${attackMemorySnapshot.stillSmells.length} smells`);
+    }
 
     // Refresh circuit breaker from historical verdicts
-    await breaker.refresh(verdictStore);
+    if (memoryEnabled) await breaker.refresh(verdictStore);
     const demotedTypes = breaker.getDemotedTypes();
     if (demotedTypes.length > 0) {
       log(`\n[BREAKER] Demoted finding types: ${demotedTypes.join(', ')}`);
@@ -1863,27 +2000,68 @@ export async function audit(
         detectedScope = null;
       }
     } else if (_options?.scopeFile) {
+      let content: string;
       try {
-        const content = await readFile(_options.scopeFile, 'utf-8');
-        const parsed = parseScopeTxt(content);
-        detectedScope = {
-          platform: 'unknown',
-          source: _options.scopeFile,
-          inScope: parsed.inScope,
-          outOfScope: [...new Set([...parsed.outOfScope, ...excludedPaths])],
-          explicit: true,
-        };
-        detectedScope.inScope = detectedScope.inScope.filter((file) => !excludedPaths.has(file));
-        log(`\n[SCOPE] Using explicit scope file: ${_options.scopeFile} (${parsed.inScope.length} files)`);
+        content = await readFile(_options.scopeFile, 'utf-8');
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         throw new Error(`Could not read explicit scope file ${_options.scopeFile}: ${msg}`);
       }
+
+      const resolvedScope = await resolveExplicitScopeFile(
+        effectiveRepoPath,
+        content,
+        excludedPaths,
+        _options.scopeFile,
+      );
+
+      // Scope-file negations become first-class exclusions for every later
+      // loading/context-expansion path, rather than merely report metadata.
+      excludedPaths = new Set(resolvedScope.outOfScope);
+      detectedScope = {
+        platform: 'unknown',
+        source: _options.scopeFile,
+        inScope: resolvedScope.inScope,
+        outOfScope: resolvedScope.outOfScope,
+        explicit: true,
+      };
+      log(`\n[SCOPE] Using explicit scope file: ${_options.scopeFile} (${detectedScope.inScope.length} files)`);
     } else if (!detectedScope) {
       // Auto-detect from repo
       detectedScope = await detectScope(effectiveRepoPath);
       if (detectedScope?.explicit) {
         log(`\n[SCOPE] Detected ${detectedScope.platform.toUpperCase()} scope: ${detectedScope.inScope.length} in-scope files`);
+      }
+    }
+
+    // Treat all platform, manifest, and caller-provided scope paths as
+    // untrusted input. An explicit scope that contains only escaping paths
+    // must fail closed; silently falling back to the whole repository would
+    // both cross the target boundary and violate the caller's scope.
+    if (detectedScope?.explicit) {
+      const declaredInScope = detectedScope.inScope.length;
+      const invalidInScope: string[] = [];
+      const safeInScope = detectedScope.inScope.flatMap((path) => {
+        const safe = normalizeContainedRepoPath(effectiveRepoPath, path);
+        if (!safe) invalidInScope.push(path);
+        return safe ? [safe] : [];
+      });
+      const safeOutOfScope = detectedScope.outOfScope.flatMap((path) => {
+        const safe = normalizeContainedRepoPath(effectiveRepoPath, path);
+        return safe ? [safe] : [];
+      });
+      detectedScope.inScope = [...new Set(safeInScope)];
+      detectedScope.outOfScope = [...new Set(safeOutOfScope)];
+      excludedPaths = new Set([...excludedPaths, ...detectedScope.outOfScope]);
+      if (invalidInScope.length > 0) {
+        log(`[SCOPE] Rejected ${invalidInScope.length} path(s) that escape the audit root`);
+      }
+      if (detectedScope.inScope.length === 0) {
+        throw new Error(
+          declaredInScope > 0
+            ? 'Explicit scope contained no safe repository-relative paths; refusing whole-repository fallback'
+            : 'Explicit scope resolved zero primary files; refusing whole-repository fallback',
+        );
       }
     }
 
@@ -1913,7 +2091,7 @@ export async function audit(
       for (const p of detectedScope.inScope) {
         if (allRepoFileSet.has(p)) {
           validScope.push(p);
-        } else if (existsSync(join(effectiveRepoPath, p))) {
+        } else if (isContainedRegularFile(effectiveRepoPath, p)) {
           validScope.push(p);
           recoveredFromDisk.push(p);
         } else {
@@ -2146,10 +2324,16 @@ export async function audit(
     //   - never drop below ARGUS_RECON_NARROW_FLOOR_RATIO of the original
     //     (default 0.02) — if recon picked implausibly few, keep everything.
     // Set ARGUS_RECON_NARROW=0 to restore the old additive-only behavior.
-    const reconNarrowEnabled = process.env.ARGUS_RECON_NARROW !== '0';
+    const reconNarrowEnabled = _options?.reconNarrow ?? (
+      process.env.ARGUS_RECON_NARROW === '1'
+        ? true
+        : process.env.ARGUS_RECON_NARROW === '0'
+          ? false
+          : !hasExplicitScope && effortDefaults.narrowAutoScope
+    );
     if (reconNarrowEnabled && reconValid.length > 0) {
-      const narrowMin = Math.max(1, Number(process.env.ARGUS_RECON_NARROW_MIN ?? '') || 3);
-      const floorRatio = Number(process.env.ARGUS_RECON_NARROW_FLOOR_RATIO ?? '') || 0.02;
+      const narrowMin = Math.max(1, envNonNegativeInt('ARGUS_RECON_NARROW_MIN') ?? 3);
+      const floorRatio = envNonNegativeNumber('ARGUS_RECON_NARROW_FLOOR_RATIO') ?? 0.02;
       // Under explicit scope, recon's effective picks are intersected with
       // the scope (recon can't widen it). Under no scope, recon ∩ loaded.
       const reconKeepSet = new Set(reconValid);
@@ -2328,8 +2512,7 @@ export async function audit(
     // The curated protocol profile knows which files are critical
     // (from aggressiveSearchAreas). Force-add any profile-targeted files
     // that the deterministic selection or recon missed.
-    const allowArtifactHeavyProfileInjection = hasExplicitScope && scopeSufficiency.artifactHeavy;
-    if ((!hasExplicitScope || allowArtifactHeavyProfileInjection) && protocolMatch.entry.aggressiveSearchAreas && protocolMatch.entry.aggressiveSearchAreas.length > 0) {
+    if (!hasExplicitScope && protocolMatch.entry.aggressiveSearchAreas && protocolMatch.entry.aggressiveSearchAreas.length > 0) {
       const profileFiles = protocolMatch.entry.aggressiveSearchAreas.map(a => a.file);
       let injectedCount = 0;
 
@@ -2364,9 +2547,6 @@ export async function audit(
         totalChars = loadedFiles.reduce((sum, f) => sum + f.chars, 0);
         log(`[FILES] Post-injection file set: ${loadedFiles.length} files (${totalChars.toLocaleString()} chars)`);
         scopeSufficiency = assessScopeSufficiency(loadedFiles);
-        if (hasExplicitScope) {
-          log(`[SCOPE] Post-injection sufficiency: ${scopeSufficiency.implementationFiles} implementation, ${scopeSufficiency.artifactFiles} ABI/artifact, ${scopeSufficiency.docsAndConfigFiles} docs/config`);
-        }
       }
     } else if (hasExplicitScope && protocolMatch.entry.aggressiveSearchAreas && protocolMatch.entry.aggressiveSearchAreas.length > 0) {
       log('[SCOPE] Explicit scope active — skipped protocol profile file injection');
@@ -2385,39 +2565,32 @@ export async function audit(
         activeSurfaces,
         excludedPaths,
       );
-      // Interfaces are small, real implementation context — keep them in the
-      // audit set. Test files are reference only: route them to the capped
-      // evidence corpus, NOT the code-to-audit set. Run11 fed 22 aux files
-      // (~155KB, mostly tests) to every hunter as full-size audit surface —
-      // test/MidnightBundlesTest.sol (55KB) outweighed src/Midnight.sol in
-      // every hunter's batch, burning Sonnet/Opus tokens on test code.
+      // Explicit positive entries are the complete primary allowlist.
+      // Related interfaces and tests may inform analysis, but remain evidence
+      // so context discovery cannot silently widen the authorized hunt set.
       const auxEvidencePathSet = new Set(evidenceFiles.map((file) => file.path));
-      let auxiliaryInjected = 0;
       let auxiliaryEvidence = 0;
       for (const auxiliaryPath of auxiliaryPaths) {
         if (loadedPathSet.has(auxiliaryPath) || excludedPaths.has(auxiliaryPath)) continue;
         try {
           const content = await readFile(join(effectiveRepoPath, auxiliaryPath), 'utf-8');
-          if (classifyEvidenceClass(auxiliaryPath) === 'tests') {
-            if (!auxEvidencePathSet.has(auxiliaryPath)) {
-              evidenceFiles.push({ path: auxiliaryPath, content, chars: content.length, evidenceClass: 'tests' });
-              auxEvidencePathSet.add(auxiliaryPath);
-              auxiliaryEvidence++;
-            }
-            loadedPathSet.add(auxiliaryPath);
-            log(`  + ${auxiliaryPath} [explicit-scope-aux → evidence] — test reference (capped corpus)`);
-          } else {
-            loadedFiles.push({ path: auxiliaryPath, content, chars: content.length });
-            loadedPathSet.add(auxiliaryPath);
-            auxiliaryInjected++;
-            log(`  + ${auxiliaryPath} [explicit-scope-aux] — interface evidence`);
+          if (!auxEvidencePathSet.has(auxiliaryPath)) {
+            evidenceFiles.push({
+              path: auxiliaryPath,
+              content,
+              chars: content.length,
+              evidenceClass: classifyEvidenceClass(auxiliaryPath),
+            });
+            auxEvidencePathSet.add(auxiliaryPath);
+            auxiliaryEvidence++;
           }
+          log(`  + ${auxiliaryPath} [explicit-scope-aux → evidence] — supporting context only`);
         } catch {
           log(`  Warning: Could not load auxiliary scoped evidence ${auxiliaryPath}`);
         }
       }
-      if (auxiliaryInjected > 0 || auxiliaryEvidence > 0) {
-        log(`[SCOPE] Explicit scope auxiliary injection: ${auxiliaryInjected} interface file(s) → scope, ${auxiliaryEvidence} test file(s) → evidence corpus`);
+      if (auxiliaryEvidence > 0) {
+        log(`[SCOPE] Explicit scope auxiliary injection: ${auxiliaryEvidence} supporting file(s) → evidence corpus; primary allowlist unchanged`);
         totalChars = loadedFiles.reduce((sum, f) => sum + f.chars, 0);
         log(`[FILES] Post-auxiliary file set: ${loadedFiles.length} files (${totalChars.toLocaleString()} chars)`);
         scopeSufficiency = assessScopeSufficiency(loadedFiles);
@@ -2563,8 +2736,10 @@ export async function audit(
     // resolveHunters() includes it in the default EVM hunter set; this
     // block just guarantees the override-driven recon.hunters list also
     // contains it when slot-graph isn't explicitly disabled.
+    const targetExecutionEnabled =
+      _options?.allowTargetExecution === true || process.env.ARGUS_ALLOW_TARGET_EXECUTION === 'true';
     const slotGraphOff =
-      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true';
+      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true' || !targetExecutionEnabled;
     if (!slotGraphOff && !(recon.hunters ?? []).includes('slot-graph')) {
       recon.hunters = [...(recon.hunters ?? []), 'slot-graph'];
     }
@@ -2598,8 +2773,8 @@ export async function audit(
       // ARGUS_GRAPH_TOKEN_BUDGET. Auto-scale heuristic: floor of 4096,
       // grow by 1024 per 50 additional impl files beyond 30, capped at
       // 16384 (Anthropic prompt budget guardrail).
-      const baseGraphBudget = 4096;
-      const explicitGraphBudget = Number(process.env.ARGUS_GRAPH_TOKEN_BUDGET ?? '') || 0;
+      const baseGraphBudget = effortDefaults.graphBaseTokens;
+      const explicitGraphBudget = envNonNegativeInt('ARGUS_GRAPH_TOKEN_BUDGET') ?? 0;
       const fileCount = loadedFiles.length;
       const autoBudget = baseGraphBudget + Math.floor(Math.max(0, fileCount - 30) / 50) * 1024;
       const graphTokenBudget = Math.min(
@@ -2612,6 +2787,7 @@ export async function audit(
         hunters: hunterTypes,
         logger: log,
         tokenBudget: graphTokenBudget,
+        allowTargetExecution: targetExecutionEnabled,
         // Memory-driven personalization: boost prior confirmed-finding
         // locations, suppress prior notABug/disproved locations. Runs
         // AFTER extraction so it can resolve (file, function) pairs from
@@ -2740,7 +2916,10 @@ export async function audit(
     let approvalDrainLeads: AuditContext['approvalDrainLeads'];
     let slotGraphAvailable = false;
     const slotGraphDisabled =
-      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true';
+      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true' || !targetExecutionEnabled;
+    if (!targetExecutionEnabled) {
+      log('[SLOT-GRAPH] Skipped compiler-backed extraction for an untrusted target; pass --execute-target only for trusted or externally sandboxed clones');
+    }
     if (!slotGraphDisabled) {
       try {
         const { loadSlotGraphMultiTree } = await import('./static-analysis/slot-graph-loader.js');
@@ -2762,11 +2941,14 @@ export async function audit(
         // single-project repo this is a no-op (defers to single-tree).
         const outcome = await loadSlotGraphMultiTree({
           repoPath: effectiveRepoPath,
+          cacheDir: runtimePath('cache', 'slot-graph'),
           scopeFiles,
           // Fallback globs apply only when scopeFiles is empty (e.g. a
           // non-Solidity audit where the orchestrator didn't load .sol).
           scopeGlobs: scopeFiles.length === 0 ? ['src/**/*.sol', '**/*.sol'] : undefined,
-          forceRefresh: process.env.ARGUS_SLOT_GRAPH_REFRESH === '1',
+          forceRefresh: _options?.slotGraphRefresh ?? (
+            process.env.ARGUS_SLOT_GRAPH_REFRESH === '1' || effortDefaults.refreshSlotGraph
+          ),
           onLog: (msg) => log(msg),
           crossTreeOptions: {
             profile: protocolMatch?.entry?.compositeAttackProfile,
@@ -2780,7 +2962,8 @@ export async function audit(
           // is tight but cumulative output still scales linearly with
           // the count. 15 keeps the prompt focused on the top-leverage
           // pairs the ranker already surfaced.
-          const maxHypotheses = Number(process.env.ARGUS_SLOT_GRAPH_MAX_HYPOTHESES ?? '') || 15;
+          const maxHypotheses = envNonNegativeInt('ARGUS_SLOT_GRAPH_MAX_HYPOTHESES') ??
+            effortDefaults.slotGraphHypotheses;
           // Thread the matched protocol's composite-attack profile into the
           // ranker. When a profile defines compositeAttackProfile the ranker
           // applies its value-bearing/dispatcher/snapshot/false-positive slot
@@ -2931,7 +3114,7 @@ export async function audit(
       }
       hunterStats.set(key, s);
     }
-    const ZERO_OUTPUT_COST_WARN_USD = Number(process.env.ARGUS_HUNTER_ZERO_OUTPUT_COST_WARN_USD ?? 1.5);
+    const ZERO_OUTPUT_COST_WARN_USD = envNonNegativeNumber('ARGUS_HUNTER_ZERO_OUTPUT_COST_WARN_USD') ?? 1.5;
     for (const [hunter, s] of hunterStats) {
       const issueSuffix = s.issues > 0 ? `, ${s.issues} issues${s.firstIssue ? ` (${s.firstIssue})` : ''}` : '';
       const status = s.errors > 0
@@ -2989,6 +3172,7 @@ export async function audit(
       scanSiblingPatternCandidates,
       reconInvariants: recon.invariants,
       protocolRuntimeSignals: protocolMatch?.runtimeSignals,
+      allowTargetExecution: _options?.allowTargetExecution,
     });
     const {
       enrichedFindings,
@@ -3081,6 +3265,7 @@ export async function audit(
     );
 
     // ─── Output ──────────────────────────────────────────────────────────
+    const discoveryRecall = summarizeDiscoveryRecall(coordResult.candidates, enrichedFindings);
     const jsonReport = {
       audit_id: auditId,
       target: repoPath,
@@ -3111,14 +3296,17 @@ export async function audit(
         demoted_artifact: partitions.excludedArtifact.length,
         demoted_breaker: partitions.excludedBreaker.length,
         candidates: coordResult.candidates.length,
+        discovery_concrete_candidates: discoveryRecall.concreteCandidates,
+        discovery_harness_ready_candidates: discoveryRecall.harnessReadyCandidates,
+        discovery_non_reportable_concrete_candidates: discoveryRecall.nonReportableConcreteCandidates,
         invariant_targets: bugFindingInvariantTargets.length,
         original_invariant_targets: invariantTargets.length,
         lead_queue: leadQueue.length,
         lead_probe_targets: leadInvariantTargets.length,
-      invariant_probe_plans: invariantProbePlans.length,
-      invariant_probe_executable: invariantProbePlans.filter((plan) => plan.executable).length,
-      invariant_probe_recipe: invariantProbePlans.filter((plan) => !plan.executable).length,
-      invariant_probe_executed: invariantProbeResults.length,
+        invariant_probe_plans: invariantProbePlans.length,
+        invariant_probe_executable: invariantProbePlans.filter((plan) => plan.executable).length,
+        invariant_probe_recipe: invariantProbePlans.filter((plan) => !plan.executable).length,
+        invariant_probe_executed: invariantProbeResults.length,
         invariant_probe_artifacts: materializedProbeSet?.artifacts.length ?? 0,
         // Deployment-status counters — orthogonal to falsification status.
         // `deployed` + `both` = immediately submittable; `local-only` =
@@ -3128,6 +3316,7 @@ export async function audit(
         deployment_status_both: partitions.deploymentBoth.length,
         deployment_status_unknown: partitions.deploymentUnknown.length,
       },
+      discovery_recall: discoveryRecall,
       findings_by_status: {
         confirmed: activeConfirmed.map(f => f.id),
         triage: partitions.triage.map(f => f.id),
@@ -3189,8 +3378,10 @@ export async function audit(
       candidates: coordResult.candidates,
       findings: enrichedFindings,
     });
-    log(`[MEMORY] Blackboard updated: ${blackboard.still_smells.length} smells, ${blackboard.runtime_dependencies.length} runtime dependencies`);
-    await memoryStore.syncFromReports(verdictStore);
+    if (memoryEnabled) {
+      log(`[MEMORY] Blackboard updated: ${blackboard.still_smells.length} smells, ${blackboard.runtime_dependencies.length} runtime dependencies`);
+      await memoryStore.syncFromReports(verdictStore);
+    }
 
     log(`\n${chalk.bold('═'.repeat(60))}`);
     log(chalk.bold(`AUDIT COMPLETE`));

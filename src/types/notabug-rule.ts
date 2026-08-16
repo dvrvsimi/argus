@@ -32,7 +32,7 @@ export type NotABugVerdict =
 export type NotABugConfidence = 'high' | 'medium' | 'low';
 
 export interface NotABugRuleAppliesTo {
-  /** Protocol ids (e.g. ["graph-horizon"]). Empty = any protocol. */
+  /** Protocol ids (e.g. ["example-protocol"]). Empty = any protocol. */
   protocols?: string[];
   /**
    * File path patterns. Each entry is either a glob (`**\/Foo.sol`) or a
@@ -66,7 +66,7 @@ export interface NotABugRuleAppliesTo {
 }
 
 export interface NotABugRule {
-  /** Stable id, e.g. `graph-horizon-gtlw-isinitialized-base-guard`. */
+  /** Stable id, e.g. `example-protocol-initializer-base-guard`. */
   id: string;
   appliesTo: NotABugRuleAppliesTo;
   verdict: NotABugVerdict;

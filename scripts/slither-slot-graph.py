@@ -1410,7 +1410,7 @@ def extract(
     }
 
 
-def load_scope_file(path: str) -> set[str]:
+def load_scope_file(path: str, repo_path: str) -> set[str]:
     """Read a JSON file containing a list of repo-relative paths. Used by
     the orchestrator to pass the exact loaded-file set without bloating
     the CLI argument vector."""
@@ -1419,11 +1419,21 @@ def load_scope_file(path: str) -> set[str]:
     if not isinstance(data, list):
         raise ValueError(f"--scope-file must contain a JSON array, got {type(data).__name__}")
     out: set[str] = set()
+    repo_abs = os.path.realpath(repo_path)
     for entry in data:
         if not isinstance(entry, str):
             raise ValueError(f"--scope-file entries must be strings, got {type(entry).__name__}")
-        # Normalize path separators.
-        out.add(entry.replace(os.sep, "/"))
+        normalized = entry.replace("\\", "/")
+        if not normalized or os.path.isabs(normalized):
+            raise ValueError(f"--scope-file entry must be repo-relative: {entry!r}")
+        candidate = os.path.realpath(os.path.join(repo_abs, normalized))
+        try:
+            contained = os.path.commonpath([repo_abs, candidate]) == repo_abs
+        except ValueError:
+            contained = False
+        if not contained:
+            raise ValueError(f"--scope-file entry escapes repository: {entry!r}")
+        out.add(os.path.relpath(candidate, repo_abs).replace(os.sep, "/"))
     return out
 
 
@@ -1453,7 +1463,7 @@ def main(argv: list[str]) -> int:
     scope_files: set[str] = set()
     if args.scope_file:
         try:
-            scope_files = load_scope_file(args.scope_file)
+            scope_files = load_scope_file(args.scope_file, args.repo)
         except (OSError, json.JSONDecodeError, ValueError) as e:
             print(json.dumps({"error": "scope-file-invalid", "detail": str(e)}), file=sys.stderr)
             return 3

@@ -117,7 +117,7 @@ export class ModelRouter {
         warnedCapabilities.add(key);
         const detail =
           provider.name === 'codex'
-            ? "doesn't expose Anthropic-style Read/Grep/Glob tools through this provider; using Codex native repo inspection or Argus custom file tooling"
+            ? "doesn't expose Anthropic-style Read/Grep/Glob tools through this provider; using Argus-provided source context (Codex native repo inspection is opt-in)"
             : "doesn't have built-in file tools, using custom implementations";
         console.warn(
           `[Router] Provider '${provider.name}' ${detail}`,
@@ -182,7 +182,7 @@ export class ModelRouter {
    * Auto-select provider by sniffing the runtime environment.
    *
    * Detection order (most-specific signal first):
-   * 1. CODEX_THREAD_ID / ~/.codex/auth.json → Codex session/login → use codex provider
+   * 1. ~/.codex/auth.json                    → Codex CLI login → use codex provider
    * 2. CLAUDECODE=1                         → running inside Claude Code → use anthropic provider
    * 3. OPENAI_API_KEY                       → explicit OpenAI credentials → use openai provider
    * 4. Fallback                             → anthropic (always available via `claude login`)
@@ -236,6 +236,16 @@ export class ModelRouter {
 // ─── Singleton Instance ─────────────────────────────────────────────────────
 
 let routerInstance: ModelRouter | null = null;
+let routerConfigSignature: string | null = null;
+
+function configSignature(config: Partial<RouterConfig> | undefined): string {
+  if (!config) return 'default';
+  const overrides = config.providerOverrides ?? {};
+  return JSON.stringify({
+    defaultProvider: config.defaultProvider ?? null,
+    providerOverrides: Object.fromEntries(Object.entries(overrides).sort(([a], [b]) => a.localeCompare(b))),
+  });
+}
 
 /**
  * Get or create the global router instance.
@@ -243,11 +253,12 @@ let routerInstance: ModelRouter | null = null;
  * Pass config=undefined to reuse existing instance.
  */
 export function getRouter(config?: Partial<RouterConfig>): ModelRouter {
-  // Only create new instance if:
-  // 1. No instance exists, OR
-  // 2. Config is explicitly provided (not undefined)
-  if (!routerInstance || config !== undefined) {
+  const signature = configSignature(config);
+  // Repeated agent calls commonly re-read the same environment configuration.
+  // Preserve the singleton unless the effective configuration actually changes.
+  if (!routerInstance || (config !== undefined && signature !== routerConfigSignature)) {
     routerInstance = new ModelRouter(config);
+    routerConfigSignature = signature;
   }
   return routerInstance;
 }
@@ -258,6 +269,7 @@ export function getRouter(config?: Partial<RouterConfig>): ModelRouter {
  */
 export function resetRouter(): void {
   routerInstance = null;
+  routerConfigSignature = null;
 }
 
 // ─── Environment Configuration ──────────────────────────────────────────────

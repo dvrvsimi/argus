@@ -1,11 +1,20 @@
+import { createHash } from 'crypto';
 import { join } from 'path';
 
-import { agentCallAuto } from '../engine/sdk-client.js';
+import { agentCallAuto, resolveModelForRole } from '../engine/sdk-client.js';
+import { isPolicyRefusalStopReason } from '../providers/refusal.js';
 import { CircuitBreaker } from '../breaker/rules.js';
 import { runVerificationPreflight } from './verification-preflight.js';
 import { buildFalsificationContext } from './falsification-prep.js';
 import { falsifyAll } from '../verify/falsifier.js';
-import { generateAllPoCs, type PoCConfig, type PoCFinding, type PoCResult } from '../poc/poc-generator.js';
+import {
+  generateAllPoCs,
+  findClaimBoundPoCObservation,
+  hasExplicitPoCAssertion,
+  type PoCConfig,
+  type PoCFinding,
+  type PoCResult,
+} from '../poc/poc-generator.js';
 import type { Tracer } from '../trace/tracer.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { MemoryStore } from '../memory/store.js';
@@ -23,6 +32,7 @@ import type { InvariantTarget } from '../invariants/targets.js';
 import type { InvariantExecutionProbeResult } from '../verify/execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
 import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
+import { generatedProbesDir } from '../runtime/paths.js';
 
 export interface FindingPartitions {
   confirmed: FindingV2[];
@@ -179,6 +189,7 @@ export interface ExecutePostHuntInput {
     critical: boolean;
   }>;
   protocolRuntimeSignals?: string[];
+  allowTargetExecution?: boolean;
 }
 
 export interface ExecutePostHuntResult {
@@ -207,6 +218,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     framework: input.framework,
     files: input.files,
     allRepoFiles: input.allRepoFiles,
+    allowTargetExecution: input.allowTargetExecution,
     logger: input.logger,
   });
 
@@ -277,15 +289,17 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
   let activeConfirmed = partitions.confirmed;
   let pocResults: PoCResult[] = [];
 
-  if (input.poc && input.chain === 'evm' && activeConfirmed.length > 0) {
-    const pocFindings = activeConfirmed
+  const proofPending = [...partitions.needsPoc, ...partitions.triage];
+  const pocEligibleStatuses = [...activeConfirmed, ...proofPending];
+  if (input.poc && input.chain === 'evm' && pocEligibleStatuses.length > 0) {
+    const pocFindings = pocEligibleStatuses
       .map(findingToPoCFinding)
       .filter((finding): finding is PoCFinding => finding !== null);
     if (pocFindings.length > 0) {
       input.logger(`\n[POC] Generating executable Foundry PoCs for ${pocFindings.length} finding(s)...`);
       const pocConfig: PoCConfig = {
         ...input.poc,
-        workDir: input.poc.workDir ?? join(input.repoPath, '.argus-poc'),
+        workDir: input.poc.workDir ?? join(generatedProbesDir(input.auditId), 'poc'),
       };
       pocResults = await generateAllPoCs(
         pocFindings,
@@ -293,11 +307,20 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
         createPoCClientAdapter() as Parameters<typeof generateAllPoCs>[2],
       );
       input.logger(`[POC] ${pocResults.filter((result) => result.success).length}/${pocResults.length} PoC(s) passed`);
-      const pocDemotions = applyPoCResultsToFindings(enrichedFindings, pocResults);
-      if (pocDemotions > 0) {
+      const pocChanges = applyPoCResultsToFindings(enrichedFindings, pocResults);
+      if (pocChanges.promoted > 0 || pocChanges.demoted > 0) {
+        // PoC-backed promotions must still honor the historical breaker when
+        // memory is enabled; proof changes status, not policy applicability.
+        for (const finding of enrichedFindings) {
+          if (finding.falsification?.status !== 'confirmed') continue;
+          if (!input.breaker.isDemoted(finding.type) || finding.excluded) continue;
+          finding.excluded = true;
+          finding.exclusionReason = 'demoted by circuit breaker (high historical FP rate)';
+          breakerExcludedIds.add(finding.id);
+        }
         partitions = partitionFindings(enrichedFindings);
         activeConfirmed = partitions.confirmed;
-        input.logger(`[POC] ${pocDemotions} confirmed finding(s) moved to needs-context after non-reproducing PoC result`);
+        input.logger(`[POC] ${pocChanges.promoted} finding(s) promoted by executable proof; ${pocChanges.demoted} confirmed finding(s) moved to needs-context after non-reproducing PoC result`);
       }
     } else {
       input.logger('[POC] Skipped: no confirmed findings had structured exploit paths');
@@ -329,8 +352,6 @@ function isOperationalArtifactFinding(finding: FindingV2): boolean {
     finding.brokenAssumption ?? '',
   ].join(' ').toLowerCase();
   return [
-    'subgraph',
-    'indexer',
     'startblock',
     'start block',
     'implementation not proxy',
@@ -400,12 +421,18 @@ function createPoCClientAdapter() {
       }) => {
         const result = await agentCallAuto({
           prompt: params.messages.map((message) => message.content).join('\n\n'),
-          model: process.env.ARGUS_POC_MODEL ?? params.model,
+          // The generator's baked-in model is provider-specific and may be
+          // invalid when the active route is Codex/OpenAI. Resolve the hunter
+          // role through the configured provider unless explicitly overridden.
+          model: process.env.ARGUS_POC_MODEL ?? resolveModelForRole('hunter'),
           systemPrompt: params.system,
           callName: 'poc_generation',
           maxTurns: 1,
           effort: 'high',
         });
+        if (isPolicyRefusalStopReason(result.stopReason)) {
+          throw new Error('PoC generation was not completed because the model provider refused the request under its policy.');
+        }
         return {
           content: [{ type: 'text', text: result.text }],
         };
@@ -414,27 +441,44 @@ function createPoCClientAdapter() {
   };
 }
 
-function isActionablePoCFailure(result: PoCResult): boolean {
-  if (result.success) return false;
-  return result.failureCategory === 'invariant' || result.failureCategory === 'reasoning';
+function isExecutablePoCProof(result: PoCResult, finding: FindingV2): boolean {
+  const pocFinding = findingToPoCFinding(finding);
+  if (!pocFinding || typeof result.testSource !== 'string') return false;
+  const verifiedObservation = findClaimBoundPoCObservation(result.testSource, pocFinding);
+  return result.success &&
+    result.execution?.passed === true &&
+    result.observationProof?.findingId === result.findingId &&
+    result.observationProof.sourceHash === createHash('sha256').update(result.testSource).digest('hex') &&
+    verifiedObservation?.sourceHash === result.observationProof.sourceHash;
 }
 
-function applyPoCResultsToFindings(findings: FindingV2[], pocResults: PoCResult[]): number {
+export function applyPoCResultsToFindings(
+  findings: FindingV2[],
+  pocResults: PoCResult[],
+): { promoted: number; demoted: number } {
   const byId = new Map(pocResults.map((result) => [result.findingId, result]));
+  let promoted = 0;
   let demoted = 0;
 
   for (const finding of findings) {
     const result = byId.get(finding.id);
     if (!result || !finding.falsification) continue;
+    const executableProof = isExecutablePoCProof(result, finding);
 
     const attempt: FalsificationAttempt = {
       method: 'poc_execution',
-      description: result.success
-        ? 'Generated executable PoC passed'
-        : 'Generated executable PoC did not reproduce the finding',
-      result: result.success ? 'confirmed' : 'inconclusive',
+      description: executableProof
+        ? 'Generated executable PoC passed with a claim-bound state observation'
+        : result.success
+          ? 'PoC runner reported success but proof-integrity checks failed'
+          : 'PoC attempt did not produce claim-bound executable proof',
+      result: executableProof ? 'confirmed' : 'inconclusive',
       evidence: [
         `success=${result.success}`,
+        `executionPassed=${result.execution?.passed === true}`,
+        `explicitAssertion=${typeof result.testSource === 'string' && hasExplicitPoCAssertion(result.testSource)}`,
+        `claimBoundObservation=${Boolean(result.observationProof)}`,
+        result.observationProof ? `observation=${result.observationProof.observation}` : '',
         result.failureCategory ? `category=${result.failureCategory}` : '',
         result.failureReason ? `reason=${result.failureReason}` : '',
         result.execution?.output ? `execution=${result.execution.output.slice(0, 1_000)}` : '',
@@ -444,22 +488,33 @@ function applyPoCResultsToFindings(findings: FindingV2[], pocResults: PoCResult[
 
     finding.falsification.attempts.push(attempt);
 
-    if (isActionablePoCFailure(result) && finding.falsification.status === 'confirmed') {
-      finding.falsification.status = 'needs-context';
+    if (
+      executableProof &&
+      (finding.falsification.status === 'needs-poc' || finding.falsification.status === 'triage')
+    ) {
+      finding.falsification.status = 'confirmed';
       finding.falsification.survived = true;
-      finding.reasoning = finding.reasoning
-        ? {
-            ...finding.reasoning,
-            evidence_against: [
-              ...finding.reasoning.evidence_against,
-              `Generated PoC failed to reproduce exploit: ${result.failureReason ?? result.failureCategory ?? 'unknown'}`,
-            ],
-            resolution_reason: `${finding.reasoning.resolution_reason}; generated PoC requires follow-up`,
-          }
-        : undefined;
-      demoted++;
+      finding.falsification.proofLevel = 'executable';
+      finding.falsification.reportabilityBlocker = undefined;
+      finding.proofStatus = 'confirmed';
+      finding.proofLevel = 'executable';
+      finding.reportabilityBlocker = undefined;
+      promoted++;
+      continue;
     }
+
+    if (executableProof && finding.falsification.status === 'confirmed') {
+      finding.falsification.proofLevel = 'executable';
+      finding.falsification.reportabilityBlocker = undefined;
+      finding.proofLevel = 'executable';
+      finding.reportabilityBlocker = undefined;
+    }
+
+    // Generation, eligibility, compilation, structure, and execution failures
+    // are inconclusive. PoCResult currently carries no executed,
+    // vulnerability-specific counterexample artifact, so it cannot demote a
+    // finding that was already confirmed by an earlier proof stage.
   }
 
-  return demoted;
+  return { promoted, demoted };
 }

@@ -81,6 +81,48 @@ describe('candidate promotion phase', () => {
     expect(promoteHighEvidenceCandidates([candidate()], existing, context, files)).toHaveLength(0);
   });
 
+  it('preserves distinct vulnerable spans in the same invariant and function', () => {
+    const first = candidate({ id: 'CAND-FIRST', lines: [10, 10] });
+    const second = candidate({
+      id: 'CAND-SECOND',
+      lines: [12, 12],
+      hypothesis: 'Withdraw transfers reserved assets at a second independently reachable sink.',
+      evidence: 'line 12 token.transfer(msg.sender, amount) moves reserved principal without liability reduction',
+      rootCause: 'the transfer sink is reachable without reserving liabilities',
+    });
+
+    const promoted = promoteHighEvidenceCandidates([first, second], [], context, files);
+    expect(promoted.map((finding) => finding.originalFindingId).sort()).toEqual([
+      'CAND-FIRST',
+      'CAND-SECOND',
+    ]);
+  });
+
+  it('suppresses an existing semantic duplicate when candidate line evidence is absent', () => {
+    const existing = promoteHighEvidenceCandidates([candidate()], [], context, files)[0];
+    const duplicate = candidate({
+      id: 'CAND-NO-LINES',
+      lines: undefined,
+      hypothesis: 'Withdraw treats the total token balance as free balance and can transfer reserved user assets.',
+      evidence: 'The withdraw path checks totalBalance and transfers token principal despite outstanding liabilities.',
+    });
+
+    expect(promoteHighEvidenceCandidates([duplicate], [existing], context, files)).toHaveLength(0);
+  });
+
+  it('suppresses overlapping source ranges for an existing promotion path', () => {
+    const existing = promoteHighEvidenceCandidates([candidate()], [], context, files)[0];
+    const duplicate = candidate({ id: 'CAND-OVERLAP', lines: [12, 20] });
+
+    expect(promoteHighEvidenceCandidates([duplicate], [existing], context, files)).toHaveLength(0);
+  });
+
+  it('deduplicates semantic candidate paths before promotion when one lacks lines', () => {
+    const withoutLines = candidate({ id: 'CAND-NO-LINES', lines: undefined });
+    const promoted = promoteHighEvidenceCandidates([candidate(), withoutLines], [], context, files);
+    expect(promoted).toHaveLength(1);
+  });
+
   it('blocks known-risk annotations before promotion', () => {
     const promoted = promoteHighEvidenceCandidates([
       candidate({

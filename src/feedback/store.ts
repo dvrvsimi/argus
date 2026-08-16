@@ -11,15 +11,21 @@
  *   console.log(`FP rate: ${(stats.fp_rate * 100).toFixed(1)}%`);
  */
 
-import { readFile, writeFile, mkdir, open, unlink, stat } from 'fs/promises';
+import { randomUUID } from 'crypto';
+import { readFile, mkdir, open, unlink, stat, rename } from 'fs/promises';
 import { existsSync } from 'fs';
 import { homedir } from 'os';
 import { join, dirname } from 'path';
 import type { Verdict, VerdictStatus, VerdictStats } from './verdicts.js';
 import { computeStats } from './verdicts.js';
+import { writeFileAtomically } from '../utils/atomic-file.js';
 
 const DEFAULT_DIR = join(homedir(), '.argus');
 const DEFAULT_PATH = join(DEFAULT_DIR, 'verdicts.json');
+const VERDICT_STATUSES = new Set<VerdictStatus>([
+  'true_positive', 'true_but_known', 'false_positive', 'not_applicable',
+  'submitted', 'accepted', 'rejected', 'pending',
+]);
 
 /**
  * Minimal Verdict validation — checks required fields exist and have correct types.
@@ -28,11 +34,18 @@ const DEFAULT_PATH = join(DEFAULT_DIR, 'verdicts.json');
 function isValidVerdict(v: unknown): v is Verdict {
   if (!v || typeof v !== 'object') return false;
   const obj = v as Record<string, unknown>;
+  const optionalString = (name: string): boolean => obj[name] === undefined || typeof obj[name] === 'string';
   return (
-    typeof obj.finding_id === 'string' &&
-    typeof obj.audit_id === 'string' &&
-    typeof obj.status === 'string' &&
-    typeof obj.timestamp === 'string'
+    typeof obj.finding_id === 'string' && obj.finding_id.length > 0 &&
+    typeof obj.audit_id === 'string' && obj.audit_id.length > 0 &&
+    typeof obj.trace_id === 'string' &&
+    typeof obj.status === 'string' && VERDICT_STATUSES.has(obj.status as VerdictStatus) &&
+    typeof obj.timestamp === 'string' && Number.isFinite(Date.parse(obj.timestamp)) &&
+    optionalString('reason') &&
+    optionalString('protocol') &&
+    optionalString('finding_type') &&
+    (obj.bounty_amount === undefined ||
+      (typeof obj.bounty_amount === 'number' && Number.isFinite(obj.bounty_amount) && obj.bounty_amount >= 0))
   );
 }
 
@@ -41,7 +54,7 @@ export class VerdictStore {
   private verdicts: Verdict[] | null = null; // lazy loaded
 
   constructor(storePath?: string) {
-    this.storePath = storePath ?? DEFAULT_PATH;
+    this.storePath = storePath ?? (process.env.ARGUS_VERDICT_STORE?.trim() || DEFAULT_PATH);
   }
 
   // ─── Core Operations ────────────────────────────────────────────────
@@ -58,7 +71,7 @@ export class VerdictStore {
         current.push(verdict);
       }
       current.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-      await writeFile(this.storePath, JSON.stringify(current, null, 2), 'utf-8');
+      await writeFileAtomically(this.storePath, JSON.stringify(current, null, 2));
       return current;
     });
 
@@ -137,72 +150,96 @@ export class VerdictStore {
       return [];
     }
 
+    let data: string;
     try {
-      const data = await readFile(this.storePath, 'utf-8');
-      const parsed = JSON.parse(data) as unknown[];
-      const valid = parsed.filter(isValidVerdict);
-      if (valid.length < parsed.length) {
-        console.error(
-          `[VERDICTS] Warning: ${parsed.length - valid.length} invalid entries skipped in ${this.storePath}`,
-        );
-      }
-      return valid.sort(
-        (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
-      );
-    } catch {
-      return [];
+      data = await readFile(this.storePath, 'utf-8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
     }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch (error) {
+      throw new Error(
+        `Verdict store at ${this.storePath} is malformed; refusing to replace existing history. Repair or move the file before writing new verdicts.`,
+        { cause: error },
+      );
+    }
+
+    if (!Array.isArray(parsed)) {
+      throw new Error(
+        `Verdict store at ${this.storePath} must contain a JSON array; refusing to replace existing history.`,
+      );
+    }
+
+    const invalidIndex = parsed.findIndex((entry) => !isValidVerdict(entry));
+    if (invalidIndex >= 0) {
+      throw new Error(
+        `Verdict store at ${this.storePath} contains an invalid entry at index ${invalidIndex}; refusing to replace existing history.`,
+      );
+    }
+
+    return (parsed as Verdict[]).sort(
+      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
+    );
   }
 
   private async withLock<T>(operation: () => Promise<T>): Promise<T> {
     await this.ensureDir();
     const lockPath = this.storePath + '.lock';
-
-    let lockHandle;
+    const token = `${process.pid}:${randomUUID()}`;
+    const deadline = Date.now() + 15_000;
+    const staleAfterMs = 60_000;
     let lockAcquired = false;
     try {
-      try {
-        lockHandle = await open(lockPath, 'wx');
-        lockAcquired = true;
-      } catch (lockErr) {
-        if ((lockErr as NodeJS.ErrnoException).code === 'EEXIST') {
+      while (!lockAcquired) {
+        try {
+          const lockHandle = await open(lockPath, 'wx');
+          try {
+            await lockHandle.write(token);
+            await lockHandle.close();
+          } catch (writeError) {
+            await lockHandle.close().catch(() => {});
+            await unlink(lockPath).catch(() => {});
+            throw writeError;
+          }
+          lockAcquired = true;
+          break;
+        } catch (lockErr) {
+          if ((lockErr as NodeJS.ErrnoException).code !== 'EEXIST') throw lockErr;
           try {
             const { mtimeMs } = await stat(lockPath);
-            if (Date.now() - mtimeMs > 10_000) {
-              await unlink(lockPath);
-              lockHandle = await open(lockPath, 'wx');
-              lockAcquired = true;
-            } else {
-              await new Promise((r) => setTimeout(r, 500));
-              lockHandle = await open(lockPath, 'wx');
-              lockAcquired = true;
+            if (Date.now() - mtimeMs > staleAfterMs) {
+              // Rename, rather than unlink, the stale inode. If another
+              // process won recovery or acquired a new lock, rename fails
+              // without deleting that process's lock.
+              const stalePath = `${lockPath}.${randomUUID()}.stale`;
+              await rename(lockPath, stalePath);
+              await unlink(stalePath).catch(() => {});
             }
-          } catch (retryErr) {
-            throw new Error(
-              `Could not acquire verdict store lock at ${lockPath}: ${
-                retryErr instanceof Error ? retryErr.message : String(retryErr)
-              }`,
-            );
+          } catch (recoveryErr) {
+            const code = (recoveryErr as NodeJS.ErrnoException).code;
+            if (code !== 'ENOENT' && code !== 'EEXIST') throw recoveryErr;
           }
-        } else {
-          throw lockErr;
+          if (Date.now() >= deadline) {
+            throw new Error(`Timed out acquiring verdict store lock at ${lockPath}`);
+          }
+          await new Promise((resolvePromise) => setTimeout(resolvePromise, 25 + Math.floor(Math.random() * 50)));
         }
       }
 
-      if (!lockAcquired || !lockHandle) {
+      if (!lockAcquired) {
         throw new Error(`Could not acquire verdict store lock at ${lockPath}`);
-      }
-
-      if (lockHandle) {
-        await lockHandle.write(String(process.pid));
-        await lockHandle.close();
       }
 
       return await operation();
     } finally {
       if (lockAcquired) {
         try {
-          await unlink(lockPath);
+          const currentToken = await readFile(lockPath, 'utf-8');
+          if (currentToken === token) await unlink(lockPath);
         } catch { /* lock cleanup best-effort */ }
       }
     }

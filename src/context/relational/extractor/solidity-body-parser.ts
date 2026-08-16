@@ -190,6 +190,9 @@ export function parseBodyLineForCallsAndState(
   const normalized = line.replace(
     /([A-Z][A-Za-z0-9_]*)\([^)]*\)\.([A-Za-z_][A-Za-z0-9_]*)/g,
     '$1.$2',
+  ).replace(
+    /\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;()]*\)\.([A-Za-z_][A-Za-z0-9_]*)/g,
+    '$1.$2',
   );
   for (const match of normalized.matchAll(/((?:[A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\s*(?:\{[^;]*?\}\s*)?\(/g)) {
     const receiverPath = match[1];

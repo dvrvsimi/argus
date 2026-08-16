@@ -44,6 +44,33 @@ const plan: InvariantProbePlan = {
   executable: false,
 };
 
+const boundedTarget: InvariantTarget = {
+  id: 'lead-view-zero-denominator-1',
+  source: 'lead',
+  property: 'Public maxWithdraw/previewWithdraw view must not panic when downstream maxWithdraw is zero and Math.mulDiv denominator would be zero.',
+  type: 'hunter-candidate',
+  critical: false,
+  components: ['src/VaultBridgeToken.sol', '_simulateWithdraw'],
+  assets: [],
+  accountingVariables: ['maxWithdraw'],
+  entrypoints: ['src/VaultBridgeToken.sol:_simulateWithdraw'],
+  expectedProbeType: 'unit',
+  breakSignals: ['view-zero-denominator'],
+};
+
+const boundedPlan: InvariantProbePlan = {
+  id: 'recipe-bounded-view-arithmetic-1',
+  kind: 'generated-unit-test',
+  runner: 'foundry',
+  command: [],
+  targetIds: [boundedTarget.id],
+  confidence: 0.42,
+  reason: 'No matching executable test was selected; use a bounded-view arithmetic recipe.',
+  source: 'generic-recipe',
+  recipe: selectGenericProbeRecipe(boundedTarget.property, boundedTarget.breakSignals),
+  executable: false,
+};
+
 describe('probe materializer', () => {
   it('writes manifests, markdown, and framework-shaped skeletons for recipe plans', async () => {
     const outputDir = await mkdtemp(join(tmpdir(), 'argus-probe-materializer-'));
@@ -83,6 +110,32 @@ describe('probe materializer', () => {
       expect(skeleton).toContain('cross-path-reuse');
       expect(skeleton).toContain('test/fixtures/deployVault.ts');
       expect(skeleton).toContain('TODO: deploy or load target fixture');
+    } finally {
+      await rm(outputDir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes a bounded-view arithmetic Foundry skeleton for zero-denominator leads', async () => {
+    const outputDir = await mkdtemp(join(tmpdir(), 'argus-probe-materializer-'));
+    const set = await materializeInvariantProbePlans(
+      `unit-${Date.now()}`,
+      [boundedPlan],
+      [boundedTarget],
+      { outputDir, files: [{ path: 'foundry.toml', content: '[profile.default]', chars: 17 }] },
+    );
+
+    try {
+      const skeletonPath = set.artifacts[0].files.find((file) => file.endsWith('.t.sol'));
+      expect(skeletonPath).toBeTruthy();
+      const skeleton = await readFile(skeletonPath!, 'utf-8');
+      expect(skeleton).toContain('ArgusBoundedViewArithmeticProbe');
+      expect(skeleton).toContain('Panic(0x12)');
+      expect(skeleton).toContain('maxWithdraw/maxRedeem returns 0');
+      expect(skeleton).toContain('_assertNotDivisionByZeroPanic');
+      expect(skeleton).toContain('BLUEPRINT ONLY');
+      expect(skeleton).not.toContain('function testPublicPreview');
+      expect(set.artifacts[0].executable).toBe(false);
+      expect(set.artifacts[0].reason).toContain('NON-EXECUTABLE BLUEPRINT');
     } finally {
       await rm(outputDir, { recursive: true, force: true });
     }

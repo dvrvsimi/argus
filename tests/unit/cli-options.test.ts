@@ -41,4 +41,23 @@ describe('cli audit options', () => {
       workDir: resolve('tmp/poc'),
     });
   });
+
+  it('rejects fractional or non-positive PoC identity values', () => {
+    expect(() => buildAuditOptions({ rpcUrl: 'https://rpc.example', forkBlock: '1.5', chainId: '1' }))
+      .toThrow('safe integer');
+    expect(() => buildAuditOptions({ rpcUrl: 'https://rpc.example', forkBlock: '1', chainId: '0' }))
+      .toThrow('greater than or equal to 1');
+  });
+
+  it('maps --no-memory to clean-room audit mode', () => {
+    expect(buildAuditOptions({ memory: false }).memoryMode).toBe('off');
+  });
+
+  it('maps explicit recon and slot-graph controls', () => {
+    expect(buildAuditOptions({ reconNarrow: true, slotGraphRefresh: true, executeTarget: true })).toMatchObject({
+      reconNarrow: true,
+      slotGraphRefresh: true,
+      allowTargetExecution: true,
+    });
+  });
 });

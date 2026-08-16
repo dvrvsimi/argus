@@ -817,17 +817,31 @@ def extract_contract(
     }
 
 
-def load_scope_file(path: str | None) -> set[str]:
+def load_scope_file(path: str | None, repo_path: str) -> set[str]:
     if not path:
         return set()
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            parsed = json.load(handle)
-        if isinstance(parsed, list):
-            return {posix_path(str(item)) for item in parsed}
-    except Exception:  # noqa: BLE001
-        return set()
-    return set()
+    with open(path, "r", encoding="utf-8") as handle:
+        parsed = json.load(handle)
+    if not isinstance(parsed, list):
+        raise ValueError(f"--scope-file must contain a JSON array, got {type(parsed).__name__}")
+
+    repo_abs = os.path.realpath(repo_path)
+    files: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str):
+            raise ValueError(f"--scope-file entries must be strings, got {type(item).__name__}")
+        normalized = posix_path(item)
+        if not normalized or "\0" in normalized or os.path.isabs(normalized):
+            raise ValueError(f"--scope-file entry must be repo-relative: {item!r}")
+        candidate = os.path.realpath(os.path.join(repo_abs, normalized))
+        try:
+            inside = os.path.commonpath([repo_abs, candidate]) == repo_abs
+        except ValueError:
+            inside = False
+        if not inside or candidate == repo_abs:
+            raise ValueError(f"--scope-file entry escapes repository: {item!r}")
+        files.add(posix_path(os.path.relpath(candidate, repo_abs)))
+    return files
 
 
 def main() -> int:
@@ -838,7 +852,14 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_path = os.path.abspath(args.repo_path)
-    scope_files = load_scope_file(args.scope_file)
+    try:
+        scope_files = load_scope_file(args.scope_file, repo_path)
+    except Exception as scope_error:  # noqa: BLE001
+        print(
+            json.dumps({"error": "scope-file-invalid", "detail": str(scope_error)}),
+            file=sys.stderr,
+        )
+        return 2
     scope_globs = [posix_path(pattern) for pattern in args.scope_glob or []]
 
     try:

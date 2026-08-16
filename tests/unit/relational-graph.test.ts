@@ -305,6 +305,25 @@ contract Caller {
 }
 `;
 
+const RETURNED_TOKEN_MEMBER_CALL_SOL = `
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IERC20 {}
+
+contract VaultWithReturnedToken {
+    IERC20 internal asset;
+
+    function token() internal view returns (IERC20) {
+        return asset;
+    }
+
+    function sweep(address to, uint256 amount) external {
+        token().transfer(to, amount);
+    }
+}
+`;
+
 // ─── Extraction ──────────────────────────────────────────────────────────────
 
 describe('relational-extract — fallback parser', () => {
@@ -611,6 +630,26 @@ describe('relational-augment', () => {
     )).toBe(true);
   });
 
+  it('resolves getter-return receiver calls through standard token interfaces', () => {
+    const graph = fallbackExtract('contracts/VaultWithReturnedToken.sol', RETURNED_TOKEN_MEMBER_CALL_SOL);
+    augmentGraph(graph, {
+      files: [{ path: 'contracts/VaultWithReturnedToken.sol', content: RETURNED_TOKEN_MEMBER_CALL_SOL }],
+    });
+
+    const sweep = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'VaultWithReturnedToken' && node.name === 'sweep',
+    );
+    const transfer = [...graph.nodes.values()].find(
+      (node) => node.kind === 'function' && node.contract === 'IERC20' && node.name === 'transfer',
+    );
+
+    expect(sweep).toBeDefined();
+    expect(transfer).toBeDefined();
+    expect(graph.edges.some(
+      (edge) => edge.kind === 'reaches' && edge.from === sweep?.id && edge.to === transfer?.id,
+    )).toBe(true);
+  });
+
   it('detects state machines for vars with >=2 distinct writers', () => {
     const graph = fallbackExtract('contracts/Vault.sol', VAULT_SOL);
     augmentGraph(graph, {
@@ -855,6 +894,34 @@ describe('call resolution regressions', () => {
     graph.edges.push(edge);
 
     expect(resolveCallEdgeTargets(edge, buildCallResolutionIndex(graph)).targets).toEqual([calleeId]);
+  });
+
+  it('retains all possible receiver types for overloaded getter names', () => {
+    const graph = emptyGraph('merged');
+    const callerId = 'contracts/Vault.sol::Vault::run()';
+    const erc20Transfer = 'contracts/Tokens.sol::IERC20::transfer(address,uint256)';
+    const erc721Transfer = 'contracts/Tokens.sol::IERC721::transfer(address,uint256)';
+    const nodes = [
+      { id: callerId, contract: 'Vault', name: 'run', signature: 'run()' },
+      { id: 'contracts/Vault.sol::Vault::token()', contract: 'Vault', name: 'token', signature: 'token()', returnTypes: ['IERC20'] },
+      { id: 'contracts/Vault.sol::Vault::token(uint256)', contract: 'Vault', name: 'token', signature: 'token(uint256)', returnTypes: ['IERC721'] },
+      { id: erc20Transfer, contract: 'IERC20', name: 'transfer', signature: 'transfer(address,uint256)' },
+      { id: erc721Transfer, contract: 'IERC721', name: 'transfer', signature: 'transfer(address,uint256)' },
+    ];
+    for (const node of nodes) {
+      graph.nodes.set(node.id, {
+        ...node,
+        file: 'contracts/Tokens.sol',
+        kind: 'function',
+        visibility: 'external',
+        line: 1,
+      });
+    }
+    const edge = { from: callerId, to: 'token().transfer', kind: 'calls' as const, callType: 'external' as const };
+
+    expect(resolveCallEdgeTargets(edge, buildCallResolutionIndex(graph)).targets).toEqual(
+      expect.arrayContaining([erc20Transfer, erc721Transfer]),
+    );
   });
 
   it('uses Slither signatures to avoid fan-out across overloads', () => {

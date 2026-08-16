@@ -54,10 +54,22 @@ server.tool(
   auditCodebaseTool.description,
   {
     path: z.string().describe('Absolute path to the smart contract codebase'),
+    provider: z.enum(['auto', 'anthropic', 'claude-direct', 'openai', 'codex']).default('auto').describe('Model provider'),
     chain: z.enum(['evm', 'solana', 'stellar']).optional().describe('Target blockchain'),
     scope: z.array(z.string()).optional().describe('Glob patterns for files to include'),
     exclude: z.array(z.string()).optional().describe('Glob patterns for files to exclude'),
     effort: z.enum(['fast', 'balanced', 'thorough']).default('balanced').describe('Audit depth'),
+    memory: z.boolean().optional().describe('Use historical memory and circuit-breaker policy; thorough defaults to clean-room mode'),
+    recon_narrow: z.boolean().optional().describe('Allow recon to reduce the primary hunt set'),
+    slot_graph_refresh: z.boolean().optional().describe('Force fresh slot-graph extraction'),
+    execute_target: z.boolean().optional().describe('Run target build/tests and compiler-backed analyzers; only for trusted or externally sandboxed clones'),
+    scope_file: z.string().optional().describe('Explicit scope.txt-compatible file'),
+    immunefi_url: z.string().url().optional().describe('Immunefi bounty URL used to acquire and enforce scope'),
+    rpc_url: z.string().url().optional().describe('EVM RPC URL for executable Foundry PoCs'),
+    fork_block: z.number().int().nonnegative().optional().describe('Fork block for executable Foundry PoCs'),
+    chain_id: z.number().int().positive().optional().describe('EVM chain ID for executable Foundry PoCs'),
+    poc_work_dir: z.string().optional().describe('Optional generated PoC working directory'),
+    poc_addresses: z.record(z.string(), z.string()).optional().describe('Symbolic-name to deployed-address mapping for PoC templates'),
   },
   async (args) => {
     const result = await auditCodebaseTool.handler(args);

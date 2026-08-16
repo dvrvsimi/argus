@@ -1,0 +1,78 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { envNonNegativeInt, envNonNegativeNumber, envPositiveInt } from '../../src/utils/env.js';
+import { topKByRelevance } from '../../src/memory/relevance-scorer.js';
+import { MemoryStore } from '../../src/memory/store.js';
+import { AttackMemoryStore } from '../../src/memory/attack-memory.js';
+import { VerdictStore } from '../../src/feedback/store.js';
+
+let tempDir: string | undefined;
+
+afterEach(async () => {
+  delete process.env.ARGUS_ENV_TEST;
+  delete process.env.ARGUS_ENV_POSITIVE_INT_TEST;
+  delete process.env.ARGUS_MEMORY_TOP_K;
+  delete process.env.ARGUS_VERDICT_STORE;
+  if (tempDir) await rm(tempDir, { recursive: true, force: true });
+  tempDir = undefined;
+});
+
+describe('numeric environment defaults', () => {
+  it('preserves an explicit zero for non-negative settings', () => {
+    process.env.ARGUS_ENV_TEST = '0';
+    expect(envNonNegativeInt('ARGUS_ENV_TEST')).toBe(0);
+    expect(envNonNegativeNumber('ARGUS_ENV_TEST')).toBe(0);
+    expect(envPositiveInt('ARGUS_ENV_TEST')).toBeUndefined();
+  });
+
+  it('does not turn a positive fraction into an invalid zero integer', () => {
+    process.env.ARGUS_ENV_POSITIVE_INT_TEST = '0.5';
+    expect(envPositiveInt('ARGUS_ENV_POSITIVE_INT_TEST')).toBeUndefined();
+    process.env.ARGUS_ENV_POSITIVE_INT_TEST = '1.9';
+    expect(envPositiveInt('ARGUS_ENV_POSITIVE_INT_TEST')).toBe(1);
+  });
+
+  it('allows ARGUS_MEMORY_TOP_K=0 to disable finding-memory injection', () => {
+    process.env.ARGUS_MEMORY_TOP_K = '0';
+    const memory = {
+      record_id: 'r', audit_id: 'a', finding_id: 'f', target: '/repo', protocol_id: 'p',
+      protocol_type: 'vault', chain: 'evm', type: 'accounting', severity: 'high', hunter: 'h',
+      surface_families: [], evidence_classes: [], description: 'x', root_cause_key: 'x', file: 'A.sol',
+      timestamp: new Date(0).toISOString(),
+    } as Parameters<typeof topKByRelevance>[0][number];
+    expect(topKByRelevance([memory], {})).toEqual([]);
+  });
+
+  it('excludes learned history but preserves built-in knowledge in clean-room mode', async () => {
+    const store = new MemoryStore(false);
+    const retrieval = await store.retrieveForHunt({ chain: 'evm' });
+    expect(retrieval.lessons).toEqual([]);
+    expect(retrieval.findings).toEqual([]);
+    expect(retrieval.hunterStats).toEqual([]);
+    expect(retrieval.auditBankCases.exploitPatterns.length).toBeGreaterThan(0);
+    expect((await store.derivePolicy({ chain: 'evm' })).policy.suppressedHunters).toEqual([]);
+
+    const attackMemory = await new AttackMemoryStore(false).retrieve({
+      chain: 'evm',
+      text: 'vault accounting oracle bridge',
+    });
+    expect(attackMemory.attackPatterns.length).toBeGreaterThan(0);
+    expect(attackMemory.candidateLedger).toEqual([]);
+    expect(attackMemory.blackboard).toBeUndefined();
+  });
+
+  it('honors ARGUS_VERDICT_STORE instead of the global home-directory store', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'argus-verdict-store-'));
+    const storePath = join(tempDir, 'verdicts.json');
+    process.env.ARGUS_VERDICT_STORE = storePath;
+    const store = new VerdictStore();
+    await store.addVerdict({
+      finding_id: 'F-1', audit_id: 'A-1', trace_id: 'T-1', status: 'false_positive',
+      reason: 'test', timestamp: new Date(0).toISOString(),
+    });
+    expect(JSON.parse(await readFile(storePath, 'utf-8'))).toHaveLength(1);
+  });
+});

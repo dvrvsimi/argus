@@ -208,4 +208,21 @@ describe('invariant targets', () => {
     });
     expect(targets[0].predicate?.recipeId).not.toBe('oracle-freshness');
   });
+
+  it('models public preview/max division-by-zero as a unit-testable invariant target', () => {
+    const targets = buildInvariantTargets({
+      profile,
+      reconInvariants: [{
+        property: 'Public maxWithdraw and previewWithdraw views must not panic when downstream capacity is zero; denominator-sensitive Math.mulDiv must be guarded.',
+        type: 'precision-boundary',
+        components: ['VaultBridgeToken._simulateWithdraw'],
+        critical: false,
+      }],
+      hypotheses: [],
+    });
+
+    expect(targets[0].breakSignals).toContain('view-zero-denominator');
+    expect(targets[0].expectedProbeType).toBe('unit');
+    expect(targets[0].predicate?.recipeId).toBe('bounded-view-arithmetic');
+  });
 });

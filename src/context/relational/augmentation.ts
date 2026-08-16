@@ -44,6 +44,7 @@ export interface AugmentOptions {
 export function augmentGraph(graph: RelationalGraph, options: AugmentOptions): RelationalGraph {
   augmentRoles(graph, options.files);
   augmentStateMachines(graph);
+  augmentStandardTokenInterfaces(graph);
   augmentReachability(
     graph,
     options.files,
@@ -51,6 +52,53 @@ export function augmentGraph(graph: RelationalGraph, options: AugmentOptions): R
     options.maxReachEdgesPerSource ?? 64,
   );
   return graph;
+}
+
+const ERC20_STANDARD_METHODS = [
+  { name: 'totalSupply', signature: 'totalSupply()' },
+  { name: 'balanceOf', signature: 'balanceOf(address)' },
+  { name: 'transfer', signature: 'transfer(address,uint256)' },
+  { name: 'allowance', signature: 'allowance(address,address)' },
+  { name: 'approve', signature: 'approve(address,uint256)' },
+  { name: 'transferFrom', signature: 'transferFrom(address,address,uint256)' },
+] as const;
+
+function augmentStandardTokenInterfaces(graph: RelationalGraph): void {
+  for (const node of [...graph.nodes.values()]) {
+    if (node.kind !== 'contract' || !node.contract) continue;
+    if (!isTokenLikeContract(node)) continue;
+    for (const method of ERC20_STANDARD_METHODS) {
+      if (hasContractMethod(graph, node.contract, method.name)) continue;
+      const id = `[standard:erc20]::${node.contract}::${method.signature}`;
+      graph.nodes.set(id, {
+        id,
+        file: '[standard:erc20]',
+        contract: node.contract,
+        name: method.name,
+        kind: 'function',
+        signature: method.signature,
+        visibility: 'external',
+        reads: [],
+        writes: [],
+        calls: [],
+        temporalOrdering: [],
+      });
+    }
+  }
+}
+
+function isTokenLikeContract(node: RelationalNode): boolean {
+  const name = node.contract ?? node.name;
+  if (name === 'IERC20' || name === 'IERC20Upgradeable') return true;
+  if (node.contractType !== 'interface') return false;
+  return (node.inherits ?? []).some((base) => base === 'IERC20' || base === 'IERC20Upgradeable');
+}
+
+function hasContractMethod(graph: RelationalGraph, contract: string, method: string): boolean {
+  for (const node of graph.nodes.values()) {
+    if (node.kind === 'function' && node.contract === contract && node.name === method) return true;
+  }
+  return false;
 }
 
 const ROLE_GRANT_RE =

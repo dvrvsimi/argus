@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -42,6 +42,45 @@ describe('verdict store concurrency', () => {
 
     const loaded = await new VerdictStore(storePath).getVerdicts();
     expect(loaded.map((entry) => entry.finding_id).sort()).toEqual(['F-left', 'F-right']);
+  });
+
+  it('serializes a burst of independent writers without transient lock failures', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'argus-verdicts-burst-'));
+    const storePath = join(dir, 'verdicts.json');
+
+    await Promise.all(Array.from({ length: 24 }, (_, index) =>
+      new VerdictStore(storePath).addVerdict(verdict({
+        finding_id: `F-${index}`,
+        audit_id: `audit-${index}`,
+      })),
+    ));
+
+    const loaded = await new VerdictStore(storePath).getVerdicts();
+    expect(loaded).toHaveLength(24);
+  });
+
+  it('refuses to replace malformed verdict history when adding a verdict', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'argus-verdicts-corrupt-'));
+    const storePath = join(dir, 'verdicts.json');
+    const malformed = '{"finding_id":"truncated"';
+    await writeFile(storePath, malformed, 'utf-8');
+
+    await expect(
+      new VerdictStore(storePath).addVerdict(verdict({ finding_id: 'F-new' })),
+    ).rejects.toThrow(/refusing to replace existing history/i);
+    expect(await readFile(storePath, 'utf-8')).toBe(malformed);
+  });
+
+  it('refuses to rewrite a verdict array containing invalid entries', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'argus-verdicts-invalid-entry-'));
+    const storePath = join(dir, 'verdicts.json');
+    const malformed = JSON.stringify([verdict(), { finding_id: 'missing-required-fields' }]);
+    await writeFile(storePath, malformed, 'utf-8');
+
+    await expect(
+      new VerdictStore(storePath).addVerdict(verdict({ finding_id: 'F-new' })),
+    ).rejects.toThrow(/invalid entry at index 1/i);
+    expect(await readFile(storePath, 'utf-8')).toBe(malformed);
   });
 });
 

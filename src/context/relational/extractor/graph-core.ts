@@ -12,6 +12,7 @@ export function emptyGraph(
     edges: [],
     roleMap: [],
     stateMachines: [],
+    structTypes: {},
     extractor,
   };
 }
@@ -33,9 +34,11 @@ export function mergeGraphs(
     merged.edges.push(...graph.edges);
     if (graph.roleMap) merged.roleMap!.push(...graph.roleMap);
     if (graph.stateMachines) merged.stateMachines!.push(...graph.stateMachines);
+    merged.structTypes = mergeStructTypes(merged.structTypes, graph.structTypes);
   }
   if (fileExtractors) merged.fileExtractors = fileExtractors;
   merged.edges = dedupeEdges(merged.edges);
+  expandMemberTypesWithStructs(merged);
   return merged;
 }
 
@@ -48,6 +51,7 @@ function mergeNode(left: RelationalNode, right: RelationalNode): RelationalNode 
     ...right,
     modifiers: dedupStr([...(left.modifiers ?? []), ...(right.modifiers ?? [])]),
     roles: dedupStr([...(left.roles ?? []), ...(right.roles ?? [])]),
+    returnTypes: dedupStr([...(left.returnTypes ?? []), ...(right.returnTypes ?? [])]),
     reads: dedupStr([...(left.reads ?? []), ...(right.reads ?? [])]),
     writes: dedupStr([...(left.writes ?? []), ...(right.writes ?? [])]),
     calls: dedupStr([...(left.calls ?? []), ...(right.calls ?? [])]),
@@ -56,6 +60,8 @@ function mergeNode(left: RelationalNode, right: RelationalNode): RelationalNode 
     arithmeticOps: Math.max(left.arithmeticOps ?? 0, right.arithmeticOps ?? 0),
     hasLowLevelCall: Boolean(left.hasLowLevelCall || right.hasLowLevelCall),
     requires: dedupStr([...(left.requires ?? []), ...(right.requires ?? [])]).sort(),
+    memberTypes: mergeRecordOfString(left.memberTypes, right.memberTypes),
+    usingFor: mergeUsingFor(left.usingFor, right.usingFor),
     temporalOrdering: temporal,
     semanticSummary: mergeSemanticSummary(left.semanticSummary, right.semanticSummary),
   };
@@ -63,6 +69,69 @@ function mergeNode(left: RelationalNode, right: RelationalNode): RelationalNode 
 
 function dedupStr(items: string[]): string[] {
   return [...new Set(items)];
+}
+
+function mergeRecordOfString(
+  left: RelationalNode['memberTypes'],
+  right: RelationalNode['memberTypes'],
+): RelationalNode['memberTypes'] {
+  const merged = { ...(left ?? {}), ...(right ?? {}) };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergeUsingFor(
+  left: RelationalNode['usingFor'],
+  right: RelationalNode['usingFor'],
+): RelationalNode['usingFor'] {
+  const merged: Record<string, string[]> = {};
+  for (const [typeKey, libraries] of Object.entries(left ?? {})) {
+    merged[typeKey] = dedupStr([...(merged[typeKey] ?? []), ...libraries]);
+  }
+  for (const [typeKey, libraries] of Object.entries(right ?? {})) {
+    merged[typeKey] = dedupStr([...(merged[typeKey] ?? []), ...libraries]);
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergeStructTypes(
+  left: RelationalGraph['structTypes'],
+  right: RelationalGraph['structTypes'],
+): RelationalGraph['structTypes'] {
+  const merged: Record<string, Record<string, string>> = { ...(left ?? {}) };
+  for (const [structName, fields] of Object.entries(right ?? {})) {
+    merged[structName] = { ...(merged[structName] ?? {}), ...fields };
+  }
+  return Object.keys(merged).length > 0 ? merged : {};
+}
+
+function expandMemberTypesWithStructs(graph: RelationalGraph): void {
+  const structTypes = graph.structTypes ?? {};
+  if (Object.keys(structTypes).length === 0) return;
+  for (const node of graph.nodes.values()) {
+    if (!node.memberTypes || Object.keys(node.memberTypes).length === 0) continue;
+    const expanded = { ...node.memberTypes };
+    for (const [memberKey, memberType] of Object.entries(node.memberTypes)) {
+      seedStructMemberTypes(expanded, memberKey, memberType, structTypes);
+    }
+    node.memberTypes = expanded;
+  }
+}
+
+function seedStructMemberTypes(
+  memberTypes: Record<string, string>,
+  key: string,
+  typeName: string,
+  structTypes: Record<string, Record<string, string>>,
+  maxDepth = 4,
+): void {
+  if (maxDepth <= 0) return;
+  const fields = structTypes[typeName];
+  if (!fields) return;
+  for (const [fieldName, fieldType] of Object.entries(fields)) {
+    const path = `${key}.${fieldName}`;
+    if (!memberTypes[path]) memberTypes[path] = fieldType;
+    seedStructMemberTypes(memberTypes, path, fieldType, structTypes, maxDepth - 1);
+  }
 }
 
 function dedupeControlFacts(items: NonNullable<RelationalNode['controlFacts']>): NonNullable<RelationalNode['controlFacts']> | undefined {
@@ -142,6 +211,7 @@ export function graphToJSON(graph: RelationalGraph): unknown {
     edges: graph.edges,
     roleMap: graph.roleMap ?? [],
     stateMachines: graph.stateMachines ?? [],
+    structTypes: graph.structTypes ?? {},
     extractor: graph.extractor,
     fileExtractors: graph.fileExtractors,
     semanticStats: graph.semanticStats,
@@ -154,6 +224,7 @@ export function graphFromJSON(json: unknown): RelationalGraph {
     edges?: RelationalEdge[];
     roleMap?: RelationalGraph['roleMap'];
     stateMachines?: RelationalGraph['stateMachines'];
+    structTypes?: RelationalGraph['structTypes'];
     extractor?: RelationalGraph['extractor'];
     fileExtractors?: RelationalGraph['fileExtractors'];
     semanticStats?: RelationalGraph['semanticStats'];
@@ -163,6 +234,7 @@ export function graphFromJSON(json: unknown): RelationalGraph {
   graph.edges = obj.edges ?? [];
   graph.roleMap = obj.roleMap ?? [];
   graph.stateMachines = obj.stateMachines ?? [];
+  graph.structTypes = obj.structTypes ?? {};
   graph.fileExtractors = obj.fileExtractors;
   graph.semanticStats = obj.semanticStats;
   return graph;

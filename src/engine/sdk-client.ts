@@ -18,11 +18,11 @@
 import type { Tracer } from '../trace/tracer.js';
 import type { McpSdkServerConfig } from './tools.js';
 import { existsSync, readFileSync } from 'fs';
+import { readFile } from 'fs/promises';
 import { homedir } from 'os';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import {
   getRouter,
-  initRouterFromEnv,
   AnthropicProvider,
   type ProviderRole,
   type ProviderName,
@@ -30,6 +30,7 @@ import {
   type ToolCallRecord,
   type ToolDefinition,
 } from '../providers/index.js';
+import { normalizePolicyStopReason } from '../providers/refusal.js';
 
 // Re-export for consumers that import from sdk-client
 export type { EffortLevel, ToolCallRecord };
@@ -311,6 +312,29 @@ export interface AgentCallResult {
 // ─── Singleton Provider Instance ─────────────────────────────────────────────
 
 let anthropicProvider: AnthropicProvider | null = null;
+let researchContextPromise: Promise<string> | null = null;
+
+async function loadResearchContextInstructions(): Promise<string> {
+  if (!researchContextPromise) {
+    let baseDir = import.meta.dirname;
+    if (baseDir.includes('/dist/')) {
+      baseDir = baseDir.replace(/\/dist\/src\/engine\b/, '/src');
+    } else {
+      baseDir = resolve(baseDir, '..');
+    }
+    const promptPath = resolve(baseDir, 'prompts/security-research-context.md');
+    researchContextPromise = readFile(promptPath, 'utf-8').then((text) => text.trim());
+  }
+  return researchContextPromise;
+}
+
+async function withResearchContext(options: AgentCallOptions): Promise<AgentCallOptions> {
+  const researchContext = await loadResearchContextInstructions();
+  return {
+    ...options,
+    systemPrompt: `${researchContext}\n\n${options.systemPrompt}`,
+  };
+}
 
 function getAnthropicProvider(): AnthropicProvider {
   if (!anthropicProvider) {
@@ -382,7 +406,7 @@ export async function agentCall(
     usage: result.usage,
     durationMs: result.durationMs,
     sessionId: result.sessionId,
-    stopReason: result.stopReason,
+    stopReason: normalizePolicyStopReason(result.stopReason, result.text, result.providerStatus),
     numTurns: result.numTurns,
     providerStatus: result.providerStatus,
     diagnostics: result.diagnostics,
@@ -478,7 +502,7 @@ export async function agentCallRouted(
     usage: result.usage,
     durationMs: result.durationMs,
     sessionId: result.sessionId,
-    stopReason: result.stopReason,
+    stopReason: normalizePolicyStopReason(result.stopReason, result.text, result.providerStatus),
     numTurns: result.numTurns,
     providerStatus: result.providerStatus,
     diagnostics: result.diagnostics,
@@ -496,9 +520,9 @@ export async function agentCallAuto(
   tracer?: Tracer,
   parentSpanId?: string,
 ): Promise<AgentCallResult> {
+  const contextualOptions = await withResearchContext(options);
   if (isDirectModeEnabled() || isRouterEnabled()) {
-    initRouterFromEnv();
-    return agentCallRouted(options, tracer, parentSpanId);
+    return agentCallRouted(contextualOptions, tracer, parentSpanId);
   }
-  return agentCall(options, tracer, parentSpanId);
+  return agentCall(contextualOptions, tracer, parentSpanId);
 }

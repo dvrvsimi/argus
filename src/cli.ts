@@ -53,6 +53,11 @@ program
   .option('--fork-block <number>', 'Fork block number for executable Foundry PoC generation')
   .option('--chain-id <number>', 'EVM chain ID for executable Foundry PoC generation')
   .option('--poc-work-dir <path>', 'Working directory for generated PoC harnesses')
+  .option('--recon-narrow', 'Allow recon to reduce the primary hunt set')
+  .option('--slot-graph-refresh', 'Force fresh slot-graph extraction')
+  .option('--execute-target', 'Run target build/tests and compiler-backed analyzers (only for trusted or externally sandboxed clones)')
+  .option('--no-memory', 'Disable historical audit memory, learned routing, and circuit-breaker demotion')
+  .option('--verdict-store <path>', 'Override the verdict store path (defaults to ~/.argus/verdicts.json)')
   .action(async (path: string, options) => {
     const absolutePath = resolve(path);
 
@@ -71,11 +76,11 @@ program
         defaultProvider: provider,
       });
       if (provider === 'auto') {
-        delete process.env.ARGUS_PROVIDER;
+        process.env.ARGUS_PROVIDER = 'auto';
       } else {
         process.env.ARGUS_PROVIDER = provider;
       }
-      process.env.ARGUS_USE_ROUTER = provider === 'auto' ? 'false' : 'true';
+      process.env.ARGUS_USE_ROUTER = 'true';
     }
 
     if (typeof options.model === 'string') process.env.ARGUS_MODEL = options.model;
@@ -84,6 +89,7 @@ program
     if (typeof options.hunterAdversarialModel === 'string') process.env.ARGUS_HUNTER_ADVERSARIAL_MODEL = options.hunterAdversarialModel;
     if (typeof options.falsifierModel === 'string') process.env.ARGUS_FALSIFIER_MODEL = options.falsifierModel;
     if (typeof options.validatorModel === 'string') process.env.ARGUS_VALIDATOR_MODEL = options.validatorModel;
+    if (typeof options.verdictStore === 'string') process.env.ARGUS_VERDICT_STORE = resolve(options.verdictStore);
 
     // Dynamic import to avoid loading heavy dependencies until needed
     const orchestrator = await import('./orchestrator-v2.js');

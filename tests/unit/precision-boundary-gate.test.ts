@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { isPrecisionBoundaryMisfit } from '../../src/agents/coordinator.js';
+import { isPrecisionBoundaryMisfit, parseDirectHunterFindings } from '../../src/agents/coordinator.js';
 
 describe('precision-boundary gate', () => {
   it('rejects ERC20 return-value compatibility as a precision-boundary candidate', () => {
@@ -16,5 +16,41 @@ describe('precision-boundary gate', () => {
     expect(isPrecisionBoundaryMisfit(
       'Bridge encodes uint256 amount into uint64 action payload using SafeCast.toUint64 after decimal rescale.',
     )).toBe(false);
+  });
+
+  it('keeps zero-denominator public preview/max arithmetic boundaries', () => {
+    expect(isPrecisionBoundaryMisfit(
+      '_simulateWithdraw calls Math.mulDiv with maxWithdraw_ as denominator after previewWithdraw/maxWithdraw returns zero, causing Panic(0x12).',
+    )).toBe(false);
+  });
+
+  it('repairs descriptive attackerControlAtSink strings instead of dropping exact findings', () => {
+    const parsed = parseDirectHunterFindings(JSON.stringify({
+      findings: [{
+        id: 'VB-LOW-ZERO-MAXWITHDRAW-MULDIV',
+        type: 'precision-boundaries',
+        severity: 'low',
+        location: { file: 'src/VaultBridgeToken.sol', function: '_simulateWithdraw', line: 621 },
+        evidence: {
+          description: '_simulateWithdraw calls Math.mulDiv(..., maxWithdraw_) when maxWithdraw_ can be zero.',
+          codeSnippet: 'Math.mulDiv(assets - reserve, previewWithdraw, maxWithdraw_);',
+          brokenAssumption: 'Public preview/max view paths must not panic on zero-capacity boundaries.',
+          exploitScenario: ['Set reserve below requested assets while the external yield vault returns maxWithdraw == 0.'],
+          prerequisites: ['Reachable reserve-insufficient preview path.'],
+        },
+        exploitPath: {
+          entryPoint: 'simulateWithdraw(uint256)',
+          sinkOperation: 'Math.mulDiv denominator maxWithdraw_',
+          attackerControlAtSink: 'attacker controls requested assets and can encounter a zero-capacity downstream vault state',
+        },
+        recommendation: 'Guard maxWithdraw_ > 0 before denominator-sensitive arithmetic.',
+        references: [],
+      }],
+      candidates: [],
+    }), 'precision-boundaries');
+
+    expect(parsed.outputStatus).toBe('ok');
+    expect(parsed.findings).toHaveLength(1);
+    expect(parsed.findings[0].exploitPath?.attackerControlAtSink).toBe('partial');
   });
 });

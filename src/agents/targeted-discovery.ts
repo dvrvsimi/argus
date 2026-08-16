@@ -15,6 +15,7 @@ export type DiscoveryTaskSource =
   | 'oracle-settlement'
   | 'callback-value-composite'
   | 'approval-drain'
+  | 'arithmetic-boundary'
   | 'semantic-depth'
   | 'slot-graph';
 
@@ -64,6 +65,15 @@ interface TaskSeed {
   killCondition: string;
   proofObligations: DiscoveryProofObligation[];
   relatedHints: string[];
+}
+
+interface ParsedSourceFunction {
+  name: string;
+  header: string;
+  body: string;
+  startLine: number;
+  endLine: number;
+  calls: string[];
 }
 
 function slugify(value: string): string {
@@ -162,6 +172,411 @@ function stateDeclarationSlices(file: FileContent, names: string[], max = 4): So
     if (idx >= 0) out.push(lineWindow(file, idx + 1, idx + 1, `state declaration for ${name}`, 3));
   }
   return out;
+}
+
+function countBraceDelta(line: string): number {
+  let delta = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  for (const ch of line) {
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === '\'' || ch === '`') {
+      quote = ch;
+    } else if (ch === '{') {
+      delta++;
+    } else if (ch === '}') {
+      delta--;
+    }
+  }
+  return delta;
+}
+
+function maskSolidityComments(source: string): string {
+  let out = '';
+  let mode: 'code' | 'line-comment' | 'block-comment' | 'string' = 'code';
+  let quote = '';
+  let escaped = false;
+  for (let index = 0; index < source.length; index++) {
+    const ch = source[index];
+    const next = source[index + 1];
+    if (mode === 'line-comment') {
+      if (ch === '\n') { mode = 'code'; out += ch; } else out += ' ';
+      continue;
+    }
+    if (mode === 'block-comment') {
+      if (ch === '*' && next === '/') { out += '  '; index++; mode = 'code'; }
+      else out += ch === '\n' ? '\n' : ' ';
+      continue;
+    }
+    if (mode === 'string') {
+      out += ch === '\n' ? '\n' : ' ';
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) mode = 'code';
+      continue;
+    }
+    if (ch === '/' && next === '/') { out += '  '; index++; mode = 'line-comment'; continue; }
+    if (ch === '/' && next === '*') { out += '  '; index++; mode = 'block-comment'; continue; }
+    if (ch === '"' || ch === "'") {
+      mode = 'string';
+      quote = ch;
+      out += ' ';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function parseSolidityFunctions(file: FileContent): ParsedSourceFunction[] {
+  // Preserve byte/newline positions while removing comment text so braces,
+  // fake function declarations, and Math.mulDiv examples in comments cannot
+  // corrupt the lightweight parser or create discovery tasks.
+  const lines = maskSolidityComments(file.content).split('\n');
+  const functions: ParsedSourceFunction[] = [];
+  for (let index = 0; index < lines.length; index++) {
+    const startMatch = lines[index].match(/\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+    if (!startMatch) continue;
+    const startLine = index + 1;
+    const name = startMatch[1];
+    const collected: string[] = [];
+    let braceDepth = 0;
+    let sawOpen = false;
+    let endIndex = index;
+    for (let cursor = index; cursor < lines.length; cursor++) {
+      collected.push(lines[cursor]);
+      braceDepth += countBraceDelta(lines[cursor]);
+      if (lines[cursor].includes('{')) sawOpen = true;
+      if (!sawOpen && lines[cursor].includes(';')) {
+        endIndex = cursor;
+        break;
+      }
+      if (sawOpen && braceDepth <= 0) {
+        endIndex = cursor;
+        break;
+      }
+    }
+    if (!sawOpen) {
+      index = endIndex;
+      continue;
+    }
+    const text = collected.join('\n');
+    const openIndex = text.indexOf('{');
+    const closeIndex = text.lastIndexOf('}');
+    const header = openIndex >= 0 ? text.slice(0, openIndex) : text;
+    const body = openIndex >= 0 && closeIndex > openIndex ? text.slice(openIndex + 1, closeIndex) : '';
+    functions.push({
+      name,
+      header,
+      body,
+      startLine,
+      endLine: endIndex + 1,
+      calls: extractFunctionCalls(body),
+    });
+    index = endIndex;
+  }
+  return functions;
+}
+
+function extractFunctionCalls(body: string): string[] {
+  const calls = new Set<string>();
+  const keywords = new Set([
+    'if', 'for', 'while', 'return', 'require', 'assert', 'revert', 'emit', 'new', 'delete', 'unchecked', 'assembly', 'catch',
+  ]);
+  const re = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(body))) {
+    // Member calls cannot be resolved to a local helper from a bare name.
+    // Treating `other.quote()` as `quote()` conflates contracts and overloads.
+    if (/\.\s*$/.test(body.slice(Math.max(0, match.index - 8), match.index))) continue;
+    const name = match[1];
+    if (!keywords.has(name)) calls.add(name);
+  }
+  return [...calls];
+}
+
+function isReadOnlyOrPreviewFunction(fn: ParsedSourceFunction): boolean {
+  return (
+    /\b(view|pure)\b/.test(fn.header) ||
+    /^(max|preview|convertTo)(Deposit|Mint|Withdraw|Redeem|Assets|Shares)?$/i.test(fn.name)
+  );
+}
+
+function splitTopLevelArguments(value: string): string[] {
+  const args: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  for (let index = 0; index < value.length; index++) {
+    const ch = value[index];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === '\'' || ch === '`') {
+      quote = ch;
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === ',' && depth === 0) {
+      args.push(value.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  args.push(value.slice(start).trim());
+  return args.filter(Boolean);
+}
+
+function absoluteLineForOffset(text: string, startLine: number, offset: number): number {
+  return startLine + text.slice(0, Math.max(0, offset)).split('\n').length - 1;
+}
+
+function findMatchingParen(text: string, openIndex: number): number {
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  for (let index = openIndex; index < text.length; index++) {
+    const ch = text[index];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === '\'' || ch === '`') {
+      quote = ch;
+    } else if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizedExpressionPattern(expression: string): string {
+  const normalized = expression.replace(/\s+/g, ' ').trim();
+  let pattern = escapeRegExp(normalized).replace(/ /g, '\\s*');
+  if (/^[A-Za-z0-9_]/.test(normalized)) pattern = `\\b${pattern}`;
+  if (/[A-Za-z0-9_]$/.test(normalized)) pattern = `${pattern}\\b`;
+  return pattern;
+}
+
+function denominatorRootIdentifiers(expression: string): string[] {
+  const ignored = new Set([
+    'address', 'bool', 'bytes', 'int', 'memory', 'payable', 'storage', 'uint',
+  ]);
+  return [...new Set(expression.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) ?? [])]
+    .filter((identifier) => !ignored.has(identifier) && !/^u?int\d*$/.test(identifier));
+}
+
+function denominatorHasZeroGuard(prefix: string, denominator: string): boolean {
+  const trimmed = denominator.trim();
+  const unwrapped = trimmed.startsWith('(') && findMatchingParen(trimmed, 0) === trimmed.length - 1
+    ? trimmed.slice(1, -1).trim()
+    : trimmed;
+  const expressions = [...new Set([trimmed, unwrapped])].map(normalizedExpressionPattern);
+  const roots = denominatorRootIdentifiers(denominator);
+  // A guard on one input is not a guard on a compound denominator. Only use
+  // the identifier fallback when the denominator has one unambiguous root.
+  if (roots.length === 1) expressions.push(`\\b${escapeRegExp(roots[0])}\\b`);
+  const braceDepthAt = (offset: number): number => countBraceDelta(prefix.slice(0, offset));
+  for (const escaped of expressions) {
+    // A zero branch is protective only when it terminates that path. Merely
+    // observing/emitting on zero does not dominate later arithmetic.
+    const terminalZeroBranch = new RegExp(
+      `\\bif\\s*\\([^;{}]*(?:${escaped}\\s*(?:==|<=)\\s*0\\b|\\b0\\s*==\\s*${escaped})[^;{}]*\\)\\s*(?:return\\b[^;]*;|revert\\b[^;]*;|\\{[^{}]*(?:return\\b[^;]*;|revert\\b[^;]*;)[^{}]*\\})`,
+      'g',
+    );
+    let branch: RegExpExecArray | null;
+    while ((branch = terminalZeroBranch.exec(prefix))) {
+      if (braceDepthAt(branch.index) === 0) return true;
+    }
+
+    const assertionGuard = new RegExp(
+      `\\b(?:require|assert)\\s*\\([^;{}]*(?:${escaped}\\s*(?:!=|>)\\s*0\\b|\\b0\\s*<\\s*${escaped})[^;{}]*\\)`,
+      'g',
+    );
+    let assertion: RegExpExecArray | null;
+    while ((assertion = assertionGuard.exec(prefix))) {
+      if (braceDepthAt(assertion.index) === 0) return true;
+    }
+  }
+  return false;
+}
+
+function denominatorHasCapacityDerivation(prefix: string, denominator: string): boolean {
+  const capacityCall = '(?:maxWithdraw|maxRedeem|maxDeposit|maxMint|previewWithdraw|previewRedeem|previewDeposit|previewMint)';
+  const recentPrefix = prefix.slice(-2_000);
+  const roots = denominatorRootIdentifiers(denominator);
+  const expressions = [...new Set([denominator.trim(), ...roots])].filter(Boolean);
+  const assignedFromCapacity = expressions.some((expression) => {
+    const escaped = normalizedExpressionPattern(expression);
+    return new RegExp(`${escaped}\\s*=\\s*[^;]{0,320}\\.${capacityCall}\\s*\\(`, 's').test(recentPrefix);
+  });
+  const directCapacity = new RegExp(`\\.${capacityCall}\\s*\\(`).test(denominator);
+  return directCapacity || assignedFromCapacity;
+}
+
+interface ArithmeticDenominatorUse {
+  offset: number;
+  expression: string;
+  form: 'mulDiv' | 'division' | 'division-assignment';
+}
+
+function leadingDenominatorExpression(text: string): string | undefined {
+  const leadingWhitespace = text.match(/^\s*/)?.[0].length ?? 0;
+  const start = leadingWhitespace;
+  if (start >= text.length) return undefined;
+  if (text[start] === '(') {
+    const close = findMatchingParen(text, start);
+    return close > start ? text.slice(start, close + 1).trim() : undefined;
+  }
+
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let index = start; index < text.length; index++) {
+    const ch = text[index];
+    if (ch === '(') parenDepth++;
+    else if (ch === ')') {
+      if (parenDepth === 0 && bracketDepth === 0) return text.slice(start, index).trim() || undefined;
+      parenDepth--;
+    } else if (ch === '[') bracketDepth++;
+    else if (ch === ']') bracketDepth--;
+    else if (parenDepth === 0 && bracketDepth === 0 && /[;,+\-*%<>=!&|?:{}]/.test(ch)) {
+      return text.slice(start, index).trim() || undefined;
+    }
+  }
+  return text.slice(start).trim() || undefined;
+}
+
+function arithmeticDenominatorUses(body: string): ArithmeticDenominatorUse[] {
+  const uses: ArithmeticDenominatorUse[] = [];
+  const mulDiv = /\b(?:[A-Za-z_][A-Za-z0-9_]*\.)*mulDiv\s*\(/g;
+  let callMatch: RegExpExecArray | null;
+  while ((callMatch = mulDiv.exec(body))) {
+    const openIndex = body.indexOf('(', callMatch.index);
+    const closeIndex = openIndex >= 0 ? findMatchingParen(body, openIndex) : -1;
+    if (closeIndex < 0) continue;
+    const args = splitTopLevelArguments(body.slice(openIndex + 1, closeIndex));
+    if (args.length >= 3 && args[2].trim()) {
+      uses.push({ offset: callMatch.index, expression: args[2].trim(), form: 'mulDiv' });
+    }
+    mulDiv.lastIndex = closeIndex + 1;
+  }
+
+  const division = /\/(=)?/g;
+  let divisionMatch: RegExpExecArray | null;
+  while ((divisionMatch = division.exec(body))) {
+    const expression = leadingDenominatorExpression(body.slice(divisionMatch.index + divisionMatch[0].length));
+    if (!expression) continue;
+    uses.push({
+      offset: divisionMatch.index,
+      expression,
+      form: divisionMatch[1] ? 'division-assignment' : 'division',
+    });
+  }
+
+  const seen = new Set<string>();
+  return uses.filter((use) => {
+    const key = `${use.offset}:${use.expression}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).sort((a, b) => a.offset - b.offset);
+}
+
+function arithmeticBoundarySeeds(files: FileContent[]): TaskSeed[] {
+  const seeds: TaskSeed[] = [];
+  for (const file of files) {
+    if (!file.path.endsWith('.sol') || file.content.length > 1_000_000) continue;
+    const functions = parseSolidityFunctions(file);
+    if (functions.length === 0) continue;
+    const functionsByName = new Map<string, ParsedSourceFunction[]>();
+    for (const fn of functions) functionsByName.set(fn.name, [...(functionsByName.get(fn.name) ?? []), fn]);
+    const readOnlyReachable = new Set(functions.filter(isReadOnlyOrPreviewFunction));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const caller of [...readOnlyReachable]) {
+        for (const call of caller.calls) {
+          const matches = functionsByName.get(call) ?? [];
+          // Only unique local names are safe for this lightweight resolver;
+          // overloads and duplicate contracts need the relational graph.
+          if (matches.length !== 1 || readOnlyReachable.has(matches[0])) continue;
+          readOnlyReachable.add(matches[0]);
+          changed = true;
+        }
+      }
+    }
+
+    for (const fn of functions) {
+      if (!readOnlyReachable.has(fn)) continue;
+      const callers = [...readOnlyReachable].filter((caller) =>
+        caller !== fn && caller.calls.includes(fn.name) && (functionsByName.get(fn.name)?.length ?? 0) === 1,
+      );
+      for (const use of arithmeticDenominatorUses(fn.body)) {
+        const denominator = use.expression;
+        const prefix = fn.body.slice(0, use.offset);
+        if (!denominatorHasCapacityDerivation(prefix, denominator) || denominatorHasZeroGuard(prefix, denominator)) {
+          continue;
+        }
+        const line = absoluteLineForOffset(fn.body, fn.startLine, use.offset);
+        const callerNames = callers.map((caller) => caller.name).slice(0, 4);
+        const operation = use.form === 'mulDiv'
+          ? 'a library mulDiv denominator'
+          : use.form === 'division-assignment'
+            ? 'a native /= denominator'
+            : 'a native division denominator';
+        seeds.push({
+          id: `arithmetic-boundary-${slugify(`${file.path}-${fn.name}-${denominator}-${line}`)}`,
+          source: 'arithmetic-boundary',
+          hunter: 'precision-boundaries',
+          score: 0.82,
+          primaryFile: file.path,
+          primaryFunction: fn.name,
+          line,
+          attackQuestion:
+            `${fn.name} uses ${denominator} as ${operation} after deriving it from max/preview capacity without a visible zero guard. ` +
+            `Can zero liquidity/capacity make a view/preview/max path revert or miscompute instead of satisfying boundary semantics?`,
+          killCondition:
+            `${denominator} is dominated by a zero guard, is statically/non-locally guaranteed non-zero, or no external/read-only max/preview path can reach this arithmetic edge.`,
+          proofObligations: [
+            { kind: 'denominator-zero-boundary', question: `Can ${denominator} be zero under empty, exhausted, paused, capped, or unavailable liquidity/capacity state?` },
+            { kind: 'guard-dominance', question: `Does any guard before the arithmetic operation force ${denominator} > 0 on every path?` },
+            { kind: 'path-feasibility', question: 'Can an external/read-only max/preview/convert path reach this arithmetic edge?', evidence: callerNames.join(', ') || fn.name },
+            { kind: 'spec-boundary', question: 'If this is a preview/max/view path, should the function return a bounded value rather than revert at the zero-capacity boundary?' },
+            { kind: 'impact', question: 'Does the revert/miscompute affect integrations, withdrawals, redemptions, accounting, health checks, or downstream transaction routing?' },
+          ],
+          relatedHints: callers.map((caller) => `${file.path}:${caller.name}`),
+        });
+      }
+    }
+  }
+  return seeds.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)).slice(0, 24);
 }
 
 function nodesForFunction(graph: RelationalGraph | undefined, file: string, functionName?: string): RelationalNode[] {
@@ -1049,10 +1464,13 @@ export function buildTargetedDiscoveryTasks(
   const maxSlices = Math.max(2, optionalPositiveEnv('ARGUS_TARGETED_DISCOVERY_MAX_SLICES') ?? options.maxSlicesPerTask ?? 7);
 
   const perFile = new Map<string, number>();
-  const seeds = mergeSeeds(seedsFromContext(context))
+  const seeds = mergeSeeds([...seedsFromContext(context), ...arithmeticBoundarySeeds(files)])
     .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
   const tasks: DiscoveryTask[] = [];
-  const selectedSeeds = orderSeedsWithSourceReserves(seeds);
+  // Reserve at most half the budget for source-family diversity. The remaining
+  // slots stay globally score-ranked so eight populated families cannot consume
+  // the entire default eight-task budget regardless of hypothesis quality.
+  const selectedSeeds = orderSeedsWithSourceReserves(seeds, Math.floor(maxTasks / 2));
   for (const seed of selectedSeeds) {
     if (tasks.length >= maxTasks) break;
     const fileCount = perFile.get(seed.primaryFile) ?? 0;
@@ -1077,10 +1495,11 @@ export function buildTargetedDiscoveryTasks(
   return tasks;
 }
 
-function orderSeedsWithSourceReserves(seeds: TaskSeed[]): TaskSeed[] {
+function orderSeedsWithSourceReserves(seeds: TaskSeed[], maxReservedSources: number): TaskSeed[] {
   const selected: TaskSeed[] = [];
   const usedIds = new Set<string>();
   const reserveSources: DiscoveryTaskSource[] = [
+    'arithmetic-boundary',
     'semantic-depth',
     'approval-drain',
     'value-movement-guard',
@@ -1089,9 +1508,12 @@ function orderSeedsWithSourceReserves(seeds: TaskSeed[]): TaskSeed[] {
     'callback-value-composite',
     'state-machine-transition',
   ];
-  for (const source of reserveSources) {
-    const seed = seeds.find((candidate) => candidate.source === source && !usedIds.has(candidate.id));
-    if (!seed) continue;
+  const reserved = reserveSources
+    .map((source) => seeds.find((candidate) => candidate.source === source))
+    .filter((seed): seed is TaskSeed => Boolean(seed))
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+    .slice(0, Math.max(0, maxReservedSources));
+  for (const seed of reserved) {
     selected.push(seed);
     usedIds.add(seed.id);
   }

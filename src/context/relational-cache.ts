@@ -21,6 +21,7 @@ import { dirname, join } from 'path';
 
 import type { RelationalGraph } from '../types/index.js';
 import { graphFromJSON, graphToJSON } from './relational-extract.js';
+import { writeFileAtomically } from '../utils/atomic-file.js';
 
 // ─── Public types ────────────────────────────────────────────────────────────
 
@@ -52,8 +53,11 @@ import { graphFromJSON, graphToJSON } from './relational-extract.js';
  *       in-scope implementers.
  *   7 — 2026-07-03: fallback extraction records node source ranges for
  *       AST/range-first source slicing.
+ *   8 — 2026-07-09: fallback extraction records function return types and
+ *       graph-level struct field metadata for getter/struct-aware call
+ *       resolution.
  */
-export const EXTRACTOR_SCHEMA_VERSION = 7;
+export const EXTRACTOR_SCHEMA_VERSION = 8;
 
 export interface CacheKey {
   repoHashPrefix: string;
@@ -184,7 +188,7 @@ export async function setCachedGraph(
     graph: graphToJSON(entry.graph),
     storedAt: entry.storedAt,
   };
-  await fs.writeFile(path, JSON.stringify(json), 'utf-8');
+  await writeFileAtomically(path, JSON.stringify(json));
 }
 
 function keysMatch(a: CacheKey, b: CacheKey): boolean {

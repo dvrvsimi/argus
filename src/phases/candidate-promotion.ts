@@ -183,17 +183,110 @@ function promoteCandidateToFinding(
   return finding;
 }
 
+function candidatePromotionPathKey(candidate: CandidateV2): string {
+  const base = [
+    candidate.invariantTargetId ?? candidate.type,
+    candidate.file,
+    candidate.function ?? '',
+  ].join('::');
+  if (candidate.lines) return `${base}::lines:${candidate.lines[0]}-${candidate.lines[1]}`;
+  const semantic = slugify(candidate.rootCause ?? candidate.invariant ?? candidate.hypothesis).slice(0, 96);
+  return `${base}::semantic:${semantic}`;
+}
+
+function findingPromotionPathKey(finding: FindingV2): string {
+  const base = [
+    finding.invariantTargetId ?? finding.type,
+    finding.file,
+    finding.function ?? '',
+  ].join('::');
+  return `${base}::lines:${finding.lines[0]}-${finding.lines[1]}`;
+}
+
+function promotionBaseKey(value: {
+  type: string;
+  file: string;
+  function?: string;
+}): string {
+  return [
+    value.type,
+    value.file,
+    value.function ?? '',
+  ].join('::');
+}
+
+function rangesOverlap(left: [number, number], right: [number, number]): boolean {
+  return left[0] <= right[1] && right[0] <= left[1];
+}
+
+const PROMOTION_SEMANTIC_STOPWORDS = new Set([
+  'this', 'that', 'with', 'from', 'into', 'when', 'where', 'which', 'while',
+  'attacker', 'candidate', 'finding', 'issue', 'vulnerability', 'contract',
+  'function', 'allows', 'allow', 'could', 'would', 'should', 'because',
+]);
+
+function promotionSemanticTokens(parts: Array<string | undefined>): Set<string> {
+  const tokens = parts
+    .filter((part): part is string => Boolean(part))
+    .join(' ')
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/g)
+    .filter((token) => token.length >= 4 && !PROMOTION_SEMANTIC_STOPWORDS.has(token));
+  return new Set(tokens);
+}
+
+function semanticContainment(left: Set<string>, right: Set<string>): number {
+  if (left.size === 0 || right.size === 0) return 0;
+  let shared = 0;
+  for (const token of left) {
+    if (right.has(token)) shared++;
+  }
+  return shared / Math.min(left.size, right.size);
+}
+
+function candidateMatchesExistingFinding(candidate: CandidateV2, finding: FindingV2): boolean {
+  if (promotionBaseKey(candidate) !== promotionBaseKey(finding)) return false;
+
+  if (candidate.lines) return rangesOverlap(candidate.lines, finding.lines);
+
+  const candidateTokens = promotionSemanticTokens([
+    candidate.rootCause,
+    candidate.invariant,
+    candidate.invariantTarget,
+    candidate.hypothesis,
+    candidate.evidence,
+  ]);
+  const findingTokens = promotionSemanticTokens([
+    finding.rootCauseKey,
+    finding.brokenAssumption,
+    finding.description,
+    finding.codeSnippet,
+    finding.invariantTarget,
+  ]);
+
+  // Exact ranges are unavailable or differ slightly across hunters. Within
+  // the same invariant/type + file + function, strong semantic containment
+  // is sufficient to identify the same claim while allowing distinct sinks
+  // with materially different mechanisms to remain separate.
+  return semanticContainment(candidateTokens, findingTokens) >= 0.6;
+}
+
+function candidatesDescribeSamePath(left: CandidateV2, right: CandidateV2): boolean {
+  if (promotionBaseKey(left) !== promotionBaseKey(right)) return false;
+  if (left.lines && right.lines) return rangesOverlap(left.lines, right.lines);
+  return semanticContainment(
+    promotionSemanticTokens([left.rootCause, left.invariant, left.invariantTarget, left.hypothesis, left.evidence]),
+    promotionSemanticTokens([right.rootCause, right.invariant, right.invariantTarget, right.hypothesis, right.evidence]),
+  ) >= 0.6;
+}
+
 export function promoteHighEvidenceCandidates(
   candidates: CandidateV2[],
   existingFindings: FindingV2[],
   context: AuditContext,
   files: FileContent[],
 ): FindingV2[] {
-  const existingKeys = new Set(existingFindings.map((finding) => [
-    finding.invariantTargetId ?? finding.type,
-    finding.file,
-    finding.function ?? '',
-  ].join('::')));
+  const existingKeys = new Set(existingFindings.map(findingPromotionPathKey));
   const bestByInvariantPath = new Map<string, CandidateV2>();
   const huntersByKey = new Map<string, Set<string>>();
   const severityRank: Record<string, number> = { critical: 5, high: 4, medium: 3, low: 2, info: 1 };
@@ -220,15 +313,27 @@ export function promoteHighEvidenceCandidates(
   // deployment-status checks. Catching it here also keeps the candidate
   // ledger honest — self-admitted dead leads no longer inflate the count.
   const droppedBySelfAck: Array<{ candidate: CandidateV2; quote: string }> = [];
+  const fileContentMap = new Map<string, string>(files.map((f) => [f.path, f.content]));
+  const droppedByMissingFile: CandidateV2[] = [];
   for (const candidate of candidates) {
     if (!isPromotableCandidate(candidate)) continue;
+    if (!fileContentMap.has(candidate.file)) {
+      droppedByMissingFile.push(candidate);
+      continue;
+    }
     const selfAckQuote = detectSourceNotLoadedSelfAck(candidateClaimText(candidate));
     if (selfAckQuote) {
       droppedBySelfAck.push({ candidate, quote: selfAckQuote });
       continue;
     }
-    const key = [candidate.invariantTargetId ?? candidate.type, candidate.file, candidate.function ?? ''].join('::');
-    if (existingKeys.has(key)) continue;
+    const exactKey = candidatePromotionPathKey(candidate);
+    if (
+      existingKeys.has(exactKey) ||
+      existingFindings.some((finding) => candidateMatchesExistingFinding(candidate, finding))
+    ) continue;
+    const semanticMatch = [...bestByInvariantPath.entries()]
+      .find(([, existing]) => candidatesDescribeSamePath(candidate, existing));
+    const key = semanticMatch?.[0] ?? exactKey;
     const hunters = huntersByKey.get(key) ?? new Set<string>();
     hunters.add(candidate.hunter);
     huntersByKey.set(key, hunters);
@@ -243,6 +348,14 @@ export function promoteHighEvidenceCandidates(
       `[PROMOTE] Dropped ${droppedBySelfAck.length} candidate(s) pre-promotion ` +
       `via source-read self-ack gate (claim text admitted source not loaded). ` +
       `First match: "${droppedBySelfAck[0].quote.slice(0, 160)}"`
+    );
+  }
+
+  if (droppedByMissingFile.length > 0) {
+    console.error(
+      `[PROMOTE] Dropped ${droppedByMissingFile.length} candidate(s) pre-promotion ` +
+      `because the cited file was not loaded/present in scope. First missing file: ` +
+      `${droppedByMissingFile[0].file}`
     );
   }
 
@@ -284,12 +397,11 @@ export function promoteHighEvidenceCandidates(
   // Protocol-agnostic by construction: classifiers live in
   // source-read-gate.ts and key off claim regexes + file patterns, never
   // on protocol identifiers.
-  const fileContentMap = new Map<string, string>(files.map((f) => [f.path, f.content]));
   const droppedByFileBoundGate: Array<{ candidate: CandidateV2; blocker: string }> = [];
   const promoted: FindingV2[] = [];
 
   for (const candidate of bestByInvariantPath.values()) {
-    const key = [candidate.invariantTargetId ?? candidate.type, candidate.file, candidate.function ?? ''].join('::');
+    const key = candidatePromotionPathKey(candidate);
     const convergenceNote = convergencePromotionReasons.get(key);
     const reason = `Promoted from ${candidate.lifecycleStage ?? 'candidate'} because it maps to invariant target ${candidate.invariantTargetId ?? 'n/a'} with score ${candidate.invariantScore ?? 0}.` +
       (convergenceNote ? ` [CONVERGENT-HUNTER-NOISE] ${convergenceNote}` : '');

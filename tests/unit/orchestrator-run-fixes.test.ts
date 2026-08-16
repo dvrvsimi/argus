@@ -29,7 +29,11 @@ import { join } from 'node:path';
 import { glob } from 'glob';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { decideReconNarrow, decideReconNarrowUnderScope } from '../../src/orchestrator-v2.js';
+import {
+  decideReconNarrow,
+  decideReconNarrowUnderScope,
+  resolveExplicitScopeFile,
+} from '../../src/orchestrator-v2.js';
 import {
   resolveHostSolcVersion,
   __resetHostSolcVersionCacheForTests,
@@ -168,6 +172,64 @@ describe('caller glob anchor recovery (BUG-2)', () => {
 });
 
 // ─── BUG-3: host-compatible solc resolution ─────────────────────────────────
+
+describe('explicit scope-file enforcement', () => {
+  let repo: string;
+
+  afterEach(async () => {
+    if (repo) await rm(repo, { recursive: true, force: true });
+  });
+
+  it('expands positive globs and removes files matched by negated globs', async () => {
+    repo = await mkdtemp(join(tmpdir(), 'argus-scope-file-'));
+    await mkdir(join(repo, 'src', 'internal'), { recursive: true });
+    await writeFile(join(repo, 'src', 'Included.sol'), 'contract Included {}');
+    await writeFile(join(repo, 'src', 'Excluded.sol'), 'contract Excluded {}');
+    await writeFile(join(repo, 'src', 'internal', 'Helper.sol'), 'contract Helper {}');
+
+    const resolved = await resolveExplicitScopeFile(
+      repo,
+      ['src/**/*.sol', '!src/Excluded.sol', '!src/internal/**'].join('\n'),
+    );
+
+    expect(resolved.inScope).toEqual(['src/Included.sol']);
+    expect(resolved.outOfScope).toEqual([
+      'src/Excluded.sol',
+      'src/internal/Helper.sol',
+    ]);
+  });
+
+  it('merges caller exclusions before selecting primary files', async () => {
+    repo = await mkdtemp(join(tmpdir(), 'argus-scope-file-caller-exclude-'));
+    await mkdir(join(repo, 'src'), { recursive: true });
+    await writeFile(join(repo, 'src', 'A.sol'), 'contract A {}');
+    await writeFile(join(repo, 'src', 'B.sol'), 'contract B {}');
+
+    const resolved = await resolveExplicitScopeFile(repo, 'src/**/*.sol', ['src/B.sol']);
+
+    expect(resolved.inScope).toEqual(['src/A.sol']);
+    expect(resolved.outOfScope).toEqual(['src/B.sol']);
+  });
+
+  it('fails closed for empty, exclusion-only, and fully-negated scopes', async () => {
+    repo = await mkdtemp(join(tmpdir(), 'argus-scope-file-empty-'));
+    await mkdir(join(repo, 'src'), { recursive: true });
+    await writeFile(join(repo, 'src', 'Only.sol'), 'contract Only {}');
+
+    await expect(
+      resolveExplicitScopeFile(repo, '# no positive scope entries'),
+    ).rejects.toThrow(/resolved zero primary files; refusing whole-repository fallback/);
+    await expect(
+      resolveExplicitScopeFile(repo, '!src/**/*.sol'),
+    ).rejects.toThrow(/resolved zero primary files; refusing whole-repository fallback/);
+    await expect(
+      resolveExplicitScopeFile(repo, ['src/**/*.sol', '!src/**/*.sol'].join('\n')),
+    ).rejects.toThrow(/resolved zero primary files; refusing whole-repository fallback/);
+    await expect(
+      resolveExplicitScopeFile(repo, 'missing/**/*.sol'),
+    ).rejects.toThrow(/resolved zero primary files; refusing whole-repository fallback/);
+  });
+});
 
 describe('resolveHostSolcVersion (BUG-3: don\'t crash on an Intel-only solc-select global)', () => {
   const savedSolc = process.env.SOLC_VERSION;

@@ -25,6 +25,7 @@ export interface CallResolutionIndex {
   freeFunctionsByName: Map<string, RelationalNode[]>;
   memberTypesByContract: Map<string, Map<string, string>>;
   memberTypesByFunction: Map<string, Map<string, string>>;
+  returnTypesByContract: Map<string, Map<string, Set<string>>>;
   usingLibrariesByContract: Map<string, Map<string, string[]>>;
   contractTypeByName: Map<string, 'contract' | 'library' | 'interface' | undefined>;
   implementersByInterface: Map<string, Set<string>>;
@@ -38,6 +39,7 @@ export function buildCallResolutionIndex(graph: RelationalGraph): CallResolution
   const freeFunctionsByName = new Map<string, RelationalNode[]>();
   const memberTypesByContract = new Map<string, Map<string, string>>();
   const memberTypesByFunction = new Map<string, Map<string, string>>();
+  const returnTypesByContract = new Map<string, Map<string, Set<string>>>();
   const usingLibrariesByContract = new Map<string, Map<string, string[]>>();
   const contractTypeByName = new Map<string, 'contract' | 'library' | 'interface' | undefined>();
 
@@ -60,6 +62,13 @@ export function buildCallResolutionIndex(graph: RelationalGraph): CallResolution
 
       if (node.memberTypes && Object.keys(node.memberTypes).length > 0) {
         memberTypesByFunction.set(node.id, new Map(Object.entries(node.memberTypes)));
+      }
+      if (node.returnTypes && node.returnTypes.length > 0) {
+        const returnMap = returnTypesByContract.get(node.contract) ?? new Map<string, Set<string>>();
+        const returnTypes = returnMap.get(node.name) ?? new Set<string>();
+        returnTypes.add(node.returnTypes[0]);
+        returnMap.set(node.name, returnTypes);
+        returnTypesByContract.set(node.contract, returnMap);
       }
       continue;
     }
@@ -124,6 +133,7 @@ export function buildCallResolutionIndex(graph: RelationalGraph): CallResolution
     freeFunctionsByName,
     memberTypesByContract,
     memberTypesByFunction,
+    returnTypesByContract,
     usingLibrariesByContract,
     contractTypeByName,
     implementersByInterface,
@@ -150,14 +160,18 @@ export function resolveCallEdgeTargets(
   const resolveQualifiedTargets = (contractName: string, method: string): { targets: string[]; viaImplementer: boolean } => {
     const targets = new Set<string>();
     let viaImplementer = false;
-    for (const direct of index.fnByQualified.get(`${contractName}::${method}`) ?? []) {
-      targets.add(direct.id);
+    for (const declarationScope of index.ancestorsOf(contractName)) {
+      for (const direct of index.fnByQualified.get(`${declarationScope}::${method}`) ?? []) {
+        targets.add(direct.id);
+      }
     }
     if (index.contractTypeByName.get(contractName) === 'interface') {
       for (const implementer of index.implementersByInterface.get(contractName) ?? []) {
-        for (const target of index.fnByQualified.get(`${implementer}::${method}`) ?? []) {
-          targets.add(target.id);
-          viaImplementer = true;
+        for (const implementerScope of index.ancestorsOf(implementer)) {
+          for (const target of index.fnByQualified.get(`${implementerScope}::${method}`) ?? []) {
+            targets.add(target.id);
+            viaImplementer = true;
+          }
         }
       }
     }
@@ -174,6 +188,17 @@ export function resolveCallEdgeTargets(
       for (const library of scoped.get('*') ?? []) libraries.add(library);
     }
     return [...libraries];
+  };
+
+  const resolveInheritedFunctionReturnTypes = (functionName: string): string[] => {
+    if (!fromContract) return [];
+    const returnTypes = new Set<string>();
+    for (const scope of index.ancestorsOf(fromContract)) {
+      for (const returnType of index.returnTypesByContract.get(scope)?.get(functionName) ?? []) {
+        returnTypes.add(returnType);
+      }
+    }
+    return [...returnTypes];
   };
 
   if (edge.to.includes('.')) {
@@ -247,6 +272,28 @@ export function resolveCallEdgeTargets(
       }
       if (usingTargets.length > 0) {
         return { targets: usingTargets, mode: 'qualified-using-library' };
+      }
+    }
+
+    const returnedReceiverTypes = resolveInheritedFunctionReturnTypes(maybeContract.replace(/\(\)$/, ''));
+    if (returnedReceiverTypes.length > 0) {
+      const returnedTargets = new Set<string>();
+      let viaImplementer = false;
+      for (const returnedReceiverType of returnedReceiverTypes) {
+        const typedTargets = resolveQualifiedTargets(returnedReceiverType, method);
+        for (const target of typedTargets.targets) returnedTargets.add(target);
+        viaImplementer ||= typedTargets.viaImplementer;
+        for (const libraryName of resolveUsingLibraries(returnedReceiverType)) {
+          for (const target of index.fnByQualified.get(`${libraryName}::${method}`) ?? []) {
+            returnedTargets.add(target.id);
+          }
+        }
+      }
+      if (returnedTargets.size > 0) {
+        return {
+          targets: [...returnedTargets],
+          mode: viaImplementer ? 'qualified-interface-implementer' : 'qualified-function-member-type',
+        };
       }
     }
 

@@ -189,6 +189,8 @@ export interface RelationalNode {
   sourceRange?: RelationalSourceRange;
   /** Function signature with paramTypes, e.g. `presentPOI(address,bytes32,uint256)`. */
   signature?: string;
+  /** Best-effort Solidity return type tokens for functions, e.g. `IERC20`. */
+  returnTypes?: string[];
   /** Solidity visibility. */
   visibility?: 'public' | 'external' | 'internal' | 'private' | 'unknown';
   /** Mutability modifiers (`view`, `pure`, `payable`). */
@@ -284,6 +286,8 @@ export interface RelationalGraph {
   roleMap?: RoleEdge[];
   /** Detected enum-like state machines and the functions that transition them. */
   stateMachines?: StateMachineRecord[];
+  /** Struct field type metadata keyed by struct name, used for cross-file member expansion. */
+  structTypes?: Record<string, Record<string, string>>;
   /** Which extractor produced this graph (for logging/debug). */
   extractor: 'slither' | 'fallback' | 'merged' | 'empty';
   /** Per-file extractor used (for partial-merge cases). */

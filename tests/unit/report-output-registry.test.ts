@@ -1,11 +1,12 @@
-import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { writeAuditOutputs } from '../../src/report/output.js';
-import { listKnownReportJsonPaths } from '../../src/report/registry.js';
+import { listKnownReportJsonPaths, listRegisteredAuditArtifacts } from '../../src/report/registry.js';
+import type { Tracer } from '../../src/trace/tracer.js';
 import {
   auditCache,
   getAuditFromCacheOrDisk,
@@ -35,7 +36,7 @@ describe('report output registry', () => {
       flush: async (tracePath: string) => {
         await writeFile(tracePath, '{"trace":true}', 'utf-8');
       },
-    } as any;
+    } as unknown as Tracer;
 
     const outputs = await writeAuditOutputs({
       auditId: 'audit-custom-output',
@@ -69,7 +70,7 @@ describe('report output registry', () => {
       flush: async (tracePath: string) => {
         await writeFile(tracePath, '{"trace":true}', 'utf-8');
       },
-    } as any;
+    } as unknown as Tracer;
 
     await writeAuditOutputs({
       auditId: 'audit-mcp-registry',
@@ -100,7 +101,7 @@ describe('report output registry', () => {
       flush: async (tracePath: string) => {
         await writeFile(tracePath, '{"trace":true}', 'utf-8');
       },
-    } as any;
+    } as unknown as Tracer;
 
     const outputPath = join(runtimeRoot, 'external', 'persisted-report.markdown');
     await writeAuditOutputs({
@@ -124,5 +125,27 @@ describe('report output registry', () => {
     const loaded = await getAuditFromCacheOrDisk('audit-markdown-registry');
     expect(loaded?.reportPath).toBe(outputPath);
     expect(loaded?.reportMarkdown).toContain('Markdown extension report');
+  });
+
+  it('registers concurrent outputs as independent atomic entries', async () => {
+    const tracer = {
+      flush: async (tracePath: string) => {
+        await writeFile(tracePath, '{"trace":true}', 'utf-8');
+      },
+    } as unknown as Tracer;
+
+    await Promise.all(Array.from({ length: 12 }, (_, index) => writeAuditOutputs({
+      auditId: `audit-concurrent-${index}`,
+      outputPath: join(runtimeRoot, 'concurrent', `report-${index}.md`),
+      markdown: `# Report ${index}`,
+      jsonReport: { audit_id: `audit-concurrent-${index}`, target: '/tmp/repo', findings: [] },
+      metrics: { index },
+      tracer,
+    })));
+
+    const registered = await listRegisteredAuditArtifacts();
+    expect(registered.filter((entry) => entry.auditId.startsWith('audit-concurrent-'))).toHaveLength(12);
+    const entryFiles = await readdir(join(runtimeRoot, 'data', 'reports', 'artifacts.d'));
+    expect(entryFiles.filter((name) => name.endsWith('.json'))).toHaveLength(12);
   });
 });

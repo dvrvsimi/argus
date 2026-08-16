@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 import { buildTargetedDiscoveryTasks } from '../../../src/agents/targeted-discovery.js';
 import type { AuditContext, FileContent, RelationalGraph, RelationalNode } from '../../../src/types/index.js';
@@ -38,6 +40,49 @@ const files: FileContent[] = [{
   content: discoveryRecallSource,
   chars: discoveryRecallSource.length,
 }];
+
+const arithmeticBoundarySource = [
+  'interface IERC4626Like {',
+  '  function maxWithdraw(address owner) external view returns (uint256);',
+  '}',
+  '',
+  'contract ArithmeticBoundaryRecall {',
+  '  IERC4626Like public vault;',
+  '  function maxWithdraw(address owner) external view returns (uint256) {',
+  '    return _simulateWithdraw(owner, false);',
+  '  }',
+  '  function previewWithdraw(uint256 assets) external view returns (uint256) {',
+  '    return _simulateWithdraw(msg.sender, true) + assets;',
+  '  }',
+  '  function _simulateWithdraw(address owner, bool force) internal view returns (uint256) {',
+  '    uint256 maxWithdraw_ = vault.maxWithdraw(owner);',
+  '    if (force) {',
+  '      maxWithdraw_ = maxWithdraw_ > 100 ? 100 : maxWithdraw_;',
+  '    }',
+  '    return Math.mulDiv(totalSupply(), 1e18, maxWithdraw_);',
+  '  }',
+  '  function totalSupply() internal view returns (uint256) { return 1e18; }',
+  '}',
+].join('\n');
+
+const guardedArithmeticBoundarySource = [
+  'interface IERC4626Like {',
+  '  function maxWithdraw(address owner) external view returns (uint256);',
+  '}',
+  '',
+  'contract GuardedArithmeticBoundary {',
+  '  IERC4626Like public vault;',
+  '  function maxWithdraw(address owner) external view returns (uint256) {',
+  '    return _simulateWithdraw(owner);',
+  '  }',
+  '  function _simulateWithdraw(address owner) internal view returns (uint256) {',
+  '    uint256 cap = vault.maxWithdraw(owner);',
+  '    if (cap == 0) return 0;',
+  '    return Math.mulDiv(totalSupply(), 1e18, cap);',
+  '  }',
+  '  function totalSupply() internal view returns (uint256) { return 1e18; }',
+  '}',
+].join('\n');
 
 const semanticStats: RelationalGraph['semanticStats'] = {
   schemaVersion: '1.0',
@@ -204,5 +249,80 @@ describe('discovery recall regression harness', () => {
       'fill(bytes32,bytes,address,address,uint256)',
       'matchOrder(bytes32,bytes,address,address,uint256)',
     ]);
+  });
+
+  it('emits bug-finding work items for read-only arithmetic zero-capacity boundaries', () => {
+    const arithmeticFiles: FileContent[] = [{
+      path: 'contracts/ArithmeticBoundaryRecall.sol',
+      content: arithmeticBoundarySource,
+      chars: arithmeticBoundarySource.length,
+    }];
+    const context = { profile: { language: 'solidity' } } as AuditContext;
+
+    const tasks = buildTargetedDiscoveryTasks(context, arithmeticFiles, {
+      maxTasks: 4,
+      maxTasksPerFile: 4,
+      maxSlicesPerTask: 4,
+    });
+
+    const boundaryTask = tasks.find((task) =>
+      task.source === 'arithmetic-boundary' &&
+      task.primaryFunction === '_simulateWithdraw' &&
+      task.attackQuestion.includes('maxWithdraw_') &&
+      task.attackQuestion.includes('zero liquidity/capacity'),
+    );
+    expect(boundaryTask, 'zero-capacity Math.mulDiv denominator should become a discovery task').toBeDefined();
+    expect(boundaryTask?.hunter).toBe('precision-boundaries');
+    expect(boundaryTask?.proofObligations.map((obligation) => obligation.kind)).toEqual(
+      expect.arrayContaining(['denominator-zero-boundary', 'guard-dominance', 'spec-boundary']),
+    );
+    expect(boundaryTask?.sourceSlices.some((slice) => slice.content.includes('vault.maxWithdraw(owner)'))).toBe(true);
+    expect(boundaryTask?.sourceSlices.some((slice) => slice.content.includes('Math.mulDiv'))).toBe(true);
+  });
+
+  it('does not emit arithmetic-boundary tasks when a zero guard dominates the denominator', () => {
+    const arithmeticFiles: FileContent[] = [{
+      path: 'contracts/GuardedArithmeticBoundary.sol',
+      content: guardedArithmeticBoundarySource,
+      chars: guardedArithmeticBoundarySource.length,
+    }];
+    const context = { profile: { language: 'solidity' } } as AuditContext;
+
+    const tasks = buildTargetedDiscoveryTasks(context, arithmeticFiles, {
+      maxTasks: 4,
+      maxTasksPerFile: 4,
+      maxSlicesPerTask: 4,
+    });
+
+    expect(tasks.some((task) => task.source === 'arithmetic-boundary')).toBe(false);
+  });
+
+  it('covers the recorded non-Graph ERC4626 view-arithmetic recall miss when the corpus is present', () => {
+    const targetPath = resolve(
+      process.cwd(),
+      'test/vulnerable-repos/agglayer-vault-bridge-v0.5.0/src/VaultBridgeToken.sol',
+    );
+    if (!existsSync(targetPath)) return;
+    const source = readFileSync(targetPath, 'utf8');
+    const corpusFiles: FileContent[] = [{
+      path: 'src/VaultBridgeToken.sol',
+      content: source,
+      chars: source.length,
+    }];
+    const context = { profile: { language: 'solidity' } } as AuditContext;
+
+    const tasks = buildTargetedDiscoveryTasks(context, corpusFiles, {
+      maxTasks: 8,
+      maxTasksPerFile: 8,
+      maxSlicesPerTask: 6,
+    });
+
+    const recalled = tasks.find((task) =>
+      task.source === 'arithmetic-boundary' &&
+      task.primaryFunction === '_simulateWithdraw' &&
+      task.attackQuestion.includes('maxWithdraw_') &&
+      task.sourceSlices.some((slice) => slice.content.includes('Math.mulDiv') && slice.content.includes('maxWithdraw_')),
+    );
+    expect(recalled, 'Agglayer ERC4626 view div-by-zero recall miss should be deterministically queued').toBeDefined();
   });
 });

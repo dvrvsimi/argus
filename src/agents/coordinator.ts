@@ -2,7 +2,8 @@
  * Phase 5: Hunter coordination.
  *
  * Architecture:
- *   - System prompt: loaded byte-for-byte from tuned .md files
+ *   - Role prompt: loaded byte-for-byte from tuned .md files, then prefixed
+ *     centrally with Argus's shared authorized-research context at dispatch
  *   - User prompt: structured audit context + batched source code
  *   - Batching: 400K char max per batch, files never split
  *
@@ -57,6 +58,9 @@ import {
   type DiscoveryTask,
 } from './targeted-discovery.js';
 import { agentCallAuto, type AgentCallResult, type EffortLevel } from '../engine/sdk-client.js';
+import { isPolicyRefusalReason, isPolicyRefusalText } from '../providers/refusal.js';
+import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
+import { auditEffortDefaults } from '../config/audit-effort.js';
 import { getRouter } from '../providers/index.js';
 import { CandidateSchema, FindingSchema, type RawCandidate, type RawFinding } from '../engine/tools.js';
 import type { Tracer } from '../trace/tracer.js';
@@ -100,17 +104,6 @@ function formatSettledError(reason: unknown, stackLines = 3): string {
     if (stack) parts.push(stack);
   }
   return parts.join('\n');
-}
-
-function isCodexPolicyRefusal(reason: unknown): boolean {
-  const text = reason instanceof Error
-    ? [
-      reason.name,
-      reason.message,
-      JSON.stringify((reason as Error & { diagnostics?: unknown }).diagnostics ?? {}),
-    ].join('\n')
-    : String(reason);
-  return /flagged for possible cybersecurity risk|Trusted Access for Cyber/i.test(text);
 }
 
 function pushPolicyRefusalHunterResult(
@@ -310,15 +303,13 @@ export interface HunterOutputIssue {
 // wall-clock. Raised 8 → 14 so a full hunter slate runs in one wave. The
 // actual ceiling is the user's Anthropic-tier RPM/TPM limit, not this number;
 // lower ARGUS_PARALLEL_LIMIT if you hit 429s on a smaller tier.
-const ANTHROPIC_PARALLEL_LIMIT = Math.max(
-  1,
-  Number(process.env.ARGUS_PARALLEL_LIMIT ?? '') || 14,
-);
+const ANTHROPIC_PARALLEL_LIMIT = envPositiveInt('ARGUS_PARALLEL_LIMIT') ?? 14;
 // ─── Prompt Loading ─────────────────────────────────────────────────────────
 
 /**
- * Load a hunter prompt file byte-for-byte. These are the tuned .md files
- * that took weeks of iteration — they're injected as system prompts unchanged.
+ * Load a hunter role prompt file byte-for-byte. These are the tuned .md files
+ * that took weeks of iteration. The dispatch layer prepends the shared Argus
+ * research context without modifying this role-specific prompt.
  */
 async function loadPrompt(name: string): Promise<string> {
   let baseDir = import.meta.dirname;
@@ -563,8 +554,6 @@ function isOperationalArtifactFinding(raw: RawFinding, hunterType: string): bool
   ].join(' ').toLowerCase();
 
   const operationalMarkers = [
-    'subgraph',
-    'indexer',
     'startblock',
     'start block',
     'implementation not proxy',
@@ -579,7 +568,7 @@ function isOperationalArtifactFinding(raw: RawFinding, hunterType: string): bool
 }
 
 const PRECISION_BOUNDARY_EVIDENCE =
-  /\b(decimals?|scale|rescale|round(?:ing)?|truncate|precision|basis points?|bps|vunits?|packed|uint(?:8|16|32|64|96|128|160|192|224)|int(?:8|16|32|64|96|128|160|192|224)|safecast|touint|toint|abi\.encode|abi\.decode|encodepacked|bytes\d*|division|divide|muldiv|ceil|floor|fixed[- ]?point|accumulator|index)\b/i;
+  /\b(decimals?|scale|rescale|round(?:ing)?|truncate|precision|basis points?|bps|vunits?|packed|uint(?:8|16|32|64|96|128|160|192|224)|int(?:8|16|32|64|96|128|160|192|224)|safecast|touint|toint|abi\.encode|abi\.decode|encodepacked|bytes\d*|division|divide|denominator|divisor|zero[- ]?denominator|divide[- ]?by[- ]?zero|muldiv|ceil|floor|fixed[- ]?point|accumulator|index|maxwithdraw|maxredeem|previewwithdraw|previewredeem)\b/i;
 
 const TOKEN_BEHAVIOR_ONLY =
   /\b(fee[- ]?on[- ]?transfer|rebasing|no[- ]?return|non[- ]?standard erc20|usdt[- ]?style|return[- ]?value|transferfrom|safeerc20|erc20 return)\b/i;
@@ -692,6 +681,16 @@ function normalizeEconomicModel(
   return undefined as RawFinding['exploitPath'] extends { economicModel?: infer T } ? T | undefined : undefined;
 }
 
+function normalizeAttackerControlAtSink(value: unknown, warnings: string[]): 'full' | 'partial' | undefined {
+  if (value === 'full' || value === 'partial') return value;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  warnings.push('exploitPath.attackerControlAtSink: coerced descriptive string to enum');
+  if (/\b(full|complete|arbitrary|attacker controls all)\b/i.test(trimmed)) return 'full';
+  return 'partial';
+}
+
 function normalizeRawFindingCandidate(
   item: unknown,
   hunterType: string,
@@ -731,7 +730,7 @@ function normalizeRawFindingCandidate(
 	      ? {
 	          entryPoint: exploitPath.entryPoint,
 	          sinkOperation: exploitPath.sinkOperation,
-	          attackerControlAtSink: exploitPath.attackerControlAtSink,
+	          attackerControlAtSink: normalizeAttackerControlAtSink(exploitPath.attackerControlAtSink, warnings),
 	          economicModel: normalizeEconomicModel(exploitPath.economicModel, warnings),
 	        }
 	      : undefined,
@@ -840,12 +839,12 @@ function validateCandidateQuality(candidate: RawCandidate, warnings: string[]): 
   }
 }
 
-function parseDirectHunterFindings(
+export function parseDirectHunterFindings(
   text: string,
   hunterType: string,
   meta?: { stopReason?: string | null; outputTokens?: number },
 ): ParsedHunterOutput {
-  if (meta?.stopReason === 'refusal') {
+  if (meta?.stopReason === 'refusal' || isPolicyRefusalText(text)) {
     return {
       findings: [],
       candidates: [],
@@ -1282,10 +1281,7 @@ export async function runCoordinator(
     // Midnight previously got 1 file / 188 chars — the IOracle interface —
     // and never saw Midnight.sol). Verbosity controlled via
     // ARGUS_HUNTER_SCOPE_LOG_FILES (default 3, set to 0 to disable).
-    const topFilesLogCount = Math.max(
-      0,
-      Number(process.env.ARGUS_HUNTER_SCOPE_LOG_FILES ?? '') || 3,
-    );
+    const topFilesLogCount = envNonNegativeInt('ARGUS_HUNTER_SCOPE_LOG_FILES') ?? 3;
     const totalChars = selectedFiles.reduce((sum, file) => sum + file.chars, 0);
     console.error(
       `[HUNT] Hunter scope ${config.type}: ${selectedFiles.length} file(s), ${totalChars.toLocaleString()} chars`,
@@ -1351,12 +1347,16 @@ export async function runCoordinator(
   let cumulativeRejections: PriorRejection[] = [];
   let cumulativeCandidates: PriorCandidate[] = [];
 
-  const targetedTasks = buildTargetedDiscoveryTasks(context, context.files);
+  const targetedTasks = buildTargetedDiscoveryTasks(
+    context,
+    context.files,
+    auditEffortDefaults(effortProfile).targetedDiscovery,
+  );
   if (targetedTasks.length > 0) {
     const targetedSpanId = tracer.startSpan('phase', 'hunt_targeted_discovery', phaseSpanId);
     const targetedParallelism = Math.max(
       1,
-      Number(process.env.ARGUS_TARGETED_DISCOVERY_PARALLEL ?? '') || Math.min(4, perRoundParallelism || 1),
+      envPositiveInt('ARGUS_TARGETED_DISCOVERY_PARALLEL') ?? Math.min(4, perRoundParallelism || 1),
     );
     console.error(
       `\n[HUNT] Targeted discovery: ${targetedTasks.length} deterministic micro-task(s) (${targetedParallelism} parallel)`,
@@ -1441,7 +1441,7 @@ export async function runCoordinator(
         }
         targetedFindingsCount += r.findings.length;
         targetedCandidatesCount += r.candidates.length;
-      } else if (isCodexPolicyRefusal(settled.reason)) {
+      } else if (isPolicyRefusalReason(settled.reason)) {
         pushPolicyRefusalHunterResult(allHunterResults, hunterOutputIssues, {
           hunter: hunterType || 'unknown',
           round: 0,
@@ -1658,7 +1658,7 @@ export async function runCoordinator(
         // debug pass doesn't have to instrument from scratch.
         const batchKey = promiseBatchKeys[i] ?? 'unknown::0';
         const [hunterType, batchIdxStr] = batchKey.split('::');
-        if (isCodexPolicyRefusal(settled.reason)) {
+        if (isPolicyRefusalReason(settled.reason)) {
           pushPolicyRefusalHunterResult(allHunterResults, hunterOutputIssues, {
             hunter: hunterType || 'unknown',
             round: roundNum,
@@ -1906,7 +1906,7 @@ export async function runCoordinator(
           waveCandidates.push(...r.candidates);
           metaFindingsCount += r.findings.length;
         } else {
-          if (isCodexPolicyRefusal(settled.reason)) {
+          if (isPolicyRefusalReason(settled.reason)) {
             pushPolicyRefusalHunterResult(allHunterResults, hunterOutputIssues, {
               hunter: owner.hunterType,
               round: 0,
@@ -2044,7 +2044,7 @@ export async function runCoordinator(
         allCandidates.push(...r.candidates);
         metaFindingsCount += r.findings.length;
       } else {
-        if (isCodexPolicyRefusal(settled.reason)) {
+        if (isPolicyRefusalReason(settled.reason)) {
           pushPolicyRefusalHunterResult(allHunterResults, hunterOutputIssues, {
             hunter: owner.hunterType,
             round: 0,
@@ -2992,16 +2992,92 @@ function deduplicatePriorCandidates(candidates: PriorCandidate[]): PriorCandidat
   return Array.from(seen.values());
 }
 
-function deduplicateCandidates(candidates: CandidateV2[]): CandidateV2[] {
+export function deduplicateCandidates(candidates: CandidateV2[]): CandidateV2[] {
   const seen = new Map<string, CandidateV2>();
   for (const c of candidates) {
-    const key = `${c.type.toLowerCase()}::${c.file}::${c.function ?? ''}::${normalizeIdentifier(c.hypothesis).slice(0, 80)}`;
+    const key = `${c.type.toLowerCase()}::${c.file}::${c.function ?? ''}::${candidateDiscoveryIdentityKey(c)}`;
     const existing = seen.get(key);
-    if (!existing || c.evidence.length + c.nextProbe.length > existing.evidence.length + existing.nextProbe.length) {
+    if (!existing) {
       seen.set(key, c);
+      continue;
     }
+    const winner = betterCandidate(c, existing);
+    const loser = winner === c ? existing : c;
+    seen.set(key, {
+      ...winner,
+      duplicateRisk: [
+        winner.duplicateRisk,
+        `Deduped related candidate ${loser.id} from ${loser.hunter}; same discovery family ${candidateDiscoveryFamilyKey(loser)}.`,
+      ].filter(Boolean).join(' '),
+    });
   }
   return ensureUniqueCandidateIds(Array.from(seen.values()));
+}
+
+function candidateDiscoveryIdentityKey(candidate: CandidateV2): string {
+  const family = candidateDiscoveryFamilyKey(candidate);
+  if (candidate.lines) {
+    // A discovery family is intentionally broad. Keep separate sinks in the
+    // same function distinct while still coalescing parallel hunters that
+    // report the same source span with different wording.
+    return `${family}::lines:${candidate.lines[0]}-${candidate.lines[1]}`;
+  }
+
+  const semanticFingerprint = normalizeIdentifier([
+    candidate.rootCause,
+    candidate.invariant,
+    candidate.hypothesis,
+  ].filter(Boolean).join(' ')).slice(0, 128);
+  return `${family}::semantic:${semanticFingerprint || 'unknown'}`;
+}
+
+function candidateDiscoveryFamilyKey(candidate: CandidateV2): string {
+  const text = [
+    candidate.type,
+    candidate.hypothesis,
+    candidate.evidence,
+    candidate.rootCause,
+    candidate.invariant,
+    candidate.nextProbe,
+  ].filter(Boolean).join(' ').toLowerCase();
+
+  if (
+    /(zero|0|empty).{0,32}(denominator|divisor)|denominator.{0,32}(zero|0)|divide[- ]?by[- ]?zero|division by zero|panic\(0x12\)/i.test(text) &&
+    /(previewwithdraw|previewredeem|maxwithdraw|maxredeem|preview|muldiv|view)/i.test(text)
+  ) {
+    return 'view-zero-denominator';
+  }
+  if (/external call|reentr|callback/.test(text) && /before|stale|effect/.test(text)) return 'external-call-ordering';
+  if (/signature|permit|eip-?712|nonce|domain/.test(text)) return 'signed-action-binding';
+  if (/oracle|price|stale|twap/.test(text)) return 'oracle-boundary';
+  if (/round|precision|scale|decimal|muldiv|truncate|cast|uint\d+|int\d+/.test(text)) return 'precision-boundary';
+
+  return normalizeIdentifier([
+    candidate.rootCause,
+    candidate.invariant,
+    candidate.hypothesis,
+  ].filter(Boolean).join(' ')).slice(0, 96) || 'unknown-candidate';
+}
+
+function betterCandidate(left: CandidateV2, right: CandidateV2): CandidateV2 {
+  const severityRank: Record<string, number> = { critical: 5, high: 4, medium: 3, low: 2, info: 1 };
+  const statusRank: Record<string, number> = {
+    unproven: 5,
+    'needs-poc': 4,
+    'needs-context': 3,
+    'likely-low': 2,
+    'likely-qa': 1,
+    falsified: 0,
+    'scope-risk': 0,
+  };
+  const score = (candidate: CandidateV2): number =>
+    (severityRank[candidate.severityGuess ?? ''] ?? 0) * 100 +
+    (statusRank[candidate.status] ?? 0) * 10 +
+    (candidate.evidence.length + candidate.nextProbe.length) / 1_000 +
+    (candidate.rootCause ? 1 : 0) +
+    (candidate.invariant ? 1 : 0) +
+    (candidate.falsificationCondition ? 1 : 0);
+  return score(left) >= score(right) ? left : right;
 }
 
 function ensureUniqueCandidateIds(candidates: CandidateV2[]): CandidateV2[] {

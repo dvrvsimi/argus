@@ -57,6 +57,8 @@ export interface PipelineOptions {
   cacheOptions?: CacheOptions;
   /** Force the fallback extractor (used by tests). */
   forceFallback?: boolean;
+  /** Permit compiler-backed analysis that may execute target build configuration. */
+  allowTargetExecution?: boolean;
   /** Reachability BFS depth for augmentation. Defaults to 4. */
   reachabilityDepth?: number;
   /**
@@ -166,7 +168,7 @@ export async function runRelationalPipeline(
   // non-fatal; fallback graph facts remain the baseline when Slither cannot
   // compile the repo.
   let semanticNote = 'skipped';
-  if (!options.forceFallback && solFiles.length > 0) {
+  if (!options.forceFallback && options.allowTargetExecution === true && solFiles.length > 0) {
     try {
       const semantic = await extractRepoSemanticGraph({
         repoRoot: options.repoRoot,
@@ -187,9 +189,12 @@ export async function runRelationalPipeline(
   // overlay better-resolved call edges on top of the regex-extracted nodes.
   // Failure is non-fatal — log and continue with the regex graph.
   let slitherNote = 'skipped';
-  if (!options.forceFallback && solFiles.length > 0) {
+  if (!options.forceFallback && options.allowTargetExecution === true && solFiles.length > 0) {
     try {
-      const overlay = await extractRepoCallGraph({ repoRoot: options.repoRoot });
+      const overlay = await extractRepoCallGraph({
+        repoRoot: options.repoRoot,
+        scopeFiles: solFiles.map((file) => file.path),
+      });
       const stats = applySlitherOverlay(merged, overlay);
       slitherNote = overlay.succeeded
         ? `overlay added=${stats.added} skipped=${stats.skipped} (${overlay.note})`

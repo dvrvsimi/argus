@@ -1,9 +1,17 @@
 import { spawn } from 'child_process';
-import { readdirSync, readFileSync, rmSync } from 'fs';
+import { readdirSync, readFileSync } from 'fs';
+import { mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 
 import type { RelationalGraph, RelationalNode } from '../../../types/index.js';
 import type { SlitherOverlayOptions, SlitherOverlayResult } from './public-types.js';
+import {
+  discoverFrameworkSubtrees,
+  isFrameworkRoot,
+  reanchorScopeFile,
+} from '../../../static-analysis/slot-graph-loader.js';
+import { sanitizedTargetEnv } from '../../../utils/child-env.js';
 
 export async function extractRepoCallGraph(
   options: SlitherOverlayOptions,
@@ -16,14 +24,54 @@ export async function extractRepoCallGraph(
     return { ...empty, note: 'slither not on PATH' };
   }
 
-  const createdDot: string[] = [];
+  const repoAbs = resolve(options.repoRoot);
+  const scopeFiles = options.scopeFiles ?? [];
+  if (!isFrameworkRoot(repoAbs)) {
+    const subtrees = await discoverFrameworkSubtrees(repoAbs, scopeFiles);
+    if (subtrees.length > 0) {
+      const results: SlitherOverlayResult[] = [];
+      const failures: string[] = [];
+      for (const subtree of subtrees) {
+        const subtreeScope =
+          scopeFiles.length > 0
+            ? scopeFiles
+                .map((file) => reanchorScopeFile(file, subtree))
+                .filter((file): file is string => file !== null)
+            : undefined;
+        if (scopeFiles.length > 0 && (!subtreeScope || subtreeScope.length === 0)) continue;
+        const result = await extractRepoCallGraph({
+          ...options,
+          repoRoot: resolve(repoAbs, subtree),
+          scopeFiles: subtreeScope,
+        });
+        if (result.succeeded) results.push(result);
+        else failures.push(`${subtree}: ${result.note}`);
+      }
+      const edges = dedupeOverlayEdges(results.flatMap((result) => result.edges));
+      if (edges.length > 0) {
+        return {
+          edges,
+          succeeded: true,
+          note: `slither parsed ${edges.length} edge(s) across ${results.length} subtree(s)${failures.length ? `; ${failures.length} subtree(s) failed: ${failures.slice(0, 3).join(' | ')}` : ''}`,
+        };
+      }
+      return {
+        ...empty,
+        note: failures.length > 0
+          ? `all slither subtree call-graph extractions failed: ${failures.slice(0, 3).join(' | ')}`
+          : 'no framework subtree intersected scope',
+      };
+    }
+  }
+
+  const outputDir = await mkdtemp(join(tmpdir(), 'argus-slither-callgraph-'));
   try {
-    const repoAbs = resolve(options.repoRoot);
-    const args = ['.', '--print', 'call-graph', '--disable-color'];
-    const before = new Set(listDot(repoAbs));
-    const { code, stderr } = await runProcess(exec, args, repoAbs, timeoutMs);
-    const dotFiles = listDot(repoAbs).filter((file) => !before.has(file));
-    createdDot.push(...dotFiles);
+    // Run the printer from a scratch directory and point Slither at the
+    // absolute repo. Call-graph DOT output is therefore never written into
+    // or deleted from the audited clone.
+    const args = [repoAbs, '--print', 'call-graph', '--disable-color'];
+    const { code, stderr } = await runProcess(exec, args, outputDir, timeoutMs);
+    const dotFiles = listDot(outputDir);
     if (dotFiles.length === 0) {
       return {
         ...empty,
@@ -43,13 +91,7 @@ export async function extractRepoCallGraph(
   } catch (err) {
     return { ...empty, note: `slither error: ${err instanceof Error ? err.message : String(err)}` };
   } finally {
-    for (const file of createdDot) {
-      try {
-        rmSync(file, { force: true });
-      } catch {
-        // best-effort cleanup
-      }
-    }
+    await rm(outputDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -222,7 +264,7 @@ function runProcess(
   timeoutMs: number,
 ): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, env: process.env });
+    const child = spawn(cmd, args, { cwd, env: sanitizedTargetEnv() });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {

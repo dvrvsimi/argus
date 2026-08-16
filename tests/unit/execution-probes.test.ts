@@ -51,6 +51,39 @@ function match(command: string[]): ProtocolMatch {
 }
 
 describe('invariant execution probes', () => {
+  it('does not execute target-provided commands unless explicitly authorized', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-disabled-'));
+    const run = await runInvariantExecutionProbes(
+      repo,
+      'evm',
+      [target],
+      match([process.execPath, '-e', 'process.exit(99)']),
+    );
+
+    expect(run.results).toHaveLength(0);
+    expect(run.executionSkippedReason).toContain('target execution disabled');
+  });
+
+  it('removes provider secrets from explicitly enabled target commands', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-env-'));
+    const previous = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = 'must-not-reach-target';
+    try {
+      const run = await runInvariantExecutionProbes(
+        repo,
+        'evm',
+        [target],
+        match([process.execPath, '-e', 'console.log(process.env.OPENAI_API_KEY || "redacted")']),
+        { allowTargetExecution: true },
+      );
+      expect(run.results[0]?.stdout).toContain('redacted');
+      expect(run.results[0]?.stdout).not.toContain('must-not-reach-target');
+    } finally {
+      if (previous === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = previous;
+    }
+  });
+
   it('prioritizes high-risk executable probes over earlier smoke checks', () => {
     const plan = (
       id: string,
@@ -84,6 +117,7 @@ describe('invariant execution probes', () => {
       'evm',
       [target],
       match([process.execPath, '-e', 'console.log("reward invariant ok")']),
+      { allowTargetExecution: true },
     );
 
     const { results } = run;
@@ -101,6 +135,7 @@ describe('invariant execution probes', () => {
       'evm',
       [target],
       match([process.execPath, '-e', 'process.exit(7)']),
+      { allowTargetExecution: true },
     );
 
     expect(results).toHaveLength(1);

@@ -1,10 +1,12 @@
+import { createHash, randomUUID } from 'crypto';
 import { existsSync } from 'fs';
-import { mkdir, readFile, readdir, writeFile } from 'fs/promises';
+import { mkdir, readFile, readdir, rename, unlink } from 'fs/promises';
 import { dirname, join, resolve } from 'path';
 
 import type { FindingV2 } from '../types/index.js';
 import { reportsDir, runtimePath } from '../runtime/paths.js';
 import type { Tracer } from '../trace/tracer.js';
+import { writeFileAtomically } from '../utils/atomic-file.js';
 
 export interface AuditOutputPaths {
   markdownPath: string;
@@ -53,6 +55,10 @@ function registryPath(): string {
   return runtimePath('data', 'reports', 'artifacts.json');
 }
 
+function registryEntriesDir(): string {
+  return runtimePath('data', 'reports', 'artifacts.d');
+}
+
 function stripKnownSuffix(path: string): string {
   if (path.endsWith('.trace.json')) return path.slice(0, -'.trace.json'.length);
   if (path.endsWith('.metrics.json')) return path.slice(0, -'.metrics.json'.length);
@@ -63,32 +69,46 @@ function isReportJson(name: string): boolean {
   return name.endsWith('.json') && !name.endsWith('.trace.json') && !name.endsWith('.metrics.json');
 }
 
-async function readRegistry(): Promise<RegisteredAuditArtifacts[]> {
+function isRegisteredAuditArtifacts(entry: unknown): entry is RegisteredAuditArtifacts {
+  return (
+    Boolean(entry) &&
+    typeof entry === 'object' &&
+    typeof (entry as RegisteredAuditArtifacts).auditId === 'string' &&
+    typeof (entry as RegisteredAuditArtifacts).markdownPath === 'string' &&
+    typeof (entry as RegisteredAuditArtifacts).jsonPath === 'string' &&
+    typeof (entry as RegisteredAuditArtifacts).tracePath === 'string' &&
+    typeof (entry as RegisteredAuditArtifacts).metricsPath === 'string' &&
+    typeof (entry as RegisteredAuditArtifacts).updatedAt === 'string'
+  );
+}
+
+async function readLegacyRegistry(): Promise<RegisteredAuditArtifacts[]> {
   const path = registryPath();
   if (!existsSync(path)) return [];
   try {
     const raw = await readFile(path, 'utf-8');
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((entry): entry is RegisteredAuditArtifacts => (
-      Boolean(entry) &&
-      typeof entry === 'object' &&
-      typeof (entry as RegisteredAuditArtifacts).auditId === 'string' &&
-      typeof (entry as RegisteredAuditArtifacts).markdownPath === 'string' &&
-      typeof (entry as RegisteredAuditArtifacts).jsonPath === 'string' &&
-      typeof (entry as RegisteredAuditArtifacts).tracePath === 'string' &&
-      typeof (entry as RegisteredAuditArtifacts).metricsPath === 'string' &&
-      typeof (entry as RegisteredAuditArtifacts).updatedAt === 'string'
-    ));
+    return parsed.filter(isRegisteredAuditArtifacts);
   } catch {
     return [];
   }
 }
 
-async function writeRegistry(entries: RegisteredAuditArtifacts[]): Promise<void> {
-  const path = registryPath();
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, JSON.stringify(entries, null, 2), 'utf-8');
+async function readRegistryEntries(): Promise<RegisteredAuditArtifacts[]> {
+  const directory = registryEntriesDir();
+  if (!existsSync(directory)) return [];
+  const entries: RegisteredAuditArtifacts[] = [];
+  for (const name of await readdir(directory)) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const parsed = JSON.parse(await readFile(join(directory, name), 'utf-8')) as unknown;
+      if (isRegisteredAuditArtifacts(parsed)) entries.push(parsed);
+    } catch {
+      // Ignore incomplete or manually corrupted registry entries.
+    }
+  }
+  return entries;
 }
 
 function dedupeEntries(entries: RegisteredAuditArtifacts[]): RegisteredAuditArtifacts[] {
@@ -114,12 +134,16 @@ export async function registerAuditArtifacts(entry: Omit<RegisteredAuditArtifact
     metricsPath: resolve(entry.metricsPath),
     updatedAt: new Date().toISOString(),
   };
-  const existing = await readRegistry();
-  await writeRegistry(dedupeEntries([...existing, next]));
+  const directory = registryEntriesDir();
+  await mkdir(directory, { recursive: true });
+  const key = createHash('sha256').update(next.jsonPath).digest('hex');
+  const path = join(directory, `${key}.json`);
+  await writeFileAtomically(path, JSON.stringify(next, null, 2));
 }
 
 export async function listRegisteredAuditArtifacts(): Promise<RegisteredAuditArtifacts[]> {
-  return dedupeEntries(await readRegistry());
+  const [legacy, entries] = await Promise.all([readLegacyRegistry(), readRegistryEntries()]);
+  return dedupeEntries([...legacy, ...entries]);
 }
 
 export function planAuditOutputPaths(auditId: string, outputPath?: string): AuditOutputPaths {
@@ -161,10 +185,17 @@ export async function writeAuditOutputs(input: WriteAuditOutputInput): Promise<A
     await mkdir(outputDir, { recursive: true });
   }
 
-  await writeFile(markdownPath, input.markdown, 'utf-8');
-  await writeFile(jsonPath, JSON.stringify(input.jsonReport, null, 2), 'utf-8');
-  await input.tracer.flush(tracePath);
-  await writeFile(metricsPath, JSON.stringify(input.metrics, null, 2), 'utf-8');
+  await writeFileAtomically(markdownPath, input.markdown);
+  await writeFileAtomically(jsonPath, JSON.stringify(input.jsonReport, null, 2));
+  const traceTempPath = `${tracePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await input.tracer.flush(traceTempPath);
+    await rename(traceTempPath, tracePath);
+  } catch (error) {
+    await unlink(traceTempPath).catch(() => {});
+    throw error;
+  }
+  await writeFileAtomically(metricsPath, JSON.stringify(input.metrics, null, 2));
   await registerAuditArtifacts({
     auditId: input.auditId,
     markdownPath,

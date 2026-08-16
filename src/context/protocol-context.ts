@@ -168,7 +168,7 @@ export interface ProtocolEntry {
    */
   notABugRules?: import('../types/notabug-rule.js').NotABugRule[];
   /**
-   * Optional explicit Immunefi slug (e.g. "thegraph", "ens", "ethena").
+   * Optional explicit Immunefi slug (e.g. "example-protocol", "ens", "ethena").
    * If absent, the loader derives it from `bountyMeta.program` URL.
    * When the caller invokes matchProtocol with an Immunefi slug from the
    * acquisition pipeline, the matcher prefers a profile whose
@@ -318,9 +318,9 @@ function backfillImmunefiSlug(entry: ProtocolEntry): ProtocolEntry {
 /**
  * Extract an Immunefi-style program slug from a full URL or pre-extracted
  * slug. Accepts:
- *   - "thegraph"
- *   - "https://immunefi.com/bug-bounty/thegraph/"
- *   - "https://immunefi.com/bug-bounty/thegraph/scope/"
+ *   - "example-protocol"
+ *   - "https://immunefi.com/bug-bounty/example-protocol/"
+ *   - "https://immunefi.com/bug-bounty/example-protocol/scope/"
  *
  * Returns the lowercased slug, or null if the input doesn't look like
  * either. Tolerant: trims whitespace, ignores trailing slashes.
@@ -341,7 +341,7 @@ export function extractImmunefiSlug(input: string | undefined | null): string | 
  * `immunefiExclusions.matchRule` into `notABug` so the runtime sees ONE
  * source of rejection rules. Profiles that have already migrated
  * (everything-in-notABug) pass through unchanged. Profiles that still use
- * the old split schema (ethena, graph-horizon, hyperbridge as of
+ * the old split schema (ethena, protocol-family-x, hyperbridge as of
  * 2026-05-24) get auto-merged in memory — no data loss, no behavior split.
  */
 function mergeLegacyRejectionFields(entry: ProtocolEntry): ProtocolEntry {
@@ -586,14 +586,14 @@ function buildMatch(
  * the same Immunefi slug, it's returned at confidence=1.0 regardless of
  * fingerprint score. This handles monorepos where the deterministic
  * fingerprint can miss the dependency surface (workspace-level package.json
- * doesn't list `@graphprotocol/contracts`, etc.).
+ * doesn't list protocol-specific package dependencies, etc.).
  */
 export interface ProtocolMatchOptions {
   /**
    * Immunefi slug or full bounty URL. Examples:
-   *   - "thegraph"
-   *   - "https://immunefi.com/bug-bounty/thegraph/"
-   *   - "https://immunefi.com/bug-bounty/thegraph/scope/"
+   *   - "example-protocol"
+   *   - "https://immunefi.com/bug-bounty/example-protocol/"
+   *   - "https://immunefi.com/bug-bounty/example-protocol/scope/"
    */
   immunefi?: string;
 }

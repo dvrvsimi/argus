@@ -27,6 +27,7 @@
  */
 
 import type { MemoryFindingRecord } from './store.js';
+import { envNonNegativeInt } from '../utils/env.js';
 
 export const RELEVANCE_WEIGHTS = {
   protocolId: 0.25,
@@ -256,7 +257,7 @@ export function topKByRelevance(
   const limit =
     typeof k === 'number'
       ? Math.max(0, k)
-      : Math.max(1, Number(process.env.ARGUS_MEMORY_TOP_K ?? '') || 70);
+      : envNonNegativeInt('ARGUS_MEMORY_TOP_K') ?? 70;
 
   const runTokens = buildRunTokenSet(
     ctx.invariantTargetDescriptions ?? [],

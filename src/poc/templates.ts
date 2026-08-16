@@ -61,6 +61,14 @@ function solidityComment(s: string): string {
   return s.replace(/\n/g, ' ').replace(/\*\//g, '* /').slice(0, 200);
 }
 
+function solidityString(s: string): string {
+  return s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n');
+}
+
 // ─── Generic Template ───────────────────────────────────────────────────────
 
 /**
@@ -112,7 +120,7 @@ contract ExploitTest is Test {
 ${contractDecls}
 
     function setUp() public {
-        vm.createSelectFork("${params.rpcUrl}", ${params.blockNumber});
+        vm.createSelectFork("${solidityString(params.rpcUrl)}", ${params.blockNumber});
         require(block.chainid == ${params.chainId}, "RPC chain != --chain-id"); // [CORR-6] make the required chainId load-bearing
     }
 
@@ -144,9 +152,15 @@ ${balanceBefore}
 
         // ══════════════════════════════════════════════════════
 
-        // ─── Verify state change ─────────────────────────────
+        // ─── Verify the broken invariant ─────────────────────
 ${balanceAfter}
 ${balanceLog}
+
+        // Add at least one explicit forge-std assertion that proves the
+        // claimed unauthorized state change, loss, freeze, or invariant
+        // violation. A test that merely executes without reverting is not a
+        // vulnerability proof.
+        // YOUR EXPLOIT ASSERTION HERE
     }
 
     // Helper: receive ETH
@@ -274,7 +288,7 @@ contract ReentrancyExploitTest is Test {
 ${contractDecls}
 
     function setUp() public {
-        vm.createSelectFork("${params.rpcUrl}", ${params.blockNumber});
+        vm.createSelectFork("${solidityString(params.rpcUrl)}", ${params.blockNumber});
         require(block.chainid == ${params.chainId}, "RPC chain != --chain-id"); // [CORR-6] make the required chainId load-bearing
 
         // Deploy attacker contract
@@ -296,6 +310,7 @@ ${contractDecls}
     function test_reentrancy_exploit() public {
         // ─── Record initial state ────────────────────────
 ${balanceBefore}
+        uint256 reentriesBefore = attacker.reentryCount();
 
         // ─── Execute attack ──────────────────────────────
         attacker.attack();
@@ -303,7 +318,8 @@ ${balanceBefore}
         // ─── Verify profit ───────────────────────────────
 ${balanceAfter}
 ${balanceLog}
-        assertGt(attacker.reentryCount(), 0, "No reentries occurred");
+        uint256 reentriesAfter = attacker.reentryCount();
+        assertGt(reentriesAfter, reentriesBefore, "No reentries occurred");
     }
 
     receive() external payable {}

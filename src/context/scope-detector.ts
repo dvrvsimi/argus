@@ -127,13 +127,17 @@ export async function detectScope(repoPath: string): Promise<DetectedScope | nul
         const parsed = check.parser(content);
 
         // Expand globs to actual files
-        const expanded = await expandScopeGlobs(parsed.inScope, repoPath);
+        const [expanded, expandedExclusions] = await Promise.all([
+          expandScopeGlobs(parsed.inScope, repoPath),
+          expandScopeGlobs(parsed.outOfScope, repoPath),
+        ]);
+        const excluded = new Set(expandedExclusions);
 
         return {
           platform: check.platform,
           source: filePath,
-          inScope: expanded,
-          outOfScope: parsed.outOfScope,
+          inScope: expanded.filter((path) => !excluded.has(path)),
+          outOfScope: expandedExclusions,
           explicit: true,
         };
       } catch (e) {
@@ -181,7 +185,8 @@ export function parseScopeTxt(content: string): { inScope: string[]; outOfScope:
     if (!trimmed || trimmed.startsWith('#')) continue;
 
     if (trimmed.startsWith('!')) {
-      outOfScope.push(normalizeScopePath(trimmed.slice(1).trim()));
+      const excludedPath = normalizeScopePath(trimmed.slice(1).trim());
+      if (excludedPath) outOfScope.push(excludedPath);
     } else {
       inScope.push(normalizeScopePath(trimmed));
     }
@@ -639,9 +644,9 @@ export interface ExcludedAttackClass {
 /**
  * Extract ATTACK-CLASS-level exclusions from the program's published
  * out-of-scope text. This is CATEGORICAL — not a fuzzy-match threshold.
- * The patterns are tightly anchored to the canonical phrases used by
- * Immunefi programs (`Frontrunning, including back running and sandwich
- * attacks`, `Natural network activity like curation...`, etc.).
+ * The patterns are tightly anchored to canonical phrases used by Immunefi
+ * programs, such as frontrunning/backrunning/sandwich, testnet assets,
+ * social engineering, and third-party-service misconfiguration.
  *
  * Different from notABug (which is fuzzy phrase/token overlap) — this is
  * binary class matching on the candidate's `type` and description
@@ -675,30 +680,9 @@ export function extractExcludedAttackClasses(
       candidateMatcher: /\b(sandwich|front[-\s]?run(ning|ner)?|back[-\s]?run(ning|ner)?|mempool[-\s]?observ|mev[-\s]?extract|atomic[-\s]?bundle)/i,
     },
     {
-      probe: /\bcuration.{0,40}(mechanism|natural|unprofitable)/,
-      label: 'curation-mechanism-stakeholder-loss',
-      // Catches: explicit curation-dilution language; curation-as-oracle drift
-      // (e.g., RewardsManager using `balanceOf(curation())` as denominator);
-      // signal-token manipulation; rewards calcs that read curation state.
-      candidateMatcher: new RegExp(
-        '\\b(' +
-        // Direct curation-mechanism vocabulary
-        'curat(or|ion)[\\s-].{0,80}(dilut|sandwich|signal[\\s-]?manipul|bonding[\\s-]?curve|impermanent|oracle[\\s-]?drift|donat|inflat|drift)' +
-        '|signal[\\s-]?token[\\s-].{0,60}(extract|drain|dilut|manipul)' +
-        // Reading curation state as an oracle / denominator
-        '|balanceof[^a-z0-9]{0,5}(address[^a-z0-9]{0,5})?curat' +
-        '|curation[\\s().]{0,5}balanceof' +
-        // Rewards-via-curation impact (the actual class)
-        '|rewards.{0,80}(curation|signal[\\s-]?token)' +
-        '|signalledtokens.{0,60}(donat|inflat|drift|manipul|balanceof)' +
-        ')',
-        'i',
-      ),
-    },
-    {
       probe: /\b(token[-\s]?price|impact[-\s]?(on|to)[-\s]?(token[-\s]?)?price|price[-\s]?impact)\b/,
       label: 'token-price-impact',
-      candidateMatcher: /\b((impact|manipul|affect|move|crash|pump|drop)[-\s].{0,30}token[-\s]?price|price[-\s]?(manipul|impact|move|crash|pump)|grt[-\s]?price|token[-\s]?dump)/i,
+      candidateMatcher: /\b((impact|manipul|affect|move|crash|pump|drop)[-\s].{0,30}token[-\s]?price|price[-\s]?(manipul|impact|move|crash|pump)|token[-\s]?dump)/i,
     },
     {
       probe: /\bsocial[-\s]?engineer/,
@@ -724,11 +708,6 @@ export function extractExcludedAttackClasses(
       probe: /\bbest[-\s]?practice/,
       label: 'best-practice-critique',
       candidateMatcher: /\bbest[-\s]?practice[-\s]?(critique|violat|deviation)/i,
-    },
-    {
-      probe: /\b(indexer[-\s]?port|port[-\s]?configurations?)\b/,
-      label: 'indexer-port-misconfiguration',
-      candidateMatcher: /\bindexer[-\s]?(port|endpoint|url)[-\s]?(misconfig|exposure|leak|malformed)/i,
     },
     {
       probe: /\btestnet[-\s]?asset/,
@@ -845,10 +824,10 @@ function isUrlListParagraph(paragraph: string): boolean {
  * Extract candidate contract names from an Immunefi asset `description`.
  *
  * Real-world Immunefi descriptions are NOT filename-shaped. Observed patterns
- * (genuinely seen in `ens`, `thegraph`, etc.):
- *   "RewardsManager (Arbitrum)"
- *   "GraphToken (GRT) - Ethereum Mainnet"
- *   "GraphTokenLockWallet (Token Distribution - https://github.com/... ) (Ethereum mainnet)"
+ * (genuinely seen across bounty programs):
+ *   "RewardsDistributor (Arbitrum)"
+ *   "GovernanceToken - Ethereum Mainnet"
+ *   "TokenLockWallet (Token Distribution - https://github.com/... ) (Ethereum mainnet)"
  *   "BillingConnector - Ethereum Mainnet"
  *   "Foo.sol V2"
  *

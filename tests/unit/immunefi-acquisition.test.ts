@@ -3,7 +3,10 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { prepareImmunefiCodebase } from '../../src/acquisition/immunefi.js';
+import {
+  normalizeAcquisitionRelativePath,
+  prepareImmunefiCodebase,
+} from '../../src/acquisition/immunefi.js';
 
 function jsonResponse(body: unknown) {
   return {
@@ -36,6 +39,13 @@ describe('immunefi acquisition', () => {
     fetchMock = vi.fn(impl);
     vi.stubGlobal('fetch', fetchMock);
   }
+
+  it('normalizes explorer source paths without permitting corpus traversal', () => {
+    expect(normalizeAcquisitionRelativePath('/contracts/Vault.sol')).toBe('contracts/Vault.sol');
+    expect(normalizeAcquisitionRelativePath('contracts/../src/Vault.sol')).toBe('src/Vault.sol');
+    expect(normalizeAcquisitionRelativePath('../../outside.sol')).toBeNull();
+    expect(normalizeAcquisitionRelativePath('contracts/../../../outside.sol')).toBeNull();
+  });
 
   it('includes primacy-of-impact smart contract assets and resolves them locally', async () => {
     const repo = await setupTempRepo('argus-immunefi-acq-');

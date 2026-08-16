@@ -21,6 +21,20 @@ const accountingTarget: InvariantTarget = {
   breakSignals: ['accounting-drift'],
 };
 
+const boundedViewTarget: InvariantTarget = {
+  id: 'lead-view-zero-denominator-1',
+  source: 'lead',
+  property: 'Public maxWithdraw/previewWithdraw view must not panic when downstream maxWithdraw is zero and Math.mulDiv denominator would be zero.',
+  type: 'hunter-candidate',
+  critical: false,
+  components: ['src/VaultBridgeToken.sol', '_simulateWithdraw'],
+  assets: [],
+  accountingVariables: ['maxWithdraw'],
+  entrypoints: ['src/VaultBridgeToken.sol:_simulateWithdraw'],
+  expectedProbeType: 'unit',
+  breakSignals: ['view-zero-denominator'],
+};
+
 describe('invariant probe planner', () => {
   it('detects framework-neutral test runners from config files and package metadata', async () => {
     const repo = await mkdtemp(join(tmpdir(), 'argus-planner-'));
@@ -114,5 +128,25 @@ describe('invariant probe planner', () => {
       'cross-path-reuse',
       'single-use-state',
     ]));
+  });
+
+  it('selects the bounded-view arithmetic recipe for zero-denominator preview/max leads', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-planner-'));
+    const files: FileContent[] = [
+      { path: 'foundry.toml', content: '[profile.default]', chars: 17 },
+    ];
+
+    const plans = planInvariantProbes({
+      repoPath: repo,
+      chain: 'evm',
+      files,
+      allRepoFiles: files.map((file) => file.path),
+      targets: [boundedViewTarget],
+    });
+
+    expect(plans[0].source).toBe('generic-recipe');
+    expect(plans[0].recipe?.id).toBe('bounded-view-arithmetic');
+    expect(plans[0].kind).toBe('generated-unit-test');
+    expect(plans[0].runner).toBe('foundry');
   });
 });

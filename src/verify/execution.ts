@@ -5,6 +5,8 @@ import type { ChainType, FileContent, Framework } from '../types/index.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import { planInvariantProbes, type InvariantProbePlan } from '../invariants/probe-planner.js';
+import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
+import { sanitizedTargetEnv } from '../utils/child-env.js';
 
 export interface ExecutionProbeResult {
   tool: 'forge' | 'cargo' | 'anchor' | 'npm' | 'npx' | 'command' | 'none';
@@ -38,11 +40,14 @@ export interface RunInvariantExecutionProbeOptions {
   framework?: Framework | string | null;
   files?: FileContent[];
   allRepoFiles?: string[];
+  /** Execute code/config from the target repository. Off by default for untrusted clones. */
+  allowTargetExecution?: boolean;
 }
 
 export interface InvariantExecutionProbeRun {
   plans: InvariantProbePlan[];
   results: InvariantExecutionProbeResult[];
+  executionSkippedReason?: string;
 }
 
 const DEFAULT_MAX_INVARIANT_PROBES = 8;
@@ -72,6 +77,10 @@ const PROBE_RISK_TERMS: Array<[RegExp, number]> = [
 
 function truncate(text: string, max = 8_000): string {
   return text.length <= max ? text : `${text.slice(0, max)}\n[truncated ${text.length - max} chars]`;
+}
+
+function targetExecutionAllowed(explicit?: boolean): boolean {
+  return explicit === true || process.env.ARGUS_ALLOW_TARGET_EXECUTION === 'true';
 }
 
 function probeText(plan: InvariantProbePlan): string {
@@ -217,6 +226,7 @@ function runCommand(
       args,
       {
         cwd,
+        env: sanitizedTargetEnv(),
         timeout: timeoutMs,
         maxBuffer: 2_000_000,
         windowsHide: true,
@@ -306,7 +316,7 @@ export async function runInvariantExecutionProbes(
   protocolMatch?: ProtocolMatch | null,
   options: RunInvariantExecutionProbeOptions = {},
 ): Promise<InvariantExecutionProbeRun> {
-  const maxProbes = Number(process.env.ARGUS_MAX_INVARIANT_PROBES) || DEFAULT_MAX_INVARIANT_PROBES;
+  const maxProbes = envNonNegativeInt('ARGUS_MAX_INVARIANT_PROBES') ?? DEFAULT_MAX_INVARIANT_PROBES;
   const plans = planInvariantProbes({
     repoPath,
     chain,
@@ -318,11 +328,19 @@ export async function runInvariantExecutionProbes(
     maxPlans: Math.max(maxProbes, 8),
   });
 
-  if (process.env.ARGUS_INVARIANT_PROBES === 'false') {
-    return { plans, results: [] };
+  if (!targetExecutionAllowed(options.allowTargetExecution)) {
+    return {
+      plans,
+      results: [],
+      executionSkippedReason: 'target execution disabled; pass --execute-target or set ARGUS_ALLOW_TARGET_EXECUTION=true only for trusted/sandboxed clones',
+    };
   }
 
-  const timeoutMs = Number(process.env.ARGUS_INVARIANT_PROBE_TIMEOUT_MS) || 120_000;
+  if (process.env.ARGUS_INVARIANT_PROBES === 'false') {
+    return { plans, results: [], executionSkippedReason: 'ARGUS_INVARIANT_PROBES=false' };
+  }
+
+  const timeoutMs = envPositiveInt('ARGUS_INVARIANT_PROBE_TIMEOUT_MS') ?? 120_000;
   const executablePlans = selectExecutableInvariantProbePlans(plans, maxProbes);
 
   const results: InvariantExecutionProbeResult[] = [];
@@ -345,7 +363,20 @@ export async function runRepositoryExecutionProbe(
   repoPath: string,
   chain: ChainType,
   framework?: Framework | string | null,
+  allowTargetExecution?: boolean,
 ): Promise<ExecutionProbeResult> {
+  if (!targetExecutionAllowed(allowTargetExecution)) {
+    return {
+      tool: 'none',
+      command: [],
+      status: 'skipped',
+      failureKind: 'none',
+      durationMs: 0,
+      stdout: '',
+      stderr: '',
+      reason: 'target execution disabled; pass --execute-target or set ARGUS_ALLOW_TARGET_EXECUTION=true only for trusted/sandboxed clones',
+    };
+  }
   if (process.env.ARGUS_EXECUTION_PROBES === 'false') {
     return {
       tool: 'none',
@@ -359,7 +390,7 @@ export async function runRepositoryExecutionProbe(
     };
   }
 
-  const timeoutMs = Number(process.env.ARGUS_EXECUTION_PROBE_TIMEOUT_MS) || 120_000;
+  const timeoutMs = envPositiveInt('ARGUS_EXECUTION_PROBE_TIMEOUT_MS') ?? 120_000;
   const hasFoundry = existsSync(join(repoPath, 'foundry.toml')) || existsSync(join(repoPath, 'remappings.txt'));
   const hasHardhat = existsSync(join(repoPath, 'hardhat.config.ts')) || existsSync(join(repoPath, 'hardhat.config.js'));
   const hasCargo = existsSync(join(repoPath, 'Cargo.toml'));

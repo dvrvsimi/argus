@@ -237,7 +237,7 @@ describe('Codex nonzero output salvage', () => {
     )).toBeNull();
   });
 
-  it('salvages schema-valid agent messages from failed Codex JSONL turns', () => {
+  it('does not salvage earlier agent messages from a refused Codex JSONL turn', () => {
     const stdout = [
       '{"type":"thread.started","thread_id":"t"}',
       '{"type":"turn.started"}',
@@ -246,9 +246,6 @@ describe('Codex nonzero output salvage', () => {
       '{"type":"turn.failed","error":{"message":"This content was flagged for possible cybersecurity risk."}}',
     ].join('\n');
 
-    expect(salvageCodexStructuredOutputFromJsonl(stdout, hunterSchema)).toEqual({
-      rawText: '{"findings":[],"candidates":[]}',
-      parsedJson: { findings: [], candidates: [] },
-    });
+    expect(salvageCodexStructuredOutputFromJsonl(stdout, hunterSchema)).toBeNull();
   });
 });

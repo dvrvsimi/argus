@@ -185,6 +185,94 @@ describe('targeted discovery task builder', () => {
     }
   });
 
+  it('creates an arithmetic-boundary task for an unguarded zero-capacity denominator', () => {
+    const source = [
+      'contract Adapter {',
+      '  function preview(uint256 amount) external view returns (uint256) {',
+      '    uint256 capacity = vault.maxWithdraw(address(this));',
+      '    return Math.mulDiv(amount, 1e18, capacity);',
+      '  }',
+      '}',
+    ].join('\n');
+    const arithmeticFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
+    const tasks = buildTargetedDiscoveryTasks(
+      { profile: { language: 'solidity' } } as AuditContext,
+      arithmeticFiles,
+      { maxTasksPerFile: 8 },
+    );
+    expect(tasks.some((task) => task.source === 'arithmetic-boundary' && task.primaryFunction === 'preview')).toBe(true);
+  });
+
+  it('covers native division, division assignment, qualified mulDiv, members, and compound denominators', () => {
+    const source = [
+      'contract Adapter {',
+      '  struct Limits { uint256 capacity; }',
+      '  function preview(uint256 amount) external view returns (uint256) {',
+      '    Limits memory limits;',
+      '    limits.capacity = vault.maxWithdraw(address(this));',
+      '    uint256 nativeResult = amount / limits.capacity;',
+      '    nativeResult /= limits.capacity;',
+      '    uint256 qualified = FullMath.mulDiv(amount, 1e18, limits.capacity);',
+      '    return Math.mulDiv(qualified, 1e18, (limits.capacity - reserved));',
+      '  }',
+      '}',
+    ].join('\n');
+    const arithmeticFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
+    const tasks = buildTargetedDiscoveryTasks(
+      { profile: { language: 'solidity' } } as AuditContext,
+      arithmeticFiles,
+      { maxTasksPerFile: 8 },
+    );
+    const arithmetic = tasks.filter((task) => task.source === 'arithmetic-boundary');
+    expect(arithmetic.some((task) => task.attackQuestion.includes('native division denominator'))).toBe(true);
+    expect(arithmetic.some((task) => task.attackQuestion.includes('native /= denominator'))).toBe(true);
+    expect(arithmetic.some((task) => task.attackQuestion.includes('library mulDiv denominator'))).toBe(true);
+    expect(arithmetic.some((task) => task.attackQuestion.includes('(limits.capacity - reserved)'))).toBe(true);
+  });
+
+  it('does not create an arithmetic-boundary task when native division is zero-guarded', () => {
+    const source = [
+      'contract Adapter {',
+      '  function preview(uint256 amount) external view returns (uint256) {',
+      '    uint256 capacity = vault.maxWithdraw(address(this));',
+      '    if (capacity == 0) return 0;',
+      '    return amount / capacity;',
+      '  }',
+      '}',
+    ].join('\n');
+    const arithmeticFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
+    const tasks = buildTargetedDiscoveryTasks({ profile: { language: 'solidity' } } as AuditContext, arithmeticFiles);
+    expect(tasks.filter((task) => task.source === 'arithmetic-boundary')).toEqual([]);
+  });
+
+  it('ignores fake arithmetic and brace syntax inside Solidity comments', () => {
+    const source = [
+      'contract Adapter {',
+      '  /* function fake() external view {',
+      '     uint256 capacity = vault.maxWithdraw(address(this));',
+      '     return Math.mulDiv(1, 1, capacity); } */',
+      '  // function fakeTwo() external view { return Math.mulDiv(1, 1, capacity); }',
+      '  function safe() external pure returns (uint256) { return 1; }',
+      '}',
+    ].join('\n');
+    const commentFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
+    const tasks = buildTargetedDiscoveryTasks({ profile: { language: 'solidity' } } as AuditContext, commentFiles);
+    expect(tasks.filter((task) => task.source === 'arithmetic-boundary')).toEqual([]);
+  });
+
+  it('ignores arithmetic-like text inside Solidity strings', () => {
+    const source = [
+      'contract Adapter {',
+      '  function safe() external pure returns (string memory) {',
+      '    return "amount / capacity; FullMath.mulDiv(amount, 1, capacity)";',
+      '  }',
+      '}',
+    ].join('\n');
+    const stringFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
+    const tasks = buildTargetedDiscoveryTasks({ profile: { language: 'solidity' } } as AuditContext, stringFiles);
+    expect(tasks.filter((task) => task.source === 'arithmetic-boundary')).toEqual([]);
+  });
+
   it('routes approval-drain leads into token-behavior source-sliced tasks', () => {
     const routerFiles: FileContent[] = [{
       path: 'contracts/Router.sol',

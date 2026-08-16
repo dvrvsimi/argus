@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 
@@ -286,6 +286,37 @@ describe('loadSlotGraph cache persistence', () => {
 // ─── scopeFiles option: written to a sidecar, passed via --scope-file ──────
 
 describe('loadSlotGraph scopeFiles wiring', () => {
+  it('rejects scope files that escape the repository instead of widening the extraction', async () => {
+    const repoPath = resolve(TMP_ROOT, 'scope-traversal-repo');
+    await mkdir(repoPath, { recursive: true });
+    const outcome = await loadSlotGraph({
+      skipApiProbe: true,
+      repoPath,
+      scopeFiles: ['../outside.sol'],
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.failure.reason).toBe('invalid-scope');
+  });
+
+  it('rejects an in-repo scope symlink that resolves outside the repository', async () => {
+    const repoPath = resolve(TMP_ROOT, 'scope-symlink-repo');
+    const sourceDir = resolve(repoPath, 'src');
+    const outsidePath = resolve(TMP_ROOT, 'outside-scope.sol');
+    await mkdir(sourceDir, { recursive: true });
+    await writeFile(outsidePath, 'contract Outside {}');
+    await symlink(outsidePath, resolve(sourceDir, 'Linked.sol'));
+
+    const outcome = await loadSlotGraph({
+      skipApiProbe: true,
+      repoPath,
+      scopeFiles: ['src/Linked.sol'],
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.failure.reason).toBe('invalid-scope');
+  });
+
   it('writes scope-files.json to the cache dir when scopeFiles is set', async () => {
     const repoPath = resolve(TMP_ROOT, 'scope-files-repo');
     await mkdir(repoPath, { recursive: true });
@@ -305,7 +336,9 @@ describe('loadSlotGraph scopeFiles wiring', () => {
     // but we only care that the args sidecar was written.
     expect(outcome.ok).toBe(false);
 
-    const sidecar = resolve(cacheDir, 'scope-files.json');
+    const sidecarName = (await readdir(cacheDir)).find((name) => /^scope-files-[a-f0-9]+\.json$/.test(name));
+    expect(sidecarName).toBeDefined();
+    const sidecar = resolve(cacheDir, sidecarName!);
     const parsed = JSON.parse(await readFile(sidecar, 'utf-8'));
     expect(parsed).toEqual(['src/Foo.sol', 'src/lib/Bar.sol']);
   });
@@ -372,6 +405,44 @@ describe('loadSlotGraph scopeFiles wiring', () => {
       scopeFiles: ['src/B.sol', 'src/A.sol'],
     });
     expect(r2.ok && r2.result.cacheHit === true).toBe(true);
+  });
+
+  it('invalidates the cache when scoped source bytes change', async () => {
+    const repoPath = resolve(TMP_ROOT, 'source-byte-key-repo');
+    const sourceDir = resolve(repoPath, 'src');
+    await mkdir(sourceDir, { recursive: true });
+    await writeFile(resolve(sourceDir, 'A.sol'), 'contract A { function x() external {} }');
+    const cacheDir = resolve(TMP_ROOT, 'source-byte-key-cache');
+    const fakePython = await createFakeExtractor();
+
+    const first = await loadSlotGraph({ skipApiProbe: true, repoPath, pythonBin: fakePython, cacheDir, scopeFiles: ['src/A.sol'] });
+    expect(first.ok && first.result.cacheHit === false).toBe(true);
+
+    const cached = await loadSlotGraph({ skipApiProbe: true, repoPath, pythonBin: fakePython, cacheDir, scopeFiles: ['src/A.sol'] });
+    expect(cached.ok && cached.result.cacheHit === true).toBe(true);
+
+    await writeFile(resolve(sourceDir, 'A.sol'), 'contract A { function y() external {} }');
+    const changed = await loadSlotGraph({ skipApiProbe: true, repoPath, pythonBin: fakePython, cacheDir, scopeFiles: ['src/A.sol'] });
+    expect(changed.ok && changed.result.cacheHit === false).toBe(true);
+  });
+
+  it('invalidates the cache when an unscoped Solidity dependency changes', async () => {
+    const repoPath = resolve(TMP_ROOT, 'dependency-byte-key-repo');
+    const sourceDir = resolve(repoPath, 'src');
+    await mkdir(sourceDir, { recursive: true });
+    await writeFile(resolve(sourceDir, 'A.sol'), 'import "./B.sol"; contract A is B {}');
+    await writeFile(resolve(sourceDir, 'B.sol'), 'contract B { function x() external {} }');
+    const cacheDir = resolve(TMP_ROOT, 'dependency-byte-key-cache');
+    const fakePython = await createFakeExtractor();
+
+    const first = await loadSlotGraph({ skipApiProbe: true, repoPath, pythonBin: fakePython, cacheDir, scopeFiles: ['src/A.sol'] });
+    expect(first.ok && first.result.cacheHit === false).toBe(true);
+    const cached = await loadSlotGraph({ skipApiProbe: true, repoPath, pythonBin: fakePython, cacheDir, scopeFiles: ['src/A.sol'] });
+    expect(cached.ok && cached.result.cacheHit === true).toBe(true);
+
+    await writeFile(resolve(sourceDir, 'B.sol'), 'contract B { function y() external {} }');
+    const changed = await loadSlotGraph({ skipApiProbe: true, repoPath, pythonBin: fakePython, cacheDir, scopeFiles: ['src/A.sol'] });
+    expect(changed.ok && changed.result.cacheHit === false).toBe(true);
   });
 });
 

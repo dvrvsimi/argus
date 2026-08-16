@@ -202,6 +202,9 @@ function tsSkeleton(plan: InvariantProbePlan, targets: InvariantTarget[], setupH
 }
 
 function solSkeleton(plan: InvariantProbePlan, targets: InvariantTarget[], setupHints: ProbeSetupHints): string {
+  if (plan.recipe?.id === 'bounded-view-arithmetic') {
+    return boundedViewArithmeticSolSkeleton(plan, targets, setupHints);
+  }
   return [
     '// SPDX-License-Identifier: UNLICENSED',
     'pragma solidity ^0.8.13;',
@@ -219,6 +222,53 @@ function solSkeleton(plan: InvariantProbePlan, targets: InvariantTarget[], setup
     '    function testProbeRequiresTargetSetup() public {',
     '        // TODO: import target contracts or interfaces.',
     '        // TODO: build fixture, actor actions, and invariant assertions.',
+    '    }',
+    '}',
+    '',
+  ].join('\n');
+}
+
+function boundedViewArithmeticSolSkeleton(plan: InvariantProbePlan, targets: InvariantTarget[], setupHints: ProbeSetupHints): string {
+  return [
+    '// SPDX-License-Identifier: UNLICENSED',
+    'pragma solidity ^0.8.13;',
+    '',
+    'import "forge-std/Test.sol";',
+    '',
+    comment('//', [
+      `Argus generated bounded-view arithmetic probe: ${plan.id}`,
+      `Reason: ${plan.reason}`,
+      ...targetSummary(targets.filter((target) => plan.targetIds.includes(target.id))),
+      ...targetProofSummary(targets.filter((target) => plan.targetIds.includes(target.id))),
+      ...recipeSummary(plan),
+      ...setupHintSummary(setupHints),
+    ]),
+    '',
+    'contract ArgusBoundedViewArithmeticProbe is Test {',
+    '    // BLUEPRINT ONLY: deliberately not named test*/invariant* so Forge cannot',
+    '    // report an empty placeholder as a passing executable validation.',
+    '    function blueprintPublicPreviewMaxViewsDoNotPanicOnZeroCapacity() public {',
+    '        // TODO: deploy/load the target and configure the dependent vault/provider so maxWithdraw/maxRedeem returns 0.',
+    '        // TODO: choose a positive requested amount that routes through the reserve-insufficient branch.',
+    '        // TODO: call the public preview/max method with vm.expectRevert only for an intentional custom/domain error.',
+    '        // TODO: fail the test if the call reverts with Panic(0x12), or if it returns an unbounded/inconsistent value.',
+    '    }',
+    '',
+    '    function _assertNotDivisionByZeroPanic(bytes memory revertData) internal pure {',
+    '        bytes4 panicSelector = 0x4e487b71;',
+    '        bytes4 selector;',
+    '        uint256 panicCode;',
+    '        if (revertData.length >= 4) {',
+    '            assembly {',
+    '                selector := mload(add(revertData, 0x20))',
+    '            }',
+    '        }',
+    '        if (revertData.length >= 36) {',
+    '            assembly {',
+    '                panicCode := mload(add(revertData, 0x24))',
+    '            }',
+    '        }',
+    '        require(selector != panicSelector || panicCode != 0x12, "ARGUS: division-by-zero panic");',
     '    }',
     '}',
     '',
@@ -285,7 +335,7 @@ export async function materializeInvariantProbePlans(
       runner: plan.runner,
       files: [mdPath, skeletonPath],
       executable: false,
-      reason: plan.reason,
+      reason: `${plan.reason} [NON-EXECUTABLE BLUEPRINT: target-specific setup and assertions are required]`,
     });
   }
 

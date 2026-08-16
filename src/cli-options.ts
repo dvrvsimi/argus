@@ -28,10 +28,10 @@ function stringArray(value: unknown): string[] | undefined {
   return normalized.length > 0 ? normalized : undefined;
 }
 
-function parseRequiredNumber(value: unknown, name: string): number {
+function parseRequiredInteger(value: unknown, name: string, minimum: number): number {
   const parsed = Number(value);
-  if (!Number.isFinite(parsed)) {
-    throw new Error(`${name} must be a finite number`);
+  if (!Number.isSafeInteger(parsed) || parsed < minimum) {
+    throw new Error(`${name} must be a safe integer greater than or equal to ${minimum}`);
   }
   return parsed;
 }
@@ -68,20 +68,25 @@ export function buildAuditOptions(options: unknown): AuditOptions {
   ) {
     auditOptions.effortProfile = opts.effort;
   }
+  if (opts.memory === false) auditOptions.memoryMode = 'off';
+  if (opts.reconNarrow === true) auditOptions.reconNarrow = true;
+  if (opts.slotGraphRefresh === true) auditOptions.slotGraphRefresh = true;
+  if (opts.executeTarget === true) auditOptions.allowTargetExecution = true;
   const include = stringArray(opts.include);
   if (include) auditOptions.scope = include;
 
   const exclude = stringArray(opts.exclude);
   if (exclude) auditOptions.exclude = exclude;
 
-  if (opts.rpcUrl || opts.forkBlock || opts.chainId || opts.pocWorkDir) {
-    if (!opts.rpcUrl || !opts.forkBlock || !opts.chainId) {
+  const hasPocOption = opts.rpcUrl !== undefined || opts.forkBlock !== undefined || opts.chainId !== undefined || opts.pocWorkDir !== undefined;
+  if (hasPocOption) {
+    if (!opts.rpcUrl || opts.forkBlock === undefined || opts.chainId === undefined) {
       throw new Error('--rpc-url, --fork-block, and --chain-id are required together for PoC generation');
     }
     auditOptions.poc = {
       rpcUrl: String(opts.rpcUrl),
-      blockNumber: parseRequiredNumber(opts.forkBlock, '--fork-block'),
-      chainId: parseRequiredNumber(opts.chainId, '--chain-id'),
+      blockNumber: parseRequiredInteger(opts.forkBlock, '--fork-block', 0),
+      chainId: parseRequiredInteger(opts.chainId, '--chain-id', 1),
       addresses: {},
       ...(typeof opts.pocWorkDir === 'string' && opts.pocWorkDir.length > 0
         ? { workDir: resolve(opts.pocWorkDir) }

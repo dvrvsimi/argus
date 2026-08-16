@@ -12,6 +12,7 @@ export interface ExtractResult {
 
 export interface SlitherOverlayOptions {
   repoRoot: string;
+  scopeFiles?: string[];
   slitherPath?: string;
   slitherTimeoutMs?: number;
 }
