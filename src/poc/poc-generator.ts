@@ -39,6 +39,9 @@ import { extractProviderFailure } from '../providers/outcomes.js';
 import { selectTemplate, type TemplateParams, type ContractRef, type TokenRef } from './templates.js';
 import { sanitizeSoliditySource } from './sanitizer.js';
 import { sanitizedTargetEnv } from '../utils/child-env.js';
+import { resolveExecutable, runTargetProcess } from '../utils/subprocess.js';
+import { SecretValue } from '../utils/secrets.js';
+import type { TargetExecutionContext } from '../utils/execution-context.js';
 
 // ─── Rate Limit Retry ───────────────────────────────────────────────────────
 
@@ -248,11 +251,16 @@ function uniqueSolidityIdentifier(value: string, used: Set<string>, prefix: stri
  * Returns the version string or null if not found.
  */
 export function detectFoundry(): string | null {
+  // Roadmap §3.3: resolve the trusted executable to an absolute path and run
+  // the detection probe with the allowlisted environment, not the host env.
+  const forgePath = resolveExecutable('forge');
+  if (!forgePath) return null;
   try {
-    const version = execFileSync('forge', ['--version'], {
+    const version = execFileSync(forgePath, ['--version'], {
       encoding: 'utf-8',
       timeout: 10000,
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: sanitizedTargetEnv(),
     }).trim();
     return version;
   } catch {
@@ -289,7 +297,11 @@ function existingFoundryConfigError(workDir: string): string | null {
   return null;
 }
 
-function ensureFoundryProject(workDir: string): string | null {
+async function ensureFoundryProject(
+  workDir: string,
+  forgePath: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null> {
   if (existsSync(workDir)) {
     try {
       const resolved = realpathSync(workDir);
@@ -334,13 +346,16 @@ mainnet = "\${RPC_URL}"
 
   // Install forge-std
   try {
-    execFileSync('forge', ['install', 'foundry-rs/forge-std', '--no-git', '--no-commit'], {
+    const install = await runTargetProcess({
+      command: forgePath,
+      args: ['install', 'foundry-rs/forge-std', '--no-git', '--no-commit'],
       cwd: workDir,
-      env: sanitizedTargetEnv(),
-      encoding: 'utf-8',
-      timeout: 60000,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+      timeoutMs: 60000,
     });
+    if (install.status !== 'ok' && !existsSync(join(workDir, 'lib', 'forge-std'))) {
+      log('[PoC] WARNING: Could not install forge-std. Tests may fail to compile.');
+    }
   } catch {
     // forge-std might already be present or network unavailable
     // Create a minimal lib/forge-std if missing
@@ -868,61 +883,70 @@ export function forgeTestArgs(workDir: string, testFile: string, rpcUrl: string)
 /**
  * Attempt to compile a Solidity test file using forge build.
  * Returns structured errors if compilation fails.
+ *
+ * Roadmap §3.3: forge is resolved to an absolute path and run through
+ * runTargetProcess (argument array, hard deadline, bounded output tails,
+ * process-group kill) instead of a blocking execFileSync.
  */
-function compileTest(workDir: string, _testFile: string, timeout: number): { success: boolean; errors: string[] } {
-  try {
-    execFileSync('forge', forgeBuildArgs(workDir), {
-      encoding: 'utf-8',
-      timeout,
-      stdio: ['pipe', 'pipe', 'pipe'],
+async function compileTest(
+  workDir: string,
+  _testFile: string,
+  timeout: number,
+  forgePath: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ success: boolean; errors: string[] }> {
+  const first = await runTargetProcess({
+    command: forgePath,
+    args: forgeBuildArgs(workDir),
+    cwd: workDir,
+    env,
+    timeoutMs: timeout,
+  });
+  if (first.status === 'ok') return { success: true, errors: [] };
+
+  const output = `${first.stderr}\n${first.stdout}`;
+
+  if (first.status === 'failed' && isStackTooDeepCompileFailure(output)) {
+    const retry = await runTargetProcess({
+      command: forgePath,
+      args: forgeBuildArgs(workDir, true),
       cwd: workDir,
-      env: sanitizedTargetEnv(),
+      env,
+      timeoutMs: timeout,
     });
-    return { success: true, errors: [] };
-  } catch (err: unknown) {
-    const execError = err as { stderr?: string; stdout?: string };
-    const stderr = execError.stderr || '';
-    const stdout = execError.stdout || '';
-    const output = `${stderr}\n${stdout}`;
-
-    if (isStackTooDeepCompileFailure(output)) {
-      try {
-        execFileSync('forge', forgeBuildArgs(workDir, true), {
-          encoding: 'utf-8',
-          timeout,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          cwd: workDir,
-          env: sanitizedTargetEnv(),
-        });
-        return { success: true, errors: [] };
-      } catch (retryErr: unknown) {
-        const retryError = retryErr as { stderr?: string; stdout?: string };
-        const retryOutput = `${retryError.stderr || ''}\n${retryError.stdout || ''}`;
-        const retryErrorLines = retryOutput
-          .split('\n')
-          .filter(l => /error|Error|-->/.test(l))
-          .slice(0, 20);
-
-        return {
-          success: false,
-          errors: retryErrorLines.length > 0
-            ? ['Retried with --via-ir after stack-too-deep failure:', ...retryErrorLines]
-            : ['Compilation failed after retrying with --via-ir'],
-        };
-      }
-    }
-
-    // Parse forge compilation errors into structured messages
-    const errorLines = output
+    if (retry.status === 'ok') return { success: true, errors: [] };
+    const retryOutput = `${retry.stderr}\n${retry.stdout}`;
+    const retryErrorLines = retryOutput
       .split('\n')
       .filter(l => /error|Error|-->/.test(l))
-      .slice(0, 20); // Cap at 20 error lines to avoid token waste
+      .slice(0, 20);
 
     return {
       success: false,
-      errors: errorLines.length > 0 ? errorLines : ['Compilation failed (no structured errors captured)'],
+      errors: retryErrorLines.length > 0
+        ? ['Retried with --via-ir after stack-too-deep failure:', ...retryErrorLines]
+        : ['Compilation failed after retrying with --via-ir'],
     };
   }
+
+  if (first.status !== 'failed') {
+    // Deadline/spawn failures have no compiler diagnostics to parse.
+    return {
+      success: false,
+      errors: [first.error ?? `forge build ${first.status === 'timeout' ? `exceeded ${timeout / 1000}s timeout` : `failed to run (${first.status})`}`],
+    };
+  }
+
+  // Parse forge compilation errors into structured messages
+  const errorLines = output
+    .split('\n')
+    .filter(l => /error|Error|-->/.test(l))
+    .slice(0, 20); // Cap at 20 error lines to avoid token waste
+
+  return {
+    success: false,
+    errors: errorLines.length > 0 ? errorLines : ['Compilation failed (no structured errors captured)'],
+  };
 }
 
 // ─── Execution ──────────────────────────────────────────────────────────────
@@ -930,55 +954,57 @@ function compileTest(workDir: string, _testFile: string, timeout: number): { suc
 /**
  * Run the compiled test using forge test.
  * Captures pass/fail, revert reason, gas usage, and balance deltas from log output.
+ *
+ * The fork RPC URL is the one sanctioned secret channel (roadmap §3.2): it
+ * reaches ONLY this subprocess (argv `--fork-url` + `RPC_URL` env) and every
+ * captured diagnostic is redacted before it can flow into results or reports.
  */
-function executeTest(
+async function executeTest(
   workDir: string,
   _testFile: string,
-  rpcUrl: string,
+  rpcUrl: SecretValue,
   timeout: number,
-): ExecutionResult {
-  try {
-    const output = execFileSync(
-      'forge',
-      forgeTestArgs(workDir, _testFile, rpcUrl),
-      {
-        encoding: 'utf-8',
-        timeout,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        cwd: workDir,
-        env: sanitizedTargetEnv({ RPC_URL: rpcUrl }),
-      },
-    );
+  forgePath: string,
+  env: NodeJS.ProcessEnv,
+): Promise<ExecutionResult> {
+  const result = await runTargetProcess({
+    command: forgePath,
+    args: forgeTestArgs(workDir, _testFile, rpcUrl.expose()),
+    cwd: workDir,
+    env,
+    timeoutMs: timeout,
+    secrets: [rpcUrl],
+  });
 
+  if (result.status === 'ok') {
     // Parse balance deltas from log output (emit log_named_int)
-    const balanceDeltas = parseBalanceDeltas(output);
+    const balanceDeltas = parseBalanceDeltas(result.stdout);
 
     return {
       passed: true,
-      output: output.slice(0, 5000),
+      output: result.stdout.slice(0, 5000),
       balanceDeltas,
     };
-  } catch (err: unknown) {
-    const execError = err as { stderr?: string; stdout?: string };
-    const fullOutput = (execError.stdout || '') + '\n' + (execError.stderr || '');
-
-    // Extract revert reason
-    const revertMatch = fullOutput.match(/revert(?:ed)?(?:\s+with)?\s*[:\s]*(.*)/i);
-    const revertReason = revertMatch ? revertMatch[1].trim() : 'Unknown revert';
-
-    // Extract gas used
-    const gasMatch = fullOutput.match(/gas:\s*(\d+)/);
-    const gasUsed = gasMatch ? parseInt(gasMatch[1], 10) : undefined;
-
-    return {
-      passed: false,
-      output: fullOutput.slice(0, 5000),
-      revertReason,
-      gasUsed,
-      balanceDeltas: parseBalanceDeltas(fullOutput),
-      trace: fullOutput.slice(0, 8000),
-    };
   }
+
+  const fullOutput = [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
+
+  // Extract revert reason
+  const revertMatch = fullOutput.match(/revert(?:ed)?(?:\s+with)?\s*[:\s]*(.*)/i);
+  const revertReason = revertMatch ? revertMatch[1].trim() : 'Unknown revert';
+
+  // Extract gas used
+  const gasMatch = fullOutput.match(/gas:\s*(\d+)/);
+  const gasUsed = gasMatch ? parseInt(gasMatch[1], 10) : undefined;
+
+  return {
+    passed: false,
+    output: fullOutput.slice(0, 5000),
+    revertReason,
+    gasUsed,
+    balanceDeltas: parseBalanceDeltas(fullOutput),
+    trace: fullOutput.slice(0, 8000),
+  };
 }
 
 /**
@@ -1020,6 +1046,7 @@ export async function generatePoC(
   finding: PoCFinding,
   config: PoCConfig,
   client: AnthropicLike,
+  executionContext?: TargetExecutionContext,
 ): Promise<PoCResult> {
   const maxIter = config.maxIterations ?? 3;
   const forgeTimeout = config.forgeTimeout ?? 120_000;
@@ -1035,6 +1062,27 @@ export async function generatePoC(
       failureCategory: 'harness',
     };
   }
+
+  // Roadmap §3.3: forge is resolved to an absolute path once per PoC and all
+  // invocations go through the hardened runner. Roadmap §3.1/§3.2: with an
+  // audit execution context, forge runs with the per-audit home and the RPC
+  // URL reaches only the fork subprocess env; without one, fall back to the
+  // allowlisted environment.
+  const forgePath = resolveExecutable('forge');
+  if (!forgePath) {
+    return {
+      findingId: finding.id,
+      success: false,
+      compilerRounds,
+      failureReason: 'Foundry (forge) not found on PATH',
+      failureCategory: 'foundry-missing',
+    };
+  }
+  const forkRpcUrl = new SecretValue(config.rpcUrl);
+  const forgeEnv = executionContext?.envFor('foundry') ?? sanitizedTargetEnv();
+  const forkEnv = executionContext
+    ? executionContext.envFor('foundry', { rpcUrl: forkRpcUrl })
+    : sanitizedTargetEnv({ RPC_URL: config.rpcUrl });
 
   log(`[PoC] Generating for finding ${finding.id} (${finding.type})`);
 
@@ -1098,7 +1146,7 @@ export async function generatePoC(
   }
 
   // ─── Step 4: Ensure Foundry project ────────────────────────
-  const projectError = ensureFoundryProject(config.workDir);
+  const projectError = await ensureFoundryProject(config.workDir, forgePath, forgeEnv);
   if (projectError) {
     return {
       findingId: finding.id,
@@ -1119,7 +1167,7 @@ export async function generatePoC(
     writeFileSync(testFullPath, source, 'utf-8');
     log(`[PoC] Compiler round ${round}/${maxIter}...`);
 
-    const compilation = compileTest(config.workDir, testPath, forgeTimeout);
+    const compilation = await compileTest(config.workDir, testPath, forgeTimeout, forgePath, forgeEnv);
     compilerRounds.push({
       round,
       success: compilation.success,
@@ -1188,7 +1236,7 @@ export async function generatePoC(
 
   // ─── Step 6: Execute test ──────────────────────────────────
   log(`[PoC] Executing test...`);
-  let execution = executeTest(config.workDir, testPath, config.rpcUrl, forgeTimeout);
+  let execution = await executeTest(config.workDir, testPath, forkRpcUrl, forgeTimeout, forgePath, forkEnv);
 
   let observationProof = findClaimBoundPoCObservation(source, finding);
   if (execution.passed && observationProof) {
@@ -1244,9 +1292,9 @@ export async function generatePoC(
       writeFileSync(testFullPath, source, 'utf-8');
 
       // Recompile
-      const recompile = compileTest(config.workDir, testPath, forgeTimeout);
+      const recompile = await compileTest(config.workDir, testPath, forgeTimeout, forgePath, forgeEnv);
       if (recompile.success) {
-        execution = executeTest(config.workDir, testPath, config.rpcUrl, forgeTimeout);
+        execution = await executeTest(config.workDir, testPath, forkRpcUrl, forgeTimeout, forgePath, forkEnv);
         observationProof = findClaimBoundPoCObservation(source, finding);
         if (execution.passed && observationProof) {
           log(`[PoC] SUCCESS after trace feedback — test passed for finding ${finding.id}`);
@@ -1309,6 +1357,7 @@ export async function generateAllPoCs(
   findings: PoCFinding[],
   config: PoCConfig,
   client: AnthropicLike,
+  executionContext?: TargetExecutionContext,
 ): Promise<PoCResult[]> {
   if (findings.length === 0) return [];
 
@@ -1346,7 +1395,7 @@ export async function generateAllPoCs(
   const results: PoCResult[] = [];
 
   for (const finding of eligible) {
-    const result = await generatePoC(finding, config, client);
+    const result = await generatePoC(finding, config, client, executionContext);
     results.push(result);
   }
 

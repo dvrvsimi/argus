@@ -28,6 +28,8 @@ import { mergeSlotGraphs, type CrossTreeOptions } from './cross-tree-slot-graph.
 import { runtimePath } from '../runtime/paths.js';
 import { writeFileAtomically } from '../utils/atomic-file.js';
 import { sanitizedTargetEnv } from '../utils/child-env.js';
+import { runTargetProcess } from '../utils/subprocess.js';
+import type { TargetExecutionContext } from '../utils/execution-context.js';
 
 const SCRIPT_REL_PATH = 'scripts/slither-slot-graph.py';
 const PROBE_REL_PATH = 'scripts/slither-api-probe.py';
@@ -175,9 +177,16 @@ export async function resolveHostSolcVersion(): Promise<string> {
 }
 
 /** Build the child-process env with a host-compatible SOLC_VERSION pinned
- * when one is resolvable. Leaves the env untouched otherwise. */
-export async function buildSlitherEnv(): Promise<NodeJS.ProcessEnv> {
+ * when one is resolvable. Leaves the env untouched otherwise. With an audit
+ * execution context (roadmap §3.1), the slither runner gets the per-audit
+ * home and scratch dirs instead of the shared per-UID home. */
+export async function buildSlitherEnv(
+  executionContext?: TargetExecutionContext,
+): Promise<NodeJS.ProcessEnv> {
   const solc = await resolveHostSolcVersion();
+  if (executionContext) {
+    return executionContext.envFor('slither', { compilerVersion: solc || undefined });
+  }
   return sanitizedTargetEnv(solc ? { SOLC_VERSION: solc } : {});
 }
 
@@ -225,8 +234,14 @@ export interface ApiProbeReport {
  * fixture engineered to exercise each shape. A failing probe MUST short-
  * circuit the extractor — last session's silent `inline_asm = None`
  * regression is exactly the class of bug this catches.
- */
-export async function runApiProbe(pythonBin: string): Promise<ApiProbeReport> {
+ *
+ * Roadmap §3.3: the probe now runs under a hard deadline (previously it had
+ * none, so a hung slither install would hang the audit) with bounded,
+ * process-group-killed execution. */
+export async function runApiProbe(
+  pythonBin: string,
+  executionContext?: TargetExecutionContext,
+): Promise<ApiProbeReport> {
   const slitherVer = await detectSlitherVersion(pythonBin);
   const cacheKey = `${pythonBin}::${slitherVer}`;
   const cached = probeCache.get(cacheKey);
@@ -247,60 +262,60 @@ export async function runApiProbe(pythonBin: string): Promise<ApiProbeReport> {
     return report;
   }
 
-  const probeEnv = await buildSlitherEnv();
-  return new Promise<ApiProbeReport>((resolvePromise) => {
-    const child = spawn(pythonBin, [probePath, '--json'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: probeEnv,
-    });
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    child.stdout.on('data', (c: Buffer) => out.push(c));
-    child.stderr.on('data', (c: Buffer) => err.push(c));
-    child.on('error', (e) => {
-      const report: ApiProbeReport = {
+  const probeEnv = await buildSlitherEnv(executionContext);
+  const probe = await runTargetProcess({
+    command: pythonBin,
+    args: [probePath, '--json'],
+    env: probeEnv,
+    timeoutMs: 60_000,
+    capture: 'full',
+    maxCaptureBytes: 8 * 1024 * 1024,
+  });
+  let report: ApiProbeReport;
+  if (probe.status === 'spawn-error' || probe.status === 'startup-timeout') {
+    report = {
+      ok: false,
+      slitherVersion: slitherVer,
+      solcVersion: 'unknown',
+      fatal: `failed to spawn probe: ${probe.error ?? probe.status}`,
+      assertions: [],
+    };
+  } else if (probe.status === 'timeout') {
+    report = {
+      ok: false,
+      slitherVersion: slitherVer,
+      solcVersion: 'unknown',
+      fatal: 'probe exceeded 60s deadline',
+      assertions: [],
+    };
+  } else {
+    try {
+      const parsed = JSON.parse(probe.stdout) as {
+        ok?: boolean;
+        slither_version?: string;
+        solc_version?: string;
+        fatal?: string;
+        assertions?: ApiProbeAssertion[];
+      };
+      report = {
+        ok: !!parsed.ok,
+        slitherVersion: parsed.slither_version ?? slitherVer,
+        solcVersion: parsed.solc_version ?? 'unknown',
+        fatal: parsed.fatal ?? (probe.code === 0 ? '' : `probe exit ${probe.code}`),
+        assertions: parsed.assertions ?? [],
+      };
+    } catch {
+      report = {
         ok: false,
         slitherVersion: slitherVer,
         solcVersion: 'unknown',
-        fatal: `failed to spawn probe: ${(e as Error).message}`,
+        fatal: `probe output not parseable (exit ${probe.code}); stderr: ${probe.stderr.slice(0, 400)}`,
         assertions: [],
       };
-      probeCache.set(cacheKey, report);
-      resolvePromise(report);
-    });
-    child.on('close', (code) => {
-      let report: ApiProbeReport;
-      try {
-        const stdout = Buffer.concat(out).toString('utf-8');
-        const parsed = JSON.parse(stdout) as {
-          ok?: boolean;
-          slither_version?: string;
-          solc_version?: string;
-          fatal?: string;
-          assertions?: ApiProbeAssertion[];
-        };
-        report = {
-          ok: !!parsed.ok,
-          slitherVersion: parsed.slither_version ?? slitherVer,
-          solcVersion: parsed.solc_version ?? 'unknown',
-          fatal: parsed.fatal ?? (code === 0 ? '' : `probe exit ${code}`),
-          assertions: parsed.assertions ?? [],
-        };
-      } catch {
-        report = {
-          ok: false,
-          slitherVersion: slitherVer,
-          solcVersion: 'unknown',
-          fatal: `probe output not parseable (exit ${code}); stderr: ${
-            Buffer.concat(err).toString('utf-8').slice(0, 400)
-          }`,
-          assertions: [],
-        };
-      }
-      probeCache.set(cacheKey, report);
-      resolvePromise(report);
-    });
-  });
+    }
+  }
+  probeCache.set(cacheKey, report);
+  return report;
 }
 
 export interface LoadOptions {
@@ -324,6 +339,9 @@ export interface LoadOptions {
    * code paths — the probe is the central guarantee against silent
    * slither-API regressions. */
   skipApiProbe?: boolean;
+  /** Audit-scoped execution context (roadmap §3.1): the extractor and probe
+   * run with the per-audit home/scratch dirs when provided. */
+  executionContext?: TargetExecutionContext;
 }
 
 export interface LoadResult {

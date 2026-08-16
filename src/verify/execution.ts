@@ -1,4 +1,3 @@
-import { execFile } from 'child_process';
 import { existsSync, readdirSync, statSync } from 'fs';
 import { join, relative } from 'path';
 import type { ChainType, FileContent, Framework } from '../types/index.js';
@@ -7,6 +6,8 @@ import type { ProtocolMatch } from '../context/protocol-context.js';
 import { planInvariantProbes, type InvariantProbePlan } from '../invariants/probe-planner.js';
 import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
 import { sanitizedTargetEnv } from '../utils/child-env.js';
+import { runTargetProcess } from '../utils/subprocess.js';
+import type { TargetExecutionContext, TargetRunner } from '../utils/execution-context.js';
 
 export interface ExecutionProbeResult {
   tool: 'forge' | 'cargo' | 'anchor' | 'npm' | 'npx' | 'command' | 'none';
@@ -42,6 +43,8 @@ export interface RunInvariantExecutionProbeOptions {
   allRepoFiles?: string[];
   /** Execute code/config from the target repository. Off by default for untrusted clones. */
   allowTargetExecution?: boolean;
+  /** Audit-scoped execution context (roadmap §3.1); probes run with per-audit home/scratch. */
+  executionContext?: TargetExecutionContext;
 }
 
 export interface InvariantExecutionProbeRun {
@@ -159,10 +162,11 @@ async function runCommandAtNestedRoot(
   command: string,
   args: string[],
   timeoutMs: number,
+  executionContext?: TargetExecutionContext,
 ): Promise<ExecutionProbeResult | null> {
   const root = roots[0];
   if (!root || root === repoPath) return null;
-  const result = await runCommand(command, args, root, timeoutMs);
+  const result = await runCommand(command, args, root, timeoutMs, executionContext);
   const rel = relative(repoPath, root) || '.';
   return {
     ...result,
@@ -213,79 +217,99 @@ export function selectExecutableInvariantProbePlans(
     .map((item) => item.plan);
 }
 
-function runCommand(
+function runnerForCommand(command: string): TargetRunner | null {
+  if (command === 'forge') return 'foundry';
+  if (command === 'anchor') return 'anchor';
+  if (command === 'npm' || command === 'npx') return 'npm';
+  if (command === 'cargo') return 'cargo';
+  return null;
+}
+
+/**
+ * Environment for a target-provided probe command. With an audit execution
+ * context the command runs with the per-audit home/scratch and runner-specific
+ * tool-home redirection (roadmap §3.1/§3.2); without one it falls back to the
+ * allowlisted environment with the shared isolated home.
+ */
+function targetEnvForCommand(
+  command: string,
+  executionContext?: TargetExecutionContext,
+): NodeJS.ProcessEnv {
+  if (!executionContext) return sanitizedTargetEnv();
+  const runner = runnerForCommand(command);
+  // Unknown executables (profile-provided probe commands) still get the
+  // per-audit home and scratch dirs, just no runner-specific redirections.
+  return runner
+    ? executionContext.envFor(runner)
+    : sanitizedTargetEnv({}, process.env, executionContext.homeDir);
+}
+
+/**
+ * Run a target-provided probe command under roadmap §3.3 constraints:
+ * absolute executable resolution, argument arrays (no shell), startup and
+ * hard deadlines, bounded output tails with byte counts, and process-group
+ * kill on deadline — all inside runTargetProcess.
+ */
+async function runCommand(
   command: string,
   args: string[],
   cwd: string,
   timeoutMs: number,
+  executionContext?: TargetExecutionContext,
 ): Promise<ExecutionProbeResult> {
-  const start = Date.now();
-  return new Promise((resolve) => {
-    execFile(
-      command,
-      args,
-      {
-        cwd,
-        env: sanitizedTargetEnv(),
-        timeout: timeoutMs,
-        maxBuffer: 2_000_000,
-        windowsHide: true,
-      },
-      (error, stdout, stderr) => {
-        const durationMs = Date.now() - start;
-        const output = {
-          tool: command === 'forge'
-            ? 'forge' as const
-            : command === 'anchor'
-              ? 'anchor' as const
-              : command === 'npm'
-                ? 'npm' as const
-                : command === 'npx'
-                  ? 'npx' as const
-                  : command === 'cargo'
-                    ? 'cargo' as const
-                    : 'command' as const,
-          command: [command, ...args],
-          durationMs,
-          stdout: truncate(stdout ?? ''),
-          stderr: truncate(stderr ?? ''),
-        };
-
-        if (!error) {
-          resolve({ ...output, status: 'passed', failureKind: 'none' });
-          return;
-        }
-
-        const err = error as NodeJS.ErrnoException & { signal?: NodeJS.Signals | null };
-        if (err.code === 'ENOENT') {
-          resolve({ ...output, status: 'tool-missing', failureKind: 'tool-missing', reason: `${command} not found on PATH` });
-          return;
-        }
-        if (err.signal === 'SIGTERM' || err.signal === 'SIGKILL') {
-          resolve({ ...output, status: 'timeout', failureKind: 'timeout', reason: `${command} exceeded ${timeoutMs / 1000}s timeout` });
-          return;
-        }
-        const combinedOutput = [stdout, stderr, error.message].filter(Boolean).join('\n');
-        if (
-          isForgeBuildCommand(command, args) &&
-          !hasViaIrArg(args) &&
-          isStackTooDeepCompileFailure(combinedOutput)
-        ) {
-          runCommand(command, [...args, '--via-ir'], cwd, timeoutMs).then((retry) => {
-            resolve({
-              ...retry,
-              reason: retry.reason
-                ? `retried with --via-ir after stack-too-deep compile failure; ${retry.reason}`
-                : 'retried with --via-ir after stack-too-deep compile failure',
-            });
-          });
-          return;
-        }
-        const failed = { ...output, status: 'failed' as const, reason: error.message };
-        resolve({ ...failed, failureKind: classifyProbeFailure(failed) });
-      },
-    );
+  const result = await runTargetProcess({
+    command,
+    args,
+    cwd,
+    env: targetEnvForCommand(command, executionContext),
+    timeoutMs,
   });
+  const output = {
+    tool: command === 'forge'
+      ? 'forge' as const
+      : command === 'anchor'
+        ? 'anchor' as const
+        : command === 'npm'
+          ? 'npm' as const
+          : command === 'npx'
+            ? 'npx' as const
+            : command === 'cargo'
+              ? 'cargo' as const
+              : 'command' as const,
+    command: [command, ...args],
+    durationMs: result.durationMs,
+    stdout: truncate(result.stdout) + (result.stdoutTruncated ? `\n[${result.stdoutBytes} stdout bytes total; tail retained]` : ''),
+    stderr: truncate(result.stderr) + (result.stderrTruncated ? `\n[${result.stderrBytes} stderr bytes total; tail retained]` : ''),
+  };
+
+  if (result.status === 'ok') {
+    return { ...output, status: 'passed', failureKind: 'none' };
+  }
+
+  if (result.status === 'spawn-error') {
+    return { ...output, status: 'tool-missing', failureKind: 'tool-missing', reason: result.error ?? `${command} not found on PATH` };
+  }
+  if (result.status === 'timeout' || result.status === 'startup-timeout') {
+    return { ...output, status: 'timeout', failureKind: 'timeout', reason: `${command} exceeded ${timeoutMs / 1000}s timeout` };
+  }
+  const combinedOutput = [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
+  if (
+    isForgeBuildCommand(command, args) &&
+    !hasViaIrArg(args) &&
+    isStackTooDeepCompileFailure(combinedOutput)
+  ) {
+    const retry = await runCommand(command, [...args, '--via-ir'], cwd, timeoutMs, executionContext);
+    return {
+      ...retry,
+      reason: retry.reason
+        ? `retried with --via-ir after stack-too-deep compile failure; ${retry.reason}`
+        : 'retried with --via-ir after stack-too-deep compile failure',
+    };
+  }
+  const reason = result.error
+    ?? `${command} exited with code ${result.code ?? 'null'}${result.signal ? ` signal ${result.signal}` : ''}`;
+  const failed = { ...output, status: 'failed' as const, reason };
+  return { ...failed, failureKind: classifyProbeFailure(failed) };
 }
 
 export function classifyProbeFailure(result: Pick<ExecutionProbeResult, 'status' | 'stdout' | 'stderr' | 'reason'>): ProbeFailureKind {
@@ -346,7 +370,7 @@ export async function runInvariantExecutionProbes(
   const results: InvariantExecutionProbeResult[] = [];
   for (const plan of executablePlans) {
     const [command, ...args] = plan.command;
-    const result = await runCommand(command, args, repoPath, plan.timeoutMs ?? timeoutMs);
+    const result = await runCommand(command, args, repoPath, plan.timeoutMs ?? timeoutMs, options.executionContext);
     results.push({
       ...result,
       name: plan.id,
@@ -364,6 +388,7 @@ export async function runRepositoryExecutionProbe(
   chain: ChainType,
   framework?: Framework | string | null,
   allowTargetExecution?: boolean,
+  executionContext?: TargetExecutionContext,
 ): Promise<ExecutionProbeResult> {
   if (!targetExecutionAllowed(allowTargetExecution)) {
     return {
@@ -401,42 +426,42 @@ export async function runRepositoryExecutionProbe(
   const nestedCargoRoots = hasCargo ? [] : findNestedHarnessRoots(repoPath, ['Cargo.toml']);
 
   if (chain === 'evm' && hasHardhat && framework === 'hardhat') {
-    return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs);
+    return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs, executionContext);
   }
 
   if (chain === 'evm' && hasFoundry) {
-    return runCommand('forge', ['build'], repoPath, timeoutMs);
+    return runCommand('forge', ['build'], repoPath, timeoutMs, executionContext);
   }
 
   if (chain === 'evm' && nestedFoundryRoots.length > 0) {
-    const result = await runCommandAtNestedRoot(repoPath, nestedFoundryRoots, 'forge', ['build'], timeoutMs);
+    const result = await runCommandAtNestedRoot(repoPath, nestedFoundryRoots, 'forge', ['build'], timeoutMs, executionContext);
     if (result) return result;
   }
 
   if (chain === 'evm' && hasHardhat) {
-    return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs);
+    return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs, executionContext);
   }
 
   if (chain === 'evm' && nestedHardhatRoots.length > 0) {
-    const result = await runCommandAtNestedRoot(repoPath, nestedHardhatRoots, 'npx', ['hardhat', 'compile'], timeoutMs);
+    const result = await runCommandAtNestedRoot(repoPath, nestedHardhatRoots, 'npx', ['hardhat', 'compile'], timeoutMs, executionContext);
     if (result) return result;
   }
 
   if (chain === 'solana' && hasAnchor) {
-    return runCommand('anchor', ['build'], repoPath, timeoutMs);
+    return runCommand('anchor', ['build'], repoPath, timeoutMs, executionContext);
   }
 
   if (chain === 'solana' && nestedAnchorRoots.length > 0) {
-    const result = await runCommandAtNestedRoot(repoPath, nestedAnchorRoots, 'anchor', ['build'], timeoutMs);
+    const result = await runCommandAtNestedRoot(repoPath, nestedAnchorRoots, 'anchor', ['build'], timeoutMs, executionContext);
     if (result) return result;
   }
 
   if ((chain === 'solana' || chain === 'stellar') && hasCargo) {
-    return runCommand('cargo', ['test', '--no-run'], repoPath, timeoutMs);
+    return runCommand('cargo', ['test', '--no-run'], repoPath, timeoutMs, executionContext);
   }
 
   if ((chain === 'solana' || chain === 'stellar') && nestedCargoRoots.length > 0) {
-    const result = await runCommandAtNestedRoot(repoPath, nestedCargoRoots, 'cargo', ['test', '--no-run'], timeoutMs);
+    const result = await runCommandAtNestedRoot(repoPath, nestedCargoRoots, 'cargo', ['test', '--no-run'], timeoutMs, executionContext);
     if (result) return result;
   }
 

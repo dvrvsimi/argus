@@ -60,24 +60,80 @@ function isolatedTargetHome(): string {
   return path;
 }
 
+// ─── Override rejection (roadmap §3.2) ──────────────────────────────────────
+// Overrides are trusted Argus inputs, but they must not reposition the
+// process home/PATH/config roots, inject dynamic-loader or agent state, or
+// smuggle credentials/unrelated RPC endpoints into the target environment.
+// The one sanctioned RPC channel is RPC_URL (see TargetExecutionContext).
+
+const FORBIDDEN_OVERRIDE_EXACT = new Set([
+  // Home, executable discovery, and scratch-space roots.
+  'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+  'PATH', 'PATHEXT', 'TMPDIR', 'TMP', 'TEMP',
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
+  // Tool configuration roots (redirected per-audit by the execution context).
+  'CARGO_HOME', 'CARGO_TARGET_DIR', 'RUSTUP_HOME', 'FOUNDRY_DIR',
+  // Runtime loader/config injection points.
+  'NODE_OPTIONS', 'BASH_ENV', 'ENV', 'PYTHONSTARTUP', 'PYTHONPATH',
+  'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
+  'NPM_CONFIG_USERCONFIG', 'NPM_CONFIG_GLOBALCONFIG',
+]);
+
+const FORBIDDEN_OVERRIDE_PREFIXES = [
+  'LD_', 'DYLD_', // dynamic loader injection
+  'SSH_', // agents
+  'GIT_', // credential helpers and config overrides
+  'AWS_', 'AZURE_', 'GOOGLE_', 'GCLOUD_', // cloud profiles/credentials
+];
+
+const FORBIDDEN_OVERRIDE_SUFFIX =
+  /(_API_KEY|_ACCESS_KEY|_SECRET_KEY|_PRIVATE_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS|_MNEMONIC|_SEED_PHRASE)$/i;
+
+const FORBIDDEN_OVERRIDE_MISC =
+  /^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|.*_RPC_URL|.*RPC_PROVIDER.*|.*PROVIDER_URL)$/i;
+
+/** True when `name` may be set through the trusted-override channel. */
+export function isAllowedTargetEnvOverride(name: string): boolean {
+  if (FORBIDDEN_OVERRIDE_EXACT.has(name)) return false;
+  if (FORBIDDEN_OVERRIDE_PREFIXES.some((prefix) => name.startsWith(prefix))) return false;
+  if (FORBIDDEN_OVERRIDE_SUFFIX.test(name)) return false;
+  if (name !== 'RPC_URL' && FORBIDDEN_OVERRIDE_MISC.test(name)) return false;
+  return true;
+}
+
+/** Throw when an override attempts to set a forbidden variable. */
+export function assertAllowedTargetEnvOverride(name: string): void {
+  if (!isAllowedTargetEnvOverride(name)) {
+    throw new Error(`Refusing target-environment override for ${name}: credential-bearing roots, loader variables, and unrelated RPC/provider variables are rejected (roadmap §3.2)`);
+  }
+}
+
 /**
  * Build an environment for tools that may execute target-controlled build
  * configuration. Host variables are allowlisted so newly introduced secrets
  * are denied by default. Callers may deliberately add a value (for example a
  * selected local/fork RPC URL) through `overrides`; those values are trusted
- * Argus inputs rather than ambient host state.
+ * Argus inputs rather than ambient host state, and forbidden names (home,
+ * PATH, config roots, auth, loader, unrelated RPC/provider variables) are
+ * rejected via {@link assertAllowedTargetEnvOverride}.
+ *
+ * `homeDir` (roadmap §3.1) lets the audit-scoped TargetExecutionContext
+ * replace the shared per-UID temporary home with its own mkdtemp home.
  */
 export function sanitizedTargetEnv(
   overrides: NodeJS.ProcessEnv = {},
   source: NodeJS.ProcessEnv = process.env,
+  homeDir?: string,
 ): NodeJS.ProcessEnv {
   const result = pickEnvironment([...BASE_PROCESS_ENV, ...TARGET_TOOL_ENV], source);
-  const isolatedHome = isolatedTargetHome();
+  const isolatedHome = homeDir ?? isolatedTargetHome();
   result.HOME = isolatedHome;
   result.USERPROFILE = isolatedHome;
   result.XDG_CONFIG_HOME = join(isolatedHome, '.config');
   for (const [name, value] of Object.entries(overrides)) {
-    if (value !== undefined) result[name] = value;
+    if (value === undefined) continue;
+    assertAllowedTargetEnvOverride(name);
+    result[name] = value;
   }
   return result;
 }
