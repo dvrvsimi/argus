@@ -11,6 +11,7 @@ import type { VerdictStore } from '../feedback/store.js';
 import type { CircuitBreaker } from '../breaker/rules.js';
 import type { HunterRunResult } from '../agents/coordinator.js';
 import type { ProviderExecutionSummary } from '../providers/attempt-ledger.js';
+import type { DiscoveryRecallSummaryV2 } from '../phases/discovery-recall.js';
 
 // ─── Audit Metrics ───────────────────────────────────────────────────────────
 
@@ -44,6 +45,9 @@ export interface AuditMetrics {
   /** Provider-health aggregation (roadmap §2.5) from the attempt ledger. */
   provider_execution?: ProviderExecutionSummary;
 
+  /** Emitted-artifact vs canonical-claim recall split (roadmap §Phase 4). */
+  discovery_recall_v2?: DiscoveryRecallSummaryV2;
+
   /** Cumulative verdict stats (across all audits). */
   verdicts?: VerdictStats;
 
@@ -71,6 +75,7 @@ export async function buildAuditMetrics(
   verdictStore?: VerdictStore,
   breaker?: CircuitBreaker,
   providerExecution?: ProviderExecutionSummary,
+  discoveryRecallV2?: DiscoveryRecallSummaryV2,
 ): Promise<AuditMetrics> {
   const verdicts = verdictStore ? await verdictStore.getStats() : undefined;
   const traceSummary = tracer.getSummary();
@@ -97,6 +102,7 @@ export async function buildAuditMetrics(
     },
     verdicts,
     provider_execution: providerExecution,
+    discovery_recall_v2: discoveryRecallV2,
     breaker_demoted: breaker?.getDemotedTypes() ?? [],
   };
 }

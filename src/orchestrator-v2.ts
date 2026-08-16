@@ -54,6 +54,10 @@ import { AttackMemoryStore, formatAttackMemoryContext } from './memory/attack-me
 import { writeAuditOutputs } from './report/output.js';
 import { promoteHighEvidenceCandidates } from './phases/candidate-promotion.js';
 import { summarizeDiscoveryRecall } from './phases/discovery-recall.js';
+import {
+  canonicalizeDiscoveryClaims,
+  type CanonicalDiscoveryClaim,
+} from './phases/canonical-claims.js';
 import { envNonNegativeInt, envNonNegativeNumber } from './utils/env.js';
 import {
   createTargetExecutionContext,
@@ -1078,6 +1082,8 @@ export function generateMarkdownReport(
   scopeWithheldCandidates: {
     evidenceOnly: CandidateV2[];
     outOfScope: CandidateV2[];
+    /** Roadmap §Phase 4: missing/unsafe cited sources → needs-context lane. */
+    needsContext?: CandidateV2[];
   } = { evidenceOnly: [], outOfScope: [] },
   /**
    * Roadmap §2.5 provider-health reporting. When any provider call was
@@ -1091,6 +1097,12 @@ export function generateMarkdownReport(
     hunterOutputIssues: HunterOutputIssue[];
     protocolContextDegraded?: boolean;
   } | null = null,
+  /**
+   * Roadmap §Phase 4: canonical claim set for this audit (computed once
+   * after the hunt). When supplied, the discovery-recall summary carries
+   * the emitted-artifact vs canonical-claim split (v2 metrics).
+   */
+  canonicalClaims?: CanonicalDiscoveryClaim[],
 ): string {
   const lines: string[] = [];
 
@@ -1127,7 +1139,7 @@ export function generateMarkdownReport(
   } = partitions;
 
   // Summary
-  const discoveryRecall = summarizeDiscoveryRecall(candidates, findings);
+  const discoveryRecall = summarizeDiscoveryRecall(candidates, findings, canonicalClaims);
   const bySeverity: Record<string, number> = {};
   for (const f of confirmed) {
     bySeverity[f.severity] = (bySeverity[f.severity] || 0) + 1;
@@ -1158,10 +1170,14 @@ export function generateMarkdownReport(
   lines.push(`**Invariant targets:** ${invariantTargets.length} normalized safety propert${invariantTargets.length === 1 ? 'y' : 'ies'} used as search work items`);
   lines.push(`**Invariant probe coverage:** ${invariantProbePlans.filter((plan) => plan.executable).length} executable plan(s), ${invariantProbePlans.filter((plan) => !plan.executable).length} generated recipe/static plan(s), ${invariantProbeResults.length} executed`);
   lines.push(`**Candidate ledger:** ${candidates.length} unconfirmed attack path${candidates.length === 1 ? '' : 's'} preserved for follow-up`);
-  if (scopeWithheldCandidates.evidenceOnly.length > 0 || scopeWithheldCandidates.outOfScope.length > 0) {
-    lines.push(`**Scope gate:** ${scopeWithheldCandidates.evidenceOnly.length} evidence-only + ${scopeWithheldCandidates.outOfScope.length} out-of-scope candidate(s) withheld from promotion (visible below — never reportable primary findings)`);
+  const needsContextWithheld = scopeWithheldCandidates.needsContext ?? [];
+  if (scopeWithheldCandidates.evidenceOnly.length > 0 || scopeWithheldCandidates.outOfScope.length > 0 || needsContextWithheld.length > 0) {
+    lines.push(`**Scope gate:** ${scopeWithheldCandidates.evidenceOnly.length} evidence-only + ${scopeWithheldCandidates.outOfScope.length} out-of-scope + ${needsContextWithheld.length} needs-context (missing/unsafe source) candidate(s) withheld from promotion (visible below — never reportable primary findings)`);
   }
   lines.push(`**Discovery recall lane:** ${discoveryRecall.concreteCandidates} concrete candidate(s), ${discoveryRecall.harnessReadyCandidates} harness-ready, ${discoveryRecall.nonReportableConcreteCandidates} concrete non-reportable lead(s) preserved`);
+  // Roadmap §Phase 4: emitted-artifact vs canonical-claim split.
+  const uniqueClaimCount = Object.values(discoveryRecall.v2.uniqueClaimFamilies).reduce((a, b) => a + b, 0);
+  lines.push(`**Canonical claims:** ${uniqueClaimCount} unique claim(s), ${discoveryRecall.v2.duplicatesCollapsed} duplicate artifact(s) collapsed, ${discoveryRecall.v2.unresolvedSourceCandidates} unresolved-source candidate(s)`);
   lines.push(`**Excluded after validation:** ${survivedExcluded.length} surviving findings excluded (${excludedArtifact.length} artifact/context, ${excludedBreaker.length} circuit breaker)`);
   lines.push('');
 
@@ -1879,10 +1895,16 @@ export interface AuditResult {
   evidenceOnlyCandidates: CandidateV2[];
   /**
    * Promotable candidates withheld because the cited file is outside the
-   * declared scope (undeclared/excluded) or primary-declared but never
-   * loaded. Visible as scope risk, never reportable.
+   * declared scope (undeclared/excluded). Visible as scope risk, never
+   * reportable.
    */
   outOfScopeCandidates: CandidateV2[];
+  /**
+   * Promotable candidates whose cited source is missing (never loaded) or
+   * unsafe (roadmap §Phase 4). Forced to needs-context, visible — never
+   * silently dropped.
+   */
+  needsContextCandidates: CandidateV2[];
   /** Durable discovery leads from hunters and deterministic detectors. */
   leadQueue: LeadQueueEntry[];
   /** Findings that survived falsification and aren't demoted. */
@@ -3395,6 +3417,16 @@ export async function audit(
     const coordResult = await runCoordinator(context, tracer, rootSpanId, {
       effortProfile,
     });
+    // Roadmap §Phase 4: canonicalize discovery claims ONCE, up front. Every
+    // downstream consumer — invariant targeting, lead generation, promotion,
+    // and recall accounting — reads this same canonical claim set instead of
+    // running its own ad-hoc dedup.
+    const canonicalClaims = canonicalizeDiscoveryClaims(coordResult.candidates, {
+      policy: activeRepositoryAccessPolicy,
+      primaryContents: new Map(loadedFiles.map((file) => [file.path, file.content])),
+      evidenceContents: new Map(evidenceFiles.map((file) => [file.path, file.content])),
+    });
+    coordResult.candidates = canonicalClaims.map((claim) => claim.candidate);
     coordResult.candidates = enrichCandidatesWithInvariantLinks(coordResult.candidates, invariantTargets);
     let leadQueue = buildLeadQueue(context, coordResult.candidates);
     let leadInvariantTargets = leadQueueToInvariantTargets(leadQueue);
@@ -3426,10 +3458,14 @@ export async function audit(
     const promotedCandidateFindings = candidatePromotion.promoted;
     coordResult.evidenceOnlyCandidates = candidatePromotion.evidenceOnlyCandidates;
     coordResult.outOfScopeCandidates = candidatePromotion.outOfScopeCandidates;
-    if (candidatePromotion.evidenceOnlyCandidates.length > 0 || candidatePromotion.outOfScopeCandidates.length > 0) {
+    // Roadmap §Phase 4: missing/unsafe cited sources become visible
+    // needs-context candidates — never silently dropped.
+    coordResult.needsContextCandidates = candidatePromotion.needsContextCandidates;
+    if (candidatePromotion.evidenceOnlyCandidates.length > 0 || candidatePromotion.outOfScopeCandidates.length > 0 || candidatePromotion.needsContextCandidates.length > 0) {
       log(
         `[HUNT] Scope gate: ${candidatePromotion.evidenceOnlyCandidates.length} evidence-only, ` +
-        `${candidatePromotion.outOfScopeCandidates.length} out-of-scope candidate(s) withheld from promotion (visible in report)`
+        `${candidatePromotion.outOfScopeCandidates.length} out-of-scope, ` +
+        `${candidatePromotion.needsContextCandidates.length} needs-context (missing/unsafe source) candidate(s) withheld from promotion (visible in report)`
       );
     }
     if (promotedCandidateFindings.length > 0) {
@@ -3568,12 +3604,14 @@ export async function audit(
       {
         evidenceOnly: coordResult.evidenceOnlyCandidates ?? [],
         outOfScope: coordResult.outOfScopeCandidates ?? [],
+        needsContext: coordResult.needsContextCandidates ?? [],
       },
       {
         execution: providerExecution,
         hunterOutputIssues: coordResult.hunterOutputIssues,
         protocolContextDegraded,
       },
+      canonicalClaims,
     );
 
     // Build severity and type breakdowns
@@ -3622,6 +3660,13 @@ export async function audit(
       provider_execution: providerExecution,
     });
 
+    // ─── Output ──────────────────────────────────────────────────────────
+    // Roadmap §Phase 4: recall accounting reads the canonical claim set
+    // (computed once after the hunt) so emitted-artifact vs canonical-claim
+    // metrics split correctly. Computed before metrics so the v2 summary
+    // lands in the metrics file too.
+    const discoveryRecall = summarizeDiscoveryRecall(coordResult.candidates, enrichedFindings, canonicalClaims);
+
     // Build metrics
     const metrics = await buildAuditMetrics(
       auditId,
@@ -3641,10 +3686,9 @@ export async function audit(
       verdictStore,
       breaker,
       providerExecution,
+      discoveryRecall.v2,
     );
 
-    // ─── Output ──────────────────────────────────────────────────────────
-    const discoveryRecall = summarizeDiscoveryRecall(coordResult.candidates, enrichedFindings);
     const jsonReport = {
       audit_id: auditId,
       target: repoPath,
@@ -3689,9 +3733,15 @@ export async function audit(
         // dropped. Zero on whole-repo audits.
         evidence_only_candidates: coordResult.evidenceOnlyCandidates?.length ?? 0,
         out_of_scope_candidates: coordResult.outOfScopeCandidates?.length ?? 0,
+        // Roadmap §Phase 4: missing/unsafe cited sources → needs-context
+        // lane (visible, never silently dropped).
+        needs_context_source_candidates: coordResult.needsContextCandidates?.length ?? 0,
         discovery_concrete_candidates: discoveryRecall.concreteCandidates,
         discovery_harness_ready_candidates: discoveryRecall.harnessReadyCandidates,
         discovery_non_reportable_concrete_candidates: discoveryRecall.nonReportableConcreteCandidates,
+        // Roadmap §Phase 4: emitted-artifact vs canonical-claim split.
+        discovery_duplicates_collapsed: discoveryRecall.v2.duplicatesCollapsed,
+        discovery_unresolved_source_candidates: discoveryRecall.v2.unresolvedSourceCandidates,
         invariant_targets: bugFindingInvariantTargets.length,
         original_invariant_targets: invariantTargets.length,
         lead_queue: leadQueue.length,
@@ -3759,6 +3809,11 @@ export async function audit(
       out_of_scope_candidates: (coordResult.outOfScopeCandidates ?? []).map((c) => ({
         id: c.id, file: c.file, hunter: c.hunter, reason: c.promotionReason,
       })),
+      // Roadmap §Phase 4: candidates whose cited source was missing/unsafe —
+      // forced to needs-context, listed here instead of disappearing.
+      needs_context_candidates: (coordResult.needsContextCandidates ?? []).map((c) => ({
+        id: c.id, file: c.file, hunter: c.hunter, reason: c.promotionReason,
+      })),
       hunters: coordResult.hunterResults,
       hunter_output_issues: coordResult.hunterOutputIssues,
       poc_results: pocResults,
@@ -3810,6 +3865,7 @@ export async function audit(
       candidates: coordResult.candidates,
       evidenceOnlyCandidates: coordResult.evidenceOnlyCandidates ?? [],
       outOfScopeCandidates: coordResult.outOfScopeCandidates ?? [],
+      needsContextCandidates: coordResult.needsContextCandidates ?? [],
       leadQueue,
       confirmedFindings: activeConfirmed,
       findingsByStatus: {

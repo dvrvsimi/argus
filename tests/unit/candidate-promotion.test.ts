@@ -229,7 +229,11 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
     expect(cand.promotionReason).toContain('outside the declared audit scope');
   });
 
-  it('treats primary-declared but never-loaded files as not promotable (visible, no fabricated hash)', () => {
+  it('routes primary-declared but never-loaded files to needs-context (visible, no fabricated hash)', () => {
+    // Roadmap §Phase 4 deliberate change: primary-declared-but-unloaded used
+    // to land in outOfScopeCandidates; it is now SourceEvidenceStatus
+    // 'missing' → needs-context lane (needsContextCandidates), never
+    // silently dropped.
     const cand = candidate({ id: 'CAND-UNLOADED', file: 'contracts/Unloaded.sol' });
     const result = promoteHighEvidenceCandidates([cand], [], context, files, {
       policy: scopedPolicy({ primary: ['contracts/Vault.sol', 'contracts/Unloaded.sol'] }),
@@ -237,12 +241,14 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
     });
 
     expect(result.promoted).toHaveLength(0);
-    expect(result.outOfScopeCandidates).toEqual([cand]);
+    expect(result.outOfScopeCandidates).toHaveLength(0);
+    expect(result.needsContextCandidates).toEqual([cand]);
+    expect(cand.status).toBe('needs-context');
     expect(cand.provenance).toBeUndefined();
     expect(cand.promotionReason).toContain('never loaded');
   });
 
-  it('keeps whole-repo (unscoped) promotion behavior unchanged', () => {
+  it('keeps whole-repo (unscoped) promotion of loaded files unchanged, routes missing files to needs-context', () => {
     const wholeRepoPolicy = buildRepositoryAccessPolicy('/repo', null, new Set());
     const loaded = candidate({ id: 'CAND-LOADED' });
     const missing = candidate({ id: 'CAND-MISSING', file: 'contracts/Other.sol' });
@@ -252,13 +258,16 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
       evidenceContents,
     });
 
-    // Legacy semantics: loaded file promotes without provenance; the missing
-    // file takes the old droppedByMissingFile path (not the typed buckets).
+    // Loaded file promotes without provenance. Roadmap §Phase 4 deliberate
+    // change: the missing file takes the needs-context lane instead of the
+    // old silent droppedByMissingFile drop.
     expect(result.promoted).toHaveLength(1);
     expect(result.promoted[0].provenance).toBeUndefined();
     expect(loaded.provenance).toBeUndefined();
     expect(result.evidenceOnlyCandidates).toHaveLength(0);
     expect(result.outOfScopeCandidates).toHaveLength(0);
+    expect(result.needsContextCandidates).toEqual([missing]);
+    expect(missing.status).toBe('needs-context');
   });
 
   it('keeps no-context callers (legacy signature) unchanged', () => {

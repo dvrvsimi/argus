@@ -77,6 +77,7 @@ import {
   pickActiveMatch,
   citesAuthoritativeDocumentation,
 } from '../verify/notabug-matcher.js';
+import { canonicalizeDiscoveryClaims } from '../phases/canonical-claims.js';
 
 function formatSettledError(reason: unknown, stackLines = 3): string {
   if (!(reason instanceof Error)) return String(reason);
@@ -227,10 +228,17 @@ export interface CoordinatorResult {
   evidenceOnlyCandidates?: CandidateV2[];
   /**
    * Scoped-audit promotion outcome: promotable candidates citing files
-   * outside the declared scope (undeclared/excluded, or primary-declared
-   * but never loaded). Visible as scope risk, never promoted.
+   * outside the declared scope (undeclared/excluded). Visible as scope
+   * risk, never promoted.
    */
   outOfScopeCandidates?: CandidateV2[];
+  /**
+   * Promotion outcome (roadmap §Phase 4): promotable candidates whose cited
+   * source is missing (never loaded) or unsafe (containment-failing path).
+   * Forced to needs-context, kept visible — never silently dropped.
+   * Populated by the orchestrator after candidate promotion.
+   */
+  needsContextCandidates?: CandidateV2[];
   /** Pre-dedup count (sum across all rounds). */
   totalFindingsRaw: number;
   hunterResults: HunterRunResult[];
@@ -3066,74 +3074,30 @@ function deduplicatePriorCandidates(candidates: PriorCandidate[]): PriorCandidat
   return Array.from(seen.values());
 }
 
+/**
+ * Roadmap §Phase 4: the keyed identity dedup (candidateDiscoveryIdentityKey
+ * / candidateDiscoveryFamilyKey) is replaced by the shared canonical-claim
+ * comparator in ../phases/canonical-claims.js. Winner selection keeps the
+ * historical evidence-based score, and the duplicateRisk annotation is
+ * preserved so downstream novelty scoring still sees the merge signal.
+ */
 export function deduplicateCandidates(candidates: CandidateV2[]): CandidateV2[] {
-  const seen = new Map<string, CandidateV2>();
-  for (const c of candidates) {
-    const key = `${c.type.toLowerCase()}::${c.file}::${c.function ?? ''}::${candidateDiscoveryIdentityKey(c)}`;
-    const existing = seen.get(key);
-    if (!existing) {
-      seen.set(key, c);
-      continue;
-    }
-    const winner = betterCandidate(c, existing);
-    const loser = winner === c ? existing : c;
-    seen.set(key, {
-      ...winner,
+  const claims = canonicalizeDiscoveryClaims(candidates, undefined, { rank: candidateDedupScore });
+  const winners = claims.map((claim) => {
+    if (claim.mergedCandidateIds.length <= 1) return claim.candidate;
+    const losers = claim.mergedCandidateIds.filter((id) => id !== claim.candidate.id);
+    return {
+      ...claim.candidate,
       duplicateRisk: [
-        winner.duplicateRisk,
-        `Deduped related candidate ${loser.id} from ${loser.hunter}; same discovery family ${candidateDiscoveryFamilyKey(loser)}.`,
+        claim.candidate.duplicateRisk,
+        `Deduped related candidate(s) ${losers.join(', ')} (hunters: ${claim.contributingHunters.join(', ')}); same canonical discovery claim (family: ${claim.candidate.type}).`,
       ].filter(Boolean).join(' '),
-    });
-  }
-  return ensureUniqueCandidateIds(Array.from(seen.values()));
+    };
+  });
+  return ensureUniqueCandidateIds(winners);
 }
 
-function candidateDiscoveryIdentityKey(candidate: CandidateV2): string {
-  const family = candidateDiscoveryFamilyKey(candidate);
-  if (candidate.lines) {
-    // A discovery family is intentionally broad. Keep separate sinks in the
-    // same function distinct while still coalescing parallel hunters that
-    // report the same source span with different wording.
-    return `${family}::lines:${candidate.lines[0]}-${candidate.lines[1]}`;
-  }
-
-  const semanticFingerprint = normalizeIdentifier([
-    candidate.rootCause,
-    candidate.invariant,
-    candidate.hypothesis,
-  ].filter(Boolean).join(' ')).slice(0, 128);
-  return `${family}::semantic:${semanticFingerprint || 'unknown'}`;
-}
-
-function candidateDiscoveryFamilyKey(candidate: CandidateV2): string {
-  const text = [
-    candidate.type,
-    candidate.hypothesis,
-    candidate.evidence,
-    candidate.rootCause,
-    candidate.invariant,
-    candidate.nextProbe,
-  ].filter(Boolean).join(' ').toLowerCase();
-
-  if (
-    /(zero|0|empty).{0,32}(denominator|divisor)|denominator.{0,32}(zero|0)|divide[- ]?by[- ]?zero|division by zero|panic\(0x12\)/i.test(text) &&
-    /(previewwithdraw|previewredeem|maxwithdraw|maxredeem|preview|muldiv|view)/i.test(text)
-  ) {
-    return 'view-zero-denominator';
-  }
-  if (/external call|reentr|callback/.test(text) && /before|stale|effect/.test(text)) return 'external-call-ordering';
-  if (/signature|permit|eip-?712|nonce|domain/.test(text)) return 'signed-action-binding';
-  if (/oracle|price|stale|twap/.test(text)) return 'oracle-boundary';
-  if (/round|precision|scale|decimal|muldiv|truncate|cast|uint\d+|int\d+/.test(text)) return 'precision-boundary';
-
-  return normalizeIdentifier([
-    candidate.rootCause,
-    candidate.invariant,
-    candidate.hypothesis,
-  ].filter(Boolean).join(' ')).slice(0, 96) || 'unknown-candidate';
-}
-
-function betterCandidate(left: CandidateV2, right: CandidateV2): CandidateV2 {
+function candidateDedupScore(candidate: CandidateV2): number {
   const severityRank: Record<string, number> = { critical: 5, high: 4, medium: 3, low: 2, info: 1 };
   const statusRank: Record<string, number> = {
     unproven: 5,
@@ -3144,14 +3108,12 @@ function betterCandidate(left: CandidateV2, right: CandidateV2): CandidateV2 {
     falsified: 0,
     'scope-risk': 0,
   };
-  const score = (candidate: CandidateV2): number =>
-    (severityRank[candidate.severityGuess ?? ''] ?? 0) * 100 +
+  return (severityRank[candidate.severityGuess ?? ''] ?? 0) * 100 +
     (statusRank[candidate.status] ?? 0) * 10 +
     (candidate.evidence.length + candidate.nextProbe.length) / 1_000 +
     (candidate.rootCause ? 1 : 0) +
     (candidate.invariant ? 1 : 0) +
     (candidate.falsificationCondition ? 1 : 0);
-  return score(left) >= score(right) ? left : right;
 }
 
 function ensureUniqueCandidateIds(candidates: CandidateV2[]): CandidateV2[] {

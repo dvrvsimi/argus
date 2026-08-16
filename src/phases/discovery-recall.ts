@@ -1,5 +1,15 @@
 import type { CandidateV2 } from '../agents/coordinator.js';
 import type { FindingV2 } from '../types/index.js';
+import {
+  canonicalizeDiscoveryClaims,
+  claimFingerprintForCandidate,
+  type CanonicalDiscoveryClaim,
+} from './canonical-claims.js';
+
+// The family classifier moved to ./canonical-claims.js (single source of
+// truth, roadmap §Phase 4); re-exported here for existing consumers.
+export { discoveryFamilyFromText } from './canonical-claims.js';
+import { discoveryFamilyFromText } from './canonical-claims.js';
 
 export interface DiscoveryRecallEntry {
   id: string;
@@ -14,6 +24,20 @@ export interface DiscoveryRecallEntry {
   reason: string;
 }
 
+/**
+ * Roadmap §Phase 4: split emitted-artifact vs canonical-claim metrics.
+ * `artifactFamilies` counts every emitted artifact (current behavior);
+ * `uniqueClaimFamilies` counts canonical claims after duplicate collapse.
+ */
+export interface DiscoveryRecallSummaryV2 {
+  artifactFamilies: Record<string, number>;
+  uniqueClaimFamilies: Record<string, number>;
+  duplicatesCollapsed: number;
+  unresolvedSourceCandidates: number;
+  totalEntries: number;
+  displayedEntries: number;
+}
+
 export interface DiscoveryRecallSummary {
   concreteCandidates: number;
   harnessReadyCandidates: number;
@@ -21,6 +45,8 @@ export interface DiscoveryRecallSummary {
   recoveredFindingCount: number;
   families: Record<string, number>;
   entries: DiscoveryRecallEntry[];
+  /** Emitted-artifact vs canonical-claim split (roadmap §Phase 4). */
+  v2: DiscoveryRecallSummaryV2;
 }
 
 function textOf(candidate: CandidateV2): string {
@@ -34,20 +60,6 @@ function textOf(candidate: CandidateV2): string {
     candidate.blocker,
     candidate.severityRationale,
   ].filter(Boolean).join(' ').toLowerCase();
-}
-
-export function discoveryFamilyFromText(text: string): string {
-  if (
-    /(zero|0|empty).{0,40}(denominator|divisor)|denominator.{0,40}(zero|0)|divide[- ]?by[- ]?zero|division by zero|panic\(0x12\)/i.test(text) &&
-    /(previewwithdraw|previewredeem|maxwithdraw|maxredeem|preview|muldiv|view)/i.test(text)
-  ) {
-    return 'view-zero-denominator';
-  }
-  if (/external call|reentr|callback/i.test(text) && /before|stale|effect/i.test(text)) return 'external-call-ordering';
-  if (/signature|permit|eip-?712|nonce|domain/i.test(text)) return 'signed-action-binding';
-  if (/oracle|price|stale|twap/i.test(text)) return 'oracle-boundary';
-  if (/round|precision|scale|decimal|muldiv|truncate|cast|uint\d+|int\d+/i.test(text)) return 'precision-boundary';
-  return 'other';
 }
 
 function hasConcretePath(candidate: CandidateV2): boolean {
@@ -71,6 +83,14 @@ function isNonReportableConcrete(candidate: CandidateV2): boolean {
 export function summarizeDiscoveryRecall(
   candidates: CandidateV2[],
   findings: FindingV2[] = [],
+  /**
+   * Roadmap §Phase 4: the canonical claim set computed upstream (with the
+   * audit's source context). When omitted, candidates are canonicalized
+   * here without a source context — duplicatesCollapsed/uniqueClaimFamilies
+   * stay accurate, but unresolvedSourceCandidates is 0 because no
+   * policy/content resolution ran.
+   */
+  canonicalClaims?: CanonicalDiscoveryClaim[],
 ): DiscoveryRecallSummary {
   const entries: DiscoveryRecallEntry[] = [];
   const families: Record<string, number> = {};
@@ -125,12 +145,36 @@ export function summarizeDiscoveryRecall(
     });
   }
 
+  const displayed = entries.slice(0, 50);
+
+  // Roadmap §Phase 4: canonical-claim split. artifactFamilies = the
+  // artifact-level family counts above; uniqueClaimFamilies counts each
+  // canonical claim once under its fingerprint family.
+  const claims = canonicalClaims ?? canonicalizeDiscoveryClaims(candidates);
+  const uniqueClaimFamilies: Record<string, number> = {};
+  let unresolvedSourceCandidates = 0;
+  for (const claim of claims) {
+    const family = claimFingerprintForCandidate(claim.candidate).family;
+    uniqueClaimFamilies[family] = (uniqueClaimFamilies[family] ?? 0) + 1;
+    for (const record of claim.sourceEvidence.records) {
+      if (record.status === 'missing' || record.status === 'unsafe') unresolvedSourceCandidates++;
+    }
+  }
+
   return {
     concreteCandidates,
     harnessReadyCandidates,
     nonReportableConcreteCandidates,
     recoveredFindingCount: entries.filter((entry) => entry.kind === 'finding').length,
     families,
-    entries: entries.slice(0, 50),
+    entries: displayed,
+    v2: {
+      artifactFamilies: families,
+      uniqueClaimFamilies,
+      duplicatesCollapsed: candidates.length - claims.length,
+      unresolvedSourceCandidates,
+      totalEntries: entries.length,
+      displayedEntries: displayed.length,
+    },
   };
 }

@@ -1,8 +1,13 @@
 import type { CandidateV2 } from '../agents/coordinator.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
-import { resolveCandidateProvenance } from '../context/source-provenance.js';
 import type { AuditContext, FileContent, FindingV2 } from '../types/index.js';
 import { detectSourceNotLoadedSelfAck, runSourceReadGate } from '../verify/source-read-gate.js';
+import {
+  canonicalizeDiscoveryClaims,
+  candidateMatchesFindingClaim,
+  defaultClaimRank,
+  type CanonicalDiscoveryClaim,
+} from './canonical-claims.js';
 
 const IMPLEMENTATION_EXTENSIONS = ['.sol', '.rs', '.vy'];
 
@@ -209,82 +214,11 @@ function findingPromotionPathKey(finding: FindingV2): string {
   return `${base}::lines:${finding.lines[0]}-${finding.lines[1]}`;
 }
 
-function promotionBaseKey(value: {
-  type: string;
-  file: string;
-  function?: string;
-}): string {
-  return [
-    value.type,
-    value.file,
-    value.function ?? '',
-  ].join('::');
-}
-
-function rangesOverlap(left: [number, number], right: [number, number]): boolean {
-  return left[0] <= right[1] && right[0] <= left[1];
-}
-
-const PROMOTION_SEMANTIC_STOPWORDS = new Set([
-  'this', 'that', 'with', 'from', 'into', 'when', 'where', 'which', 'while',
-  'attacker', 'candidate', 'finding', 'issue', 'vulnerability', 'contract',
-  'function', 'allows', 'allow', 'could', 'would', 'should', 'because',
-]);
-
-function promotionSemanticTokens(parts: Array<string | undefined>): Set<string> {
-  const tokens = parts
-    .filter((part): part is string => Boolean(part))
-    .join(' ')
-    .toLowerCase()
-    .split(/[^a-z0-9_]+/g)
-    .filter((token) => token.length >= 4 && !PROMOTION_SEMANTIC_STOPWORDS.has(token));
-  return new Set(tokens);
-}
-
-function semanticContainment(left: Set<string>, right: Set<string>): number {
-  if (left.size === 0 || right.size === 0) return 0;
-  let shared = 0;
-  for (const token of left) {
-    if (right.has(token)) shared++;
-  }
-  return shared / Math.min(left.size, right.size);
-}
-
-function candidateMatchesExistingFinding(candidate: CandidateV2, finding: FindingV2): boolean {
-  if (promotionBaseKey(candidate) !== promotionBaseKey(finding)) return false;
-
-  if (candidate.lines) return rangesOverlap(candidate.lines, finding.lines);
-
-  const candidateTokens = promotionSemanticTokens([
-    candidate.rootCause,
-    candidate.invariant,
-    candidate.invariantTarget,
-    candidate.hypothesis,
-    candidate.evidence,
-  ]);
-  const findingTokens = promotionSemanticTokens([
-    finding.rootCauseKey,
-    finding.brokenAssumption,
-    finding.description,
-    finding.codeSnippet,
-    finding.invariantTarget,
-  ]);
-
-  // Exact ranges are unavailable or differ slightly across hunters. Within
-  // the same invariant/type + file + function, strong semantic containment
-  // is sufficient to identify the same claim while allowing distinct sinks
-  // with materially different mechanisms to remain separate.
-  return semanticContainment(candidateTokens, findingTokens) >= 0.6;
-}
-
-function candidatesDescribeSamePath(left: CandidateV2, right: CandidateV2): boolean {
-  if (promotionBaseKey(left) !== promotionBaseKey(right)) return false;
-  if (left.lines && right.lines) return rangesOverlap(left.lines, right.lines);
-  return semanticContainment(
-    promotionSemanticTokens([left.rootCause, left.invariant, left.invariantTarget, left.hypothesis, left.evidence]),
-    promotionSemanticTokens([right.rootCause, right.invariant, right.invariantTarget, right.hypothesis, right.evidence]),
-  ) >= 0.6;
-}
+// Roadmap §Phase 4: the pairwise candidate/finding dedup comparators that
+// used to live here (rangesOverlap, candidateMatchesExistingFinding,
+// candidatesDescribeSamePath, promotionSemanticTokens/semanticContainment)
+// moved to the single shared implementation in ./canonical-claims.js.
+// candidateMatchesFindingClaim is the thin wrapper call sites use.
 
 export interface CandidatePromotionScopeContext {
   /**
@@ -307,10 +241,17 @@ export interface CandidatePromotionResult {
   evidenceOnlyCandidates: CandidateV2[];
   /**
    * Promotable candidates whose cited file is outside the declared scope
-   * (undeclared/excluded), or primary-declared but never loaded. Visible
-   * as scope risk, never promotable.
+   * (undeclared/excluded). Visible as scope risk, never promotable.
    */
   outOfScopeCandidates: CandidateV2[];
+  /**
+   * Promotable candidates whose cited source is 'missing' (whole-repo file
+   * never loaded, or primary-declared-but-unloaded under a scoped policy)
+   * or 'unsafe' (citation path fails containment normalization). Forced to
+   * `needs-context` and kept VISIBLE — roadmap §Phase 4: missing/unsafe
+   * claims become needs-context rather than disappearing.
+   */
+  needsContextCandidates: CandidateV2[];
 }
 
 export function promoteHighEvidenceCandidates(
@@ -321,24 +262,10 @@ export function promoteHighEvidenceCandidates(
   scopeContext?: CandidatePromotionScopeContext,
 ): CandidatePromotionResult {
   const existingKeys = new Set(existingFindings.map(findingPromotionPathKey));
-  const bestByInvariantPath = new Map<string, CandidateV2>();
-  const huntersByKey = new Map<string, Set<string>>();
-  const severityRank: Record<string, number> = { critical: 5, high: 4, medium: 3, low: 2, info: 1 };
-  const lifecycleRank: Record<string, number> = {
-    reportable: 7,
-    confirmed: 6,
-    reproduced: 5,
-    'harness-ready': 4,
-    'needs-harness': 3,
-    'needs-context': 2,
-    candidate: 1,
-    falsified: 0,
-  };
-
-  const candidateScore = (candidate: CandidateV2): number =>
-    (severityRank[candidate.severityGuess ?? ''] ?? 0) * 10 +
-    (lifecycleRank[candidate.lifecycleStage ?? 'candidate'] ?? 0) +
-    (candidate.invariantScore ?? 0);
+  const bestByInvariantPath = new Map<string, CanonicalDiscoveryClaim>();
+  // Promotion-lane representative rank — identical shape to the pre-Phase-4
+  // candidateScore (severity × 10 + lifecycle + invariantScore).
+  const candidateScore = defaultClaimRank;
 
   // PRE-PROMOTION SOURCE-READ SELF-ACK GATE (deterministic, zero LLM cost).
   // If the candidate text admits the source wasn't loaded/read, drop it
@@ -348,40 +275,52 @@ export function promoteHighEvidenceCandidates(
   // ledger honest — self-admitted dead leads no longer inflate the count.
   const droppedBySelfAck: Array<{ candidate: CandidateV2; quote: string }> = [];
   const fileContentMap = new Map<string, string>(files.map((f) => [f.path, f.content]));
-  const droppedByMissingFile: CandidateV2[] = [];
-  // PRIMARY-ONLY PROMOTION GATE (roadmap §1.3, release-blocking invariant:
-  // "excluded/evidence-only files can never become reportable primary
-  // findings"). Active only under a scoped policy; whole-repo audits keep
-  // the legacy behavior below (drop when the cited file wasn't loaded).
-  const scopedPolicy = scopeContext?.policy?.scoped ? scopeContext.policy : null;
-  const evidenceContents = scopeContext?.evidenceContents ?? new Map<string, string>();
+  // Roadmap §Phase 4: canonicalize discovery claims BEFORE promotion. One
+  // shared comparator decides which candidates describe the same claim, and
+  // each claim carries a SourceEvidenceStatus resolved through the PR-1
+  // policy/provenance layer. The status drives the gate below:
+  //   resolved-primary / loaded → promotable lane;
+  //   resolved-evidence         → evidenceOnlyCandidates (context-only);
+  //   out-of-scope              → outOfScopeCandidates (visible scope risk);
+  //   missing / unsafe          → needsContextCandidates (needs-context,
+  //                               NEVER silently dropped — replaces the old
+  //                               droppedByMissingFile lane and moves
+  //                               primary-declared-but-unloaded out of the
+  //                               out-of-scope bucket).
+  const claims = canonicalizeDiscoveryClaims(
+    candidates,
+    {
+      policy: scopeContext?.policy ?? null,
+      primaryContents: fileContentMap,
+      evidenceContents: scopeContext?.evidenceContents ?? new Map<string, string>(),
+    },
+    { rank: candidateScore },
+  );
   const evidenceOnlyCandidates: CandidateV2[] = [];
   const outOfScopeCandidates: CandidateV2[] = [];
-  for (const candidate of candidates) {
+  const needsContextCandidates: CandidateV2[] = [];
+  for (const claim of claims) {
+    const candidate = claim.candidate;
     if (!isPromotableCandidate(candidate)) continue;
-    if (scopedPolicy) {
-      const resolution = resolveCandidateProvenance(
-        candidate.file,
-        scopedPolicy,
-        fileContentMap,
-        evidenceContents,
-      );
-      if (resolution.provenance) candidate.provenance = resolution.provenance;
-      if (resolution.corpusRole === 'evidence') {
-        candidate.promotionReason =
-          'Cited file is supporting-evidence under the declared scope — evidence cannot originate a reportable primary finding.';
-        evidenceOnlyCandidates.push(candidate);
-        continue;
-      }
-      if (resolution.corpusRole !== 'primary' || !resolution.provenance) {
-        candidate.promotionReason = resolution.corpusRole === 'primary'
-          ? 'Cited file is primary under the declared scope but its bytes were never loaded — provenance unavailable, not promoted.'
-          : 'Cited file is outside the declared audit scope (undeclared/excluded) — visible as scope risk, not promoted.';
-        outOfScopeCandidates.push(candidate);
-        continue;
-      }
-    } else if (!fileContentMap.has(candidate.file)) {
-      droppedByMissingFile.push(candidate);
+    const evidence = claim.sourceEvidence;
+    if (evidence.provenance) candidate.provenance = evidence.provenance;
+    if (evidence.status === 'resolved-evidence') {
+      candidate.promotionReason = evidence.reason ??
+        'Cited file is supporting-evidence under the declared scope — evidence cannot originate a reportable primary finding.';
+      evidenceOnlyCandidates.push(candidate);
+      continue;
+    }
+    if (evidence.status === 'out-of-scope') {
+      candidate.promotionReason = evidence.reason ??
+        'Cited file is outside the declared audit scope (undeclared/excluded) — visible as scope risk, not promoted.';
+      outOfScopeCandidates.push(candidate);
+      continue;
+    }
+    if (evidence.status === 'missing' || evidence.status === 'unsafe') {
+      candidate.status = 'needs-context';
+      candidate.promotionReason = evidence.reason ??
+        'Cited source could not be resolved — needs context, not promoted.';
+      needsContextCandidates.push(candidate);
       continue;
     }
     const selfAckQuote = detectSourceNotLoadedSelfAck(candidateClaimText(candidate));
@@ -392,17 +331,14 @@ export function promoteHighEvidenceCandidates(
     const exactKey = candidatePromotionPathKey(candidate);
     if (
       existingKeys.has(exactKey) ||
-      existingFindings.some((finding) => candidateMatchesExistingFinding(candidate, finding))
+      existingFindings.some((finding) => candidateMatchesFindingClaim(candidate, finding))
     ) continue;
-    const semanticMatch = [...bestByInvariantPath.entries()]
-      .find(([, existing]) => candidatesDescribeSamePath(candidate, existing));
-    const key = semanticMatch?.[0] ?? exactKey;
-    const hunters = huntersByKey.get(key) ?? new Set<string>();
-    hunters.add(candidate.hunter);
-    huntersByKey.set(key, hunters);
-    const current = bestByInvariantPath.get(key);
-    if (!current || candidateScore(candidate) > candidateScore(current)) {
-      bestByInvariantPath.set(key, candidate);
+    // Claims are already canonical, so no semantic re-merge is needed here;
+    // distinct claims can still share an exact invariant path key (e.g.
+    // overlapping ranges with conflicting root causes), so keep best-of.
+    const current = bestByInvariantPath.get(exactKey);
+    if (!current || candidateScore(candidate) > candidateScore(current.candidate)) {
+      bestByInvariantPath.set(exactKey, claim);
     }
   }
 
@@ -414,11 +350,11 @@ export function promoteHighEvidenceCandidates(
     );
   }
 
-  if (droppedByMissingFile.length > 0) {
+  if (needsContextCandidates.length > 0) {
     console.error(
-      `[PROMOTE] Dropped ${droppedByMissingFile.length} candidate(s) pre-promotion ` +
-      `because the cited file was not loaded/present in scope. First missing file: ` +
-      `${droppedByMissingFile[0].file}`
+      `[PROMOTE] ${needsContextCandidates.length} candidate(s) have missing/unsafe cited ` +
+      `sources — forced to needs-context, kept visible, NOT promoted. ` +
+      `First: ${needsContextCandidates[0].file}`
     );
   }
 
@@ -433,7 +369,7 @@ export function promoteHighEvidenceCandidates(
   if (outOfScopeCandidates.length > 0) {
     console.error(
       `[PROMOTE] ${outOfScopeCandidates.length} candidate(s) cite files outside the declared ` +
-      `audit scope (or primary files never loaded) — visible as scope risk, NOT promotable. ` +
+      `audit scope (undeclared/excluded) — visible as scope risk, NOT promotable. ` +
       `First: ${outOfScopeCandidates[0].file}`
     );
   }
@@ -447,9 +383,12 @@ export function promoteHighEvidenceCandidates(
   // promoted finding's hypothesis-confidence and emit a warning so the
   // falsifier can apply tighter scrutiny.
   const convergencePromotionReasons = new Map<string, string>();
-  for (const [key, hunters] of huntersByKey) {
-    if (hunters.size >= 2 && bestByInvariantPath.has(key)) {
-      const winner = bestByInvariantPath.get(key)!;
+  for (const [key, claim] of bestByInvariantPath) {
+    // Contributing hunters come from the canonical claim merge (rule 5) —
+    // replaces the old per-loop huntersByKey accumulation.
+    const hunters = new Set(claim.contributingHunters);
+    if (hunters.size >= 2) {
+      const winner = claim.candidate;
       convergencePromotionReasons.set(
         key,
         `Convergent hunters (${[...hunters].join(', ')}) on ${winner.file}:${winner.function ?? '?'} — treat as noise indicator, not confidence. ` +
@@ -479,7 +418,8 @@ export function promoteHighEvidenceCandidates(
   const droppedByFileBoundGate: Array<{ candidate: CandidateV2; blocker: string }> = [];
   const promoted: FindingV2[] = [];
 
-  for (const candidate of bestByInvariantPath.values()) {
+  for (const claim of bestByInvariantPath.values()) {
+    const candidate = claim.candidate;
     const key = candidatePromotionPathKey(candidate);
     const convergenceNote = convergencePromotionReasons.get(key);
     const reason = `Promoted from ${candidate.lifecycleStage ?? 'candidate'} because it maps to invariant target ${candidate.invariantTargetId ?? 'n/a'} with score ${candidate.invariantScore ?? 0}.` +
@@ -523,5 +463,5 @@ export function promoteHighEvidenceCandidates(
     );
   }
 
-  return { promoted, evidenceOnlyCandidates, outOfScopeCandidates };
+  return { promoted, evidenceOnlyCandidates, outOfScopeCandidates, needsContextCandidates };
 }
