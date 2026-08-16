@@ -58,6 +58,11 @@ import type { ExecutionProbeResult, InvariantExecutionProbeResult } from './exec
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
 import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
 import { classifyProbeFailure, formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
+import {
+  finalizeFalsificationOutcome,
+  invariantProbeAttemptRecord,
+  type ProofAttemptRecord,
+} from './evidence-ledger.js';
 import { formatLedgerModel, type LedgerModel } from './ledger.js';
 import { analyzeTaintTrace, type TaintTraceResult } from './taint.js';
 import { matchesExcludedAttackClass, type ExcludedAttackClass } from '../context/scope-detector.js';
@@ -961,9 +966,8 @@ export async function falsifyFinding(
       evidence: preserveForTrace(staticFailure.attempts[0]?.evidence),
       deployment_status: deployment.status,
     });
-    return {
+    return finalizeFalsificationOutcome({
       ...finding,
-      falsification: staticFailureWithDeployment,
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
       ...(provenance ? { provenance } : {}),
@@ -982,7 +986,7 @@ export async function falsifyFinding(
               ?? 'deterministic static gate failed',
           }
         : undefined,
-    };
+    }, staticFailureWithDeployment);
   }
 
   // Chain-hunter / path-hunter citation validator. Rejects findings that
@@ -1004,9 +1008,8 @@ export async function falsifyFinding(
       evidence: preserveForTrace(citationFailure.attempts[0]?.evidence),
       deployment_status: deployment.status,
     });
-    return attachProvenance({
+    return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      falsification: failureWithDeployment,
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
       reasoning: finding.reasoning
@@ -1020,7 +1023,7 @@ export async function falsifyFinding(
             resolution_reason: 'failed-validation: invented-graph-citation',
           }
         : undefined,
-    });
+    }, failureWithDeployment));
   }
 
   // Source-read deterministic gate. Reads the candidate's own cited file
@@ -1049,9 +1052,8 @@ export async function falsifyFinding(
       evidence: preserveForTrace(sourceReadFailure.attempts[0]?.evidence),
       deployment_status: deployment.status,
     });
-    return attachProvenance({
+    return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      falsification: failureWithDeployment,
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
       reasoning: finding.reasoning
@@ -1065,7 +1067,7 @@ export async function falsifyFinding(
             resolution_reason: sourceReadFailure.attempts[0]?.description ?? 'source-read gate',
           }
         : undefined,
-    });
+    }, failureWithDeployment));
   }
 
   // CATEGORICAL pre-filter: program-published out-of-scope attack classes.
@@ -1092,25 +1094,20 @@ export async function falsifyFinding(
         method: 'out_of_scope_attack_class_filter',
         excluded_class: excluded.label,
       });
-      return attachProvenance({
-        ...finding,
-        falsification: {
-          finding_id: finding.id,
-          trace_id: spanId,
-          survived: false,
-          status: 'disproved',
-          proofLevel: 'static',
-          attempts: [{
-            method: 'invariant_check',
-            description: `Candidate falls under program-published out-of-scope attack class: ${excluded.label}. Source: ${excluded.evidence}. Categorically excluded by Immunefi customOutOfScopeInformation regardless of mechanism or severity.`,
-            result: 'disproved',
-            evidence: `Class: ${excluded.label}. Trigger phrase from program out-of-scope text: ${excluded.evidence}.`,
-          }],
-        },
-        proofStatus: 'disproved',
+      return attachProvenance(finalizeFalsificationOutcome({ ...finding }, {
+        finding_id: finding.id,
+        trace_id: spanId,
+        survived: false,
+        status: 'disproved',
         proofLevel: 'static',
         reportabilityBlocker: `Out-of-scope attack class (${excluded.label}): ${preserveForTrace(excluded.evidence)}`,
-      });
+        attempts: [{
+          method: 'invariant_check',
+          description: `Candidate falls under program-published out-of-scope attack class: ${excluded.label}. Source: ${excluded.evidence}. Categorically excluded by Immunefi customOutOfScopeInformation regardless of mechanism or severity.`,
+          result: 'disproved',
+          evidence: `Class: ${excluded.label}. Trigger phrase from program out-of-scope text: ${excluded.evidence}.`,
+        }],
+      }));
     }
   }
 
@@ -1146,29 +1143,10 @@ export async function falsifyFinding(
       overlap_ratio: historicalMatch.overlapRatio,
       deployment_status: deployment.status,
     });
-    return attachProvenance({
+    return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      falsification: {
-        finding_id: finding.id,
-        trace_id: spanId,
-        survived: true,
-        status,
-        proofLevel: 'static',
-        deploymentStatus: deployment.status,
-        deploymentEvidence: deployment.evidence,
-        reportabilityBlocker:
-          `AUDIT-REDISCOVERY: this finding pattern is in the protocol's public record (historicalExploitClasses on profile '${protocolEntry?.id ?? 'unknown'}'). Re-discoveries of disclosed exploits are aggregated into the informational section and never auto-promoted to a confirmed bug. Matched class: ${preserveForTrace(historicalMatch.class)}`,
-        attempts: [{
-          method: 'invariant_check',
-          description: `Candidate matches a known historical exploit class on the protocol profile. Re-discovery is informational, not a fresh finding.`,
-          result: 'inconclusive',
-          evidence: matchEvidence,
-        }],
-      },
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
-      reportabilityBlocker:
-        `AUDIT-REDISCOVERY: matches '${preserveForTrace(historicalMatch.class)}' in protocol profile's public exploit-class record.`,
       reasoning: finding.reasoning
         ? {
             ...finding.reasoning,
@@ -1180,7 +1158,23 @@ export async function falsifyFinding(
             resolution_reason: `Audit re-discovery (historical exploit class match)`,
           }
         : undefined,
-    });
+    }, {
+      finding_id: finding.id,
+      trace_id: spanId,
+      survived: true,
+      status,
+      proofLevel: 'static',
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
+      reportabilityBlocker:
+        `AUDIT-REDISCOVERY: this finding pattern is in the protocol's public record (historicalExploitClasses on profile '${protocolEntry?.id ?? 'unknown'}'). Re-discoveries of disclosed exploits are aggregated into the informational section and never auto-promoted to a confirmed bug. Matched class: ${preserveForTrace(historicalMatch.class)}`,
+      attempts: [{
+        method: 'invariant_check',
+        description: `Candidate matches a known historical exploit class on the protocol profile. Re-discovery is informational, not a fresh finding.`,
+        result: 'inconclusive',
+        evidence: matchEvidence,
+      }],
+    }));
   }
 
   // TWO-TIER notABug DEMOTION.
@@ -1239,29 +1233,10 @@ export async function falsifyFinding(
       matched_fields: killTypedMatch.matchedFields,
       deployment_status: deployment.status,
     });
-    return attachProvenance({
+    return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      falsification: {
-        finding_id: finding.id,
-        trace_id: spanId,
-        survived: false,
-        status: 'excluded_notabug',
-        proofLevel: 'static',
-        deploymentStatus: deployment.status,
-        deploymentEvidence: deployment.evidence,
-        reportabilityBlocker: `EXCLUDED-NOTABUG: ${preserveForTrace(ruleRef)}`,
-        attempts: [{
-          method: 'invariant_check',
-          description: `Auto-demoted by high-confidence typed not_a_bug rule (verdict=kill): ${preserveForTrace(ruleRef)}`,
-          result: 'disproved',
-          evidence,
-        }],
-      },
-      proofStatus: 'excluded_notabug',
-      proofLevel: 'static',
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
-      reportabilityBlocker: `EXCLUDED-NOTABUG: ${preserveForTrace(ruleRef)}`,
       reasoning: finding.reasoning
         ? {
             ...finding.reasoning,
@@ -1273,7 +1248,22 @@ export async function falsifyFinding(
             resolution_reason: `Auto-demoted: typed not_a_bug rule '${killTypedMatch.rule.id}' (verdict=kill)`,
           }
         : undefined,
-    });
+    }, {
+      finding_id: finding.id,
+      trace_id: spanId,
+      survived: false,
+      status: 'excluded_notabug',
+      proofLevel: 'static',
+      deploymentStatus: deployment.status,
+      deploymentEvidence: deployment.evidence,
+      reportabilityBlocker: `EXCLUDED-NOTABUG: ${preserveForTrace(ruleRef)}`,
+      attempts: [{
+        method: 'invariant_check',
+        description: `Auto-demoted by high-confidence typed not_a_bug rule (verdict=kill): ${preserveForTrace(ruleRef)}`,
+        result: 'disproved',
+        evidence,
+      }],
+    }));
   }
 
   const proseRules = protocolEntry?.notABug ?? [];
@@ -1320,25 +1310,20 @@ export async function falsifyFinding(
           phrase_hits: tightPhraseHits,
           overlap_ratio: tightOverlap.ratio,
         });
-        return attachProvenance({
-          ...finding,
-          falsification: {
-            finding_id: finding.id,
-            trace_id: spanId,
-            survived: false,
-            status: 'disproved',
-            proofLevel: 'static',
-            attempts: [{
-              method: 'invariant_check',
-              description: `Matches protocol not_a_bug rule that cites authoritative documentation (public docs / audit README / Immunefi exclusion). High-impact framing does not bypass documented design: ${preserveForTrace(matchedRule)}`,
-              result: 'disproved',
-              evidence: `Tight match: phraseHits=${tightPhraseHits}, overlap.ratio=${tightOverlap.ratio.toFixed(2)}. Auto-rejected per documented-design rule.`,
-            }],
-          },
-          proofStatus: 'disproved',
+        return attachProvenance(finalizeFalsificationOutcome({ ...finding }, {
+          finding_id: finding.id,
+          trace_id: spanId,
+          survived: false,
+          status: 'disproved',
           proofLevel: 'static',
           reportabilityBlocker: `Documented design (auto-rejected): ${preserveForTrace(matchedRule)}`,
-        });
+          attempts: [{
+            method: 'invariant_check',
+            description: `Matches protocol not_a_bug rule that cites authoritative documentation (public docs / audit README / Immunefi exclusion). High-impact framing does not bypass documented design: ${preserveForTrace(matchedRule)}`,
+            result: 'disproved',
+            evidence: `Tight match: phraseHits=${tightPhraseHits}, overlap.ratio=${tightOverlap.ratio.toFixed(2)}. Auto-rejected per documented-design rule.`,
+          }],
+        }));
       }
     }
 
@@ -1364,13 +1349,7 @@ export async function falsifyFinding(
         method: 'not_a_bug_context_downgrade',
         matched_rule: preserveForTrace(matchedRule),
       });
-      return attachProvenance({
-        ...finding,
-        falsification: result,
-        proofStatus: result.status,
-        proofLevel: result.proofLevel,
-        reportabilityBlocker: result.reportabilityBlocker,
-      });
+      return attachProvenance(finalizeFalsificationOutcome({ ...finding }, result));
     }
 
     tracer.endSpan(spanId, {
@@ -1379,21 +1358,8 @@ export async function falsifyFinding(
       method: 'not_a_bug_pre_filter',
       matched_rule: preserveForTrace(matchedRule),
     });
-    return attachProvenance({
+    return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      falsification: {
-        finding_id: finding.id,
-        trace_id: spanId,
-        survived: false,
-        status: 'disproved',
-        proofLevel: 'static',
-        attempts: [{
-          method: 'invariant_check',
-          description: `Matches protocol not_a_bug rule: ${preserveForTrace(matchedRule)}`,
-          result: 'disproved',
-          evidence: `Protocol library not_a_bug rule match. This pattern is by design.`,
-        }],
-      },
       reasoning: finding.reasoning
         ? {
             ...finding.reasoning,
@@ -1405,7 +1371,19 @@ export async function falsifyFinding(
             resolution_reason: `Matches protocol library not_a_bug rule`,
           }
         : undefined,
-    });
+    }, {
+      finding_id: finding.id,
+      trace_id: spanId,
+      survived: false,
+      status: 'disproved',
+      proofLevel: 'static',
+      attempts: [{
+        method: 'invariant_check',
+        description: `Matches protocol not_a_bug rule: ${preserveForTrace(matchedRule)}`,
+        result: 'disproved',
+        evidence: `Protocol library not_a_bug rule match. This pattern is by design.`,
+      }],
+    }));
   }
 
   const deploymentDisproval = buildDeploymentContextDisproval(finding, ctx);
@@ -1415,9 +1393,8 @@ export async function falsifyFinding(
       survived: false,
       method: 'deployment_context_pre_filter',
     });
-    return attachProvenance({
+    return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      falsification: deploymentDisproval,
       reasoning: finding.reasoning
         ? {
             ...finding.reasoning,
@@ -1429,7 +1406,7 @@ export async function falsifyFinding(
             resolution_reason: deploymentDisproval.attempts[0].description,
           }
         : undefined,
-    });
+    }, deploymentDisproval));
   }
 
   const taintTrace = analyzeTaintTrace(finding, ctx.callGraph);
@@ -1531,13 +1508,22 @@ export async function falsifyFinding(
       cost_usd: result.costUsd,
     });
 
-    return attachProvenance({
+    // Roadmap §5.3: record each finding-relevant invariant probe as a ledger
+    // attempt BEFORE the falsifier's own outcome record, so the reducer sees
+    // the probe evidence that informed the verdict (and the falsifier record
+    // stays the most recent falsifier-produced entry).
+    const probeRecords: ProofAttemptRecord[] = selectRelevantInvariantProbeResults(
+      finding,
+      ctx.invariantProbeResults,
+      ctx.invariantTargets,
+    ).map((probe) => invariantProbeAttemptRecord(finding, probe, {
+      proofBacked: isProofBackedInvariantFailure(probe),
+      findingSpecific: isFindingSpecificInvariantProbe(finding, probe, ctx.invariantTargets),
+    }));
+
+    return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
       ...(validatedSeverity ? { severity: validatedSeverity } : {}),
-      falsification: parsed,
-      proofStatus: parsed.status,
-      proofLevel: parsed.proofLevel,
-      reportabilityBlocker: parsed.reportabilityBlocker,
       proofObligations: parsed.proofObligations,
       coverageWarnings: parsed.coverageWarnings,
       // Bug #6 fix: prefer the pre-computed deployment.status (ground truth
@@ -1568,7 +1554,7 @@ export async function falsifyFinding(
                   .join('; '),
           }
         : undefined,
-    });
+    }, parsed, probeRecords));
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
 
@@ -1590,26 +1576,23 @@ export async function falsifyFinding(
         error: errorMsg,
       });
 
-      return attachProvenance({
-        ...finding,
-        falsification: {
-          finding_id: finding.id,
-          trace_id: spanId,
-          survived: false,
-          status: 'unassessed',
-          unassessedReason,
-          proofLevel: 'none',
-          attempts: [{
-            method: 'invariant_check',
-            description: isRefusal
-              ? 'Falsification not performed: provider refused the defensive-review request under its policy'
-              : `Falsification not performed: provider call failed (${providerFailure?.kind ?? 'unknown'})`,
-            result: 'inconclusive',
-            evidence: `Error: ${errorMsg}`,
-          }],
-          reportabilityBlocker: `${unassessedReason}: finding was never falsified; rerun the audit or review manually before trusting any verdict on it`,
-        },
-      });
+      return attachProvenance(finalizeFalsificationOutcome({ ...finding }, {
+        finding_id: finding.id,
+        trace_id: spanId,
+        survived: false,
+        status: 'unassessed',
+        unassessedReason,
+        proofLevel: 'none',
+        attempts: [{
+          method: 'invariant_check',
+          description: isRefusal
+            ? 'Falsification not performed: provider refused the defensive-review request under its policy'
+            : `Falsification not performed: provider call failed (${providerFailure?.kind ?? 'unknown'})`,
+          result: 'inconclusive',
+          evidence: `Error: ${errorMsg}`,
+        }],
+        reportabilityBlocker: `${unassessedReason}: finding was never falsified; rerun the audit or review manually before trusting any verdict on it`,
+      }));
     }
 
     tracer.endSpan(spanId, {
@@ -1620,16 +1603,16 @@ export async function falsifyFinding(
       error: errorMsg,
     });
 
-    return attachProvenance({
-      ...finding,
-      falsification: buildValidationIssueResult(
+    return attachProvenance(finalizeFalsificationOutcome(
+      { ...finding },
+      buildValidationIssueResult(
         finding,
         spanId,
         'validator-error',
         'Validator execution failed due to provider/runtime error',
         `Error: ${errorMsg}`,
       ),
-    });
+    ));
   }
 }
 
@@ -1676,16 +1659,6 @@ export async function falsifyAll(
   const results: FindingV2[] = settled.map((s, i) => {
     if (s.status === 'fulfilled') return s.value;
     // Defensive: should never reach here, but if it does, finding is not confirmed.
-    const failed: FindingV2 = {
-      ...findings[i],
-      falsification: buildValidationIssueResult(
-        findings[i],
-        '',
-        'validator-error',
-        'Falsification promise rejected unexpectedly',
-        s.reason instanceof Error ? s.reason.message : String(s.reason),
-      ),
-    };
     // Keep provenance attached even on the defensive error path when the
     // cited file's bytes were loaded under a scoped policy.
     const provenance = ctx.accessPolicy?.scoped
@@ -1696,7 +1669,16 @@ export async function falsifyAll(
           ctx.evidenceContentMap,
         ).provenance
       : undefined;
-    return provenance ? { ...failed, provenance } : failed;
+    return finalizeFalsificationOutcome(
+      { ...findings[i], ...(provenance ? { provenance } : {}) },
+      buildValidationIssueResult(
+        findings[i],
+        '',
+        'validator-error',
+        'Falsification promise rejected unexpectedly',
+        s.reason instanceof Error ? s.reason.message : String(s.reason),
+      ),
+    );
   });
 
   const survived = results.filter((f) => {

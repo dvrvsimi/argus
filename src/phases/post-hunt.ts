@@ -8,6 +8,12 @@ import { runVerificationPreflight } from './verification-preflight.js';
 import { buildFalsificationContext } from './falsification-prep.js';
 import { falsifyAll } from '../verify/falsifier.js';
 import {
+  appendProofAttempt,
+  pocAttemptRecord,
+  reduceFindingEvidence,
+  seedEvidenceFromFalsification,
+} from '../verify/evidence-ledger.js';
+import {
   generateAllPoCs,
   findClaimBoundPoCObservation,
   hasExplicitPoCAssertion,
@@ -507,27 +513,34 @@ export function applyPoCResultsToFindings(
 
     finding.falsification.attempts.push(attempt);
 
+    // Roadmap §5.3: record the PoC attempt in the evidence ledger and let
+    // the reducer derive every status field — this loop no longer mutates
+    // proof labels directly. The ledger is seeded from the existing
+    // falsification outcome when the finding carries no recorded attempts
+    // (e.g. deserialized or hand-built findings).
+    const priorStatus = finding.falsification.status;
+    const seeded = finding.proofAttempts?.length
+      ? finding.proofAttempts
+      : seedEvidenceFromFalsification(finding);
+    const attempts = appendProofAttempt(seeded, pocAttemptRecord(finding, result, executableProof));
+    const derived = reduceFindingEvidence(finding, attempts);
+
     if (
       executableProof &&
-      (finding.falsification.status === 'needs-poc' || finding.falsification.status === 'triage')
+      derived.status === 'confirmed' &&
+      (priorStatus === 'needs-poc' || priorStatus === 'triage')
     ) {
-      finding.falsification.status = 'confirmed';
-      finding.falsification.survived = true;
-      finding.falsification.proofLevel = 'executable';
-      finding.falsification.reportabilityBlocker = undefined;
-      finding.proofStatus = 'confirmed';
-      finding.proofLevel = 'executable';
-      finding.reportabilityBlocker = undefined;
       promoted++;
-      continue;
     }
 
-    if (executableProof && finding.falsification.status === 'confirmed') {
-      finding.falsification.proofLevel = 'executable';
-      finding.falsification.reportabilityBlocker = undefined;
-      finding.proofLevel = 'executable';
-      finding.reportabilityBlocker = undefined;
-    }
+    finding.proofAttempts = attempts;
+    finding.falsification.status = derived.status;
+    finding.falsification.survived = derived.survived;
+    finding.falsification.proofLevel = derived.proofLevel;
+    finding.falsification.reportabilityBlocker = derived.reportabilityBlocker;
+    finding.proofStatus = derived.status;
+    finding.proofLevel = derived.proofLevel;
+    finding.reportabilityBlocker = derived.reportabilityBlocker;
 
     // Generation, eligibility, compilation, structure, and execution failures
     // are inconclusive. PoCResult currently carries no executed,

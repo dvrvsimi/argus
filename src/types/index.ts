@@ -972,6 +972,13 @@ export interface FindingV2 extends Finding {
    * file's bytes were loaded; omitted otherwise.
    */
   provenance?: SourceProvenance;
+  /**
+   * Append-only evidence ledger (roadmap §5.3). Falsifier outcomes, PoC
+   * attempts, and invariant-probe results are RECORDED here as discriminated
+   * proof attempts; `reduceFindingEvidence` derives the finding's status
+   * fields from it. Entries are appended, never mutated or removed.
+   */
+  proofAttempts?: import('../verify/evidence-ledger.js').ProofAttemptRecord[];
 }
 
 export type EvidenceClass = 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';
