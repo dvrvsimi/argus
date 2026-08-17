@@ -943,6 +943,12 @@ export interface FindingV2 extends Finding {
   /** Normalized invariant target this finding claims to break. */
   invariantTargetId?: string;
   invariantTarget?: string;
+  /**
+   * Canonical discovery claim id (roadmap §Phase 4) this finding was
+   * promoted from — joins the finding (and its evidence-ledger binding via
+   * claimHashForFinding) back to canonical_claims in the report.
+   */
+  claimId?: string;
   /** Falsification lifecycle state independent from bounty/reportability policy. */
   proofStatus?: FalsificationStatus;
   /** Strongest proof class attached to this finding. */

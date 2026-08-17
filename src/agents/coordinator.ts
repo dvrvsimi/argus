@@ -79,6 +79,7 @@ import {
 } from '../verify/notabug-matcher.js';
 import {
   canonicalizeDiscoveryClaims,
+  normalizeLineRange,
   type CanonicalDiscoveryClaim,
 } from '../phases/canonical-claims.js';
 
@@ -2507,9 +2508,7 @@ async function runMetaHunterCall(
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, 0),
     );
-    const candidates = parsedOutput.candidates.map(raw =>
-      rawCandidateToV2(raw, config.type, 0, batchIdx),
-    );
+    const candidates = rawCandidatesToV2(parsedOutput.candidates, config.type, 0, batchIdx, 'm');
     const rejections: PriorRejection[] = [];
 
     for (const f of findings) {
@@ -2653,9 +2652,7 @@ async function runTargetedDiscoveryCall(
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, 0),
     );
-    const candidates = parsedOutput.candidates.map(raw =>
-      rawCandidateToV2(raw, config.type, 0, taskIdx),
-    );
+    const candidates = rawCandidatesToV2(parsedOutput.candidates, config.type, 0, taskIdx, 't');
     const rejections: PriorRejection[] = [];
 
     for (const f of findings) {
@@ -2850,9 +2847,7 @@ async function runSingleHunterCall(
     const findings = parsedOutput.findings.map(raw =>
       rawFindingToV2(raw, context, config.type, round),
     );
-    const candidates = parsedOutput.candidates.map(raw =>
-      rawCandidateToV2(raw, config.type, round, batchIdx),
-    );
+    const candidates = rawCandidatesToV2(parsedOutput.candidates, config.type, round, batchIdx, 'h');
     const rejections: PriorRejection[] = [];
 
     // Log each finding as a span
@@ -2983,22 +2978,47 @@ function rawFindingToV2(
   return finding;
 }
 
+/**
+ * Raw → V2 candidate conversion (release-blocker fix): candidate IDs are
+ * namespaced AT CONVERSION TIME with hunter + round + batch
+ * (`${hunter}_r${round}_b${batch}_${emittedId}`). Hunters all emit
+ * unnamespaced ids ('CAND-001', …) that collide across hunters/rounds;
+ * assigning globally-unique artifact ids HERE — before the single
+ * canonicalization boundary — means every downstream reference (canonical
+ * claims, contributions, leads, promoted findings, serialization) shares the
+ * same unique id and no post-hoc representative-only rewrite can desync
+ * claims from pipeline candidates.
+ *
+ * Line ranges are also normalized at conversion (positive integers, ordered
+ * bounds, non-finite rejected) so every downstream consumer sees clean spans.
+ */
 function rawCandidateToV2(
   raw: RawCandidate,
   hunterType: string,
   round: number,
   batch: number,
+  /** Occurrence index of this emitted id within the batch — 0 unless the
+   * model repeated the same emitted id in one batch. */
+  occurrence = 0,
+  /** Lane discriminator (review fix): round 0 is shared by lanes with
+   * INDEPENDENT batch counters — targeted discovery passes the global
+   * taskIdx while meta hunters pass a per-hunter batchIdx, and a targeted
+   * task can itself be typed 'chain-hunter'. Without the lane letter both
+   * lanes emit `chain-hunter_r0_b0_CAND-001` and the id-keyed
+   * claimId/policy maps silently overwrite. */
+  lane: 'm' | 't' | 'h' = 'h',
 ): CandidateV2 {
+  const range = normalizeLineRange(
+    raw.location.line ? [raw.location.line, raw.location.endLine ?? raw.location.line] : undefined,
+  );
   return {
-    id: raw.id,
+    id: `${hunterType}_r${round}_b${lane}${batch}_${raw.id}${occurrence > 0 ? `~${occurrence + 1}` : ''}`,
     type: raw.type,
     status: raw.status,
     severityGuess: raw.severityGuess,
     file: raw.location.file,
     function: raw.location.function,
-    lines: raw.location.line
-      ? [raw.location.line, raw.location.endLine ?? raw.location.line]
-      : undefined,
+    lines: range ? [range.start, range.end] : undefined,
     hypothesis: raw.hypothesis,
     evidence: raw.evidence,
     nextProbe: raw.nextProbe,
@@ -3018,6 +3038,30 @@ function rawCandidateToV2(
     round,
     batch,
   };
+}
+
+/**
+ * Convert one hunter call's raw candidates with globally-unique ids.
+ * Emitted ids are unique per (hunter, round, batch) after namespacing; a
+ * model that repeats an id WITHIN one batch gets a `~N` occurrence suffix so
+ * uniqueness holds even against malformed output.
+ *
+ * Exported for tests that verify the raw-conversion identity contract
+ * (release-blocker fix 1).
+ */
+export function rawCandidatesToV2(
+  raws: RawCandidate[],
+  hunterType: string,
+  round: number,
+  batch: number,
+  lane: 'm' | 't' | 'h' = 'h',
+): CandidateV2[] {
+  const occurrences = new Map<string, number>();
+  return raws.map((raw) => {
+    const occurrence = occurrences.get(raw.id) ?? 0;
+    occurrences.set(raw.id, occurrence + 1);
+    return rawCandidateToV2(raw, hunterType, round, batch, occurrence, lane);
+  });
 }
 
 function candidateToPriorCandidate(candidate: CandidateV2): PriorCandidate {
@@ -3123,10 +3167,17 @@ function deduplicatePriorCandidates(candidates: PriorCandidate[]): PriorCandidat
  * returns RAW candidates and the orchestrator canonicalizes once, after
  * invariant enrichment, with source context. Retained as an exported
  * utility for standalone callers/tests that need a representative-only view.
+ *
+ * Release-blocker fix: the post-hoc `ensureUniqueCandidateIds` rewrite was
+ * REMOVED — suffixing representative ids after canonicalization desynced
+ * them from canonicalClaims[].candidate / mergedCandidateIds / contribution
+ * ids. Candidate ids are globally unique by construction now (namespaced at
+ * raw-conversion time with hunter+round+batch); standalone callers should
+ * pass pipeline-produced candidates.
  */
 export function deduplicateCandidates(candidates: CandidateV2[]): CandidateV2[] {
   const claims = canonicalizeDiscoveryClaims(candidates, undefined, { rank: candidateDedupScore });
-  return ensureUniqueCandidateIds(claims.map((claim) => claim.candidate));
+  return claims.map((claim) => claim.candidate);
 }
 
 function candidateDedupScore(candidate: CandidateV2): number {
@@ -3146,19 +3197,6 @@ function candidateDedupScore(candidate: CandidateV2): number {
     (candidate.rootCause ? 1 : 0) +
     (candidate.invariant ? 1 : 0) +
     (candidate.falsificationCondition ? 1 : 0);
-}
-
-export function ensureUniqueCandidateIds(candidates: CandidateV2[]): CandidateV2[] {
-  const seen = new Map<string, number>();
-  return candidates.map((candidate) => {
-    const count = seen.get(candidate.id) ?? 0;
-    seen.set(candidate.id, count + 1);
-    if (count === 0) return candidate;
-    return {
-      ...candidate,
-      id: `${candidate.id}-${count + 1}`,
-    };
-  });
 }
 
 // ─── Final Deduplication ────────────────────────────────────────────────────

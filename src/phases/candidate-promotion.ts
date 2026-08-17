@@ -2,7 +2,8 @@ import type { CandidateV2 } from '../agents/coordinator.js';
 import type { AuditContext, FileContent, FindingV2 } from '../types/index.js';
 import { detectSourceNotLoadedSelfAck, runSourceReadGate } from '../verify/source-read-gate.js';
 import {
-  candidateMatchesFindingClaim,
+  claimFingerprintsMatch,
+  claimFingerprintForFinding,
   defaultClaimRank,
   type CanonicalDiscoveryClaim,
 } from './canonical-claims.js';
@@ -127,6 +128,9 @@ function promoteCandidateToFinding(
   candidate: CandidateV2,
   context: AuditContext,
   files: FileContent[],
+  /** The canonical claim being promoted — carries claimId (evidence binding)
+   * and the claim-level policy reduction (runtime-blocker union). */
+  claim?: CanonicalDiscoveryClaim,
 ): FindingV2 {
   const snippet = extractCandidateSnippet(candidate, files);
   const line = candidate.lines?.[0] ?? 1;
@@ -134,6 +138,14 @@ function promoteCandidateToFinding(
   const severity = (candidate.severityGuess ?? 'medium') as FindingV2['severity'];
   const type = candidate.type as FindingV2['type'];
   const id = `candidate-${slugify(candidate.id).slice(0, 72)}`;
+  // Runtime blockers reduce to the CLAIM level (release-blocker fix): a
+  // merged-out contributor's runtimeDependency must surface on the promoted
+  // finding even when the representative carries none.
+  const runtimeDependencies = claim?.policy.runtimeDependencies.length
+    ? claim.policy.runtimeDependencies
+    : candidate.runtimeDependency
+      ? [candidate.runtimeDependency]
+      : [];
 
   const finding: FindingV2 = {
     id,
@@ -155,7 +167,7 @@ function promoteCandidateToFinding(
     prerequisites: [
       candidate.actor ? `Actor: ${candidate.actor}` : '',
       candidate.controlledVariables?.length ? `Controlled variables: ${candidate.controlledVariables.join(', ')}` : '',
-      candidate.runtimeDependency ? `Runtime dependency: ${candidate.runtimeDependency}` : '',
+      ...runtimeDependencies.map((dependency) => `Runtime dependency: ${dependency}`),
     ].filter(Boolean),
     recommendation: `Resolve the candidate root cause and add a regression test that falsifies this path: ${candidate.falsificationCondition ?? candidate.nextProbe}`,
     references: [`promoted from candidate ${candidate.id}`],
@@ -182,6 +194,10 @@ function promoteCandidateToFinding(
     },
     invariantTargetId: candidate.invariantTargetId,
     invariantTarget: candidate.invariantTarget,
+    // Roadmap §Phase 4 (release-blocker fix): the promoted finding carries
+    // its canonical claim id so evidence records (claimHash binding) and the
+    // report join back to canonical_claims.
+    ...(claim ? { claimId: claim.claimId } : {}),
     // Roadmap §1.3: provenance resolved at the promotion gate propagates
     // onto the finding so reportability can always be traced back to the
     // scoped corpus role + content hash of the cited file.
@@ -192,9 +208,16 @@ function promoteCandidateToFinding(
   return finding;
 }
 
-function candidatePromotionPathKey(candidate: CandidateV2): string {
+function claimPromotionPathKey(claim: CanonicalDiscoveryClaim): string {
+  // Review fix (boundary purity): the invariant component comes from the
+  // claim's FROZEN fingerprint — never from `candidate.invariantTargetId`,
+  // which post-boundary reannotation may have re-linked. File/function/lines
+  // are not mutated after the canonicalization boundary, so reading them
+  // from the representative keeps this key byte-comparable with
+  // findingPromotionPathKey (findings carry the pre-normalization spelling).
+  const candidate = claim.candidate;
   const base = [
-    candidate.invariantTargetId ?? candidate.type,
+    claim.fingerprint.invariantId ?? candidate.type,
     candidate.file,
     candidate.function ?? '',
   ].join('::');
@@ -216,7 +239,9 @@ function findingPromotionPathKey(finding: FindingV2): string {
 // used to live here (rangesOverlap, candidateMatchesExistingFinding,
 // candidatesDescribeSamePath, promotionSemanticTokens/semanticContainment)
 // moved to the single shared implementation in ./canonical-claims.js.
-// candidateMatchesFindingClaim is the thin wrapper call sites use.
+// Promotion calls claimFingerprintsMatch/claimFingerprintForFinding directly
+// with the claim's FROZEN fingerprint (never a recomputation from the
+// possibly-reannotated representative).
 //
 // Phase 4 rework: promotion no longer canonicalizes. It consumes THE
 // canonical claim set built once by the orchestrator (after invariant
@@ -317,17 +342,54 @@ export function promoteHighEvidenceCandidates(
       outOfScopeCandidates.push(candidate);
       continue;
     }
+    // KNOWN-RISK GATES consult the CLAIM-LEVEL reduction (release-blocker
+    // fix), not just the representative: a merged-out contributor's
+    // authoritative notABug/audit-rediscovery match blocks auto-promotion of
+    // the whole claim (roadmap: historical/public rediscovery and
+    // authoritative notABug matches cannot auto-promote when ANY contributor
+    // matches). Blocked claims stay visible with a reason — never silently
+    // dropped.
+    if (candidate.auditRediscoveryMatch || candidate.notABugRuleMatch) {
+      candidate.promotionReason = candidate.auditRediscoveryMatch
+        ? `Not promoted: audit-rediscovery match (${candidate.auditRediscoveryMatch.matchedClass}) — known-risk candidates cannot auto-promote.`
+        : `Not promoted: authoritative not-a-bug rule match (${candidate.notABugRuleMatch?.ruleId}) — known-risk candidates cannot auto-promote.`;
+      continue;
+    }
+    if (claim.policy.anyAuthoritativeKnownRisk) {
+      candidate.promotionReason =
+        `Withheld: claim-level known risk — contributor(s) ${claim.policy.knownRiskContributorIds.join(', ')} ` +
+        `matched ${claim.policy.knownRiskKinds.join('/')} (roadmap: a known-risk contributor blocks claim auto-promotion).`;
+      continue;
+    }
     if (!isPromotableCandidate(candidate)) continue;
     const selfAckQuote = detectSourceNotLoadedSelfAck(candidateClaimText(candidate));
     if (selfAckQuote) {
       droppedBySelfAck.push({ candidate, quote: selfAckQuote });
       continue;
     }
-    const exactKey = candidatePromotionPathKey(candidate);
-    if (
-      existingKeys.has(exactKey) ||
-      existingFindings.some((finding) => candidateMatchesFindingClaim(candidate, finding))
-    ) continue;
+    const exactKey = claimPromotionPathKey(claim);
+    // The canonical comparator decides candidate-vs-existing-finding
+    // identity (release-blocker fix): an exact existing-finding key hit
+    // alone no longer silently drops the claim. Comparator-DISTINCT claims
+    // that collide on the exact key go to the VISIBLE withheld bucket.
+    // The comparator runs on the claim's FROZEN fingerprint (review fix):
+    // recomputing it from the representative would pick up post-boundary
+    // reannotation and could desync this decision from the claim's identity.
+    const matchingFinding = existingFindings.find((finding) =>
+      claimFingerprintsMatch(claim.fingerprint, claimFingerprintForFinding(finding)));
+    if (matchingFinding) {
+      candidate.promotionReason =
+        `Not promoted: canonical comparator matches existing finding '${matchingFinding.id}' ` +
+        `(duplicate of an already-reported claim).`;
+      continue;
+    }
+    if (existingKeys.has(exactKey)) {
+      candidate.promotionReason =
+        `Withheld: collides-with-existing-finding — exact invariant path key '${exactKey}' is already reported ` +
+        `by an existing finding, but the canonical comparator keeps this claim distinct (root-cause/sink conflict) — visible, not promoted.`;
+      withheldPathCollisionCandidates.push(candidate);
+      continue;
+    }
     // Claims are already canonical, so no semantic re-merge happens here.
     // Distinct claims can still share an exact invariant path key (e.g.
     // overlapping ranges with conflicting root causes): keep the
@@ -428,14 +490,14 @@ export function promoteHighEvidenceCandidates(
 
   for (const claim of bestByInvariantPath.values()) {
     const candidate = claim.candidate;
-    const key = candidatePromotionPathKey(candidate);
+    const key = claimPromotionPathKey(claim);
     const convergenceNote = convergencePromotionReasons.get(key);
     const reason = `Promoted from ${candidate.lifecycleStage ?? 'candidate'} because it maps to invariant target ${candidate.invariantTargetId ?? 'n/a'} with score ${candidate.invariantScore ?? 0}.` +
       (convergenceNote ? ` [CONVERGENT-HUNTER-NOISE] ${convergenceNote}` : '');
     const finding = promoteCandidateToFinding({
       ...candidate,
       promotionReason: reason,
-    }, context, files);
+    }, context, files, claim);
 
     // runSourceReadGate runs selfAck (cheap, already passed once but
     // harmless to re-check on the full FindingV2 shape) then iterates

@@ -42,7 +42,7 @@ import type { Verdict, VerdictStatus } from './feedback/verdicts.js';
 import type { InvariantExecutionProbeResult } from './verify/execution.js';
 
 // Coordinator (Phase 5)
-import { runCoordinator, ensureUniqueCandidateIds, type CandidateV2, type HunterOutputIssue } from './agents/coordinator.js';
+import { runCoordinator, type CandidateV2, type HunterOutputIssue } from './agents/coordinator.js';
 
 // Circuit Breaker (Phase 6)
 import { CircuitBreaker } from './breaker/rules.js';
@@ -135,6 +135,7 @@ import { filterScope } from './scope-filter.js';
 import {
   buildInvariantTargets,
   enrichCandidatesWithInvariantLinks,
+  reannotateClaimRepresentatives,
   type InvariantTarget,
 } from './invariants/targets.js';
 import type { InvariantProbePlan } from './invariants/probe-planner.js';
@@ -1182,8 +1183,13 @@ export function generateMarkdownReport(
   lines.push(`**Candidate ledger:** ${candidates.length} unconfirmed attack path${candidates.length === 1 ? '' : 's'} preserved for follow-up`);
   const needsContextWithheld = scopeWithheldCandidates.needsContext ?? [];
   const pathCollisionWithheld = scopeWithheldCandidates.pathCollision ?? [];
-  if (scopeWithheldCandidates.evidenceOnly.length > 0 || scopeWithheldCandidates.outOfScope.length > 0 || needsContextWithheld.length > 0 || pathCollisionWithheld.length > 0) {
-    lines.push(`**Scope gate:** ${scopeWithheldCandidates.evidenceOnly.length} evidence-only + ${scopeWithheldCandidates.outOfScope.length} out-of-scope + ${needsContextWithheld.length} needs-context (missing/unsafe source) + ${pathCollisionWithheld.length} path-collision-withheld candidate(s) not promoted (visible below — never reportable primary findings)`);
+  if (scopeWithheldCandidates.evidenceOnly.length > 0 || scopeWithheldCandidates.outOfScope.length > 0 || needsContextWithheld.length > 0) {
+    lines.push(`**Scope gate:** ${scopeWithheldCandidates.evidenceOnly.length} evidence-only + ${scopeWithheldCandidates.outOfScope.length} out-of-scope + ${needsContextWithheld.length} needs-context (missing/unsafe source) candidate(s) not promoted (visible below — never reportable primary findings)`);
+  }
+  // Review fix (medium 18): the path-collision count is a PROMOTION
+  // PRIORITIZATION outcome, not a scope-gate outcome — its own counter.
+  if (pathCollisionWithheld.length > 0) {
+    lines.push(`**Promotion prioritization:** ${pathCollisionWithheld.length} path-collision-withheld candidate(s) — distinct canonical claims sharing an invariant path key with a higher-scored claim (visible below, not promoted)`);
   }
   lines.push(`**Discovery recall lane:** ${discoveryRecall.concreteCandidates} concrete candidate(s), ${discoveryRecall.harnessReadyCandidates} harness-ready, ${discoveryRecall.nonReportableConcreteCandidates} concrete non-reportable lead(s) preserved`);
   // Roadmap §Phase 4: emitted-artifact vs canonical-claim split.
@@ -1929,6 +1935,22 @@ export interface AuditResult {
    * silently dropped.
    */
   needsContextCandidates: CandidateV2[];
+  /**
+   * Distinct canonical claims the comparator kept distinct but that lost the
+   * promotion path-key prioritization cap (roadmap §Phase 4 rework). Visible
+   * with a reason — never silently discarded.
+   */
+  withheldPathCollisionCandidates: CandidateV2[];
+  /**
+   * THE canonical claim set (roadmap §Phase 4): claimIds, fingerprints,
+   * representatives, FULL structured contributions (the in-memory list is
+   * uncapped — unlike the JSON report's 25-per-claim serialization cap), and
+   * the claim-level policy reductions. Exposed so the programmatic result is
+   * not weaker than the JSON report.
+   */
+  canonicalClaims: CanonicalDiscoveryClaim[];
+  /** Raw emitted candidate artifacts before the canonical collapse. */
+  rawCandidates: CandidateV2[];
   /** Durable discovery leads from hunters and deterministic detectors. */
   leadQueue: LeadQueueEntry[];
   /** Findings that survived falsification and aren't demoted. */
@@ -3442,30 +3464,23 @@ export async function audit(
       effortProfile,
     });
     // Roadmap §Phase 4 (rework): the coordinator returns RAW candidates — no
-    // destructive reduction upstream. Invariant enrichment runs FIRST
-    // (lead-derived invariant targets feed back into the links), because
-    // enrichment assigns invariantTarget/invariantTargetId — the sink
-    // identity the claim comparator vets on. Then ONE canonicalization
-    // boundary collapses claims with the audit's source context. Every
-    // downstream consumer — lead queue, promotion, recall accounting,
-    // reporting — reads this same claim set.
+    // destructive reduction upstream. Candidate ids are globally unique by
+    // construction (namespaced at raw-conversion time with hunter+round+
+    // batch, release-blocker fix), so claims, contributions, leads, promoted
+    // findings, and serialization all share the same ids — no post-hoc
+    // representative-only id rewrite exists anymore.
+    //
+    // ORDERING INVARIANT (release-blocker fix): canonicalize FIRST on the
+    // once-enriched raw set — BASE invariant enrichment only, never
+    // lead-feedback enrichment — so raw duplicates and provisional
+    // lead-derived targets cannot influence claim identity
+    // (invariantTarget/Id, lifecycle, score). Leads and lead-derived
+    // invariant targets are derived FROM the canonical claims afterwards and
+    // attach via claimId; the post-boundary re-annotation below refreshes
+    // representative lifecycle/score/target links but never feeds back into
+    // fingerprints or claimIds.
     const rawCandidates = coordResult.candidates;
-    let enrichedCandidates = enrichCandidatesWithInvariantLinks(rawCandidates, invariantTargets);
-    // KNOWN LIMITATION (documented, not fixed): this provisional queue is
-    // built from pre-canonicalization candidates, so raw duplicates crowd it
-    // (and its derived probe targets) until the canonical queue below
-    // replaces it. Impact is narrow — duplicates produce near-identical
-    // leads that dedupeLeadQueue collapses — so the churn is accepted.
-    const provisionalLeadQueue = buildLeadQueue(context, enrichedCandidates);
-    let leadInvariantTargets = leadQueueToInvariantTargets(provisionalLeadQueue);
-    let bugFindingInvariantTargets = [...invariantTargets, ...leadInvariantTargets];
-    if (leadInvariantTargets.length > 0) {
-      context.invariantTargets = bugFindingInvariantTargets;
-      enrichedCandidates = enrichCandidatesWithInvariantLinks(enrichedCandidates, bugFindingInvariantTargets);
-      leadInvariantTargets = leadQueueToInvariantTargets(buildLeadQueue(context, enrichedCandidates));
-      bugFindingInvariantTargets = [...invariantTargets, ...leadInvariantTargets];
-      context.invariantTargets = bugFindingInvariantTargets;
-    }
+    const enrichedCandidates = enrichCandidatesWithInvariantLinks(rawCandidates, invariantTargets);
     const canonicalClaims = canonicalizeDiscoveryClaims(enrichedCandidates, {
       policy: activeRepositoryAccessPolicy,
       primaryContents: new Map(loadedFiles.map((file) => [file.path, file.content])),
@@ -3473,15 +3488,27 @@ export async function audit(
     });
     coordResult.rawCandidates = rawCandidates;
     coordResult.canonicalClaims = canonicalClaims;
-    coordResult.candidates = ensureUniqueCandidateIds(canonicalClaims.map((claim) => claim.candidate));
+    coordResult.candidates = canonicalClaims.map((claim) => claim.candidate);
     const claimIdByCandidateId = new Map(
-      coordResult.candidates.map((candidate, index) => [candidate.id, canonicalClaims[index].claimId]),
+      canonicalClaims.map((claim) => [claim.candidate.id, claim.claimId]),
+    );
+    // Claim-level policy reductions keyed by representative id — the lead
+    // queue's known-risk/runtime gates consult the CLAIM reduction, not just
+    // the representative (a merged-out contributor's authoritative
+    // notABug/audit-rediscovery match still annotates the lead).
+    const claimPolicyByCandidateId = new Map(
+      canonicalClaims.map((claim) => [claim.candidate.id, claim.policy]),
     );
     // The durable lead queue consumes the canonical claim representatives.
-    let leadQueue = buildLeadQueue(context, coordResult.candidates, claimIdByCandidateId);
-    leadInvariantTargets = leadQueueToInvariantTargets(leadQueue);
-    bugFindingInvariantTargets = [...invariantTargets, ...leadInvariantTargets];
+    const leadQueue = buildLeadQueue(context, coordResult.candidates, claimIdByCandidateId, claimPolicyByCandidateId);
+    const leadInvariantTargets = leadQueueToInvariantTargets(leadQueue);
+    const bugFindingInvariantTargets = [...invariantTargets, ...leadInvariantTargets];
     context.invariantTargets = bugFindingInvariantTargets;
+    // Post-boundary representative re-annotation against the FINAL target
+    // set (incl. lead-derived targets). Allowed only because its outputs
+    // never feed back into claim identity; stale pipeline-assigned target
+    // references (absent from the final set) are re-linked.
+    reannotateClaimRepresentatives(canonicalClaims, bugFindingInvariantTargets);
     log(`[LEADS] ${leadQueue.length} durable lead(s), ${leadInvariantTargets.length} lead-derived probe target(s)`);
     // Promotion consumes the canonical claim set directly (roadmap §Phase 4
     // rework): every claim already carries its resolved SourceEvidenceStatus
@@ -3924,6 +3951,9 @@ export async function audit(
       evidenceOnlyCandidates: coordResult.evidenceOnlyCandidates ?? [],
       outOfScopeCandidates: coordResult.outOfScopeCandidates ?? [],
       needsContextCandidates: coordResult.needsContextCandidates ?? [],
+      withheldPathCollisionCandidates: coordResult.withheldPathCollisionCandidates ?? [],
+      canonicalClaims,
+      rawCandidates: coordResult.rawCandidates ?? [],
       leadQueue,
       confirmedFindings: activeConfirmed,
       findingsByStatus: {

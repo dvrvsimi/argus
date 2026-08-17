@@ -5,6 +5,7 @@ import {
   type CallResolutionIndex,
 } from '../context/relational/call-resolution.js';
 import type { InvariantTarget, InvariantProbeType } from '../invariants/targets.js';
+import type { ClaimPolicyReduction } from './canonical-claims.js';
 import type { AuditContext, RelationalGraph, RelationalNode } from '../types/index.js';
 import { envPositiveInt } from '../utils/env.js';
 
@@ -93,8 +94,13 @@ function clamp01(value: number): number {
   return Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
 }
 
-function lifecycleForCandidate(candidate: CandidateV2): LeadLifecycle {
-  if (candidate.auditRediscoveryMatch || candidate.notABugRuleMatch) return 'annotated-known-risk';
+function lifecycleForCandidate(candidate: CandidateV2, claimPolicy?: ClaimPolicyReduction): LeadLifecycle {
+  // The known-risk gate consults the CLAIM-LEVEL reduction (release-blocker
+  // fix): a merged-out contributor's authoritative notABug/audit-rediscovery
+  // match annotates the lead even when the representative is clean.
+  if (candidate.auditRediscoveryMatch || candidate.notABugRuleMatch || claimPolicy?.anyAuthoritativeKnownRisk) {
+    return 'annotated-known-risk';
+  }
   if (candidate.status === 'needs-context') return 'needs-context';
   return candidate.status === 'needs-poc' ? 'needs-proof' : 'open';
 }
@@ -180,7 +186,7 @@ function withDiscoveryScore(entry: LeadQueueEntry): LeadQueueEntry {
   return { ...entry, scoreBreakdown, discoveryScore: discoveryScore(entry) };
 }
 
-function candidateObligations(candidate: CandidateV2): ProofObligation[] {
+function candidateObligations(candidate: CandidateV2, claimPolicy?: ClaimPolicyReduction): ProofObligation[] {
   const obligations: ProofObligation[] = [
     {
       kind: 'path-feasibility',
@@ -207,20 +213,31 @@ function candidateObligations(candidate: CandidateV2): ProofObligation[] {
       evidence: candidate.impactAsset,
     },
   ];
-  if (candidate.runtimeDependency) {
+  // Runtime blockers reduce to the CLAIM level (release-blocker fix): a
+  // contributor's runtimeDependency blocks the lead even when the
+  // representative carries none.
+  const runtimeDependencies = claimPolicy?.runtimeDependencies.length
+    ? claimPolicy.runtimeDependencies
+    : candidate.runtimeDependency
+      ? [candidate.runtimeDependency]
+      : [];
+  for (const dependency of runtimeDependencies) {
     obligations.push({
       kind: 'runtime-context',
       status: 'blocked',
       question: 'Resolve the external runtime dependency before reportability.',
-      evidence: candidate.runtimeDependency,
+      evidence: dependency,
     });
   }
-  if (candidate.auditRediscoveryMatch || candidate.notABugRuleMatch || candidate.duplicateRisk) {
+  const claimKnownRiskEvidence = claimPolicy?.anyAuthoritativeKnownRisk
+    ? `claim contributor(s) ${claimPolicy.knownRiskContributorIds.join(', ')} matched ${claimPolicy.knownRiskKinds.join('/')}`
+    : undefined;
+  if (candidate.auditRediscoveryMatch || candidate.notABugRuleMatch || candidate.duplicateRisk || claimPolicy?.anyAuthoritativeKnownRisk) {
     obligations.push({
       kind: 'duplicate-or-known-issue-check',
       status: 'blocked',
       question: 'Distinguish this lead from documented design, historical exploit, prior audit issue, or bounty exclusion.',
-      evidence: candidate.duplicateRisk ?? candidate.auditRediscoveryMatch?.matchedClass ?? candidate.notABugRuleMatch?.ruleId,
+      evidence: candidate.duplicateRisk ?? candidate.auditRediscoveryMatch?.matchedClass ?? candidate.notABugRuleMatch?.ruleId ?? claimKnownRiskEvidence,
     });
   }
   return obligations;
@@ -575,13 +592,16 @@ function buildSemanticDepthLeads(graph: RelationalGraph | undefined): LeadQueueE
   return entries;
 }
 
-function fromCandidate(candidate: CandidateV2, claimId?: string): LeadQueueEntry | null {
+function fromCandidate(candidate: CandidateV2, claimId?: string, claimPolicy?: ClaimPolicyReduction): LeadQueueEntry | null {
   const lowConcreteDiscovery = isConcreteLowSeverityDiscovery(candidate);
   if (!['critical', 'high', 'medium'].includes(candidate.severityGuess ?? '') && !lowConcreteDiscovery) return null;
+  const claimKnownRiskNote = !candidate.auditRediscoveryMatch && !candidate.notABugRuleMatch && claimPolicy?.anyAuthoritativeKnownRisk
+    ? `claim contributor(s) ${claimPolicy.knownRiskContributorIds.join(', ')} matched ${claimPolicy.knownRiskKinds.join('/')}`
+    : undefined;
   return {
     id: `cand-${slugify(candidate.id).slice(0, 80)}`,
     source: 'hunter-candidate',
-    lifecycle: lifecycleForCandidate(candidate),
+    lifecycle: lifecycleForCandidate(candidate, claimPolicy),
     severityGuess: candidate.severityGuess,
     confidence: clamp01(severityConfidence(candidate.severityGuess) + (candidate.invariantScore ?? 0) * 0.1 + (lowConcreteDiscovery ? 0.18 : 0)),
     file: candidate.file,
@@ -595,9 +615,15 @@ function fromCandidate(candidate: CandidateV2, claimId?: string): LeadQueueEntry
     actor: candidate.actor,
     impactAsset: candidate.impactAsset,
     runtimeDependency: candidate.runtimeDependency,
-    duplicateRisk: candidate.duplicateRisk ?? candidate.auditRediscoveryMatch?.matchedClass ?? candidate.notABugRuleMatch?.ruleId,
+    // The representative's own known-risk/duplicate note PLUS the
+    // claim-level note — a merge annotation must not hide a contributor's
+    // authoritative known-risk match.
+    duplicateRisk: [
+      candidate.duplicateRisk ?? candidate.auditRediscoveryMatch?.matchedClass ?? candidate.notABugRuleMatch?.ruleId,
+      claimKnownRiskNote,
+    ].filter(Boolean).join(' ') || undefined,
     claimId,
-    proofObligations: candidateObligations(candidate),
+    proofObligations: candidateObligations(candidate, claimPolicy),
     sourceRef: {
       hunter: candidate.hunter,
       round: candidate.round,
@@ -631,11 +657,15 @@ export function buildLeadQueue(
   /** Roadmap §Phase 4: candidate id → canonical claimId (from the single
    * canonicalization boundary), stamped onto candidate-sourced leads. */
   claimIds?: ReadonlyMap<string, string>,
+  /** Roadmap §Phase 4 (release-blocker fix): candidate id → claim-level
+   * policy reduction. The known-risk and runtime-blocker gates consult the
+   * CLAIM reduction, not just the representative candidate. */
+  claimPolicies?: ReadonlyMap<string, ClaimPolicyReduction>,
 ): LeadQueueEntry[] {
   const entries: LeadQueueEntry[] = [];
 
   for (const candidate of candidates) {
-    const entry = fromCandidate(candidate, claimIds?.get(candidate.id));
+    const entry = fromCandidate(candidate, claimIds?.get(candidate.id), claimPolicies?.get(candidate.id));
     if (entry) entries.push(entry);
   }
 
@@ -1036,6 +1066,10 @@ export function leadQueueToInvariantTargets(entries: LeadQueueEntry[], maxTarget
         expectedProbeType: probeTypeForLead(entry),
         breakSignals: breakSignalsForLead(entry),
         leadId: entry.id,
+        // Roadmap §Phase 4 (release-blocker fix): thread the canonical claim
+        // id onto lead-derived targets so probes/evidence join back to
+        // canonical_claims.
+        claimId: entry.claimId,
         discoveryScore: entry.discoveryScore,
         scoreBreakdown: entry.scoreBreakdown,
         proofObligations: entry.proofObligations.map((obligation) => ({

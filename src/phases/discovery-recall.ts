@@ -2,6 +2,7 @@ import type { CandidateV2 } from '../agents/coordinator.js';
 import type { FindingV2 } from '../types/index.js';
 import {
   canonicalizeDiscoveryClaims,
+  discoveryFamilyForCandidate,
   type CanonicalDiscoveryClaim,
 } from './canonical-claims.js';
 
@@ -25,16 +26,25 @@ export interface DiscoveryRecallEntry {
 
 /**
  * Roadmap §Phase 4 (rework): explicit emitted-artifact vs canonical-claim
- * family maps over COMPARABLE populations (review finding 17):
- *   - candidateArtifactFamilies  — raw emitted CANDIDATE artifacts in the
- *     concrete-path recall lane (pre-collapse);
- *   - findingArtifactFamilies    — emitted FINDING artifacts;
- *   - canonicalCandidateFamilies — canonical candidate claims (post-collapse).
- * The legacy mixed `artifactFamilies` (concrete candidates + findings) is
- * kept as a backward-compatible alias, as is `uniqueClaimFamilies`.
+ * family maps over COMPARABLE populations (review findings 15/16):
+ *   - candidateArtifactFamilies          — ALL raw emitted CANDIDATE
+ *     artifacts (pre-collapse), unfiltered;
+ *   - concreteCandidateArtifactFamilies  — the concrete-path subset, kept as
+ *     a parallel map for recall-lane display;
+ *   - findingArtifactFamilies            — emitted FINDING artifacts;
+ *   - canonicalCandidateFamilies         — canonical candidate claims
+ *     (post-collapse).
+ * Comparability rule (documented choice): both candidate-side maps classify
+ * through the SAME classifier with the SAME input field set
+ * (discoveryFamilyForCandidate), and the canonical map classifies each claim
+ * through its PRE-ENRICHMENT raw representative (looked up by candidate id
+ * in the raw population) whenever the raw set is supplied — so enrichment
+ * text (invariantTarget) cannot drift the two maps apart. Without a raw
+ * set, the claim map falls back to the enriched representative.
  */
 export interface DiscoveryRecallSummaryV2 {
   candidateArtifactFamilies: Record<string, number>;
+  concreteCandidateArtifactFamilies: Record<string, number>;
   findingArtifactFamilies: Record<string, number>;
   canonicalCandidateFamilies: Record<string, number>;
   /**
@@ -52,7 +62,7 @@ export interface DiscoveryRecallSummaryV2 {
   totalEntries: number;
   displayedEntries: number;
   /**
-   * @deprecated Legacy mixed map (concrete candidates + findings) — use the
+   * @deprecated Legacy mixed map (ALL raw candidates + findings) — use the
    * split maps. Note: since the Phase-4 rework the candidate side counts RAW
    * emitted artifacts (pre-collapse) whenever options.rawCandidates is
    * supplied, so this alias is NOT comparable with pre-rework reports.
@@ -133,14 +143,21 @@ export function summarizeDiscoveryRecall(
   let harnessReadyCandidates = 0;
   let nonReportableConcreteCandidates = 0;
 
-  // Raw emitted candidate artifacts drive the artifact-level family map;
+  // Raw emitted candidate artifacts drive the artifact-level family maps;
   // without an explicit raw set, fall back to the candidates argument.
   const artifactCandidates = options?.rawCandidates ?? candidates;
+  const rawById = new Map(artifactCandidates.map((candidate) => [candidate.id, candidate]));
+  // Review fix (medium 16): candidateArtifactFamilies counts ALL raw emitted
+  // candidates — the concrete-path restriction survives only as the parallel
+  // concreteCandidateArtifactFamilies map for recall-lane display.
   const candidateArtifactFamilies: Record<string, number> = {};
+  const concreteCandidateArtifactFamilies: Record<string, number> = {};
   for (const candidate of artifactCandidates) {
-    if (!hasConcretePath(candidate)) continue;
-    const family = discoveryFamilyFromText(textOf(candidate));
+    const family = discoveryFamilyForCandidate(candidate);
     candidateArtifactFamilies[family] = (candidateArtifactFamilies[family] ?? 0) + 1;
+    if (hasConcretePath(candidate)) {
+      concreteCandidateArtifactFamilies[family] = (concreteCandidateArtifactFamilies[family] ?? 0) + 1;
+    }
   }
 
   // The concrete-path lane itself (counts + entries) keeps reading the
@@ -206,12 +223,17 @@ export function summarizeDiscoveryRecall(
   const displayed = entries.slice(0, 50);
 
   // Roadmap §Phase 4: canonical-claim split. canonicalCandidateFamilies
-  // counts each canonical claim once under its fingerprint family.
+  // counts each canonical claim once. Review fix (medium 15): the claim is
+  // classified through its PRE-ENRICHMENT raw representative (same
+  // classifier, same input fields as candidateArtifactFamilies) so
+  // enrichment text cannot drift the two maps apart; the enriched
+  // representative is only the fallback when no raw set was supplied.
   const claims = canonicalClaims ?? canonicalizeDiscoveryClaims(candidates);
   const canonicalCandidateFamilies: Record<string, number> = {};
   let unresolvedSourceCandidates = 0;
   for (const claim of claims) {
-    const family = claim.fingerprint.family;
+    const source = rawById.get(claim.candidate.id) ?? claim.candidate;
+    const family = discoveryFamilyForCandidate(source);
     canonicalCandidateFamilies[family] = (canonicalCandidateFamilies[family] ?? 0) + 1;
     for (const record of claim.sourceEvidence.records) {
       if (record.status === 'missing' || record.status === 'unsafe') unresolvedSourceCandidates++;
@@ -227,6 +249,7 @@ export function summarizeDiscoveryRecall(
     entries: displayed,
     v2: {
       candidateArtifactFamilies,
+      concreteCandidateArtifactFamilies,
       findingArtifactFamilies,
       canonicalCandidateFamilies,
       duplicatesCollapsed: artifactCandidates.length - claims.length,

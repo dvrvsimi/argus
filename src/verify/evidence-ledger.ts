@@ -152,6 +152,13 @@ export interface ClaimBinding {
   sourceHash: string;
   harnessHash: string;
   invariantTargetId?: string;
+  /**
+   * Canonical discovery claim id (roadmap §Phase 4) when the finding was
+   * promoted from a canonical claim — also bound INTO `claimHash` so the
+   * evidence record joins back to canonical_claims and a binding recorded
+   * against one claim cannot be replayed against another.
+   */
+  claimId?: string;
 }
 
 function sha256(value: string): string {
@@ -163,11 +170,18 @@ function sha256(value: string): string {
  * function, entry point, sink, broken invariant, actor, affected asset, and
  * exploit path. Reuses the canonical-claims fingerprint normalization
  * (roadmap §Phase 4) so the hash moves exactly when the claim moves.
+ *
+ * Phase-4 binding (release-blocker fix): when the finding carries a
+ * canonical `claimId` (promoted from the canonical claim set), the claimId
+ * is bound INTO the hash — the evidence record joins back to
+ * canonical_claims, and a binding recorded against one claim cannot
+ * silently validate a finding re-attached to a different claim.
  */
 export function claimHashForFinding(finding: FindingV2): string {
   const fingerprint = claimFingerprintForFinding(finding);
   return sha256(JSON.stringify({
     id: finding.id,
+    claimId: finding.claimId ?? null,
     type: fingerprint.normalizedType,
     family: fingerprint.family,
     file: fingerprint.file,
@@ -200,6 +214,7 @@ export function bindingForFinding(finding: FindingV2, harnessHash?: string): Cla
     sourceHash: sourceHashForFinding(finding),
     harnessHash: harnessHash ?? sha256('no-harness'),
     ...(finding.invariantTargetId ? { invariantTargetId: finding.invariantTargetId } : {}),
+    ...(finding.claimId ? { claimId: finding.claimId } : {}),
   };
 }
 

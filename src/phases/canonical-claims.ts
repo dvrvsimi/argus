@@ -45,12 +45,29 @@
  * representative's canonical fingerprint identity fields (never of the
  * representative candidate id).
  *
+ * Design note (complete-link clustering): cluster membership is
+ * deterministic for a fixed input set, but it IS classification-dependent —
+ * the rank ordering that decides which cluster an ambiguous "bridge"
+ * candidate joins first is influenced by severity/lifecycle scoring. An
+ * ambiguous bridge candidate joins the FIRST fully-compatible cluster in
+ * processing order; with equal ranks the normalized-fingerprint-identity
+ * tie-break decides. This is deliberate: complete-link + deterministic sort
+ * guarantees a stable, reproducible claim set, not a rank-independent one.
+ *
+ * IDENTITY-FREEZE INVARIANT (release-blocker fix): claim identity is fixed
+ * at the single canonicalization boundary. Nothing after the boundary —
+ * lead generation, lead-derived invariant targets, representative
+ * re-annotation, promotion, falsification — may alter fingerprint inputs
+ * (type/file/function/span/invariantId/sink/rootCause/actor/asset/semantic
+ * tokens) or claimIds. Post-boundary enrichment outputs attach to claims
+ * via claimId and annotate the representative candidate only.
+ *
  * This module imports CandidateV2/FindingV2 as TYPES ONLY so coordinator.ts
  * can call back into it at runtime without an import cycle.
  */
 
 import { createHash } from 'crypto';
-import { isAbsolute, win32 } from 'path';
+import { isAbsolute, posix, win32 } from 'path';
 
 import type { CandidateV2 } from '../agents/coordinator.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
@@ -85,7 +102,8 @@ export interface ClaimFingerprint {
  *   - 'resolved-evidence'  — scoped audit, evidence corpus (context-only),
  *                            bytes hashed;
  *   - 'out-of-scope'       — cited file undeclared/excluded under a scoped
- *                            policy;
+ *                            policy, or explicitly excluded under an
+ *                            unscoped (whole-repo) policy;
  *   - 'missing'            — file required by the audit but its bytes were
  *                            never loaded (whole-repo missing file, or
  *                            primary/evidence-declared-but-unloaded under
@@ -124,6 +142,12 @@ export interface CandidateSourceEvidence {
  * when candidates collapse into a claim — every contributor keeps its
  * hunter/round/batch, hypothesis/evidence/probe text, and its own resolved
  * source-evidence status.
+ *
+ * Contributor-level policy state (release-blocker fix): each contributor's
+ * own status/severity/lifecycle and deterministic gate tags are preserved so
+ * the claim-level policy reduction can act on a LOSING contribution's
+ * authoritative notABugRuleMatch / auditRediscoveryMatch / runtime blocker
+ * even when the representative candidate carries none.
  */
 export interface ClaimContribution {
   candidateId: string;
@@ -137,7 +161,40 @@ export interface ClaimContribution {
   rootCause?: string;
   actor?: string;
   asset?: string;
+  status: CandidateV2['status'];
+  severityGuess?: CandidateV2['severityGuess'];
+  lifecycleStage?: string;
+  runtimeDependency?: string;
+  falsificationCondition?: string;
+  controlledVariables?: string[];
+  probeType?: CandidateV2['probeType'];
+  auditRediscoveryMatch?: CandidateV2['auditRediscoveryMatch'];
+  notABugRuleMatch?: CandidateV2['notABugRuleMatch'];
   sourceEvidence: CandidateSourceEvidenceRecord;
+}
+
+/**
+ * Claim-level reduction of contributor policy state (release-blocker fix).
+ * Promotion and the rediscovery/not-a-bug gates consult THIS reduction, not
+ * just the representative — roadmap rule: historical/public rediscovery and
+ * authoritative notABug matches cannot auto-promote, and that must hold when
+ * ANY contributor matches.
+ */
+export interface ClaimPolicyReduction {
+  /** Any contribution carried an audit-rediscovery or authoritative not-a-bug rule match. */
+  anyAuthoritativeKnownRisk: boolean;
+  /** Contributor candidate ids behind `anyAuthoritativeKnownRisk`. */
+  knownRiskContributorIds: string[];
+  /** Which known-risk kinds fired ('audit-rediscovery' / 'not-a-bug-rule'). */
+  knownRiskKinds: Array<'audit-rediscovery' | 'not-a-bug-rule'>;
+  /** Union of contribution runtimeDependencies (deduped, order-stable). */
+  runtimeDependencies: string[];
+  /** Distinct contributor statuses; >1 means contributors disagree. */
+  distinctStatuses: string[];
+  /** True when contributors disagree on status. */
+  conflictingStatus: boolean;
+  /** True when contributors disagree on severity guess. */
+  conflictingSeverity: boolean;
 }
 
 /**
@@ -146,11 +203,28 @@ export interface ClaimContribution {
  * weakest identity-key agreement the merge relied on — merges with no exact
  * key agreement are the lower-confidence ones an operator should audit
  * first.
+ *
+ * Auditable merge detail (review fix, medium 9): each record carries the
+ * cluster members it was proven compatible with, the span-overlap fact, the
+ * weakest-link shared-token count and similarity score, and per-key
+ * compatibility (exact/semantic/unknown/conflict per invariant/sink/
+ * rootCause/actor/asset), so every collapse decision is independently
+ * auditable from the serialized report alone.
  */
 export interface ClaimMergeRecord {
   candidateId: string;
   mode: 'concrete' | 'semantic';
   keyAgreement: 'exact' | 'semantic' | 'unknown';
+  /** Cluster members (candidate ids) this merge matched against. */
+  matchedMemberIds: string[];
+  /** True when the merge rested on concrete span overlap. */
+  spanOverlap: boolean;
+  /** Weakest-link meaningful shared-token count across matched members. */
+  sharedTokenCount: number;
+  /** Weakest-link weighted containment similarity across matched members. */
+  similarity: number;
+  /** Per-identity-key compatibility, weakest across matched members. */
+  keyCompatibility: Record<'invariant' | 'sink' | 'rootCause' | 'actor' | 'asset', ClaimKeyCompatibility>;
 }
 
 export interface CanonicalDiscoveryClaim {
@@ -160,6 +234,14 @@ export interface CanonicalDiscoveryClaim {
    * invariantId/sink/rootCause/actor/asset + sorted semantic tokens) —
    * NEVER over the representative candidate id, so the id survives
    * candidate-id churn and arrival-order changes for the same input set.
+   *
+   * STABILITY BOUNDARY (review fix, medium 7): the hash input covers ONLY
+   * identity fields — no rank-derived inputs (severityGuess, lifecycleStage,
+   * invariantScore, confidence) and no representative candidate id. The
+   * claimId is therefore stable for a fixed identity-field set even when
+   * representative selection changes on rank, or when post-boundary
+   * annotation (lead-derived re-enrichment) mutates the representative's
+   * non-identity fields.
    */
   claimId: string;
   /** Canonical fingerprint of the claim (the representative's). */
@@ -168,6 +250,8 @@ export interface CanonicalDiscoveryClaim {
   mergedCandidateIds: string[];
   contributingHunters: string[];
   contributions: ClaimContribution[];
+  /** Claim-level reduction of contributor policy state — gates consult this. */
+  policy: ClaimPolicyReduction;
   /** One record per merged (non-representative) candidate. */
   mergeRationale: ClaimMergeRecord[];
   sourceEvidence: CandidateSourceEvidence;
@@ -188,13 +272,60 @@ function slugify(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
+/**
+ * Path normalization policy (review fix): backslashes → slashes, then
+ * posix.normalize collapses repeated separators, internal '.' segments, and
+ * any number of leading './' prefixes, so equivalent spellings of the same
+ * repo-relative file share one identity key. Traversal segments are NOT
+ * collapsed away here on purpose — '..'-bearing citations are classified
+ * 'unsafe' upstream of identity comparison, so normalizing them into a
+ * different-looking key is harmless.
+ */
 function normalizeClaimPath(file: string): string {
-  return (file ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const slashes = (file ?? '').replace(/\\/g, '/');
+  if (!slashes) return '';
+  const normalized = posix.normalize(slashes);
+  return normalized === '.' ? '' : normalized;
 }
 
+/**
+ * Function normalization policy (review fix): trim, then normalize the
+ * Rust/Solidity '::' path separator to the '.' prefix form so
+ * 'Vault::settle' and 'Vault.settle' identify the same function.
+ * Parameter signatures are deliberately PRESERVED — 'settle(uint256)' and
+ * 'settle()' are legitimately distinct overloads and must not collapse.
+ */
+function normalizeClaimFunction(fn: string | undefined): string | undefined {
+  const trimmed = (fn ?? '').trim();
+  if (!trimmed) return undefined;
+  return trimmed.replace(/::/g, '.');
+}
+
+/**
+ * Range normalization (review fix): spans are validated BEFORE
+ * fingerprinting — non-finite or non-positive bounds drop the span (treated
+ * as a missing range, never fingerprinted as garbage), fractional bounds are
+ * rounded to integers, and reversed spans are normalized to ordered bounds.
+ */
+export function normalizeLineRange(lines: [number, number] | undefined): { start: number; end: number } | undefined {
+  if (!lines) return undefined;
+  const [rawStart, rawEnd] = lines;
+  if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return undefined;
+  const start = Math.round(rawStart);
+  const end = Math.round(rawEnd);
+  if (start < 1 || end < 1) return undefined;
+  return start <= end ? { start, end } : { start: end, end: start };
+}
+
+/**
+ * Identity-key normalization (review fix): keys used for IDENTITY comparison
+ * keep the FULL normalized value — the old 96-char slug truncation silently
+ * collapsed keys that only differed past the cut. Display truncation, where
+ * wanted, is the serializer's concern, never the comparator's.
+ */
 function normalizeKey(value: string | undefined): string | undefined {
   if (!value) return undefined;
-  const slug = slugify(value).slice(0, 96);
+  const slug = slugify(value);
   return slug || undefined;
 }
 
@@ -283,15 +414,25 @@ function candidateFamilyText(candidate: CandidateV2): string {
   ].filter(Boolean).join(' ');
 }
 
+/**
+ * Single classifier entry point for candidate artifacts (review fix, family
+ * metric comparability): discovery-recall's raw-artifact AND canonical-claim
+ * family maps both classify through this function so the two populations are
+ * comparable — same classifier, same input field set.
+ */
+export function discoveryFamilyForCandidate(candidate: CandidateV2): string {
+  return discoveryFamilyFromText(candidateFamilyText(candidate));
+}
+
 // ─── Fingerprint construction ────────────────────────────────────────────────
 
 export function claimFingerprintForCandidate(candidate: CandidateV2): ClaimFingerprint {
   return {
-    family: discoveryFamilyFromText(candidateFamilyText(candidate)),
+    family: discoveryFamilyForCandidate(candidate),
     normalizedType: (candidate.type ?? '').toLowerCase().trim(),
     file: normalizeClaimPath(candidate.file),
-    function: candidate.function?.trim() || undefined,
-    span: candidate.lines ? { start: candidate.lines[0], end: candidate.lines[1] } : undefined,
+    function: normalizeClaimFunction(candidate.function),
+    span: normalizeLineRange(candidate.lines),
     invariantId: candidate.invariantTargetId,
     // The candidate's sink is the operation its invariant target describes;
     // findings record the same value on `invariantTarget`, keeping the key
@@ -323,8 +464,8 @@ export function claimFingerprintForFinding(finding: FindingV2): ClaimFingerprint
     ].filter(Boolean).join(' ')),
     normalizedType: (finding.type ?? '').toLowerCase().trim(),
     file: normalizeClaimPath(finding.file),
-    function: finding.function?.trim() || undefined,
-    span: finding.lines ? { start: finding.lines[0], end: finding.lines[1] } : undefined,
+    function: normalizeClaimFunction(finding.function),
+    span: normalizeLineRange(finding.lines),
     invariantId: finding.invariantTargetId,
     sinkKey: normalizeKey(finding.invariantTarget ?? finding.hunterExploitPath?.sinkOperation),
     rootCauseKey: normalizeKey(finding.brokenAssumption),
@@ -383,19 +524,60 @@ function keyTokens(key: string): Set<string> {
  * semantically equal (a single shared token — 'settlement', 'vault' — is
  * too weak to bridge genuinely different root causes/sinks). */
 export const KEY_SEMANTIC_TOKEN_FLOOR = 2;
+/**
+ * Containment bar for STRONG semantic key agreement (review fix, concrete
+ * merge tightening): two unequal keys sharing ≥ floor tokens must also cover
+ * at least half of the smaller key's meaningful token set to count as an
+ * agreeing structured dimension on their own. Below the bar the agreement is
+ * 'weak semantic' — tolerated in concrete merges only when ≥2 other
+ * structured dimensions agree.
+ */
+export const KEY_SEMANTIC_CONTAINMENT_THRESHOLD = 0.5;
+
+/**
+ * Full assessment of one identity-key pair. `strong` marks agreement that
+ * can stand alone as a structured-dimension match: exact equality, or
+ * semantic equality clearing BOTH the shared-token floor and the
+ * containment bar.
+ */
+export interface ClaimKeyAssessment {
+  compatibility: ClaimKeyCompatibility;
+  /** Meaningful (non-stopword, non-generic) tokens shared by both keys. */
+  sharedTokens: number;
+  /** shared / min(token counts) — 0 when either key is missing. */
+  containment: number;
+  strong: boolean;
+}
+
+export function assessClaimKey(left: string | undefined, right: string | undefined): ClaimKeyAssessment {
+  if (!left || !right) return { compatibility: 'unknown', sharedTokens: 0, containment: 0, strong: false };
+  const leftTokens = keyTokens(left);
+  const rightTokens = keyTokens(right);
+  let shared = 0;
+  for (const token of leftTokens) {
+    if (rightTokens.has(token)) shared++;
+  }
+  const containment = leftTokens.size === 0 || rightTokens.size === 0
+    ? 0
+    : shared / Math.min(leftTokens.size, rightTokens.size);
+  if (left === right) {
+    return { compatibility: 'exact', sharedTokens: shared, containment: 1, strong: true };
+  }
+  const compatibility: ClaimKeyCompatibility =
+    shared >= KEY_SEMANTIC_TOKEN_FLOOR ? 'semantic' : 'conflict';
+  return {
+    compatibility,
+    sharedTokens: shared,
+    containment,
+    strong: compatibility === 'semantic' && containment >= KEY_SEMANTIC_CONTAINMENT_THRESHOLD,
+  };
+}
 
 export function claimKeyCompatibility(
   left: string | undefined,
   right: string | undefined,
 ): ClaimKeyCompatibility {
-  if (!left || !right) return 'unknown';
-  if (left === right) return 'exact';
-  const rightTokens = keyTokens(right);
-  let shared = 0;
-  for (const token of keyTokens(left)) {
-    if (rightTokens.has(token)) shared++;
-  }
-  return shared >= KEY_SEMANTIC_TOKEN_FLOOR ? 'semantic' : 'conflict';
+  return assessClaimKey(left, right).compatibility;
 }
 
 type KeyAgreement = 'exact' | 'semantic' | 'unknown';
@@ -415,11 +597,36 @@ function spansOverlap(
   return left.start <= right.end && right.start <= left.end;
 }
 
+/** Per-identity-key assessments for one compared pair (auditable merge rationale). */
+export interface ClaimPairKeyAssessments {
+  invariant: ClaimKeyAssessment;
+  sink: ClaimKeyAssessment;
+  rootCause: ClaimKeyAssessment;
+  actor: ClaimKeyAssessment;
+  asset: ClaimKeyAssessment;
+}
+
 export interface ClaimCompatibilityAssessment {
   /** 'concrete' = rule 3 (both spans present); 'semantic' = rule 4. */
   mode: 'concrete' | 'semantic';
   keyAgreement: KeyAgreement;
+  /** Per-key compatibility detail behind `keyAgreement`. */
+  keys: ClaimPairKeyAssessments;
+  /** Whether concrete spans overlapped (always true for concrete merges). */
+  spanOverlap: boolean;
+  /** Meaningful shared semantic tokens between the two fingerprints. */
+  sharedTokens: number;
+  /** Weighted containment similarity between the semantic token sets. */
+  similarity: number;
 }
+
+/**
+ * Minimum number of structured identity dimensions (invariant/sink/
+ * rootCause/actor/asset) that must agree (exact or strong-semantic) before a
+ * WEAK-semantic key is tolerated in a concrete-range merge (review fix,
+ * medium 10): two-token key overlap alone is too permissive.
+ */
+export const STRUCTURED_DIMENSION_AGREEMENT_FLOOR = 2;
 
 /**
  * Assess whether two fingerprints describe the same discovery claim, and if
@@ -442,10 +649,22 @@ function assessFingerprintPair(
   // even when their spans overlap. Invariant target IDs are opaque
   // identifiers, not prose — token-overlap "semantic" agreement does not
   // apply, so different ids are an explicit conflict.
-  const invariant: ClaimKeyCompatibility = left.invariantId && right.invariantId
-    ? (left.invariantId === right.invariantId ? 'exact' : 'conflict')
-    : 'unknown';
-  if (invariant === 'conflict') return null;
+  const invariant: ClaimKeyAssessment = left.invariantId && right.invariantId
+    ? (left.invariantId === right.invariantId
+      ? { compatibility: 'exact', sharedTokens: 0, containment: 1, strong: true }
+      : { compatibility: 'conflict', sharedTokens: 0, containment: 0, strong: false })
+    : { compatibility: 'unknown', sharedTokens: 0, containment: 0, strong: false };
+  if (invariant.compatibility === 'conflict') return null;
+
+  const keys: ClaimPairKeyAssessments = {
+    invariant,
+    sink: assessClaimKey(left.sinkKey, right.sinkKey),
+    rootCause: assessClaimKey(left.rootCauseKey, right.rootCauseKey),
+    actor: assessClaimKey(left.actorKey, right.actorKey),
+    asset: assessClaimKey(left.assetKey, right.assetKey),
+  };
+  const sharedTokens = sharedTokenCount(left.semanticTokens, right.semanticTokens);
+  const similarity = semanticContainment(left.semanticTokens, right.semanticTokens);
 
   if (left.span && right.span) {
     // Rule 2: non-overlapping concrete ranges remain distinct.
@@ -453,20 +672,40 @@ function assessFingerprintPair(
     // Rule 3: overlapping ranges collapse only when sink/root cause/asset
     // are compatible (conflict vetoes; unequal-but-semantically-equal keys
     // still collapse, marked 'semantic').
-    const sink = claimKeyCompatibility(left.sinkKey, right.sinkKey);
-    const rootCause = claimKeyCompatibility(left.rootCauseKey, right.rootCauseKey);
-    const asset = claimKeyCompatibility(left.assetKey, right.assetKey);
-    if (sink === 'conflict' || rootCause === 'conflict' || asset === 'conflict') return null;
-    return { mode: 'concrete', keyAgreement: summarizeAgreement([invariant, sink, rootCause, asset]) };
+    if (keys.sink.compatibility === 'conflict' ||
+        keys.rootCause.compatibility === 'conflict' ||
+        keys.asset.compatibility === 'conflict') return null;
+    // Concrete-merge tightening (review fix, medium 10): a WEAK-semantic key
+    // (shared-token floor cleared but containment bar missed) cannot carry a
+    // merge on its own — it is tolerated only when at least
+    // STRUCTURED_DIMENSION_AGREEMENT_FLOOR structured dimensions agree
+    // (exact or strong-semantic).
+    const weakSemantic = [keys.sink, keys.rootCause, keys.asset]
+      .some((key) => key.compatibility === 'semantic' && !key.strong);
+    if (weakSemantic) {
+      const agreedDimensions = [keys.invariant, keys.sink, keys.rootCause, keys.actor, keys.asset]
+        .filter((key) => key.compatibility === 'exact' || key.strong).length;
+      if (agreedDimensions < STRUCTURED_DIMENSION_AGREEMENT_FLOOR) return null;
+    }
+    return {
+      mode: 'concrete',
+      keyAgreement: summarizeAgreement([
+        keys.invariant.compatibility, keys.sink.compatibility,
+        keys.rootCause.compatibility, keys.asset.compatibility,
+      ]),
+      keys,
+      spanOverlap: true,
+      sharedTokens,
+      similarity,
+    };
   }
 
   // Rule 4: at least one side lacks a concrete range — semantic collapse.
   if (left.family !== right.family) return null;
   // Conflicting sink/actor/asset vetoes the collapse.
-  const sink = claimKeyCompatibility(left.sinkKey, right.sinkKey);
-  const actor = claimKeyCompatibility(left.actorKey, right.actorKey);
-  const asset = claimKeyCompatibility(left.assetKey, right.assetKey);
-  if (sink === 'conflict' || actor === 'conflict' || asset === 'conflict') return null;
+  if (keys.sink.compatibility === 'conflict' ||
+      keys.actor.compatibility === 'conflict' ||
+      keys.asset.compatibility === 'conflict') return null;
   if (left.family === 'other') {
     // Raised bar for the broad 'other' family: BOTH the floor and the
     // similarity score are computed on non-generic tokens only, so generic
@@ -476,10 +715,20 @@ function assessFingerprintPair(
     if (sharedTokenCount(leftNonGeneric, rightNonGeneric) < OTHER_FAMILY_SHARED_TOKEN_FLOOR) return null;
     if (semanticContainment(leftNonGeneric, rightNonGeneric) < OTHER_FAMILY_SIMILARITY_THRESHOLD) return null;
   } else {
-    if (sharedTokenCount(left.semanticTokens, right.semanticTokens) < SEMANTIC_SHARED_TOKEN_FLOOR) return null;
-    if (semanticContainment(left.semanticTokens, right.semanticTokens) < SEMANTIC_SIMILARITY_THRESHOLD) return null;
+    if (sharedTokens < SEMANTIC_SHARED_TOKEN_FLOOR) return null;
+    if (similarity < SEMANTIC_SIMILARITY_THRESHOLD) return null;
   }
-  return { mode: 'semantic', keyAgreement: summarizeAgreement([invariant, sink, actor, asset]) };
+  return {
+    mode: 'semantic',
+    keyAgreement: summarizeAgreement([
+      keys.invariant.compatibility, keys.sink.compatibility,
+      keys.actor.compatibility, keys.asset.compatibility,
+    ]),
+    keys,
+    spanOverlap: false,
+    sharedTokens,
+    similarity,
+  };
 }
 
 /**
@@ -564,7 +813,20 @@ export function resolveCandidateSourceEvidence(
     };
   }
 
-  // Whole-repo audit (or no policy): legacy loaded-set behavior.
+  // Whole-repo audit (or no policy): legacy loaded-set behavior — with one
+  // correction (review fix, medium 14): an UNSCOPED policy can still carry
+  // explicit exclusions, and an excluded citation is 'out-of-scope' (denied
+  // by policy), not 'missing' (bytes never arrived).
+  if (policy && !policy.scoped && policy.excluded.size > 0) {
+    const rel = normalizeClaimPath(file);
+    if (policy.excluded.has(file) || policy.excluded.has(rel)) {
+      return {
+        candidateId: candidate.id,
+        status: 'out-of-scope',
+        reason: 'Cited file is excluded by the repository access policy (whole-repo audit with explicit exclusions) — visible as scope risk, not promotable.',
+      };
+    }
+  }
   if (primaryContents) {
     const rel = normalizeClaimPath(file);
     const loaded = primaryContents.has(file) || primaryContents.has(rel);
@@ -659,6 +921,20 @@ function claimBucketKey(fingerprint: ClaimFingerprint): string {
 }
 
 const KEY_AGREEMENT_ORDER: Record<KeyAgreement, number> = { exact: 2, semantic: 1, unknown: 0 };
+const KEY_COMPATIBILITY_ORDER: Record<ClaimKeyCompatibility, number> = { conflict: 0, unknown: 1, semantic: 2, exact: 3 };
+const MERGE_KEYS = ['invariant', 'sink', 'rootCause', 'actor', 'asset'] as const;
+
+/** Cluster-wide aggregation of one candidate's pairwise assessments — the
+ * auditable merge record (weakest link across all matched members). */
+interface ClusterMergeAssessment {
+  mode: 'concrete' | 'semantic';
+  keyAgreement: KeyAgreement;
+  matchedMemberIds: string[];
+  spanOverlap: boolean;
+  sharedTokenCount: number;
+  similarity: number;
+  keyCompatibility: Record<(typeof MERGE_KEYS)[number], ClaimKeyCompatibility>;
+}
 
 /**
  * A candidate may join a cluster only when it is compatible with EVERY
@@ -669,21 +945,91 @@ const KEY_AGREEMENT_ORDER: Record<KeyAgreement, number> = { exact: 2, semantic: 
 function assessAgainstCluster(
   fingerprint: ClaimFingerprint,
   cluster: ClaimCluster,
-): ClaimCompatibilityAssessment | null {
+): ClusterMergeAssessment | null {
   let mode: 'concrete' | 'semantic' = 'concrete';
   let keyAgreement: KeyAgreement = 'exact';
+  let spanOverlap = true;
+  let sharedTokenCount = Number.POSITIVE_INFINITY;
+  let similarity = Number.POSITIVE_INFINITY;
+  const matchedMemberIds: string[] = [];
+  const keyCompatibility = {
+    invariant: 'exact', sink: 'exact', rootCause: 'exact', actor: 'exact', asset: 'exact',
+  } as Record<(typeof MERGE_KEYS)[number], ClaimKeyCompatibility>;
   for (const member of cluster.members) {
     const assessment = assessFingerprintPair(member.fingerprint, fingerprint);
     if (!assessment) return null;
-    if (assessment.mode === 'semantic') mode = 'semantic';
+    matchedMemberIds.push(member.candidate.id);
+    if (assessment.mode === 'semantic') {
+      mode = 'semantic';
+      spanOverlap = false;
+    }
     if (KEY_AGREEMENT_ORDER[assessment.keyAgreement] < KEY_AGREEMENT_ORDER[keyAgreement]) {
       keyAgreement = assessment.keyAgreement;
     }
+    // Weakest-link stats: the merge is only as strong as its weakest member
+    // pairing (complete-link semantics, mirrored in the audit record).
+    sharedTokenCount = Math.min(sharedTokenCount, assessment.sharedTokens);
+    similarity = Math.min(similarity, assessment.similarity);
+    for (const key of MERGE_KEYS) {
+      const compatibility = assessment.keys[key].compatibility;
+      if (KEY_COMPATIBILITY_ORDER[compatibility] < KEY_COMPATIBILITY_ORDER[keyCompatibility[key]]) {
+        keyCompatibility[key] = compatibility;
+      }
+    }
   }
-  return { mode, keyAgreement };
+  return {
+    mode,
+    keyAgreement,
+    matchedMemberIds,
+    spanOverlap,
+    sharedTokenCount,
+    similarity: Number(similarity.toFixed(3)),
+    keyCompatibility,
+  };
 }
 
 const MERGE_ANNOTATION_MARKER = 'same canonical discovery claim';
+
+/**
+ * Reduce contributor-level policy state to the claim (release-blocker fix).
+ * A claim inherits known-risk tags and runtime blockers from EVERY
+ * contributor, not just the representative: a merged-out duplicate's
+ * authoritative notABugRuleMatch or auditRediscoveryMatch must still block
+ * auto-promotion of the claim (roadmap: historical/public rediscovery and
+ * authoritative notABug matches cannot auto-promote).
+ */
+function reduceClaimPolicy(members: PreparedCandidate[]): ClaimPolicyReduction {
+  const knownRiskContributorIds: string[] = [];
+  const knownRiskKinds = new Set<'audit-rediscovery' | 'not-a-bug-rule'>();
+  const runtimeDependencies: string[] = [];
+  const seenRuntime = new Set<string>();
+  const statuses = new Set<string>();
+  const severities = new Set<string>();
+  for (const member of members) {
+    const candidate = member.candidate;
+    if (candidate.auditRediscoveryMatch || candidate.notABugRuleMatch) {
+      knownRiskContributorIds.push(candidate.id);
+      if (candidate.auditRediscoveryMatch) knownRiskKinds.add('audit-rediscovery');
+      if (candidate.notABugRuleMatch) knownRiskKinds.add('not-a-bug-rule');
+    }
+    if (candidate.runtimeDependency && !seenRuntime.has(candidate.runtimeDependency)) {
+      seenRuntime.add(candidate.runtimeDependency);
+      runtimeDependencies.push(candidate.runtimeDependency);
+    }
+    statuses.add(candidate.status);
+    if (candidate.severityGuess) severities.add(candidate.severityGuess);
+  }
+  const distinctStatuses = [...statuses].sort();
+  return {
+    anyAuthoritativeKnownRisk: knownRiskContributorIds.length > 0,
+    knownRiskContributorIds,
+    knownRiskKinds: [...knownRiskKinds].sort(),
+    runtimeDependencies,
+    distinctStatuses,
+    conflictingStatus: distinctStatuses.length > 1,
+    conflictingSeverity: severities.size > 1,
+  };
+}
 
 /**
  * Collapse raw candidates into canonical discovery claims using the shared
@@ -725,7 +1071,7 @@ export function canonicalizeDiscoveryClaims(
       buckets.set(bucketKey, clusters);
     }
     let target: ClaimCluster | undefined;
-    let assessment: ClaimCompatibilityAssessment | undefined;
+    let assessment: ClusterMergeAssessment | undefined;
     for (const cluster of clusters) {
       const result = assessAgainstCluster(item.fingerprint, cluster);
       if (result) {
@@ -743,6 +1089,11 @@ export function canonicalizeDiscoveryClaims(
       candidateId: item.candidate.id,
       mode: assessment.mode,
       keyAgreement: assessment.keyAgreement,
+      matchedMemberIds: assessment.matchedMemberIds,
+      spanOverlap: assessment.spanOverlap,
+      sharedTokenCount: assessment.sharedTokenCount,
+      similarity: assessment.similarity,
+      keyCompatibility: assessment.keyCompatibility,
     });
   }
 
@@ -785,8 +1136,18 @@ export function canonicalizeDiscoveryClaims(
           rootCause: member.candidate.rootCause,
           actor: member.candidate.actor,
           asset: member.candidate.impactAsset,
+          status: member.candidate.status,
+          severityGuess: member.candidate.severityGuess,
+          lifecycleStage: member.candidate.lifecycleStage,
+          runtimeDependency: member.candidate.runtimeDependency,
+          falsificationCondition: member.candidate.falsificationCondition,
+          controlledVariables: member.candidate.controlledVariables,
+          probeType: member.candidate.probeType,
+          auditRediscoveryMatch: member.candidate.auditRediscoveryMatch,
+          notABugRuleMatch: member.candidate.notABugRuleMatch,
           sourceEvidence: member.evidence,
         })),
+        policy: reduceClaimPolicy(cluster.members),
         mergeRationale: cluster.merges,
         sourceEvidence: {
           status: representative.evidence.status,
@@ -811,9 +1172,10 @@ export const SERIALIZED_CONTRIBUTIONS_CAP = 25;
 /**
  * JSON-serializable view of the canonical claim set (review finding 15):
  * claimId, fingerprint identity fields, representative, structured
- * contributions with per-contribution source status, and the merge rationale
- * (concrete-vs-semantic + key agreement) so operators can audit every
- * collapse decision. Contributions are capped at
+ * contributions with per-contribution source status, the claim-level policy
+ * reduction, and the merge rationale (concrete-vs-semantic + key agreement +
+ * per-key/span/token detail) so operators can audit every collapse decision.
+ * Contributions are capped at
  * {@link SERIALIZED_CONTRIBUTIONS_CAP} with `contributionsTruncated`
  * recording how many were omitted.
  */
@@ -837,6 +1199,9 @@ export function serializeCanonicalClaims(claims: CanonicalDiscoveryClaim[]): Arr
     mergedCandidateIds: claim.mergedCandidateIds,
     contributingHunters: claim.contributingHunters,
     mergeRationale: claim.mergeRationale,
+    // Claim-level policy reduction — gates consult this, so the report must
+    // show it (a losing contribution's known-risk match is visible here).
+    policy: claim.policy,
     sourceEvidence: {
       status: claim.sourceEvidence.status,
       reason: claim.sourceEvidence.reason,
@@ -855,6 +1220,15 @@ export function serializeCanonicalClaims(claims: CanonicalDiscoveryClaim[]): Arr
       rootCause: contribution.rootCause,
       actor: contribution.actor,
       asset: contribution.asset,
+      status: contribution.status,
+      severityGuess: contribution.severityGuess,
+      lifecycleStage: contribution.lifecycleStage,
+      runtimeDependency: contribution.runtimeDependency,
+      falsificationCondition: contribution.falsificationCondition,
+      controlledVariables: contribution.controlledVariables,
+      probeType: contribution.probeType,
+      auditRediscoveryMatch: contribution.auditRediscoveryMatch,
+      notABugRuleMatch: contribution.notABugRuleMatch,
       sourceStatus: contribution.sourceEvidence.status,
       sourceReason: contribution.sourceEvidence.reason,
       provenance: contribution.sourceEvidence.provenance,

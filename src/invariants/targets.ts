@@ -2,6 +2,7 @@ import type { CandidateV2 } from '../agents/coordinator.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { CodebaseProfile } from '../types/index.js';
 import type { VulnerabilityHypothesis } from '../context/semantic-detector.js';
+import type { CanonicalDiscoveryClaim } from '../phases/canonical-claims.js';
 import { coerceStringArray } from '../utils/coerce.js';
 import { selectGenericProbeRecipe } from './probe-recipes.js';
 
@@ -21,6 +22,12 @@ export interface InvariantTarget {
   expectedProbeType: InvariantProbeType;
   breakSignals: string[];
   leadId?: string;
+  /**
+   * Roadmap §Phase 4: stable canonical claim id this lead-derived target was
+   * derived from (threaded from the lead queue). Lets probes and evidence
+   * records join back to canonical_claims in the report.
+   */
+  claimId?: string;
   discoveryScore?: number;
   scoreBreakdown?: Record<string, number>;
   proofObligations?: Array<{ kind: string; status: string; question: string; evidence?: string }>;
@@ -405,4 +412,40 @@ export function enrichCandidatesWithInvariantLinks(
       nextAction: link.nextAction,
     };
   });
+}
+
+/**
+ * Post-canonicalization representative re-annotation (roadmap §Phase 4
+ * rework, release-blocker fix). Runs AFTER the single canonicalization
+ * boundary against the FINAL invariant target set (including lead-derived
+ * targets) so representatives get lead-aware lifecycle/score/next-action
+ * guidance WITHOUT that feedback influencing claim identity: fingerprints
+ * and claimIds were frozen at the boundary, and nothing here may feed back
+ * into them.
+ *
+ * Provisional-target staleness fix: a representative whose invariantTargetId
+ * (pipeline- or model-assigned) is ABSENT from the final target set holds a
+ * stale reference; it is re-linked to the best live target when one exists.
+ * Model-emitted ids with no live link are left untouched (they are
+ * model provenance, not pipeline-provisional state).
+ */
+export function reannotateClaimRepresentatives(
+  claims: CanonicalDiscoveryClaim[],
+  targets: InvariantTarget[],
+): void {
+  const liveTargetIds = new Set(targets.map((target) => target.id));
+  for (const claim of claims) {
+    const candidate = claim.candidate;
+    const link = linkCandidateToInvariant(candidate, targets);
+    candidate.invariantScore = link.score;
+    candidate.lifecycleStage = link.lifecycleStage;
+    candidate.nextAction = link.nextAction;
+    if (candidate.invariantTargetId && liveTargetIds.has(candidate.invariantTargetId)) {
+      continue; // live reference — keep it
+    }
+    if (link.target) {
+      candidate.invariantTargetId = link.target.id;
+      candidate.invariantTarget = link.target.property;
+    }
+  }
 }
