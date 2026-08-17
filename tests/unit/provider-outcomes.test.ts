@@ -16,6 +16,7 @@ import {
   attachProviderFailure,
   classifyProviderError,
   extractProviderFailure,
+  redactDiagnostics,
 } from '../../src/providers/outcomes.js';
 import type {
   CallIntent,
@@ -218,6 +219,26 @@ describe('provider error classification', () => {
     expect(failure?.diagnostics?.api_key).toBe('[redacted]');
     expect(String(failure?.diagnostics?.stderrTail).length).toBeLessThan(600);
     expect(failure?.diagnostics?.exitCode).toBe(1);
+  });
+
+  it('recurses into diagnostic arrays: per-element masking, truncation, and depth caps', () => {
+    const redacted = redactDiagnostics({
+      events: [
+        { api_key: 'sk-secret', note: 'ok' },
+        'y'.repeat(1000),
+        5,
+      ],
+      nested: { deeper: { token: 'abc', inner: { secret: 'x' } } },
+    });
+    const events = redacted?.events as Array<Record<string, unknown> | string | number>;
+    expect((events[0] as Record<string, unknown>).api_key).toBe('[redacted]');
+    expect((events[0] as Record<string, unknown>).note).toBe('ok');
+    expect(String(events[1]).length).toBeLessThan(600);
+    expect(events[2]).toBe(5);
+    const deeper = (redacted?.nested as Record<string, unknown>).deeper as Record<string, unknown>;
+    expect(deeper.token).toBe('[redacted]');
+    // Depth cap: objects nested past the limit collapse to a marker.
+    expect(deeper.inner).toBe('[truncated]');
   });
 
   it('thrown errors carry .providerFailure and it round-trips through the generic classifier', () => {
@@ -425,6 +446,138 @@ describe('ProviderCallRunner state machine', () => {
     expect(run.outcome.kind).toBe('completed');
     expect(run.outcome.attempts[0].provider).toBe('openai');
     expect(run.outcome.attempts[0].routeReason).toBe('model-reroute');
+  });
+
+  it('never falls back when a non-idempotent call THROWS after the provider was attempted', async () => {
+    // Conservative gate: a fallback-eligible error thrown mid-call may come
+    // after the model already executed tools — replaying the task against
+    // another provider could double-apply side effects.
+    let openaiCalls = 0;
+    const anthropic = mockProvider('anthropic', async () => {
+      throw new Error('529 overloaded_error');
+    });
+    const openai = mockProvider('openai', async () => {
+      openaiCalls++;
+      return okResult();
+    });
+    const runner = new ProviderCallRunner(makeRouter([anthropic, openai]));
+    const run = await runner.runForResult(
+      callIntent({
+        providerMode: 'auto',
+        requestedProvider: undefined,
+        sideEffectClass: 'non-idempotent',
+      }),
+      callOptions(),
+    );
+    expect(run.outcome.kind).toBe('failed');
+    if (run.outcome.kind === 'failed') {
+      expect(run.outcome.failure.kind).toBe('overloaded');
+    }
+    expect(run.outcome.attempts).toHaveLength(1);
+    expect(run.outcome.attempts[0].toolEffectsCommitted).toBe(true);
+    expect(openaiCalls).toBe(0);
+  });
+
+  it('a post-processing error is failed-terminal: exactly one outcome, one attempt, no re-execution', async () => {
+    let calls = 0;
+    // The result's `text` getter throws when refusal detection reads it —
+    // an internal post-processing failure AFTER the provider returned.
+    const poisoned: ModelCallResult = {
+      ...okResult(),
+      get text(): string {
+        throw new Error('poisoned getter');
+      },
+    };
+    const anthropic = mockProvider('anthropic', async () => {
+      calls++;
+      return poisoned;
+    });
+    const openai = mockProvider('openai', async () => okResult());
+    const runner = new ProviderCallRunner(
+      makeRouter([anthropic, openai], { maxAttemptsPerProvider: 3, providerFallback: true }),
+    );
+    const run = await runner.runForResult(callIntent(), callOptions());
+    expect(run.outcome.kind).toBe('failed');
+    if (run.outcome.kind === 'failed') {
+      expect(run.outcome.failure.kind).toBe('provider_internal');
+      expect(run.outcome.failure.retryableSameProvider).toBe(false);
+      expect(run.outcome.failure.fallbackEligible).toBe(false);
+    }
+    // The physical attempt DID complete; no phantom second failed attempt,
+    // and no retry/fallback re-execution despite both being configured on.
+    expect(run.outcome.attempts).toHaveLength(1);
+    expect(run.outcome.attempts[0].outcome).toBe('completed');
+    expect(calls).toBe(1);
+    expect(run.error?.message).toContain('poisoned getter');
+  });
+
+  it('a throwing adapter classifier degrades to provider_internal instead of escaping', async () => {
+    const anthropic: ModelProvider = {
+      ...mockProvider('anthropic', async () => {
+        throw new Error('ECONNRESET');
+      }),
+      classifyError: () => {
+        throw new Error('classifier bug');
+      },
+    };
+    const runner = new ProviderCallRunner(makeRouter([anthropic]));
+    const run = await runner.runForResult(callIntent(), callOptions());
+    expect(run.outcome.kind).toBe('failed');
+    if (run.outcome.kind === 'failed') {
+      expect(run.outcome.failure.kind).toBe('provider_internal');
+      expect(run.outcome.failure.message).toContain('ECONNRESET');
+    }
+    expect(run.outcome.attempts).toHaveLength(1);
+    expect(run.outcome.attempts[0].outcome).toBe('failed');
+  });
+
+  it('refusal banner in providerStatus alone ledgers the call as refused', async () => {
+    // Aligned with normalizePolicyStopReason: isPolicyRefusalText on the
+    // providerStatus is a refusal signal, not just on stopReason/text.
+    const ledger = new AttemptLedger();
+    setAttemptLedger(ledger);
+    const anthropic = mockProvider('anthropic', async () =>
+      okResult({ text: 'partial answer', stopReason: 'end_turn', providerStatus: REFUSAL_BANNER }),
+    );
+    const runner = new ProviderCallRunner(makeRouter([anthropic]));
+    const run = await runner.runForResult(callIntent(), callOptions({ callName: 'hunter-banner' }));
+    expect(run.outcome.kind).toBe('refused');
+    expect(ledger.getAll().at(-1)?.outcome.kind).toBe('refused');
+  });
+
+  it('route failures are attributed to the actual failed selection, never a guessed provider', async () => {
+    const savedKey = process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      // Role override points at claude-direct, which is NOT registered
+      // (no API key) — the failure must name claude-direct, not 'anthropic'.
+      const anthropic = mockProvider('anthropic', async () => okResult());
+      const runner = new ProviderCallRunner(
+        makeRouter([anthropic], { providerOverrides: { hunter: 'claude-direct' } }),
+      );
+      const run = await runner.runForResult(
+        callIntent({ providerMode: 'auto', requestedProvider: undefined }),
+        callOptions(),
+      );
+      expect(run.outcome.kind).toBe('failed');
+      if (run.outcome.kind === 'failed') {
+        expect(run.outcome.failure.kind).toBe('capability_mismatch');
+        expect(run.outcome.failure.provider).toBe('claude-direct');
+      }
+      expect(run.outcome.attempts).toHaveLength(0);
+    } finally {
+      if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = savedKey;
+    }
+  });
+
+  it('records attempt costUsd in the ledger for in-band attempts', async () => {
+    const ledger = new AttemptLedger();
+    setAttemptLedger(ledger);
+    const anthropic = mockProvider('anthropic', async () => okResult({ costUsd: 0.42 }));
+    const runner = new ProviderCallRunner(makeRouter([anthropic]));
+    await runner.run(callIntent(), callOptions({ callName: 'hunter-cost' }));
+    expect(ledger.getAll().at(-1)?.outcome.attempts[0].costUsd).toBe(0.42);
   });
 });
 

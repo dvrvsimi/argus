@@ -313,7 +313,12 @@ function inconclusiveStageAndCode(result: FalsificationResult): { stage: Attempt
     case 'validator-error':
       return { stage: 'generation', code: 'provider-error' };
     case 'validator-parse-error':
-      return { stage: 'generation', code: 'unparseable-response' };
+      // §2.4: parse failures caused by an empty/anomalous provider response
+      // are provider errors, not unparseable model prose.
+      return {
+        stage: 'generation',
+        code: result.unassessedReason === 'provider-error' ? 'provider-error' : 'unparseable-response',
+      };
     case 'failed-validation':
       return { stage: 'eligibility', code: 'eligibility-failed' };
     case 'pre-deployment-regression':

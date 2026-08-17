@@ -21,7 +21,9 @@ import type { AgentCallResult } from '../../src/engine/sdk-client.js';
 import { attachProviderFailure, type ProviderFailure } from '../../src/providers/outcomes.js';
 import {
   AttemptLedger,
+  clearAttemptLedger,
   inferCallPhase,
+  setAttemptLedger,
   summarizeAttemptLedger,
   type LogicalCallRecord,
 } from '../../src/providers/attempt-ledger.js';
@@ -30,7 +32,13 @@ import type {
   ProviderAttempt,
   ProviderCallOutcome,
 } from '../../src/providers/types.js';
-import { parseDirectHunterFindings } from '../../src/agents/coordinator.js';
+import {
+  parseDirectHunterFindings,
+  pushFailedHunterResult,
+  pushPolicyRefusalHunterResult,
+  type HunterOutputIssue,
+  type HunterRunResult,
+} from '../../src/agents/coordinator.js';
 import { falsifyAll, falsifyFinding, type FalsificationContext } from '../../src/verify/falsifier.js';
 import { partitionFindings } from '../../src/phases/post-hunt.js';
 import { generatePoC, type PoCFinding, type PoCConfig } from '../../src/poc/poc-generator.js';
@@ -232,6 +240,97 @@ describe('falsifier phase accounting (roadmap §2.4)', () => {
     expect(falsifySpan?.attributes.survived).toBe(1);
     expect(falsifySpan?.attributes.falsification_rate).toBe('25.0%');
   });
+
+  it('empty provider output → validator-parse-error with unassessedReason provider-error', async () => {
+    agentCallBehavior = async () => baseAgentResult({ text: '' });
+
+    const tracer = new Tracer();
+    const out = await falsifyFinding(makeFinding(), falsificationCtx(), tracer, rootSpan(tracer));
+
+    // Deliberate choice (roadmap §2.4): the legacy 'validator-parse-error'
+    // status string is kept for partition/report compatibility, but the
+    // underlying cause — a provider-side empty response — is classified so
+    // the finding counts with the unassessed accounting downstream.
+    expect(out.falsification?.status).toBe('validator-parse-error');
+    expect(out.falsification?.unassessedReason).toBe('provider-error');
+    const partitions = partitionFindings([out]);
+    expect(partitions.validatorParseError).toHaveLength(1);
+    expect(partitions.disproved).toHaveLength(0);
+  });
+
+  it('falsifyAll counts provider-empty parse errors with unassessed, not validator issues', async () => {
+    // F-empty   → provider returned empty text (never assessed)
+    // F-garbage → genuinely unparseable model prose (a real parse error)
+    agentCallBehavior = async (options) =>
+      options.callName === 'falsify_F-empty'
+        ? baseAgentResult({ text: '' })
+        : baseAgentResult({ text: 'this is not json at all' });
+
+    const findings = [makeFinding({ id: 'F-empty' }), makeFinding({ id: 'F-garbage' })];
+    const tracer = new Tracer();
+    const results = await falsifyAll(findings, falsificationCtx(), tracer, rootSpan(tracer));
+
+    const byStatus = new Map(results.map((f) => [f.id, f.falsification?.status]));
+    expect(byStatus.get('F-empty')).toBe('validator-parse-error');
+    expect(byStatus.get('F-garbage')).toBe('validator-parse-error');
+
+    const falsifySpan = tracer.getAllSpans().find((span) => span.name === 'falsify');
+    expect(falsifySpan?.attributes.unassessed).toBe(1);
+    expect(falsifySpan?.attributes.validator_issues).toBe(1);
+    expect(falsifySpan?.attributes.disproved).toBe(0);
+  });
+
+  it('unassessed span attempts_count comes from the attempt ledger record', async () => {
+    const ledger = new AttemptLedger();
+    setAttemptLedger(ledger);
+    try {
+      const failure: ProviderFailure = {
+        kind: 'rate_limit',
+        provider: 'anthropic',
+        model: 'claude-test',
+        message: '429',
+        retryableSameProvider: true,
+        fallbackEligible: true,
+      };
+      const failedAttempt = (id: string): ProviderAttempt => ({
+        attemptId: id,
+        provider: 'anthropic',
+        model: 'claude-test',
+        startedAt: new Date().toISOString(),
+        durationMs: 5,
+        outcome: 'failed',
+        routeReason: 'retry-same-provider:rate_limit',
+        failure,
+        toolEffectsCommitted: false,
+      });
+      ledger.record({
+        callId: 'call_l4',
+        callName: 'falsify_F-l4',
+        intent: {
+          role: 'falsifier',
+          providerMode: 'auto',
+          modelSource: 'role-default',
+          requirements: {},
+          sideEffectClass: 'none',
+        },
+        startedAt: new Date().toISOString(),
+        durationMs: 10,
+        outcome: { kind: 'failed', failure, attempts: [failedAttempt('a1'), failedAttempt('a2')] },
+      });
+
+      agentCallBehavior = async () => baseAgentResult({ stopReason: 'refusal', text: '' });
+      const tracer = new Tracer();
+      const out = await falsifyFinding(makeFinding({ id: 'F-l4' }), falsificationCtx(), tracer, rootSpan(tracer));
+      expect(out.falsification?.status).toBe('unassessed');
+
+      const span = tracer
+        .getAllSpans()
+        .find((s) => s.attributes.unassessed_reason === 'provider-refusal');
+      expect(span?.attributes.attempts_count).toBe(2);
+    } finally {
+      clearAttemptLedger();
+    }
+  });
 });
 
 // ─── §2.4: PoC refusal accounting ────────────────────────────────────────────
@@ -342,6 +441,17 @@ describe('hunter empty-output classification (roadmap §2.4)', () => {
       toolCalls: 0,
     });
     expect(parsed.outputStatus).toBe('truncated');
+  });
+
+  it('empty text with stop_sequence or max_turns stop reasons → empty-suspicious', () => {
+    for (const stopReason of ['stop_sequence', 'max_turns']) {
+      const parsed = parseDirectHunterFindings('', 'logic', {
+        stopReason,
+        outputTokens: 10,
+        toolCalls: 0,
+      });
+      expect(parsed.outputStatus).toBe('empty-suspicious');
+    }
   });
 
   it('refusal banner still classifies as policy-refusal', () => {
@@ -508,14 +618,21 @@ describe('providerExecution aggregation (roadmap §2.5)', () => {
     expect(summary.failuresByKind).toEqual({});
   });
 
-  it('infers phases from call names with role fallback', () => {
+  it('infers phases from call names', () => {
     expect(inferCallPhase('recon', 'recon')).toBe('recon');
     expect(inferCallPhase('protocol-synthesis', 'recon')).toBe('protocol-synthesis');
     expect(inferCallPhase('hunter_logic_round1_b0', 'hunter')).toBe('hunter');
     expect(inferCallPhase('targeted_chain-hunter_2', 'hunter')).toBe('hunter');
     expect(inferCallPhase('falsify_F-1', 'falsifier')).toBe('falsifier');
     expect(inferCallPhase('poc_generation', 'hunter')).toBe('poc');
-    expect(inferCallPhase('mystery-call', 'validator')).toBe('validator');
+    // Word-boundary-safe 'valid': validator-named calls still map to the
+    // falsifier phase, but 'invalidate-cache' must NOT match 'valid'.
+    expect(inferCallPhase('validator_verdict', 'validator')).toBe('falsifier');
+    expect(inferCallPhase('invalidate-cache', 'hunter')).toBe('other');
+    // Deliberate change (review fix): unknown call names bucket as 'other'
+    // instead of silently inheriting the intent role (which defaults to
+    // 'hunter' upstream and hides attribution mistakes).
+    expect(inferCallPhase('mystery-call', 'validator')).toBe('other');
   });
 });
 
@@ -688,5 +805,138 @@ describe('markdown coverage section (roadmap §2.5)', () => {
     );
 
     expect(markdown).not.toContain('Coverage & Provider Health');
+  });
+});
+
+// ─── §2.4: hunter failure result metadata ────────────────────────────────────
+
+describe('hunter failure result metadata (roadmap §2.4)', () => {
+  function ledgerRecordFor(callName: string, outcome: ProviderCallOutcome): LogicalCallRecord {
+    return {
+      callId: `call_${callName}`,
+      callName,
+      intent: {
+        role: 'hunter',
+        providerMode: 'auto',
+        modelSource: 'role-default',
+        requirements: {},
+        sideEffectClass: 'none',
+      },
+      startedAt: new Date().toISOString(),
+      durationMs: 123,
+      outcome,
+    };
+  }
+
+  it('non-refusal failure keeps provider/kind/attempts and lands in hunterOutputIssues', () => {
+    const ledger = new AttemptLedger();
+    setAttemptLedger(ledger);
+    try {
+      const failure: ProviderFailure = {
+        kind: 'overloaded',
+        provider: 'openai',
+        model: 'gpt-5',
+        message: '529 overloaded',
+        retryableSameProvider: true,
+        fallbackEligible: true,
+      };
+      ledger.record(ledgerRecordFor('hunter_logic_round1_b0', {
+        kind: 'failed',
+        failure,
+        attempts: [{
+          attemptId: 'a1',
+          provider: 'openai',
+          model: 'gpt-5',
+          startedAt: new Date().toISOString(),
+          durationMs: 123,
+          outcome: 'failed',
+          routeReason: 'role-default',
+          failure,
+          costUsd: 0.17,
+          toolEffectsCommitted: false,
+        }],
+      }));
+
+      const results: HunterRunResult[] = [];
+      const issues: HunterOutputIssue[] = [];
+      pushFailedHunterResult(results, issues, {
+        hunter: 'logic',
+        round: 1,
+        batch: 0,
+        reason: attachProviderFailure(new Error('529 overloaded'), failure),
+        callName: 'hunter_logic_round1_b0',
+        error: 'boom',
+      });
+
+      expect(results[0]).toMatchObject({
+        hunter: 'logic',
+        model: 'gpt-5',
+        provider: 'openai',
+        failureKind: 'overloaded',
+        attemptCount: 1,
+        durationMs: 123,
+        costUsd: 0.17,
+        error: 'boom',
+      });
+      // The lane must surface in Coverage & Provider Health.
+      expect(issues[0]).toMatchObject({
+        hunter: 'logic',
+        outputStatus: 'provider-failure',
+        provider: 'openai',
+        failureKind: 'overloaded',
+        attemptCount: 1,
+      });
+    } finally {
+      clearAttemptLedger();
+    }
+  });
+
+  it('policy-refusal lane surfaces cost from the ledger attempt instead of a hardcoded 0', () => {
+    const ledger = new AttemptLedger();
+    setAttemptLedger(ledger);
+    try {
+      const refusal: ProviderFailure = {
+        kind: 'policy_refusal',
+        provider: 'anthropic',
+        model: 'claude-test',
+        message: 'refused',
+        retryableSameProvider: false,
+        fallbackEligible: false,
+      };
+      ledger.record(ledgerRecordFor('hunter_logic_round1_b0', {
+        kind: 'refused',
+        failure: refusal as ProviderFailure & { kind: 'policy_refusal' },
+        attempts: [{
+          attemptId: 'a1',
+          provider: 'anthropic',
+          model: 'claude-test',
+          startedAt: new Date().toISOString(),
+          durationMs: 55,
+          outcome: 'refused',
+          routeReason: 'role-default',
+          failure: refusal,
+          costUsd: 0.42,
+          toolEffectsCommitted: false,
+        }],
+      }));
+
+      const results: HunterRunResult[] = [];
+      const issues: HunterOutputIssue[] = [];
+      pushPolicyRefusalHunterResult(results, issues, {
+        hunter: 'logic',
+        round: 1,
+        batch: 0,
+        reason: attachProviderFailure(new Error('refused'), refusal),
+        callName: 'hunter_logic_round1_b0',
+      });
+
+      expect(results[0].costUsd).toBe(0.42);
+      expect(results[0].provider).toBe('anthropic');
+      expect(results[0].attemptCount).toBe(1);
+      expect(results[0].durationMs).toBe(123);
+      expect(issues[0].outputStatus).toBe('policy-refusal');
+    } finally {
+      clearAttemptLedger();
+    }
   });
 });

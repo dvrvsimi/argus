@@ -105,16 +105,21 @@ export interface ProviderExecutionSummary {
 /**
  * Phase attribution for a logical call. Finer than the router role where the
  * call name carries a distinct phase (protocol-synthesis runs under the recon
- * role, poc_generation under the hunter role); falls back to the intent role.
+ * role, poc_generation under the hunter role). Unknown call names land in an
+ * explicit 'other' bucket instead of silently inheriting the intent role
+ * (which defaults to 'hunter' upstream, hiding attribution mistakes).
  */
 export function inferCallPhase(callName: string, role: CallIntent['role']): string {
+  void role; // role is retained for API compatibility; unknown names → 'other'.
   const lower = callName.toLowerCase();
   if (lower.includes('synthesis')) return 'protocol-synthesis';
   if (lower.startsWith('recon')) return 'recon';
   if (lower.startsWith('hunter_') || lower.startsWith('targeted_')) return 'hunter';
-  if (lower.startsWith('falsify_') || lower.includes('valid')) return 'falsifier';
+  // Word-boundary-safe 'valid': matches validator/validate call names without
+  // catching unrelated names like 'invalidate-cache'.
+  if (lower.startsWith('falsify_') || /(?:^|[^a-z])valid/.test(lower)) return 'falsifier';
   if (lower.startsWith('poc')) return 'poc';
-  return role;
+  return 'other';
 }
 
 function emptyBucket(): ProviderExecutionBucket {

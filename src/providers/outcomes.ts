@@ -51,7 +51,12 @@ export type RedactedProviderDiagnostics = Record<string, unknown>;
 
 export interface ProviderFailure {
   kind: ProviderFailureKind;
-  provider: Exclude<ProviderName, 'auto'>;
+  /**
+   * The provider whose attempt/selection failed. May be 'auto' for
+   * pre-flight route failures where no concrete provider was ever selected
+   * (explicit unknown marker — never a guessed concrete name).
+   */
+  provider: ProviderName;
   model: string;
   message: string;
   /** Same-provider retry may succeed (transient provider-side condition). */
@@ -77,6 +82,8 @@ export interface ProviderAttempt {
   routeReason: string;
   failure?: ProviderFailure;
   usage?: ModelCallResult['usage'];
+  /** Cost of this attempt in USD, when the provider returned in-band. */
+  costUsd?: number;
   /**
    * Whether this attempt executed any tool call. Conservative fallback gate:
    * once a `non-idempotent` logical call has committed tool effects, the
@@ -151,6 +158,32 @@ const DIAGNOSTIC_STRING_LIMIT = 500;
 const DIAGNOSTIC_MAX_DEPTH = 2;
 
 /**
+ * Redact one diagnostics entry: strings truncated, arrays recursed into
+ * element-by-element (sensitive keys inside array items are masked and long
+ * strings truncated — previously arrays collapsed to String(entry), leaking
+ * unmasked and untruncated contents), objects recursed, depth capped.
+ */
+function redactDiagnosticEntry(entry: unknown, depth: number): unknown {
+  if (typeof entry === 'string') {
+    return entry.length > DIAGNOSTIC_STRING_LIMIT
+      ? `${entry.slice(0, DIAGNOSTIC_STRING_LIMIT)}…`
+      : entry;
+  }
+  if (Array.isArray(entry)) {
+    if (depth >= DIAGNOSTIC_MAX_DEPTH) return '[truncated]';
+    return entry.map((item) => redactDiagnosticEntry(item, depth + 1));
+  }
+  if (entry !== null && typeof entry === 'object') {
+    if (depth >= DIAGNOSTIC_MAX_DEPTH) return '[truncated]';
+    return redactDiagnostics(entry, depth + 1) ?? '[truncated]';
+  }
+  if (typeof entry === 'number' || typeof entry === 'boolean' || entry === null) {
+    return entry;
+  }
+  return String(entry);
+}
+
+/**
  * Redact a provider diagnostics object for inclusion in a ProviderFailure:
  * sensitive keys masked, strings truncated, nesting capped. Returns undefined
  * for non-object input.
@@ -164,29 +197,9 @@ export function redactDiagnostics(
   }
   const out: RedactedProviderDiagnostics = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_DIAGNOSTIC_KEY.test(key)) {
-      out[key] = '[redacted]';
-    } else if (typeof entry === 'string') {
-      out[key] =
-        entry.length > DIAGNOSTIC_STRING_LIMIT
-          ? `${entry.slice(0, DIAGNOSTIC_STRING_LIMIT)}…`
-          : entry;
-    } else if (
-      entry !== null &&
-      typeof entry === 'object' &&
-      !Array.isArray(entry) &&
-      depth < DIAGNOSTIC_MAX_DEPTH
-    ) {
-      out[key] = redactDiagnostics(entry, depth + 1) ?? '[truncated]';
-    } else if (
-      typeof entry === 'number' ||
-      typeof entry === 'boolean' ||
-      entry === null
-    ) {
-      out[key] = entry;
-    } else {
-      out[key] = String(entry);
-    }
+    out[key] = SENSITIVE_DIAGNOSTIC_KEY.test(key)
+      ? '[redacted]'
+      : redactDiagnosticEntry(entry, depth);
   }
   return out;
 }
@@ -344,7 +357,9 @@ export function classifyProviderError(
  * Detect an in-band policy refusal on a completed ModelCallResult and build
  * the corresponding ProviderFailure. Stop reason and provider status are the
  * primary signals; refusal-banner text matching is the compatibility fallback
- * (same precedence as normalizePolicyStopReason in refusal.ts).
+ * (same precedence — INCLUDING isPolicyRefusalText(providerStatus) — as
+ * normalizePolicyStopReason in refusal.ts, so callers and the runner ledger
+ * never disagree on whether a call was refused).
  */
 export function refusalFailureFromResult(
   provider: Exclude<ProviderName, 'auto'>,
@@ -354,7 +369,8 @@ export function refusalFailureFromResult(
   const refused =
     isPolicyRefusalStopReason(result.stopReason) ||
     isPolicyRefusalStopReason(result.providerStatus) ||
-    isPolicyRefusalText(result.text);
+    isPolicyRefusalText(result.text) ||
+    isPolicyRefusalText(result.providerStatus);
   if (!refused) return null;
   return {
     kind: 'policy_refusal',

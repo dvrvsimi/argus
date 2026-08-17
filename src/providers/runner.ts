@@ -25,7 +25,9 @@
  *     capability_mismatch.
  *   - Fallback is NEVER allowed after a non-idempotent logical call has
  *     committed tool effects (conservative: any executed tool call on a
- *     'non-idempotent' call blocks fallback).
+ *     'non-idempotent' call blocks fallback — and any error thrown AFTER the
+ *     provider call was attempted counts as effects-committed, since the
+ *     model may have executed tools before erroring).
  *   - Policy refusal is terminal by default; with RouterConfig.refusalFallback
  *     the same bounded task is forwarded to a fallback provider exactly once
  *     and the original refusal is preserved in the attempt log.
@@ -49,6 +51,7 @@ import {
   attachProviderFailure,
   classifyProviderError,
   errorFromFailure,
+  providerFailureKindDefaults,
   refusalFailureFromResult,
 } from './outcomes.js';
 import { getAttemptLedger } from './attempt-ledger.js';
@@ -128,14 +131,23 @@ export class ProviderCallRunner {
     const finish = (outcome: ProviderCallOutcome, result?: ModelCallResult, error?: Error): ProviderRunResult => {
       const ledger = getAttemptLedger();
       if (ledger) {
-        ledger.record({
-          callId,
-          callName: options.callName,
-          intent,
-          startedAt: callStartedAt,
-          durationMs: Date.now() - callStartMs,
-          outcome,
-        });
+        // Ledger recording is diagnostic-only: it must never break the
+        // logical call's exactly-one-terminal-outcome guarantee (§2.2).
+        try {
+          ledger.record({
+            callId,
+            callName: options.callName,
+            intent,
+            startedAt: callStartedAt,
+            durationMs: Date.now() - callStartMs,
+            outcome,
+          });
+        } catch (ledgerErr) {
+          console.error(
+            `[Runner] attempt ledger record failed for ${options.callName}: ` +
+              (ledgerErr instanceof Error ? ledgerErr.message : String(ledgerErr)),
+          );
+        }
       }
       return { outcome, result, error };
     };
@@ -165,47 +177,13 @@ export class ProviderCallRunner {
       const attemptStartMs = Date.now();
       const attemptId = `${callId}_attempt_${++attemptCounter}`;
 
+      // The try wraps ONLY the provider invocation. Post-processing below
+      // runs outside it: an error there is internal (the provider already
+      // returned), must not be recorded as a phantom second failed attempt,
+      // and must never re-execute an already-terminal logical call.
+      let result: ModelCallResult;
       try {
-        const result = await provider.call(options, tracer, parentSpanId);
-        const toolEffectsCommitted = result.toolCalls.length > 0;
-        if (toolEffectsCommitted && intent.sideEffectClass === 'non-idempotent') {
-          nonIdempotentEffectsCommitted = true;
-        }
-        const attemptBase = {
-          attemptId,
-          provider: providerName,
-          model: options.model,
-          startedAt: attemptStartedAt,
-          durationMs: Date.now() - attemptStartMs,
-          routeReason: selection.routeReason,
-          usage: result.usage,
-          toolEffectsCommitted,
-        };
-
-        // In-band policy refusal → 'refused' terminal (unless explicitly
-        // configured fallback forwards the bounded task once).
-        const refusal = refusalFailureFromResult(providerName, options.model, result);
-        if (refusal) {
-          attempts.push({ ...attemptBase, outcome: 'refused', failure: refusal });
-          const refusalFallbackAllowed =
-            config.refusalFallback === true &&
-            !refusalForwarded &&
-            !nonIdempotentEffectsCommitted;
-          if (refusalFallbackAllowed) {
-            const next = this.selectFallback(intent, options, triedProviders);
-            if (next) {
-              refusalForwarded = true;
-              attemptsOnCurrentProvider = 0;
-              selection = { ...next, routeReason: `refusal-fallback:${next.routeReason}` };
-              continue;
-            }
-          }
-          return finish({ kind: 'refused', failure: refusal, attempts }, result);
-        }
-
-        // ── completed ──
-        attempts.push({ ...attemptBase, outcome: 'completed' });
-        return finish({ kind: 'completed', result, attempts }, result);
+        result = await provider.call(options, tracer, parentSpanId);
       } catch (caught) {
         const failure = this.classify(provider, caught, options.model);
         const error =
@@ -213,6 +191,17 @@ export class ProviderCallRunner {
         // Ensure the thrown error carries the typed classification even when
         // the adapter didn't attach it itself.
         attachProviderFailure(error, failure);
+        // Conservative fallback gate (roadmap §2.3): reaching this catch
+        // means the provider call WAS attempted, so a non-idempotent logical
+        // call may already have committed tool effects (the model can execute
+        // tools mid-call before erroring). Every post-invocation error counts
+        // as effects-committed — no fallback replay. Only pre-flight failures
+        // (route/capability errors before any provider invocation) may fall
+        // back; those never enter this loop.
+        const toolEffectsCommitted = intent.sideEffectClass === 'non-idempotent';
+        if (toolEffectsCommitted) {
+          nonIdempotentEffectsCommitted = true;
+        }
         attempts.push({
           attemptId,
           provider: providerName,
@@ -222,7 +211,7 @@ export class ProviderCallRunner {
           outcome: failure.kind === 'cancelled' ? 'cancelled' : 'failed',
           routeReason: selection.routeReason,
           failure,
-          toolEffectsCommitted: false,
+          toolEffectsCommitted,
         });
 
         // ── cancelled: never retried, never replayed elsewhere ──
@@ -259,6 +248,78 @@ export class ProviderCallRunner {
         // ── failed-terminal ──
         return failTerminal(failure, error);
       }
+
+      // ── post-processing (provider returned in-band) ──
+      try {
+        const toolEffectsCommitted = result.toolCalls.length > 0;
+        if (toolEffectsCommitted && intent.sideEffectClass === 'non-idempotent') {
+          nonIdempotentEffectsCommitted = true;
+        }
+        const attemptBase = {
+          attemptId,
+          provider: providerName,
+          model: options.model,
+          startedAt: attemptStartedAt,
+          durationMs: Date.now() - attemptStartMs,
+          routeReason: selection.routeReason,
+          usage: result.usage,
+          costUsd: result.costUsd,
+          toolEffectsCommitted,
+        };
+
+        // In-band policy refusal → 'refused' terminal (unless explicitly
+        // configured fallback forwards the bounded task once).
+        const refusal = refusalFailureFromResult(providerName, options.model, result);
+        if (refusal) {
+          attempts.push({ ...attemptBase, outcome: 'refused', failure: refusal });
+          const refusalFallbackAllowed =
+            config.refusalFallback === true &&
+            !refusalForwarded &&
+            !nonIdempotentEffectsCommitted;
+          if (refusalFallbackAllowed) {
+            const next = this.selectFallback(intent, options, triedProviders);
+            if (next) {
+              refusalForwarded = true;
+              attemptsOnCurrentProvider = 0;
+              selection = { ...next, routeReason: `refusal-fallback:${next.routeReason}` };
+              continue;
+            }
+          }
+          return finish({ kind: 'refused', failure: refusal, attempts }, result);
+        }
+
+        // ── completed ──
+        attempts.push({ ...attemptBase, outcome: 'completed' });
+        return finish({ kind: 'completed', result, attempts }, result);
+      } catch (postErr) {
+        // Internal post-processing failure AFTER the provider returned: the
+        // physical attempt completed, so record it as such and end
+        // failed-terminal with NO retry/fallback — re-executing would replay
+        // a call that already produced a result (and may have committed tool
+        // effects). Exactly one terminal outcome per logical call (§2.2).
+        const message = postErr instanceof Error ? postErr.message : String(postErr);
+        attempts.push({
+          attemptId,
+          provider: providerName,
+          model: options.model,
+          startedAt: attemptStartedAt,
+          durationMs: Date.now() - attemptStartMs,
+          outcome: 'completed',
+          routeReason: selection.routeReason,
+          toolEffectsCommitted: Array.isArray(result.toolCalls) && result.toolCalls.length > 0,
+        });
+        return failTerminal(
+          {
+            kind: 'provider_internal',
+            provider: providerName,
+            model: options.model,
+            message: `post-processing failed after provider '${providerName}' returned: ${message}`,
+            retryableSameProvider: false,
+            fallbackEligible: false,
+          },
+          postErr instanceof Error ? postErr : new Error(message),
+        );
+      }
     }
   }
 
@@ -278,10 +339,15 @@ export class ProviderCallRunner {
     options: ModelCallOptions,
   ): RouteSelection | { failure: ProviderFailure } {
     const config = this.router.getConfig();
-    const fail = (message: string): { failure: ProviderFailure } => ({
+    // Attribute the failure to the ACTUAL failed selection: the explicitly
+    // requested provider, the configured role provider ('auto' when the
+    // router's own auto-selection failed — an explicit unknown marker), or
+    // the selected provider that couldn't serve the requested model. Never
+    // guess a concrete provider we didn't try.
+    const fail = (message: string, failedProvider: ProviderName): { failure: ProviderFailure } => ({
       failure: {
         kind: 'capability_mismatch',
-        provider: intent.requestedProvider ?? 'anthropic',
+        provider: failedProvider,
         model: options.model,
         message,
         retryableSameProvider: false,
@@ -297,6 +363,7 @@ export class ProviderCallRunner {
       if (!provider) {
         return fail(
           `Requested provider '${intent.requestedProvider}' is not registered`,
+          intent.requestedProvider,
         );
       }
       routeReason = 'explicit-provider';
@@ -306,7 +373,7 @@ export class ProviderCallRunner {
       try {
         provider = this.router.getProviderForRole(intent.role);
       } catch (err) {
-        return fail(err instanceof Error ? err.message : String(err));
+        return fail(err instanceof Error ? err.message : String(err), configured);
       }
       routeReason =
         configured === 'auto'
@@ -333,6 +400,7 @@ export class ProviderCallRunner {
         return fail(
           `No registered provider supports the requested model '${options.model}' ` +
             `(modelSource: ${intent.modelSource})`,
+          provider.name as ConcreteProviderName,
         );
       }
     }
@@ -396,9 +464,24 @@ export class ProviderCallRunner {
     err: unknown,
     model: string,
   ): ProviderFailure {
-    if (typeof provider.classifyError === 'function') {
-      return provider.classifyError(err, model);
+    try {
+      if (typeof provider.classifyError === 'function') {
+        return provider.classifyError(err, model);
+      }
+      return classifyProviderError(err, provider.name as ConcreteProviderName, model);
+    } catch {
+      // A throwing adapter classifier must never escape the runner — that
+      // would leave the logical call with zero recorded outcomes. Degrade to
+      // a terminal 'provider_internal' classification of the ORIGINAL error.
+      const defaults = providerFailureKindDefaults('provider_internal');
+      return {
+        kind: 'provider_internal',
+        provider: provider.name as ConcreteProviderName,
+        model,
+        message: err instanceof Error ? err.message : String(err),
+        retryableSameProvider: defaults.retryableSameProvider,
+        fallbackEligible: defaults.fallbackEligible,
+      };
     }
-    return classifyProviderError(err, provider.name as ConcreteProviderName, model);
   }
 }

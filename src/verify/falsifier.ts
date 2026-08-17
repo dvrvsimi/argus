@@ -1566,13 +1566,18 @@ export async function falsifyFinding(
       providerFailure?.kind === 'policy_refusal' || isPolicyRefusalReason(err);
     if (isRefusal || providerFailure) {
       const unassessedReason = isRefusal ? 'provider-refusal' : 'provider-error';
+      // Physical attempt count from the attempt ledger record the runner
+      // wrote for this call — never a hardcoded placeholder.
+      const attemptsCount =
+        getAttemptLedger()?.getAll().filter((r) => r.callName === `falsify_${finding.id}`).at(-1)
+          ?.outcome.attempts.length ?? 1;
       tracer.endSpan(spanId, {
         finding_id: finding.id,
         survived: false,
         status: 'unassessed',
         unassessed_reason: unassessedReason,
         provider_failure_kind: providerFailure?.kind ?? 'policy_refusal',
-        attempts_count: 1,
+        attempts_count: attemptsCount,
         error: errorMsg,
       });
 
@@ -1704,12 +1709,18 @@ export async function falsifyAll(
   const disprovedCount = results.filter(
     (f) => f.falsification?.status === 'disproved',
   ).length;
+  // §2.4: validator-parse-error findings whose cause was a provider-side
+  // empty/anomalous response (unassessedReason 'provider-error') were never
+  // actually assessed — count them with unassessed, not validator issues.
+  const isProviderCausedParseError = (f: FindingV2) =>
+    f.falsification?.status === 'validator-parse-error' &&
+    f.falsification?.unassessedReason === 'provider-error';
   const unassessedCount = results.filter(
-    (f) => f.falsification?.status === 'unassessed',
+    (f) => f.falsification?.status === 'unassessed' || isProviderCausedParseError(f),
   ).length;
   const validatorIssueCount = results.filter((f) =>
     f.falsification?.status === 'validator-error' ||
-    f.falsification?.status === 'validator-parse-error' ||
+    (f.falsification?.status === 'validator-parse-error' && !isProviderCausedParseError(f)) ||
     f.falsification?.status === 'validator-inconclusive' ||
     f.falsification?.status === 'failed-validation',
   ).length;
@@ -2168,16 +2179,27 @@ function parseValidatorAsFalsification(
       validatedSeverity: parsed.validatedSeverity ?? null,
     };
   } catch {
+    // Roadmap §2.4 deliberate choice: keep the legacy 'validator-parse-error'
+    // status string (partition/report compatibility), but classify the
+    // underlying cause — an EMPTY provider response means the finding was
+    // never actually assessed (provider-side anomaly, not malformed model
+    // prose), so it carries unassessedReason 'provider-error' and is counted
+    // with the unassessed accounting in falsifyAll and the report's
+    // Coverage & Provider Health section.
+    const providerEmptyOutput = text.trim().length === 0;
     return {
       ...buildValidationIssueResult(
         finding,
         '',
         'validator-parse-error',
-        'Validator response parse failed',
+        providerEmptyOutput
+          ? 'Validator response parse failed: provider returned empty output'
+          : 'Validator response parse failed',
         preserveForTrace(text),
       ),
       validatedSeverity: null,
       proofLevel: 'none',
+      ...(providerEmptyOutput ? { unassessedReason: 'provider-error' as const } : {}),
     };
   }
 }

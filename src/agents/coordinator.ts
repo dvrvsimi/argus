@@ -113,15 +113,16 @@ function formatSettledError(reason: unknown, stackLines = 3): string {
   return parts.join('\n');
 }
 
-function pushPolicyRefusalHunterResult(
+export function pushPolicyRefusalHunterResult(
   results: HunterRunResult[],
   issues: HunterOutputIssue[],
   params: { hunter: string; round: number; batch: number; reason?: unknown; callName?: string },
 ): void {
   // Roadmap §2.4: a refused hunter lane must preserve provider/model/
   // duration/attempt metadata — never an anonymous zero-cost placeholder.
-  // The thrown error carries the typed ProviderFailure (part 2a); duration
-  // and attempt count come from the audit attempt ledger (keyed by callName).
+  // The thrown error carries the typed ProviderFailure (part 2a); duration,
+  // attempt count, and cost come from the audit attempt ledger (keyed by
+  // callName).
   const failure = extractProviderFailure(params.reason);
   const ledgerRecord = params.callName
     ? getAttemptLedger()?.getAll().filter((r) => r.callName === params.callName).at(-1)
@@ -130,6 +131,7 @@ function pushPolicyRefusalHunterResult(
   const model = failure?.model ?? ledgerRecord?.outcome.attempts.at(-1)?.model ?? 'unknown';
   const durationMs = ledgerRecord?.durationMs ?? 0;
   const attemptCount = ledgerRecord?.outcome.attempts.length ?? 0;
+  const costUsd = ledgerRecord?.outcome.attempts.at(-1)?.costUsd ?? 0;
   const detail =
     `provider refused this defensive-review prompt; no hunter output was produced` +
     ` (provider=${provider ?? 'unknown'}, model=${model}, attempts=${attemptCount}, durationMs=${durationMs})`;
@@ -142,7 +144,7 @@ function pushPolicyRefusalHunterResult(
     findingsCount: 0,
     candidatesCount: 0,
     rejectionsCount: 0,
-    costUsd: 0,
+    costUsd,
     durationMs,
     effort: 'unknown',
     outputStatus: 'policy-refusal',
@@ -161,6 +163,64 @@ function pushPolicyRefusalHunterResult(
     rawOutputChars: 0,
     provider,
     failureKind: failure?.kind ?? 'policy_refusal',
+    attemptCount,
+  });
+}
+
+/**
+ * Roadmap §2.4: a NON-refusal hunter failure (transport, rate limit,
+ * provider internal, …) must keep the same metadata discipline as the
+ * refusal path — provider/model/failureKind/duration/attempts from the typed
+ * failure + attempt ledger — and must record a HunterOutputIssue so the lane
+ * shows up in the Coverage & Provider Health report section instead of
+ * vanishing into a bare `error:` string.
+ */
+export function pushFailedHunterResult(
+  results: HunterRunResult[],
+  issues: HunterOutputIssue[],
+  params: { hunter: string; round: number; batch: number; reason?: unknown; callName?: string; error: string },
+): void {
+  const failure = extractProviderFailure(params.reason);
+  const ledgerRecord = params.callName
+    ? getAttemptLedger()?.getAll().filter((r) => r.callName === params.callName).at(-1)
+    : undefined;
+  const provider = failure?.provider ?? ledgerRecord?.outcome.attempts.at(-1)?.provider;
+  const model = failure?.model ?? ledgerRecord?.outcome.attempts.at(-1)?.model ?? 'unknown';
+  const durationMs = ledgerRecord?.durationMs ?? 0;
+  const attemptCount = ledgerRecord?.outcome.attempts.length ?? 0;
+  const costUsd = ledgerRecord?.outcome.attempts.at(-1)?.costUsd ?? 0;
+  const failureKind = failure?.kind;
+  const detail =
+    `provider call failed; no hunter output was produced` +
+    ` (provider=${provider ?? 'unknown'}, model=${model}, kind=${failureKind ?? 'unknown'}, attempts=${attemptCount}, durationMs=${durationMs})`;
+
+  results.push({
+    hunter: params.hunter,
+    round: params.round,
+    batch: params.batch,
+    model,
+    findingsCount: 0,
+    candidatesCount: 0,
+    rejectionsCount: 0,
+    costUsd,
+    durationMs,
+    effort: 'unknown',
+    error: params.error,
+    provider,
+    failureKind,
+    attemptCount,
+  });
+  issues.push({
+    hunter: params.hunter,
+    round: params.round,
+    batch: params.batch,
+    model,
+    outputStatus: 'provider-failure',
+    invalidCandidates: 0,
+    normalizationWarnings: [detail],
+    rawOutputChars: 0,
+    provider,
+    failureKind,
     attemptCount,
   });
 }
@@ -304,7 +364,7 @@ export interface HunterRunResult {
   attemptCount?: number;
 }
 
-type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated' | 'policy-refusal' | 'empty-suspicious';
+type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated' | 'policy-refusal' | 'empty-suspicious' | 'provider-failure';
 
 export interface CandidateV2 {
   id: string;
@@ -957,7 +1017,7 @@ export function parseDirectHunterFindings(
     // surface in hunterOutputIssues and must NEVER read as `ok`.
     const emptySuspicious =
       !likelyTruncated &&
-      (meta?.stopReason === undefined || meta.stopReason === null || meta.stopReason === 'stop' || meta.stopReason === 'end_turn') &&
+      (meta?.stopReason === undefined || meta.stopReason === null || meta.stopReason === 'stop' || meta.stopReason === 'end_turn' || meta.stopReason === 'stop_sequence' || meta.stopReason === 'max_turns') &&
       (meta?.toolCalls ?? 0) === 0;
     return {
       findings: [],
@@ -1553,17 +1613,15 @@ export async function runCoordinator(
           callName: `targeted_${hunterType}_${taskIdxStr}`,
         });
       } else {
-        allHunterResults.push({
+        // Roadmap §2.4: non-refusal failures keep provider/kind/attempt
+        // metadata and land in hunterOutputIssues (Coverage & Provider
+        // Health), never an anonymous zero-cost error row.
+        pushFailedHunterResult(allHunterResults, hunterOutputIssues, {
           hunter: hunterType || 'unknown',
           round: 0,
           batch: Number(taskIdxStr) || 0,
-          model: 'unknown',
-          findingsCount: 0,
-          candidatesCount: 0,
-          rejectionsCount: 0,
-          costUsd: 0,
-          durationMs: 0,
-          effort: 'unknown',
+          reason: settled.reason,
+          callName: `targeted_${hunterType}_${taskIdxStr}`,
           error: `[targeted ${taskId}] ${formatSettledError(settled.reason)}`,
         });
       }
@@ -1774,17 +1832,15 @@ export async function runCoordinator(
           continue;
         }
         const err = formatSettledError(settled.reason);
-        allHunterResults.push({
+        // Roadmap §2.4: same metadata discipline as the refusal path —
+        // provider/kind/attempts survive and the lane is visible in
+        // hunterOutputIssues instead of a bare anonymous error row.
+        pushFailedHunterResult(allHunterResults, hunterOutputIssues, {
           hunter: hunterType || 'unknown',
           round: roundNum,
           batch: Number(batchIdxStr) || 0,
-          model: 'unknown',
-          findingsCount: 0,
-          candidatesCount: 0,
-          rejectionsCount: 0,
-          costUsd: 0,
-          durationMs: 0,
-          effort: 'unknown',
+          reason: settled.reason,
+          callName: `hunter_${hunterType}_round${roundNum}_b${batchIdxStr}`,
           error: err,
         });
       }
@@ -2024,17 +2080,12 @@ export async function runCoordinator(
             continue;
           }
           const err = formatSettledError(settled.reason);
-          allHunterResults.push({
+          pushFailedHunterResult(allHunterResults, hunterOutputIssues, {
             hunter: owner.hunterType,
             round: 0,
             batch: owner.batchIdx,
-            model: 'unknown',
-            findingsCount: 0,
-            candidatesCount: 0,
-            rejectionsCount: 0,
-            costUsd: 0,
-            durationMs: 0,
-            effort: 'unknown',
+            reason: settled.reason,
+            callName: `hunter_${owner.hunterType}_meta_b${owner.batchIdx}`,
             error: err,
           });
         }
@@ -2164,17 +2215,12 @@ export async function runCoordinator(
           continue;
         }
         const err = formatSettledError(settled.reason);
-        allHunterResults.push({
+        pushFailedHunterResult(allHunterResults, hunterOutputIssues, {
           hunter: owner.hunterType,
           round: 0,
           batch: owner.batchIdx,
-          model: 'unknown',
-          findingsCount: 0,
-          candidatesCount: 0,
-          rejectionsCount: 0,
-          costUsd: 0,
-          durationMs: 0,
-          effort: 'unknown',
+          reason: settled.reason,
+          callName: `hunter_${owner.hunterType}_meta_b${owner.batchIdx}`,
           error: err,
         });
       }

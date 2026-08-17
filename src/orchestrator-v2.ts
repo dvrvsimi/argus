@@ -1206,7 +1206,15 @@ export function generateMarkdownReport(
   const healthRefusedFailed =
     (providerHealth?.execution ? providerHealth.execution.refused + providerHealth.execution.failed : 0);
   const healthHunterIssues = providerHealth?.hunterOutputIssues ?? [];
-  const unassessedTotal = unassessed.length + partitions.excludedUnassessed.length;
+  // §2.4: validator-parse-error findings whose cause was a provider-side
+  // empty/anomalous response (unassessedReason 'provider-error') were never
+  // actually assessed — count them with the unassessed accounting. The
+  // partition bucket keeps the legacy status string for compatibility.
+  const providerCausedParseErrors = validatorParseError.filter(
+    (f) => f.falsification?.unassessedReason === 'provider-error',
+  );
+  const unassessedTotal =
+    unassessed.length + partitions.excludedUnassessed.length + providerCausedParseErrors.length;
   if (
     healthRefusedFailed > 0 ||
     healthHunterIssues.length > 0 ||
@@ -1244,16 +1252,20 @@ export function generateMarkdownReport(
       lines.push('');
     }
     if (unassessedTotal > 0) {
-      lines.push(`**Falsifier coverage gap:** ${unassessedTotal} finding(s) were NEVER assessed because the provider refused or failed the falsification call (status: unassessed). They are not disproved and not negative evidence — rerun or review manually:`);
+      lines.push(`**Falsifier coverage gap:** ${unassessedTotal} finding(s) were NEVER assessed because the provider refused or failed the falsification call (status: unassessed, or validator-parse-error from an empty provider response). They are not disproved and not negative evidence — rerun or review manually:`);
       lines.push('');
-      for (const f of [...unassessed, ...partitions.excludedUnassessed].slice(0, 24)) {
+      for (const f of [...unassessed, ...partitions.excludedUnassessed, ...providerCausedParseErrors].slice(0, 24)) {
         lines.push(`- **${f.id}** (${f.type}, ${f.severity}) — ${f.falsification?.unassessedReason ?? 'unassessed'}`);
       }
       lines.push('');
     }
-    const validatorGap = validatorError.length + validatorParseError.length + validatorInconclusive.length + failedValidation.length;
+    const validatorGap =
+      validatorError.length +
+      (validatorParseError.length - providerCausedParseErrors.length) +
+      validatorInconclusive.length +
+      failedValidation.length;
     if (validatorGap > 0) {
-      lines.push(`**Validator issues:** ${validatorGap} finding(s) could not be conclusively validated (${validatorError.length} runtime error, ${validatorParseError.length} parse error, ${validatorInconclusive.length} inconclusive, ${failedValidation.length} failed validation). These are not negative evidence.`);
+      lines.push(`**Validator issues:** ${validatorGap} finding(s) could not be conclusively validated (${validatorError.length} runtime error, ${validatorParseError.length - providerCausedParseErrors.length} parse error, ${validatorInconclusive.length} inconclusive, ${failedValidation.length} failed validation). These are not negative evidence.`);
       lines.push('');
     }
     if (providerHealth?.protocolContextDegraded) {

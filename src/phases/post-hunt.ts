@@ -3,6 +3,8 @@ import { join } from 'path';
 
 import { agentCallAuto, resolveModelForRole } from '../engine/sdk-client.js';
 import { isPolicyRefusalStopReason } from '../providers/refusal.js';
+import { errorFromFailure, refusalFailureFromResult } from '../providers/outcomes.js';
+import { getAttemptLedger } from '../providers/attempt-ledger.js';
 import { CircuitBreaker } from '../breaker/rules.js';
 import { runVerificationPreflight } from './verification-preflight.js';
 import { buildFalsificationContext } from './falsification-prep.js';
@@ -444,19 +446,40 @@ function createPoCClientAdapter() {
         system: string;
         messages: Array<{ role: string; content: string }>;
       }) => {
+        // The generator's baked-in model is provider-specific and may be
+        // invalid when the active route is Codex/OpenAI. Resolve the hunter
+        // role through the configured provider unless explicitly overridden.
+        const model = process.env.ARGUS_POC_MODEL ?? resolveModelForRole('hunter');
         const result = await agentCallAuto({
           prompt: params.messages.map((message) => message.content).join('\n\n'),
-          // The generator's baked-in model is provider-specific and may be
-          // invalid when the active route is Codex/OpenAI. Resolve the hunter
-          // role through the configured provider unless explicitly overridden.
-          model: process.env.ARGUS_POC_MODEL ?? resolveModelForRole('hunter'),
+          model,
           systemPrompt: params.system,
           callName: 'poc_generation',
           maxTurns: 1,
           effort: 'high',
         });
         if (isPolicyRefusalStopReason(result.stopReason)) {
-          throw new Error('PoC generation was not completed because the model provider refused the request under its policy.');
+          // Roadmap §2.4 (mirrors the falsifier path in falsifier.ts): throw a
+          // TYPED policy-refusal failure so provider/model provenance survives
+          // downstream instead of relying on message-regex detection. Provider
+          // identity comes from the attempt ledger record the runner wrote for
+          // this call.
+          const pocProvider =
+            getAttemptLedger()?.getAll().filter((r) => r.callName === 'poc_generation').at(-1)
+              ?.outcome.attempts.at(-1)?.provider ?? 'anthropic';
+          const refusalFailure = refusalFailureFromResult(pocProvider, model, result) ?? {
+            kind: 'policy_refusal' as const,
+            provider: pocProvider,
+            model,
+            message: '',
+            retryableSameProvider: false,
+            fallbackEligible: false,
+            rawStopReason: result.stopReason,
+            rawProviderStatus: result.providerStatus ?? null,
+          };
+          refusalFailure.message =
+            'PoC generation was not completed because the model provider refused the request under its policy.';
+          throw errorFromFailure(refusalFailure);
         }
         return {
           content: [{ type: 'text', text: result.text }],
