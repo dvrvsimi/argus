@@ -335,7 +335,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
       );
       input.logger(`[POC] ${pocResults.filter((result) => result.success).length}/${pocResults.length} PoC(s) passed`);
       const pocChanges = applyPoCResultsToFindings(enrichedFindings, pocResults);
-      if (pocChanges.promoted > 0 || pocChanges.demoted > 0) {
+      if (pocChanges.promoted > 0) {
         // PoC-backed promotions must still honor the historical breaker when
         // memory is enabled; proof changes status, not policy applicability.
         for (const finding of enrichedFindings) {
@@ -347,7 +347,11 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
         }
         partitions = partitionFindings(enrichedFindings);
         activeConfirmed = partitions.confirmed;
-        input.logger(`[POC] ${pocChanges.promoted} finding(s) promoted by executable proof; ${pocChanges.demoted} confirmed finding(s) moved to needs-context after non-reproducing PoC result`);
+        // M5: no demotion path exists — PoCResult carries no executed,
+        // vulnerability-specific counterexample artifact, so a
+        // non-reproducing PoC is inconclusive and never moves a confirmed
+        // finding anywhere.
+        input.logger(`[POC] ${pocChanges.promoted} finding(s) promoted by executable proof`);
       }
     } else {
       input.logger('[POC] Skipped: no confirmed findings had structured exploit paths');
@@ -503,10 +507,9 @@ function isExecutablePoCProof(result: PoCResult, finding: FindingV2): boolean {
 export function applyPoCResultsToFindings(
   findings: FindingV2[],
   pocResults: PoCResult[],
-): { promoted: number; demoted: number } {
+): { promoted: number } {
   const byId = new Map(pocResults.map((result) => [result.findingId, result]));
   let promoted = 0;
-  let demoted = 0;
 
   for (const finding of findings) {
     const result = byId.get(finding.id);
@@ -545,8 +548,12 @@ export function applyPoCResultsToFindings(
     const seeded = finding.proofAttempts?.length
       ? finding.proofAttempts
       : seedEvidenceFromFalsification(finding);
-    const attempts = appendProofAttempt(seeded, pocAttemptRecord(finding, result, executableProof));
-    const derived = reduceFindingEvidence(finding, attempts);
+    const record = pocAttemptRecord(finding, result, executableProof);
+    const attempts = appendProofAttempt(seeded, record);
+    // M2: the current run's harness identity makes verdicts recorded against
+    // a DIFFERENT real harness stale for this reduction.
+    const harnessHash = 'binding' in record.result ? record.result.binding?.harnessHash : undefined;
+    const derived = reduceFindingEvidence(finding, attempts, { harnessHash });
 
     if (
       executableProof &&
@@ -557,6 +564,7 @@ export function applyPoCResultsToFindings(
     }
 
     finding.proofAttempts = attempts;
+    finding.derived = derived;
     finding.falsification.status = derived.status;
     finding.falsification.survived = derived.survived;
     finding.falsification.proofLevel = derived.proofLevel;
@@ -571,5 +579,5 @@ export function applyPoCResultsToFindings(
     // finding that was already confirmed by an earlier proof stage.
   }
 
-  return { promoted, demoted };
+  return { promoted };
 }

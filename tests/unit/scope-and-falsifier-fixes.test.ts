@@ -984,10 +984,11 @@ describe('proof-first PoC lifecycle', () => {
       observationProof: observationProof!,
     }]);
 
-    expect(changes).toEqual({ promoted: 1, demoted: 0 });
+    expect(changes).toEqual({ promoted: 1 });
     expect(pending.falsification?.status).toBe('confirmed');
     expect(pending.proofLevel).toBe('executable');
     expect(pending.reportabilityBlocker).toBeUndefined();
+    expect(pending.derived?.verdictBasis).toBe('execution-artifact');
   });
 
   it('refuses to promote a vacuous passing PoC', () => {
@@ -1010,7 +1011,7 @@ describe('proof-first PoC lifecycle', () => {
       execution: { passed: true, output: '1 passed', balanceDeltas: [] },
     }]);
 
-    expect(changes).toEqual({ promoted: 0, demoted: 0 });
+    expect(changes).toEqual({ promoted: 0 });
     expect(pending.falsification?.status).toBe('needs-poc');
     expect(pending.proofLevel).toBe('static');
     expect(pending.falsification?.attempts.at(-1)?.result).toBe('inconclusive');
@@ -1035,7 +1036,7 @@ describe('proof-first PoC lifecycle', () => {
         failureReason: 'inconclusive lifecycle failure',
       }]);
 
-      expect(changes).toEqual({ promoted: 0, demoted: 0 });
+      expect(changes).toEqual({ promoted: 0 });
       expect(confirmed.falsification?.status).toBe('confirmed');
       expect(confirmed.proofLevel).toBe('deterministic');
       expect(confirmed.falsification?.attempts.at(-1)?.result).toBe('inconclusive');

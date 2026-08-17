@@ -985,6 +985,15 @@ export interface FindingV2 extends Finding {
    * fields from it. Entries are appended, never mutated or removed.
    */
   proofAttempts?: import('../verify/evidence-ledger.js').ProofAttemptRecord[];
+  /**
+   * Full reducer output (roadmap §5.3, review fix H3): technical status
+   * (including `contested`), reportability, deployment status, verdict basis
+   * (execution-artifact vs adjudicated-judgment), and stale/invalid-artifact
+   * diagnostics. Populated by the evidence-ledger adapter on every
+   * falsification/PoC path — the legacy status fields above are projections
+   * of this state, not independent sources of truth.
+   */
+  derived?: import('../verify/evidence-ledger.js').DerivedFindingState;
 }
 
 export type EvidenceClass = 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';

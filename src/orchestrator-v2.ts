@@ -1678,6 +1678,15 @@ function renderFinding(f: FindingV2, lines: string[]): void {
   // Falsification result
   if (f.falsification) {
     lines.push(`**Falsification:** ${f.falsification.status.toUpperCase()} (${f.falsification.attempts.length} attempts)`);
+    // H3: a contested finding is not ordinary needs-context — conflicting
+    // valid evidence both binds to the current claim. Surface the derived
+    // technical state and verdict basis distinctly.
+    if (f.derived?.technical === 'contested') {
+      lines.push('**Technical State:** ⚖️ CONTESTED — valid positive proof and valid negative evidence both bind to the current claim; requires manual adjudication (see blocker below).');
+    }
+    if (f.derived?.verdictBasis) {
+      lines.push(`**Verdict Basis:** ${f.derived.verdictBasis === 'execution-artifact' ? 'execution artifact (substance-validated)' : 'adjudicated judgment (validator/rule — no execution artifact)'}`);
+    }
     lines.push(`**Proof Level:** ${f.falsification.proofLevel ?? f.proofLevel ?? 'none'}`);
     if (f.falsification.reportabilityBlocker ?? f.reportabilityBlocker) {
       lines.push(`**Reportability Blocker:** ${f.falsification.reportabilityBlocker ?? f.reportabilityBlocker}`);

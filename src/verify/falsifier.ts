@@ -968,7 +968,9 @@ export async function falsifyFinding(
     });
     return finalizeFalsificationOutcome({
       ...finding,
-      deploymentStatus: deployment.status,
+      // H3c: deploymentStatus is NOT spread onto the finding here — the
+      // result object carries it into the reducer and the evidence-ledger
+      // adapter writes finding.deploymentStatus from the derived state.
       deploymentEvidence: deployment.evidence,
       ...(provenance ? { provenance } : {}),
       reasoning: finding.reasoning
@@ -1010,7 +1012,6 @@ export async function falsifyFinding(
     });
     return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
       reasoning: finding.reasoning
         ? {
@@ -1054,7 +1055,6 @@ export async function falsifyFinding(
     });
     return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
       reasoning: finding.reasoning
         ? {
@@ -1145,7 +1145,6 @@ export async function falsifyFinding(
     });
     return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
       reasoning: finding.reasoning
         ? {
@@ -1235,7 +1234,6 @@ export async function falsifyFinding(
     });
     return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
-      deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
       reasoning: finding.reasoning
         ? {
@@ -1526,13 +1524,12 @@ export async function falsifyFinding(
       ...(validatedSeverity ? { severity: validatedSeverity } : {}),
       proofObligations: parsed.proofObligations,
       coverageWarnings: parsed.coverageWarnings,
-      // Bug #6 fix: prefer the pre-computed deployment.status (ground truth
-      // from fileContentMap membership) over parsed.deploymentStatus (which
-      // depends on the validator response wrapping chain — observed missing
-      // on LLM-validated findings in audit cd75e5d2, leaving deployed scope-
-      // set files mis-tagged as `unknown` and excluded from the CLI's
-      // "immediately submittable" intersection).
-      deploymentStatus: deployment.status,
+      // Bug #6 fix: `parsed` carries the pre-computed deployment.status
+      // (ground truth from fileContentMap membership) via
+      // applyDeploymentStatusToResult — preferred over the validator
+      // response wrapping chain. H3c: it flows into the reducer through the
+      // result object; the evidence-ledger adapter writes
+      // finding.deploymentStatus from the derived state.
       deploymentEvidence: deployment.evidence,
       reasoning: finding.reasoning
         ? {
