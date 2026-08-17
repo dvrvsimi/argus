@@ -9,6 +9,10 @@
  *   - Templates provide fork setup + assertion skeleton
  *   - LLM fills exploit logic only (ReX model: reduce harness error category)
  *   - Contracts referenced by address (user-provided or deployment map)
+ *   - The fork RPC endpoint is ALWAYS the `mainnet` foundry.toml alias
+ *     (resolved from the RPC_URL env var); the raw URL must never appear in
+ *     generated source — it flows into LLM prompts, disk artifacts, and
+ *     reports (roadmap §3.2).
  */
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -32,8 +36,6 @@ export interface TokenRef {
 }
 
 export interface TemplateParams {
-  /** RPC URL for forking */
-  rpcUrl: string;
   /** Block number to fork at */
   blockNumber: number;
   /** Chain ID (for logging/assertions) */
@@ -61,12 +63,21 @@ function solidityComment(s: string): string {
   return s.replace(/\n/g, ' ').replace(/\*\//g, '* /').slice(0, 200);
 }
 
-function solidityString(s: string): string {
-  return s
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\r/g, '\\r')
-    .replace(/\n/g, '\\n');
+// ─── Fork setup ─────────────────────────────────────────────────────────────
+
+/**
+ * foundry.toml `[rpc_endpoints]` alias the generated tests fork from. The
+ * alias resolves `${RPC_URL}` from the fork subprocess environment, so the
+ * raw RPC URL (a credential) never enters generated Solidity, LLM prompts,
+ * PoCResult artifacts, or reports (roadmap §3.2).
+ */
+export const FORK_RPC_ALIAS = 'mainnet';
+
+function forkSetupLines(blockNumber: number, chainId: number): string {
+  return `// Fork endpoint: "${FORK_RPC_ALIAS}" alias → foundry.toml [rpc_endpoints] → \${RPC_URL} env.
+        // The raw RPC URL is a credential and must never be written into this file.
+        vm.createSelectFork("${FORK_RPC_ALIAS}", ${blockNumber});
+        require(block.chainid == ${chainId}, "RPC chain != --chain-id"); // [CORR-6] make the required chainId load-bearing`;
 }
 
 // ─── Generic Template ───────────────────────────────────────────────────────
@@ -120,8 +131,7 @@ contract ExploitTest is Test {
 ${contractDecls}
 
     function setUp() public {
-        vm.createSelectFork("${solidityString(params.rpcUrl)}", ${params.blockNumber});
-        require(block.chainid == ${params.chainId}, "RPC chain != --chain-id"); // [CORR-6] make the required chainId load-bearing
+        ${forkSetupLines(params.blockNumber, params.chainId)}
     }
 
     function test_exploit() public {
@@ -288,8 +298,7 @@ contract ReentrancyExploitTest is Test {
 ${contractDecls}
 
     function setUp() public {
-        vm.createSelectFork("${solidityString(params.rpcUrl)}", ${params.blockNumber});
-        require(block.chainid == ${params.chainId}, "RPC chain != --chain-id"); // [CORR-6] make the required chainId load-bearing
+        ${forkSetupLines(params.blockNumber, params.chainId)}
 
         // Deploy attacker contract
         // Max reentries — adjust based on gas limit / exploit requirements

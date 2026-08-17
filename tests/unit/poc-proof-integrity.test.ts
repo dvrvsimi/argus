@@ -1,19 +1,29 @@
-import { describe, expect, it } from 'vitest';
+import { chmod, mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  compileTest,
+  executeTest,
   forgeBuildArgs,
   forgeTestArgs,
   findClaimBoundPoCObservation,
+  generatedSourceSafetyError,
   hasExecutablePoCProofStructure,
   hasExplicitPoCAssertion,
   hasPoCTargetInteraction,
   validatePoCConfig,
   type PoCFinding,
 } from '../../src/poc/poc-generator.js';
-import { genericTemplate } from '../../src/poc/templates.js';
+import { FORK_RPC_ALIAS, genericTemplate, reentrancyTemplate } from '../../src/poc/templates.js';
+import { sanitizedTargetEnv } from '../../src/utils/child-env.js';
+import { SecretValue } from '../../src/utils/secrets.js';
 
+// TemplateParams no longer carries rpcUrl (review C1): the fork endpoint is
+// always the foundry.toml env alias, never generated source.
 const params = {
-  rpcUrl: 'https://rpc.example',
   blockNumber: 1,
   chainId: 1,
   contracts: [],
@@ -48,6 +58,22 @@ const finding: PoCFinding = {
     economic_model: null,
   },
 };
+
+const tmpDirs: string[] = [];
+
+afterEach(async () => {
+  for (const dir of tmpDirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+/** A fake `forge` executable emitting `script` for any invocation. */
+async function fakeForge(script: string): Promise<{ forgePath: string; workDir: string }> {
+  const dir = await mkdtemp(join(tmpdir(), 'argus-poc-test-'));
+  tmpDirs.push(dir);
+  const forgePath = join(dir, 'forge');
+  await writeFile(forgePath, `#!/usr/bin/env bash\n${script}\n`, 'utf-8');
+  await chmod(forgePath, 0o755);
+  return { forgePath, workDir: dir };
+}
 
 describe('PoC proof integrity', () => {
   it('rejects the untouched generic template as vacuous', () => {
@@ -118,20 +144,32 @@ describe('PoC proof integrity', () => {
 
   it('keeps configurable forge values as literal arguments instead of shell syntax', () => {
     const workDir = '/tmp/audit repo"; touch /tmp/should-not-run';
-    const rpcUrl = 'https://rpc.example/$(touch-should-not-run)?key="quoted"';
 
     expect(forgeBuildArgs(workDir)).toEqual(['build', '--root', workDir]);
     expect(forgeBuildArgs(workDir, true)).toEqual(['build', '--via-ir', '--root', workDir]);
-    expect(forgeTestArgs(workDir, 'test/Exploit.t.sol', rpcUrl)).toEqual([
+  });
+
+  it('never puts the RPC URL in forge argv (review H1; deliberate change)', () => {
+    // Deliberate change from the Phase-3 form: `--fork-url <raw-url>` exposed
+    // the credential to every same-UID process via `ps`. The fork endpoint now
+    // reaches forge only through the env channel (RPC_URL + foundry.toml
+    // alias); argv carries the fork block number only. Roadmap §6.1 (PR 6)
+    // will rebuild fork-arg handling; the env alias satisfies its intent.
+    const workDir = '/tmp/audit repo"; touch /tmp/should-not-run';
+    const args = forgeTestArgs(workDir, 'test/Exploit.t.sol', 19_000_000);
+
+    expect(args).toEqual([
       'test',
       '--root',
       workDir,
       '--match-path',
       'test/Exploit.t.sol',
       '-vvvv',
-      '--fork-url',
-      rpcUrl,
+      '--fork-block-number',
+      '19000000',
     ]);
+    expect(args).not.toContain('--fork-url');
+    expect(args.join(' ')).not.toMatch(/https?:\/\//);
   });
 
   it('validates fork identity and EVM addresses before invoking Foundry', () => {
@@ -147,5 +185,58 @@ describe('PoC proof integrity', () => {
     expect(validatePoCConfig({ ...base, chainId: 0 })).toContain('positive');
     expect(validatePoCConfig({ ...base, addresses: { VAULT: '0x1234' } })).toContain('20-byte');
     expect(validatePoCConfig({ ...base, workDir: '/' })).toContain('filesystem root');
+  });
+});
+
+describe('generated source credential containment (review C1)', () => {
+  it('templates fork via the env alias and never embed a raw URL', () => {
+    for (const source of [genericTemplate(params), reentrancyTemplate(params)]) {
+      expect(source).toContain(`vm.createSelectFork("${FORK_RPC_ALIAS}", 1)`);
+      expect(source).not.toMatch(/https?:\/\//);
+      expect(source).not.toContain('wss://');
+    }
+  });
+
+  it('asserts the raw RPC URL out of generated source before persisting', () => {
+    const rpcUrl = new SecretValue('https://mainnet.example/v2/supersecretkey');
+    expect(generatedSourceSafetyError('contract T {} // https://mainnet.example/v2/supersecretkey', rpcUrl))
+      .toContain('raw RPC URL');
+    expect(generatedSourceSafetyError(genericTemplate(params), rpcUrl)).toBeNull();
+  });
+
+  it('rejects URL-shaped strings from model output even when they are not the configured URL', () => {
+    const rpcUrl = new SecretValue('https://mainnet.example/v2/supersecretkey');
+    const withUrl = `${genericTemplate(params)}\n// see https://attacker.invalid/exfil\n`;
+    expect(generatedSourceSafetyError(withUrl, rpcUrl)).toContain('URL-shaped');
+    expect(generatedSourceSafetyError(genericTemplate(params), rpcUrl)).toBeNull();
+  });
+
+  it('redacts the RPC URL from compile diagnostics (review C2)', async () => {
+    const secret = 'https://mainnet.example/v2/supersecretkey';
+    const { forgePath, workDir } = await fakeForge(
+      `echo "Error: fork failed for ${secret}" >&2\nexit 1`,
+    );
+    const result = await compileTest(
+      workDir, 'test/Exploit.t.sol', 10_000, forgePath,
+      sanitizedTargetEnv({}, { PATH: process.env.PATH }),
+      [new SecretValue(secret)],
+    );
+    expect(result.success).toBe(false);
+    expect(result.errors.join('\n')).toContain('[redacted]');
+    expect(result.errors.join('\n')).not.toContain('supersecretkey');
+  });
+
+  it('redacts the RPC URL from execution output (review C2)', async () => {
+    const secret = 'https://mainnet.example/v2/supersecretkey';
+    const { forgePath, workDir } = await fakeForge(
+      `echo "forking ${secret}"\necho "[PASS] test_exploit()"`,
+    );
+    const result = await executeTest(
+      workDir, 'test/Exploit.t.sol', new SecretValue(secret), 19_000_000, 10_000, forgePath,
+      sanitizedTargetEnv({}, { PATH: process.env.PATH }),
+    );
+    expect(result.passed).toBe(true);
+    expect(result.output).toContain('[redacted]');
+    expect(result.output).not.toContain('supersecretkey');
   });
 });

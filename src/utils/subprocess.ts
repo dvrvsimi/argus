@@ -14,6 +14,18 @@
  *   - deadline/cancellation kills the whole process group (POSIX), so a
  *     timed-out `forge` cannot leave `solc` children running;
  *   - all captured output and error text passes through the secret redactor.
+ *
+ * Known limitations (documented, accepted for the audit use case):
+ *
+ *   - Grandchildren that call setsid() (or are spawned detached) escape the
+ *     child's process group and therefore the group kill. Well-behaved tool
+ *     chains (forge→solc, slither→crytic-compile→solc) stay in the group;
+ *     a deliberately evasive target build can orphan a process.
+ *   - Deadline kill escalates SIGTERM → SIGKILL after ~1.5s. During that
+ *     window the process-group id of an already-exited leader could
+ *     theoretically be reused by an unrelated same-UID process; the window
+ *     is short and kill(-pgid) of a recycled group would only affect
+ *     processes that joined it.
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -299,12 +311,15 @@ export function runTargetProcess(
     child.on('close', (closeCode, closeSignal) => {
       code = closeCode;
       signal = closeSignal;
-      if (spawnError && !spawned) {
-        finish('spawn-error');
-        return;
-      }
+      // The startup deadline takes precedence over a racing spawn error:
+      // once the timer fired, the process definitionally failed to start
+      // within budget, even if the 'error' event arrived afterwards.
       if (startupTimedOut) {
         finish('startup-timeout');
+        return;
+      }
+      if (spawnError && !spawned) {
+        finish('spawn-error');
         return;
       }
       if (timedOut) {

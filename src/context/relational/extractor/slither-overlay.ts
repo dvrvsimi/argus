@@ -20,7 +20,7 @@ export async function extractRepoCallGraph(
   const exec = options.slitherPath ?? 'slither';
   const timeoutMs = options.slitherTimeoutMs ?? 60_000;
 
-  if (!(await binaryExists(exec))) {
+  if (!(await binaryExists(exec, options.executionContext))) {
     return { ...empty, note: 'slither not on PATH' };
   }
 
@@ -242,9 +242,15 @@ function normalizeSlitherSignature(funcName: string): string | undefined {
   return trimmed.includes('(') && trimmed.includes(')') ? trimmed : undefined;
 }
 
-async function binaryExists(name: string): Promise<boolean> {
+async function binaryExists(
+  name: string,
+  executionContext?: SlitherOverlayOptions['executionContext'],
+): Promise<boolean> {
   try {
-    const { code } = await runProcess(name, ['--version'], process.cwd(), 3_000);
+    // Roadmap §3.1: the probe must run inside the audit execution context
+    // when one exists — the raw runProcess fallback reaches the shared
+    // per-UID home, which stays reachable for standalone/test callers only.
+    const { code } = await runProcess(name, ['--version'], process.cwd(), 3_000, executionContext);
     return code === 0;
   } catch {
     return false;

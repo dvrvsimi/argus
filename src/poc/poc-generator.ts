@@ -28,17 +28,17 @@
  *   - Quimera (2025): Execution trace as LLM feedback signal
  */
 
-import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { join, parse, resolve } from 'path';
 import type { AnthropicLike } from '../providers/types.js';
 import { isPolicyRefusalReason } from '../providers/refusal.js';
 import { extractProviderFailure } from '../providers/outcomes.js';
-import { selectTemplate, type TemplateParams, type ContractRef, type TokenRef } from './templates.js';
+import { selectTemplate, FORK_RPC_ALIAS, type TemplateParams, type ContractRef, type TokenRef } from './templates.js';
 import { sanitizeSoliditySource } from './sanitizer.js';
 import { sanitizedTargetEnv } from '../utils/child-env.js';
+import { existingFoundryConfigError } from '../utils/foundry-config-guard.js';
 import { resolveExecutable, runTargetProcess } from '../utils/subprocess.js';
 import { SecretValue } from '../utils/secrets.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
@@ -249,23 +249,21 @@ function uniqueSolidityIdentifier(value: string, used: Set<string>, prefix: stri
 /**
  * Check if Foundry (forge) is installed and accessible.
  * Returns the version string or null if not found.
+ *
+ * Roadmap §3.3: resolved to an absolute path and probed through
+ * runTargetProcess (allowlisted env, hard deadline, non-blocking) instead of
+ * a blocking execFileSync with the ambient environment.
  */
-export function detectFoundry(): string | null {
-  // Roadmap §3.3: resolve the trusted executable to an absolute path and run
-  // the detection probe with the allowlisted environment, not the host env.
+export async function detectFoundry(): Promise<string | null> {
   const forgePath = resolveExecutable('forge');
   if (!forgePath) return null;
-  try {
-    const version = execFileSync(forgePath, ['--version'], {
-      encoding: 'utf-8',
-      timeout: 10000,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: sanitizedTargetEnv(),
-    }).trim();
-    return version;
-  } catch {
-    return null;
-  }
+  const probe = await runTargetProcess({
+    command: forgePath,
+    args: ['--version'],
+    env: sanitizedTargetEnv(),
+    timeoutMs: 10_000,
+  });
+  return probe.status === 'ok' ? probe.stdout.trim() : null;
 }
 
 // ─── Foundry Project Scaffold ───────────────────────────────────────────────
@@ -275,27 +273,6 @@ export function detectFoundry(): string | null {
  * if it doesn't already exist. Uses `forge init --no-git` to avoid
  * nested git repos.
  */
-function existingFoundryConfigError(workDir: string): string | null {
-  const configPath = join(workDir, 'foundry.toml');
-  if (!existsSync(configPath)) return null;
-  let content: string;
-  try {
-    content = readFileSync(configPath, 'utf-8');
-  } catch (error) {
-    return `Could not read existing foundry.toml: ${error instanceof Error ? error.message : String(error)}`;
-  }
-  if (/^\s*ffi\s*=\s*true\b/im.test(content)) {
-    return 'Existing Foundry project enables ffi; refusing to execute generated PoC code';
-  }
-  if (/^\s*fs_permissions\s*=/im.test(content)) {
-    return 'Existing Foundry project grants filesystem permissions; refusing to execute generated PoC code';
-  }
-  const solcSetting = content.match(/^\s*solc\s*=\s*["']([^"']+)["']/im)?.[1];
-  if (solcSetting && /[\\/]/.test(solcSetting)) {
-    return 'Existing Foundry project selects a path-based compiler; refusing to execute target-controlled binaries';
-  }
-  return null;
-}
 
 async function ensureFoundryProject(
   workDir: string,
@@ -329,7 +306,9 @@ async function ensureFoundryProject(
 
   mkdirSync(workDir, { recursive: true });
 
-  // Write minimal foundry.toml
+  // Write minimal foundry.toml. The fork alias is the ONLY RPC channel into
+  // generated tests: it resolves ${RPC_URL} from the fork subprocess env, so
+  // the raw URL never appears in generated Solidity (roadmap §3.2).
   writeFileSync(join(workDir, 'foundry.toml'), `[profile.default]
 src = "src"
 out = "out"
@@ -337,7 +316,7 @@ libs = ["lib"]
 evm_version = "paris"
 
 [rpc_endpoints]
-mainnet = "\${RPC_URL}"
+${FORK_RPC_ALIAS} = "\${RPC_URL}"
 `);
 
   // Create directory structure
@@ -419,7 +398,6 @@ function buildTemplateParams(
     }));
 
   return {
-    rpcUrl: config.rpcUrl,
     blockNumber: config.blockNumber,
     chainId: config.chainId,
     contracts,
@@ -868,16 +846,52 @@ function isStackTooDeepCompileFailure(text: string): boolean {
   return /\bstack too deep\b/i.test(text) && /\bvia-ir\b|\bviaIR\b/i.test(text);
 }
 
+// ─── Generated-source secret guard (roadmap §3.2) ───────────────────────────
+
+// URL-shaped strings in generated source are treated as potential credential
+// leaks: the source is embedded verbatim in LLM prompts, written to disk,
+// carried on PoCResult, and serialized into the JSON report.
+const GENERATED_SOURCE_URL_PATTERN = /\b(?:https?|wss?):\/\/[^\s"']+/i;
+
+/**
+ * Assertion run before ANY generated source is persisted or executed: the raw
+ * RPC URL (or any URL-shaped string) must never appear in the file. Returns a
+ * failure reason, or null when the source is safe to write.
+ */
+export function generatedSourceSafetyError(source: string, rpcUrl: SecretValue): string | null {
+  if (source.includes(rpcUrl.expose())) {
+    return 'Generated PoC source contains the raw RPC URL; refusing to persist it (fork endpoint must come from the env-alias channel)';
+  }
+  const urlLike = GENERATED_SOURCE_URL_PATTERN.exec(source);
+  if (urlLike) {
+    return `Generated PoC source contains a URL-shaped string (${urlLike[0].slice(0, 32)}…); refusing to persist a potential credential leak`;
+  }
+  return null;
+}
+
 /** Build forge arguments without passing configurable values through a shell. */
 export function forgeBuildArgs(workDir: string, viaIr = false): string[] {
   return ['build', ...(viaIr ? ['--via-ir'] : []), '--root', workDir];
 }
 
-/** Build forge test arguments without passing paths or RPC URLs through a shell. */
-export function forgeTestArgs(workDir: string, testFile: string, rpcUrl: string): string[] {
+/**
+ * Build forge test arguments without passing paths or RPC URLs through a shell.
+ *
+ * The raw RPC URL deliberately does NOT appear here: argv is visible to
+ * same-UID processes via `ps`. The fork endpoint reaches forge exclusively
+ * through the environment (RPC_URL + the `mainnet` alias in the generated
+ * foundry.toml; generated tests call `vm.createSelectFork("mainnet", …)`).
+ *
+ * Roadmap §6.1 reconciliation: §6.1 (PR 6) designates `--fork-url <secret>`
+ * as the canonical mechanism. Its intent is "CLI-selected fork, not an URL
+ * baked into generated code" — the env-alias channel satisfies that intent
+ * (forge resolves ${RPC_URL} itself) without exposing the credential in argv.
+ * PR 6 will rebuild fork-arg handling; until then this is the sanctioned form.
+ */
+export function forgeTestArgs(workDir: string, testFile: string, blockNumber: number): string[] {
   // -vvvv is required even for passing tests: promotion consumes the call
   // trace to prove that the configured deployed target actually executed.
-  return ['test', '--root', workDir, '--match-path', testFile, '-vvvv', '--fork-url', rpcUrl];
+  return ['test', '--root', workDir, '--match-path', testFile, '-vvvv', '--fork-block-number', String(blockNumber)];
 }
 
 /**
@@ -886,14 +900,17 @@ export function forgeTestArgs(workDir: string, testFile: string, rpcUrl: string)
  *
  * Roadmap §3.3: forge is resolved to an absolute path and run through
  * runTargetProcess (argument array, hard deadline, bounded output tails,
- * process-group kill) instead of a blocking execFileSync.
+ * process-group kill). Compiler diagnostics echo source lines, so every
+ * capture is redacted against `secrets` before it can flow into LLM feedback
+ * prompts, PoCResult.compilerRounds, or reports (roadmap §3.2).
  */
-async function compileTest(
+export async function compileTest(
   workDir: string,
   _testFile: string,
   timeout: number,
   forgePath: string,
   env: NodeJS.ProcessEnv,
+  secrets: SecretValue[] = [],
 ): Promise<{ success: boolean; errors: string[] }> {
   const first = await runTargetProcess({
     command: forgePath,
@@ -901,6 +918,7 @@ async function compileTest(
     cwd: workDir,
     env,
     timeoutMs: timeout,
+    secrets,
   });
   if (first.status === 'ok') return { success: true, errors: [] };
 
@@ -913,6 +931,7 @@ async function compileTest(
       cwd: workDir,
       env,
       timeoutMs: timeout,
+      secrets,
     });
     if (retry.status === 'ok') return { success: true, errors: [] };
     const retryOutput = `${retry.stderr}\n${retry.stdout}`;
@@ -956,20 +975,23 @@ async function compileTest(
  * Captures pass/fail, revert reason, gas usage, and balance deltas from log output.
  *
  * The fork RPC URL is the one sanctioned secret channel (roadmap §3.2): it
- * reaches ONLY this subprocess (argv `--fork-url` + `RPC_URL` env) and every
- * captured diagnostic is redacted before it can flow into results or reports.
+ * reaches ONLY this subprocess's environment (`RPC_URL`, resolved by forge
+ * via the foundry.toml `mainnet` alias) — never argv, never generated source
+ * — and every captured diagnostic is redacted before it can flow into
+ * results or reports.
  */
-async function executeTest(
+export async function executeTest(
   workDir: string,
   _testFile: string,
   rpcUrl: SecretValue,
+  blockNumber: number,
   timeout: number,
   forgePath: string,
   env: NodeJS.ProcessEnv,
 ): Promise<ExecutionResult> {
   const result = await runTargetProcess({
     command: forgePath,
-    args: forgeTestArgs(workDir, _testFile, rpcUrl.expose()),
+    args: forgeTestArgs(workDir, _testFile, blockNumber),
     cwd: workDir,
     env,
     timeoutMs: timeout,
@@ -1084,6 +1106,18 @@ export async function generatePoC(
     ? executionContext.envFor('foundry', { rpcUrl: forkRpcUrl })
     : sanitizedTargetEnv({ RPC_URL: config.rpcUrl });
 
+  // Roadmap §3.2: every diagnostic string that can flow into LLM prompts,
+  // PoCResult, or the JSON report passes through the context redactor (all
+  // secrets registered with the audit context), on top of the per-process
+  // redaction runTargetProcess applies at capture time.
+  const redact = (text: string): string => (executionContext ? executionContext.redact(text) : text);
+  const redactExecution = (result: ExecutionResult): ExecutionResult => ({
+    ...result,
+    output: redact(result.output),
+    revertReason: result.revertReason === undefined ? undefined : redact(result.revertReason),
+    trace: result.trace === undefined ? undefined : redact(result.trace),
+  });
+
   log(`[PoC] Generating for finding ${finding.id} (${finding.type})`);
 
   // ─── Step 1: Select template and populate ──────────────────
@@ -1164,10 +1198,23 @@ export async function generatePoC(
 
   // ─── Step 5: Compiler feedback loop ────────────────────────
   for (let round = 1; round <= maxIter; round++) {
+    // §3.2 assertion: never persist source carrying the raw RPC URL or any
+    // URL-shaped string — the file is embedded in prompts and reports.
+    const unsafeSource = generatedSourceSafetyError(source, forkRpcUrl);
+    if (unsafeSource) {
+      return {
+        findingId: finding.id,
+        success: false,
+        compilerRounds,
+        failureReason: unsafeSource,
+        failureCategory: 'harness',
+      };
+    }
     writeFileSync(testFullPath, source, 'utf-8');
     log(`[PoC] Compiler round ${round}/${maxIter}...`);
 
-    const compilation = await compileTest(config.workDir, testPath, forgeTimeout, forgePath, forgeEnv);
+    const compilation = await compileTest(config.workDir, testPath, forgeTimeout, forgePath, forgeEnv, [forkRpcUrl]);
+    compilation.errors = compilation.errors.map(redact);
     compilerRounds.push({
       round,
       success: compilation.success,
@@ -1236,7 +1283,9 @@ export async function generatePoC(
 
   // ─── Step 6: Execute test ──────────────────────────────────
   log(`[PoC] Executing test...`);
-  let execution = await executeTest(config.workDir, testPath, forkRpcUrl, forgeTimeout, forgePath, forkEnv);
+  let execution = redactExecution(
+    await executeTest(config.workDir, testPath, forkRpcUrl, config.blockNumber, forgeTimeout, forgePath, forkEnv),
+  );
 
   let observationProof = findClaimBoundPoCObservation(source, finding);
   if (execution.passed && observationProof) {
@@ -1289,12 +1338,30 @@ export async function generatePoC(
         };
       }
 
+      // Same §3.2 assertion before persisting the repaired source.
+      const unsafeRepaired = generatedSourceSafetyError(source, forkRpcUrl);
+      if (unsafeRepaired) {
+        return {
+          findingId: finding.id,
+          success: false,
+          testSource: source,
+          testPath: testFullPath,
+          compilerRounds,
+          execution,
+          failureReason: unsafeRepaired,
+          failureCategory: 'harness',
+        };
+      }
+
       writeFileSync(testFullPath, source, 'utf-8');
 
       // Recompile
-      const recompile = await compileTest(config.workDir, testPath, forgeTimeout, forgePath, forgeEnv);
+      const recompile = await compileTest(config.workDir, testPath, forgeTimeout, forgePath, forgeEnv, [forkRpcUrl]);
+      recompile.errors = recompile.errors.map(redact);
       if (recompile.success) {
-        execution = await executeTest(config.workDir, testPath, forkRpcUrl, forgeTimeout, forgePath, forkEnv);
+        execution = redactExecution(
+          await executeTest(config.workDir, testPath, forkRpcUrl, config.blockNumber, forgeTimeout, forgePath, forkEnv),
+        );
         observationProof = findClaimBoundPoCObservation(source, finding);
         if (execution.passed && observationProof) {
           log(`[PoC] SUCCESS after trace feedback — test passed for finding ${finding.id}`);
@@ -1373,7 +1440,7 @@ export async function generateAllPoCs(
   }
 
   // Pre-flight: detect Foundry
-  const forgeVersion = detectFoundry();
+  const forgeVersion = await detectFoundry();
   if (!forgeVersion) {
     log('[PoC] ERROR: Foundry (forge) not found. Install via: curl -L https://foundry.paradigm.xyz | bash && foundryup');
     return findings.map(f => ({

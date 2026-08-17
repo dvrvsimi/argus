@@ -51,12 +51,15 @@ export interface TargetExecutionContext extends AsyncDisposable {
 // either redirects them per runner or leaves the tool to default under the
 // redirected HOME. RUSTUP_HOME stays inherited — it holds the read-mostly
 // toolchain installation needed to locate cargo/rustc, not credentials.
+// FOUNDRY_DIR roots ~/.foundry, which includes keystores (wallets): it is
+// never inherited and is redirected into the context for the foundry runner.
 const HOST_CONFIG_ROOTS = [
   'CARGO_HOME',
   'CARGO_TARGET_DIR',
   'YARN_CACHE_FOLDER',
   'COREPACK_HOME',
   'PNPM_HOME',
+  'FOUNDRY_DIR',
 ] as const;
 
 const COMPILER_VERSION_PATTERN = /^[0-9][0-9A-Za-z.+-]*$/;
@@ -65,13 +68,19 @@ export async function createTargetExecutionContext(
   source: NodeJS.ProcessEnv = process.env,
 ): Promise<TargetExecutionContext> {
   const root = await mkdtemp(join(tmpdir(), 'argus-exec-'));
-  // mkdtemp already creates 0700 on POSIX; enforce explicitly so the context
-  // is never group/world-readable regardless of platform defaults.
-  await chmod(root, 0o700);
   const homeDir = join(root, 'home');
   const tempDir = join(root, 'tmp');
-  await mkdir(homeDir, { mode: 0o700 });
-  await mkdir(tempDir, { mode: 0o700 });
+  try {
+    // mkdtemp already creates 0700 on POSIX; enforce explicitly so the context
+    // is never group/world-readable regardless of platform defaults.
+    await chmod(root, 0o700);
+    await mkdir(homeDir, { mode: 0o700 });
+    await mkdir(tempDir, { mode: 0o700 });
+  } catch (error) {
+    // Partial construction must not orphan the mkdtemp root.
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 
   // Raw secret values registered via envFor options; used only for redaction.
   const secrets: string[] = [];
@@ -107,9 +116,12 @@ export async function createTargetExecutionContext(
 
       switch (runner) {
         case 'foundry':
-          // Foundry's config/cache roots live under the redirected HOME
-          // (~/.foundry, ~/.svm). The selected fork RPC URL is the one
-          // sanctioned secret channel: foundry.toml references ${RPC_URL}.
+          // Foundry's config/cache roots are redirected INTO the audit
+          // context (never host-inherited): FOUNDRY_DIR holds ~/.foundry,
+          // which includes keystores (wallets) on a host install. The
+          // selected fork RPC URL is the one sanctioned secret channel:
+          // foundry.toml references ${RPC_URL}.
+          env.FOUNDRY_DIR = ensureDir(join(homeDir, 'foundry'));
           if (options.rpcUrl) {
             env.RPC_URL = options.rpcUrl.expose();
             secrets.push(options.rpcUrl.expose());

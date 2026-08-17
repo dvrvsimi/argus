@@ -11,14 +11,12 @@
  * caller falls back to the existing chain-hunter / relational-graph path.
  */
 
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { mkdir, readFile, readdir, realpath, writeFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 
 import {
   isSupportedSchemaVersion,
@@ -33,7 +31,11 @@ import type { TargetExecutionContext } from '../utils/execution-context.js';
 
 const SCRIPT_REL_PATH = 'scripts/slither-slot-graph.py';
 const PROBE_REL_PATH = 'scripts/slither-api-probe.py';
-const execFileAsync = promisify(execFile);
+
+/** Environment for lightweight toolchain version probes (roadmap §3.3). */
+function versionProbeEnv(executionContext?: TargetExecutionContext): NodeJS.ProcessEnv {
+  return executionContext?.envFor('slither') ?? sanitizedTargetEnv();
+}
 
 /**
  * Auto-detect a Python binary that has slither importable.
@@ -81,15 +83,19 @@ export function resolveScriptPath(relPath: string = SCRIPT_REL_PATH): string {
 }
 
 /** Best-effort active solc version. Returns 'unknown' when solc isn't on
- * PATH (the artifact diagnostics will surface the miss). */
-export async function detectSolcVersion(): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync('solc', ['--version'], { timeout: 10_000 });
-    const m = stdout.match(/Version:\s*([^\s]+)/);
-    return m ? m[1] : 'unknown';
-  } catch {
-    return 'unknown';
-  }
+ * PATH (the artifact diagnostics will surface the miss). Roadmap §3.3:
+ * runs through runTargetProcess (absolute resolution, deadline, bounded
+ * output, allowlisted env) instead of raw execFile with the ambient env. */
+export async function detectSolcVersion(executionContext?: TargetExecutionContext): Promise<string> {
+  const probe = await runTargetProcess({
+    command: 'solc',
+    args: ['--version'],
+    env: versionProbeEnv(executionContext),
+    timeoutMs: 10_000,
+  });
+  if (probe.status !== 'ok') return 'unknown';
+  const m = probe.stdout.match(/Version:\s*([^\s]+)/);
+  return m ? m[1] : 'unknown';
 }
 
 /** Cached host-compatible SOLC_VERSION (or '' when none can be resolved).
@@ -129,7 +135,7 @@ function parseSolcVersion(v: string): [number, number, number] | null {
  * Returns '' when nothing usable is found (callers then leave the env
  * untouched and let crytic-compile auto-resolve / fail as before).
  */
-export async function resolveHostSolcVersion(): Promise<string> {
+export async function resolveHostSolcVersion(executionContext?: TargetExecutionContext): Promise<string> {
   if (hostSolcVersionCache !== null) return hostSolcVersionCache;
   const override = process.env.ARGUS_SLOT_GRAPH_SOLC || process.env.SOLC_VERSION;
   if (override) {
@@ -143,18 +149,22 @@ export async function resolveHostSolcVersion(): Promise<string> {
   const minRunnable: [number, number, number] | null = isMacArm ? [0, 8, 5] : null;
 
   let installed: string[] = [];
-  try {
-    const { stdout } = await execFileAsync('solc-select', ['versions'], { timeout: 10_000 });
-    installed = stdout
-      .split('\n')
-      .map((line) => line.trim())
-      // Lines look like "0.8.34 (current, set by ...)" or just "0.8.0".
-      .map((line) => line.replace(/\s*\(.*\)\s*$/, '').trim())
-      .filter(Boolean);
-  } catch {
+  const probe = await runTargetProcess({
+    command: 'solc-select',
+    args: ['versions'],
+    env: versionProbeEnv(executionContext),
+    timeoutMs: 10_000,
+  });
+  if (probe.status !== 'ok') {
     hostSolcVersionCache = '';
     return '';
   }
+  installed = probe.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    // Lines look like "0.8.34 (current, set by ...)" or just "0.8.0".
+    .map((line) => line.replace(/\s*\(.*\)\s*$/, '').trim())
+    .filter(Boolean);
 
   const runnable = installed
     .map((v) => ({ raw: v, parsed: parseSolcVersion(v) }))
@@ -183,28 +193,34 @@ export async function resolveHostSolcVersion(): Promise<string> {
 export async function buildSlitherEnv(
   executionContext?: TargetExecutionContext,
 ): Promise<NodeJS.ProcessEnv> {
-  const solc = await resolveHostSolcVersion();
+  const solc = await resolveHostSolcVersion(executionContext);
   if (executionContext) {
     return executionContext.envFor('slither', { compilerVersion: solc || undefined });
   }
   return sanitizedTargetEnv(solc ? { SOLC_VERSION: solc } : {});
 }
 
-/** Best-effort slither version via `slither --version`. */
-export async function detectSlitherVersion(pythonBin: string): Promise<string> {
+/** Best-effort slither version via `slither --version` (roadmap §3.3:
+ * hardened runner, allowlisted env, deadline — not raw execFile). */
+export async function detectSlitherVersion(
+  pythonBin: string,
+  executionContext?: TargetExecutionContext,
+): Promise<string> {
   // Try the venv-shipped slither script first; fall back to standalone.
   const candidates = [
     resolve(dirname(pythonBin), 'slither'),
     'slither',
   ];
   for (const bin of candidates) {
-    try {
-      const { stdout } = await execFileAsync(bin, ['--version'], { timeout: 10_000 });
-      const trimmed = stdout.trim();
-      if (trimmed) return trimmed;
-    } catch {
-      // try next candidate
-    }
+    const probe = await runTargetProcess({
+      command: bin,
+      args: ['--version'],
+      env: versionProbeEnv(executionContext),
+      timeoutMs: 10_000,
+    });
+    if (probe.status !== 'ok') continue;
+    const trimmed = probe.stdout.trim();
+    if (trimmed) return trimmed;
   }
   return 'unknown';
 }
@@ -242,7 +258,7 @@ export async function runApiProbe(
   pythonBin: string,
   executionContext?: TargetExecutionContext,
 ): Promise<ApiProbeReport> {
-  const slitherVer = await detectSlitherVersion(pythonBin);
+  const slitherVer = await detectSlitherVersion(pythonBin, executionContext);
   const cacheKey = `${pythonBin}::${slitherVer}`;
   const cached = probeCache.get(cacheKey);
   if (cached) return cached;
@@ -254,7 +270,7 @@ export async function runApiProbe(
     const report: ApiProbeReport = {
       ok: false,
       slitherVersion: slitherVer,
-      solcVersion: await detectSolcVersion(),
+      solcVersion: await detectSolcVersion(executionContext),
       fatal: `probe script not found at ${probePath}`,
       assertions: [],
     };
@@ -746,8 +762,8 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
   // also surfaced on the artifact's diagnostics so a `(repo, slither X,
   // solc Y) → digest` audit trail is reconstructable.
   const [slitherVersion, solcVersion] = await Promise.all([
-    detectSlitherVersion(pythonBin),
-    detectSolcVersion(),
+    detectSlitherVersion(pythonBin, effectiveOpts.executionContext),
+    detectSolcVersion(effectiveOpts.executionContext),
   ]);
 
   const key = await computeCacheKey(effectiveOpts, scriptPath, slitherVersion, solcVersion);

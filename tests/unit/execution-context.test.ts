@@ -14,6 +14,8 @@ const ambient: NodeJS.ProcessEnv = {
   LANG: 'C.UTF-8',
   TMPDIR: '/tmp/host-tmp',
   SOLC_VERSION: '0.8.24',
+  SOLC_PATH: '/users/auditor/.solc-select/artifacts/solc',
+  FOUNDRY_DIR: '/users/auditor/.foundry',
   CARGO_HOME: '/users/auditor/.cargo',
   CARGO_TARGET_DIR: '/users/auditor/.cargo-target',
   YARN_CACHE_FOLDER: '/users/auditor/.yarn-cache',
@@ -80,8 +82,22 @@ describe('TargetExecutionContext', () => {
       expect(env.YARN_CACHE_FOLDER).toBeUndefined();
       expect(env.COREPACK_HOME).toBeUndefined();
       expect(env.PNPM_HOME).toBeUndefined();
+      // SOLC_PATH is never inherited (crytic-compile honors it as the
+      // compiler binary); solc resolves via PATH instead.
+      expect(env.SOLC_PATH).toBeUndefined();
       // No RPC URL without the typed option.
       expect(env).not.toHaveProperty('RPC_URL');
+    });
+  });
+
+  it('envFor(foundry) redirects FOUNDRY_DIR into the context — never the host ~/.foundry keystores', async () => {
+    await withContext((ctx) => {
+      const env = ctx.envFor('foundry');
+      expect(env.FOUNDRY_DIR).toBe(`${ctx.homeDir}/foundry`);
+      expect(env.FOUNDRY_DIR).not.toBe(ambient.FOUNDRY_DIR);
+      // Other runners get no FOUNDRY_DIR at all (host root stripped).
+      expect(ctx.envFor('slither').FOUNDRY_DIR).toBeUndefined();
+      expect(ctx.envFor('cargo').FOUNDRY_DIR).toBeUndefined();
     });
   });
 
@@ -164,17 +180,32 @@ describe('target env override rejection (roadmap §3.2)', () => {
     'NODE_OPTIONS', 'GIT_CONFIG_GLOBAL', 'SSH_AUTH_SOCK',
     'AWS_PROFILE', 'NPM_TOKEN', 'OPENAI_API_KEY', 'MNEMONIC',
     'HTTP_PROXY', 'ETH_RPC_URL', 'MAINNET_RPC_URL', 'PROVIDER_URL',
+    // Review M3: loader/registry/binary-selection injection channels.
+    // RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS moved here from the allow list
+    // (deliberate change): `-C linker=` is arbitrary code execution during
+    // target builds. SOLC_PATH selects the crytic-compile compiler binary.
+    'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'SOLC_PATH',
+    'NODE_PATH', 'PYTHONHOME',
+    'PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL',
+    'npm_config_registry', 'NPM_CONFIG_REGISTRY',
+    'CURL_CA_BUNDLE',
   ])('rejects %s', (name) => {
     expect(() => sanitizedTargetEnv({ [name]: 'x' }, ambient)).toThrow(/Refusing target-environment override/);
   });
 
-  it.each(['SOLC_VERSION', 'RPC_URL', 'FOUNDRY_PROFILE', 'RUSTFLAGS'])(
+  it.each(['SOLC_VERSION', 'RPC_URL', 'FOUNDRY_PROFILE'])(
     'allows %s',
     (name) => {
       const env = sanitizedTargetEnv({ [name]: 'x' }, ambient);
       expect(env[name]).toBe('x');
     },
   );
+
+  it('strips host-inherited SOLC_PATH and FOUNDRY_DIR from the base environment', () => {
+    const env = sanitizedTargetEnv({}, ambient);
+    expect(env).not.toHaveProperty('SOLC_PATH');
+    expect(env).not.toHaveProperty('FOUNDRY_DIR');
+  });
 });
 
 describe('SecretValue / redactSecrets', () => {

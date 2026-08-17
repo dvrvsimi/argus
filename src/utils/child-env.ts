@@ -18,8 +18,12 @@ const TARGET_TOOL_ENV = [
   'CC', 'CXX', 'CPP', 'AR', 'AS', 'LD', 'NM', 'RANLIB', 'STRIP',
   'OBJCOPY', 'OBJDUMP', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS',
   'PKG_CONFIG', 'PKG_CONFIG_PATH',
-  // Solidity/Foundry.
-  'SOLC', 'SOLC_PATH', 'SOLC_VERSION', 'FOUNDRY_DIR', 'FOUNDRY_PROFILE',
+  // Solidity/Foundry. SOLC_PATH and FOUNDRY_DIR are deliberately NOT
+  // inherited: SOLC_PATH is honored by crytic-compile as the compiler binary
+  // (host- or target-controlled path), and FOUNDRY_DIR roots ~/.foundry,
+  // which includes keystores (wallets). The execution context redirects
+  // FOUNDRY_DIR per-audit; solc resolves via PATH.
+  'SOLC', 'SOLC_VERSION', 'FOUNDRY_PROFILE',
   'DAPP_REMAPPINGS',
   // Rust/Cargo.
   'RUSTC', 'RUSTDOC', 'RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTUP_HOME',
@@ -53,7 +57,20 @@ function pickEnvironment(
   return result;
 }
 
+let warnedSharedHome = false;
+
 function isolatedTargetHome(): string {
+  // Roadmap §3.1: audit paths should run under a TargetExecutionContext whose
+  // mkdtemp home replaces this shared, predictable per-UID home. The fallback
+  // remains for standalone/test callers, but it is loud so a real audit path
+  // that misses the context is visible instead of silently less isolated.
+  if (!warnedSharedHome) {
+    warnedSharedHome = true;
+    console.error(
+      '[argus] WARNING: target subprocess environment requested without an audit execution context; ' +
+      'falling back to the shared per-UID isolated home (roadmap §3.1). Expected only for standalone/test callers.',
+    );
+  }
   const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
   const path = join(tmpdir(), `argus-target-home-${uid}`);
   mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -73,10 +90,24 @@ const FORBIDDEN_OVERRIDE_EXACT = new Set([
   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
   // Tool configuration roots (redirected per-audit by the execution context).
   'CARGO_HOME', 'CARGO_TARGET_DIR', 'RUSTUP_HOME', 'FOUNDRY_DIR',
+  // Compiler/binary selection that would let an override (or inherited host
+  // state) substitute a target-controlled executable. SOLC_PATH is honored
+  // by crytic-compile as the compiler binary; solc must resolve via PATH.
+  'SOLC_PATH',
+  // Rust flag channels: `-C linker=` (and friends) are arbitrary code
+  // execution during target builds.
+  'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS',
   // Runtime loader/config injection points.
-  'NODE_OPTIONS', 'BASH_ENV', 'ENV', 'PYTHONSTARTUP', 'PYTHONPATH',
+  'NODE_OPTIONS', 'NODE_PATH', 'BASH_ENV', 'ENV', 'PYTHONSTARTUP', 'PYTHONPATH',
+  'PYTHONHOME',
   'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
   'NPM_CONFIG_USERCONFIG', 'NPM_CONFIG_GLOBALCONFIG',
+  // Registry/index redirection (dependency-substitution / credential exfil
+  // channels for package installs during target builds).
+  'PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL',
+  'npm_config_registry', 'NPM_CONFIG_REGISTRY',
+  // CA-bundle substitution would let a target intercept TLS to the fork RPC.
+  'CURL_CA_BUNDLE',
 ]);
 
 const FORBIDDEN_OVERRIDE_PREFIXES = [

@@ -9,6 +9,8 @@ describe('child process environment isolation', () => {
     LANG: 'C.UTF-8',
     TMPDIR: '/tmp/argus',
     SOLC_VERSION: '0.8.24',
+    SOLC_PATH: '/users/auditor/.solc-select/artifacts/solc',
+    FOUNDRY_DIR: '/users/auditor/.foundry',
     CARGO_HOME: '/users/auditor/.cargo',
     GITHUB_TOKEN: 'github-secret',
     NPM_TOKEN: 'npm-secret',
@@ -46,6 +48,10 @@ describe('child process environment isolation', () => {
     expect(env).not.toHaveProperty('INFURA_URL');
     expect(env).not.toHaveProperty('AWS_PROFILE');
     expect(env).not.toHaveProperty('SSH_AUTH_SOCK');
+    // SOLC_PATH (compiler binary selection) and FOUNDRY_DIR (~/.foundry,
+    // including keystores) are never host-inherited (review M2/M3).
+    expect(env).not.toHaveProperty('SOLC_PATH');
+    expect(env).not.toHaveProperty('FOUNDRY_DIR');
   });
 
   it('accepts only deliberately supplied non-ambient overrides', () => {

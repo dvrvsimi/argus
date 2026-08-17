@@ -6,6 +6,7 @@ import type { ProtocolMatch } from '../context/protocol-context.js';
 import { planInvariantProbes, type InvariantProbePlan } from '../invariants/probe-planner.js';
 import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
 import { sanitizedTargetEnv } from '../utils/child-env.js';
+import { existingFoundryConfigError } from '../utils/foundry-config-guard.js';
 import { runTargetProcess } from '../utils/subprocess.js';
 import type { TargetExecutionContext, TargetRunner } from '../utils/execution-context.js';
 
@@ -257,6 +258,26 @@ async function runCommand(
   timeoutMs: number,
   executionContext?: TargetExecutionContext,
 ): Promise<ExecutionProbeResult> {
+  // Malicious-config guard (same class as the PoC workDir guard): `forge
+  // build` in the TARGET repo honors that repo's foundry.toml, which can
+  // enable ffi, grant fs_permissions, or select a path-based (target-shipped)
+  // solc binary. Refuse before executing. Covers the repo root, nested
+  // harness roots, and profile-provided invariant probe commands alike.
+  if (isForgeBuildCommand(command, args)) {
+    const configError = existingFoundryConfigError(cwd);
+    if (configError) {
+      return {
+        tool: 'forge',
+        command: [command, ...args],
+        status: 'skipped',
+        failureKind: 'none',
+        durationMs: 0,
+        stdout: '',
+        stderr: '',
+        reason: configError,
+      };
+    }
+  }
   const result = await runTargetProcess({
     command,
     args,

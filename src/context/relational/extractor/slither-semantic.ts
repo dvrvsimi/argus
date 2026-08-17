@@ -278,8 +278,8 @@ async function runSemanticExtractor(options: RunSemanticExtractorOptions): Promi
     }
     const extractorEnv = await buildSlitherEnv(options.executionContext);
     const [slitherVersion, solcVersion, processResult] = await Promise.all([
-      detectSlitherVersion(options.pythonBin),
-      detectSolcVersion(),
+      detectSlitherVersion(options.pythonBin, options.executionContext),
+      detectSolcVersion(options.executionContext),
       // Roadmap §3.3: absolute resolution, hard deadline with process-group
       // kill, bounded capped capture (stdout carries the artifact JSON).
       runTargetProcess({
