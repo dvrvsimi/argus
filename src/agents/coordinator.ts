@@ -77,7 +77,10 @@ import {
   pickActiveMatch,
   citesAuthoritativeDocumentation,
 } from '../verify/notabug-matcher.js';
-import { canonicalizeDiscoveryClaims } from '../phases/canonical-claims.js';
+import {
+  canonicalizeDiscoveryClaims,
+  type CanonicalDiscoveryClaim,
+} from '../phases/canonical-claims.js';
 
 function formatSettledError(reason: unknown, stackLines = 3): string {
   if (!(reason instanceof Error)) return String(reason);
@@ -217,7 +220,28 @@ function logChainHunterCitations(
 
 export interface CoordinatorResult {
   findings: FindingV2[];
+  /**
+   * Roadmap §Phase 4 (rework): RAW emitted candidates — the coordinator
+   * deliberately does NOT reduce these to deduplicated representatives.
+   * The single canonicalization boundary lives in the orchestrator, AFTER
+   * invariant enrichment (sink/invariantTarget fields stable) and with the
+   * audit's source context; the orchestrator replaces this field with the
+   * canonical claim representatives and preserves the raw set on
+   * `rawCandidates`.
+   */
   candidates: CandidateV2[];
+  /**
+   * Raw emitted candidate artifacts, preserved by the orchestrator before it
+   * replaces `candidates` with canonical claim representatives. Recall
+   * accounting (duplicatesCollapsed, candidateArtifactFamilies) reads this.
+   */
+  rawCandidates?: CandidateV2[];
+  /**
+   * THE canonical claim set for this audit (complete contributing records,
+   * per-contribution source status, merge rationale). Populated by the
+   * orchestrator at the single canonicalization boundary.
+   */
+  canonicalClaims?: CanonicalDiscoveryClaim[];
   /**
    * Scoped-audit promotion outcome (roadmap §1.3): promotable candidates
    * whose cited file resolves to the EVIDENCE corpus. Visible, never
@@ -239,6 +263,13 @@ export interface CoordinatorResult {
    * Populated by the orchestrator after candidate promotion.
    */
   needsContextCandidates?: CandidateV2[];
+  /**
+   * Promotion outcome (roadmap §Phase 4 rework): canonical claims the
+   * comparator deliberately kept DISTINCT but that lost the promotion
+   * path-key prioritization cap to a higher-scored claim sharing the same
+   * invariant path key. Visible with a reason — never silently discarded.
+   */
+  withheldPathCollisionCandidates?: CandidateV2[];
   /** Pre-dedup count (sum across all rounds). */
   totalFindingsRaw: number;
   hunterResults: HunterRunResult[];
@@ -2190,7 +2221,13 @@ export async function runCoordinator(
   const historicalClasses = protocolEntry?.historicalExploitClasses ?? [];
   const typedRules = protocolEntry?.notABugRules ?? [];
   const protocolId = protocolEntry?.id ?? 'unknown';
-  const dedupedCandidates = deduplicateCandidates(allCandidates);
+  // Roadmap §Phase 4 (rework): NO destructive candidate reduction here. Raw
+  // emitted candidates flow to the orchestrator, which canonicalizes ONCE
+  // after invariant enrichment with the audit's source context — so
+  // mergedCandidateIds, contributing evidence records, and per-candidate
+  // source status survive on the canonical claims instead of being lost at
+  // a pre-enrichment dedup. Tagging runs per raw candidate (idempotent).
+  const rawCandidates = allCandidates;
   let auditRediscoveryTagged = 0;
   let notABugRuleTagged = 0;
 
@@ -2221,7 +2258,7 @@ export async function runCoordinator(
   });
 
   if (historicalClasses.length > 0 || typedRules.length > 0) {
-    for (const candidate of dedupedCandidates) {
+    for (const candidate of rawCandidates) {
       // (a) historicalExploitClasses match — already-public exploit class.
       if (historicalClasses.length > 0) {
         const match = matchesHistoricalExploitClass(
@@ -2292,7 +2329,7 @@ export async function runCoordinator(
 
   return {
     findings: deduped,
-    candidates: dedupedCandidates,
+    candidates: rawCandidates,
     totalFindingsRaw: allFindings.length,
     hunterResults: allHunterResults,
     hunterOutputIssues,
@@ -3078,23 +3115,18 @@ function deduplicatePriorCandidates(candidates: PriorCandidate[]): PriorCandidat
  * Roadmap §Phase 4: the keyed identity dedup (candidateDiscoveryIdentityKey
  * / candidateDiscoveryFamilyKey) is replaced by the shared canonical-claim
  * comparator in ../phases/canonical-claims.js. Winner selection keeps the
- * historical evidence-based score, and the duplicateRisk annotation is
- * preserved so downstream novelty scoring still sees the merge signal.
+ * historical evidence-based score; the duplicateRisk merge annotation is now
+ * applied inside canonicalizeDiscoveryClaims itself so every
+ * canonicalization boundary annotates identically.
+ *
+ * NOTE (Phase 4 rework): the pipeline no longer calls this — runCoordinator
+ * returns RAW candidates and the orchestrator canonicalizes once, after
+ * invariant enrichment, with source context. Retained as an exported
+ * utility for standalone callers/tests that need a representative-only view.
  */
 export function deduplicateCandidates(candidates: CandidateV2[]): CandidateV2[] {
   const claims = canonicalizeDiscoveryClaims(candidates, undefined, { rank: candidateDedupScore });
-  const winners = claims.map((claim) => {
-    if (claim.mergedCandidateIds.length <= 1) return claim.candidate;
-    const losers = claim.mergedCandidateIds.filter((id) => id !== claim.candidate.id);
-    return {
-      ...claim.candidate,
-      duplicateRisk: [
-        claim.candidate.duplicateRisk,
-        `Deduped related candidate(s) ${losers.join(', ')} (hunters: ${claim.contributingHunters.join(', ')}); same canonical discovery claim (family: ${claim.candidate.type}).`,
-      ].filter(Boolean).join(' '),
-    };
-  });
-  return ensureUniqueCandidateIds(winners);
+  return ensureUniqueCandidateIds(claims.map((claim) => claim.candidate));
 }
 
 function candidateDedupScore(candidate: CandidateV2): number {
@@ -3116,7 +3148,7 @@ function candidateDedupScore(candidate: CandidateV2): number {
     (candidate.falsificationCondition ? 1 : 0);
 }
 
-function ensureUniqueCandidateIds(candidates: CandidateV2[]): CandidateV2[] {
+export function ensureUniqueCandidateIds(candidates: CandidateV2[]): CandidateV2[] {
   const seen = new Map<string, number>();
   return candidates.map((candidate) => {
     const count = seen.get(candidate.id) ?? 0;

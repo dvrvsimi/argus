@@ -1,9 +1,13 @@
 /**
  * Canonical discovery claims (roadmap §Phase 4).
  *
- * ONE fingerprint + comparison implementation for discovery claims, used
- * before recall accounting, lead generation, invariant targeting, and
- * promotion. Replaces the ad-hoc pairwise dedups that previously lived in
+ * ONE fingerprint + comparison implementation for discovery claims, with ONE
+ * canonicalization boundary in the pipeline: the orchestrator canonicalizes
+ * raw coordinator candidates ONCE, after invariant enrichment (so
+ * sink/invariantTarget fields are stable) and with the audit's source
+ * context. Every downstream consumer — lead generation, invariant targeting,
+ * promotion, recall accounting, reporting — reads that same claim set.
+ * Replaces the ad-hoc pairwise dedups that previously lived in
  * candidate-promotion.ts (rangesOverlap / candidateMatchesExistingFinding /
  * candidatesDescribeSamePath) and the keyed dedup in coordinator.ts
  * (candidateDiscoveryIdentityKey) — those call sites now delegate here.
@@ -12,19 +16,41 @@
  *   1. Normalize type, path, function, range, actor, asset, root cause, sink.
  *   2. Non-overlapping concrete ranges remain distinct.
  *   3. Overlapping ranges collapse only when sink/root cause/asset are
- *      compatible (a missing key is compatible with anything; two present
- *      keys must be equal).
+ *      compatible; a conflicting invariantId vetoes in every mode.
  *   4. Missing-range semantic collapse requires the same file/function/
  *      type/family, a minimum meaningful shared-token floor, a sufficient
  *      weighted similarity score, and no conflicting sink/actor/asset.
  *   5. Preserve every contributing ID, hunter, and evidence record
- *      (mergedCandidateIds, contributingHunters, sourceEvidence.records).
+ *      (mergedCandidateIds, contributingHunters, contributions,
+ *      sourceEvidence.records).
+ *
+ * Key compatibility is four-valued, not boolean: exact agreement (equal
+ * normalized keys), semantic agreement (unequal keys sharing meaningful
+ * tokens — fixes under-collapse from exact-equality slugs), unknown (a key
+ * missing on either side), explicit conflict (unequal keys with no shared
+ * meaningful token — vetoes the collapse). Unknown is NEVER a wildcard that
+ * substitutes for identity: every collapse still requires the strong
+ * identity signals (concrete span overlap for rule 3, token floor +
+ * similarity for rule 4), and merges with no exact key agreement are marked
+ * lower-confidence in the claim's merge rationale.
+ *
+ * Clustering is deterministic and non-transitivity-safe: candidates are
+ * processed in a canonical order (rank desc, then normalized fingerprint
+ * identity, then candidate id) and a candidate joins a cluster only when it
+ * is compatible with EVERY current member's fingerprint — so a claim can
+ * never bridge mutually-incompatible members (the A(1-10)/B(8-20)/C(18-30)
+ * case can produce {A,B}+{C} or {B,C}+{A} depending on rank, but never a
+ * claim containing A and C together). Claim identity is therefore
+ * arrival-order independent; `claimId` is a stable hash of the
+ * representative's canonical fingerprint identity fields (never of the
+ * representative candidate id).
  *
  * This module imports CandidateV2/FindingV2 as TYPES ONLY so coordinator.ts
  * can call back into it at runtime without an import cycle.
  */
 
-import { isAbsolute } from 'path';
+import { createHash } from 'crypto';
+import { isAbsolute, win32 } from 'path';
 
 import type { CandidateV2 } from '../agents/coordinator.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
@@ -52,18 +78,22 @@ export interface ClaimFingerprint {
  * access policy + the orchestrator-loaded corpora (roadmap §Phase 4):
  *   - 'loaded'             — whole-repo audit, cited file's bytes were loaded
  *                            (also the default when no source context was
- *                            supplied at all, e.g. intra-coordinator dedup —
- *                            unresolved-source accounting only consumes
- *                            claims built with a policy/content context);
+ *                            supplied at all — unresolved-source accounting
+ *                            only consumes claims built with a
+ *                            policy/content context);
  *   - 'resolved-primary'   — scoped audit, primary corpus, bytes hashed;
- *   - 'resolved-evidence'  — scoped audit, evidence corpus (context-only);
+ *   - 'resolved-evidence'  — scoped audit, evidence corpus (context-only),
+ *                            bytes hashed;
  *   - 'out-of-scope'       — cited file undeclared/excluded under a scoped
  *                            policy;
  *   - 'missing'            — file required by the audit but its bytes were
  *                            never loaded (whole-repo missing file, or
- *                            primary-declared-but-unloaded under scope);
+ *                            primary/evidence-declared-but-unloaded under
+ *                            scope — declared bytes that never arrived are
+ *                            NOT 'resolved');
  *   - 'unsafe'             — citation path fails containment normalization
- *                            (absolute path / traversal segment).
+ *                            (absolute path — POSIX or Win32/UNC — or a
+ *                            traversal segment).
  */
 export type SourceEvidenceStatus =
   | 'loaded'
@@ -89,10 +119,57 @@ export interface CandidateSourceEvidence {
   records: CandidateSourceEvidenceRecord[];
 }
 
+/**
+ * Structured per-contribution record (rule 5): nothing meaningful is lost
+ * when candidates collapse into a claim — every contributor keeps its
+ * hunter/round/batch, hypothesis/evidence/probe text, and its own resolved
+ * source-evidence status.
+ */
+export interface ClaimContribution {
+  candidateId: string;
+  hunter: string;
+  round: number;
+  batch: number;
+  evidence: string;
+  hypothesis: string;
+  nextProbe: string;
+  blocker?: string;
+  rootCause?: string;
+  actor?: string;
+  asset?: string;
+  sourceEvidence: CandidateSourceEvidenceRecord;
+}
+
+/**
+ * Why a candidate merged into this claim: 'concrete' (overlapping spans,
+ * rule 3) vs 'semantic' (missing-range token collapse, rule 4), plus the
+ * weakest identity-key agreement the merge relied on — merges with no exact
+ * key agreement are the lower-confidence ones an operator should audit
+ * first.
+ */
+export interface ClaimMergeRecord {
+  candidateId: string;
+  mode: 'concrete' | 'semantic';
+  keyAgreement: 'exact' | 'semantic' | 'unknown';
+}
+
 export interface CanonicalDiscoveryClaim {
+  /**
+   * Stable identifier: sha256 over the representative's canonical
+   * fingerprint identity fields (family/type/file/function/span/
+   * invariantId/sink/rootCause/actor/asset + sorted semantic tokens) —
+   * NEVER over the representative candidate id, so the id survives
+   * candidate-id churn and arrival-order changes for the same input set.
+   */
+  claimId: string;
+  /** Canonical fingerprint of the claim (the representative's). */
+  fingerprint: ClaimFingerprint;
   candidate: CandidateV2;
   mergedCandidateIds: string[];
   contributingHunters: string[];
+  contributions: ClaimContribution[];
+  /** One record per merged (non-representative) candidate. */
+  mergeRationale: ClaimMergeRecord[];
   sourceEvidence: CandidateSourceEvidence;
 }
 
@@ -125,6 +202,24 @@ const SEMANTIC_STOPWORDS = new Set([
   'this', 'that', 'with', 'from', 'into', 'when', 'where', 'which', 'while',
   'attacker', 'candidate', 'finding', 'issue', 'vulnerability', 'contract',
   'function', 'allows', 'allow', 'could', 'would', 'should', 'because',
+  // Modal/framing verbs — present in nearly every invariant/root-cause
+  // phrasing, so they must not count as semantic agreement between keys.
+  'must', 'only', 'shall', 'never', 'always', 'cannot',
+]);
+
+/**
+ * High-frequency accounting verbs/nouns. Two candidates sharing ONLY these
+ * tokens ('balance', 'transfer', 'withdraw', …) have not established a
+ * semantic relationship — they are excluded from the 'other'-family token
+ * floor and from key-agreement token overlap so short generic candidates
+ * cannot absorb into detailed ones (review finding 11).
+ */
+const GENERIC_SEMANTIC_TOKENS = new Set([
+  'balance', 'balances', 'transfer', 'transfers', 'withdraw', 'withdraws',
+  'withdrawal', 'deposit', 'deposits', 'mint', 'minted', 'burn', 'burned',
+  'token', 'tokens', 'amount', 'amounts', 'user', 'users', 'caller',
+  'sender', 'account', 'accounts', 'funds', 'asset', 'assets', 'share',
+  'shares', 'value', 'values',
 ]);
 
 /** Meaningful semantic tokens: length ≥ 4, stopword-filtered. */
@@ -181,6 +276,7 @@ function candidateFamilyText(candidate: CandidateV2): string {
     candidate.evidence,
     candidate.rootCause,
     candidate.invariant,
+    candidate.invariantTarget,
     candidate.nextProbe,
     candidate.blocker,
     candidate.severityRationale,
@@ -199,7 +295,9 @@ export function claimFingerprintForCandidate(candidate: CandidateV2): ClaimFinge
     invariantId: candidate.invariantTargetId,
     // The candidate's sink is the operation its invariant target describes;
     // findings record the same value on `invariantTarget`, keeping the key
-    // symmetric across the candidate/finding boundary.
+    // symmetric across the candidate/finding boundary. Populated by
+    // invariant enrichment — which is exactly why the single pipeline
+    // canonicalization boundary sits AFTER enrichment.
     sinkKey: normalizeKey(candidate.invariantTarget),
     rootCauseKey: normalizeKey(candidate.rootCause ?? candidate.invariant),
     actorKey: normalizeKey(candidate.actor),
@@ -251,9 +349,63 @@ export function claimFingerprintForFinding(finding: FindingV2): ClaimFingerprint
 export const SEMANTIC_SHARED_TOKEN_FLOOR = 2;
 /** Weighted-similarity (containment) threshold for semantic collapse (rule 4). */
 export const SEMANTIC_SIMILARITY_THRESHOLD = 0.6;
+/**
+ * Raised bar for the broad 'other' family (review finding 11): generic
+ * tokens are EXCLUDED from both the shared-token floor and the similarity
+ * score, so 'balance'/'transfer'/'withdraw'-class overlap alone never
+ * collapses two candidates.
+ */
+export const OTHER_FAMILY_SHARED_TOKEN_FLOOR = 2;
+export const OTHER_FAMILY_SIMILARITY_THRESHOLD = 0.6;
 
-function keysCompatible(left: string | undefined, right: string | undefined): boolean {
-  return !left || !right || left === right;
+/**
+ * Four-valued key compatibility (review finding 10):
+ *   - 'exact'    — both present, equal normalized keys;
+ *   - 'semantic' — both present, unequal, but sharing a meaningful
+ *                  (non-stopword, non-generic) token — semantically the same
+ *                  root cause/asset in different wording;
+ *   - 'unknown'  — a key missing on either side (NOT a wildcard — see the
+ *                  module header; merges resting on unknown keys are marked
+ *                  lower-confidence);
+ *   - 'conflict' — both present, unequal, no shared meaningful token —
+ *                  vetoes the collapse.
+ */
+export type ClaimKeyCompatibility = 'exact' | 'semantic' | 'unknown' | 'conflict';
+
+function keyTokens(key: string): Set<string> {
+  return new Set(
+    key.split('-').filter((token) =>
+      token.length >= 4 && !SEMANTIC_STOPWORDS.has(token) && !GENERIC_SEMANTIC_TOKENS.has(token)),
+  );
+}
+
+/** Minimum shared meaningful tokens for two unequal keys to count as
+ * semantically equal (a single shared token — 'settlement', 'vault' — is
+ * too weak to bridge genuinely different root causes/sinks). */
+export const KEY_SEMANTIC_TOKEN_FLOOR = 2;
+
+export function claimKeyCompatibility(
+  left: string | undefined,
+  right: string | undefined,
+): ClaimKeyCompatibility {
+  if (!left || !right) return 'unknown';
+  if (left === right) return 'exact';
+  const rightTokens = keyTokens(right);
+  let shared = 0;
+  for (const token of keyTokens(left)) {
+    if (rightTokens.has(token)) shared++;
+  }
+  return shared >= KEY_SEMANTIC_TOKEN_FLOOR ? 'semantic' : 'conflict';
+}
+
+type KeyAgreement = 'exact' | 'semantic' | 'unknown';
+
+/** Conservative summary of the compared keys: the weakest known agreement,
+ * or 'unknown' when NO key carried a signal either way. */
+function summarizeAgreement(values: ClaimKeyCompatibility[]): KeyAgreement {
+  const known = values.filter((value) => value !== 'unknown');
+  if (known.length === 0) return 'unknown';
+  return known.includes('semantic') ? 'semantic' : 'exact';
 }
 
 function spansOverlap(
@@ -263,36 +415,79 @@ function spansOverlap(
   return left.start <= right.end && right.start <= left.end;
 }
 
+export interface ClaimCompatibilityAssessment {
+  /** 'concrete' = rule 3 (both spans present); 'semantic' = rule 4. */
+  mode: 'concrete' | 'semantic';
+  keyAgreement: KeyAgreement;
+}
+
 /**
- * True when two fingerprints describe the same discovery claim.
- * Rules 2–4 from roadmap §Phase 4; rule 1 happened at construction.
+ * Assess whether two fingerprints describe the same discovery claim, and if
+ * so how strong the identity agreement was. Rules 2–4 from roadmap §Phase 4;
+ * rule 1 happened at construction. Returns null when incompatible.
  */
-export function claimFingerprintsMatch(left: ClaimFingerprint, right: ClaimFingerprint): boolean {
+function assessFingerprintPair(
+  left: ClaimFingerprint,
+  right: ClaimFingerprint,
+): ClaimCompatibilityAssessment | null {
   // Shared base identity for every collapse mode: same normalized type,
   // same file, same function (missing function normalizes to undefined and
   // must match exactly, mirroring the old promotionBaseKey behavior).
-  if (left.normalizedType !== right.normalizedType) return false;
-  if (left.file !== right.file) return false;
-  if ((left.function ?? '') !== (right.function ?? '')) return false;
+  if (left.normalizedType !== right.normalizedType) return null;
+  if (left.file !== right.file) return null;
+  if ((left.function ?? '') !== (right.function ?? '')) return null;
+
+  // A conflicting invariantId vetoes in BOTH modes (review finding 4): two
+  // candidates mapped to different invariant targets are different claims
+  // even when their spans overlap. Invariant target IDs are opaque
+  // identifiers, not prose — token-overlap "semantic" agreement does not
+  // apply, so different ids are an explicit conflict.
+  const invariant: ClaimKeyCompatibility = left.invariantId && right.invariantId
+    ? (left.invariantId === right.invariantId ? 'exact' : 'conflict')
+    : 'unknown';
+  if (invariant === 'conflict') return null;
 
   if (left.span && right.span) {
     // Rule 2: non-overlapping concrete ranges remain distinct.
-    if (!spansOverlap(left.span, right.span)) return false;
+    if (!spansOverlap(left.span, right.span)) return null;
     // Rule 3: overlapping ranges collapse only when sink/root cause/asset
-    // are compatible.
-    return keysCompatible(left.sinkKey, right.sinkKey) &&
-      keysCompatible(left.rootCauseKey, right.rootCauseKey) &&
-      keysCompatible(left.assetKey, right.assetKey);
+    // are compatible (conflict vetoes; unequal-but-semantically-equal keys
+    // still collapse, marked 'semantic').
+    const sink = claimKeyCompatibility(left.sinkKey, right.sinkKey);
+    const rootCause = claimKeyCompatibility(left.rootCauseKey, right.rootCauseKey);
+    const asset = claimKeyCompatibility(left.assetKey, right.assetKey);
+    if (sink === 'conflict' || rootCause === 'conflict' || asset === 'conflict') return null;
+    return { mode: 'concrete', keyAgreement: summarizeAgreement([invariant, sink, rootCause, asset]) };
   }
 
   // Rule 4: at least one side lacks a concrete range — semantic collapse.
-  if (left.family !== right.family) return false;
-  // Conflicting sink/actor/asset vetoes the collapse (both present, unequal).
-  if (!keysCompatible(left.sinkKey, right.sinkKey)) return false;
-  if (!keysCompatible(left.actorKey, right.actorKey)) return false;
-  if (!keysCompatible(left.assetKey, right.assetKey)) return false;
-  if (sharedTokenCount(left.semanticTokens, right.semanticTokens) < SEMANTIC_SHARED_TOKEN_FLOOR) return false;
-  return semanticContainment(left.semanticTokens, right.semanticTokens) >= SEMANTIC_SIMILARITY_THRESHOLD;
+  if (left.family !== right.family) return null;
+  // Conflicting sink/actor/asset vetoes the collapse.
+  const sink = claimKeyCompatibility(left.sinkKey, right.sinkKey);
+  const actor = claimKeyCompatibility(left.actorKey, right.actorKey);
+  const asset = claimKeyCompatibility(left.assetKey, right.assetKey);
+  if (sink === 'conflict' || actor === 'conflict' || asset === 'conflict') return null;
+  if (left.family === 'other') {
+    // Raised bar for the broad 'other' family: BOTH the floor and the
+    // similarity score are computed on non-generic tokens only, so generic
+    // vocabulary neither counts toward agreement nor pads containment.
+    const leftNonGeneric = new Set([...left.semanticTokens].filter((token) => !GENERIC_SEMANTIC_TOKENS.has(token)));
+    const rightNonGeneric = new Set([...right.semanticTokens].filter((token) => !GENERIC_SEMANTIC_TOKENS.has(token)));
+    if (sharedTokenCount(leftNonGeneric, rightNonGeneric) < OTHER_FAMILY_SHARED_TOKEN_FLOOR) return null;
+    if (semanticContainment(leftNonGeneric, rightNonGeneric) < OTHER_FAMILY_SIMILARITY_THRESHOLD) return null;
+  } else {
+    if (sharedTokenCount(left.semanticTokens, right.semanticTokens) < SEMANTIC_SHARED_TOKEN_FLOOR) return null;
+    if (semanticContainment(left.semanticTokens, right.semanticTokens) < SEMANTIC_SIMILARITY_THRESHOLD) return null;
+  }
+  return { mode: 'semantic', keyAgreement: summarizeAgreement([invariant, sink, actor, asset]) };
+}
+
+/**
+ * True when two fingerprints describe the same discovery claim.
+ * Boolean wrapper over assessFingerprintPair for pairwise call sites.
+ */
+export function claimFingerprintsMatch(left: ClaimFingerprint, right: ClaimFingerprint): boolean {
+  return assessFingerprintPair(left, right) !== null;
 }
 
 /** Convenience wrapper: does this candidate claim the same path as an
@@ -304,7 +499,11 @@ export function candidateMatchesFindingClaim(candidate: CandidateV2, finding: Fi
 // ─── Source evidence status resolution (pre-promotion) ──────────────────────
 
 function isUnsafeCitationPath(file: string): boolean {
-  if (!file || file.includes('\0') || isAbsolute(file)) return true;
+  if (!file || file.includes('\0')) return true;
+  // Check BOTH platform absolute-path semantics (review finding 9): a
+  // Windows drive-letter or UNC citation on a POSIX host must not classify
+  // as a safe relative path.
+  if (isAbsolute(file) || win32.isAbsolute(file)) return true;
   return file.split(/[\\/]/).includes('..');
 }
 
@@ -342,12 +541,21 @@ export function resolveCandidateSourceEvidence(
           };
     }
     if (resolution.corpusRole === 'evidence') {
-      return {
-        candidateId: candidate.id,
-        status: 'resolved-evidence',
-        provenance: resolution.provenance,
-        reason: 'Cited file is supporting-evidence under the declared scope — evidence cannot originate a reportable primary finding.',
-      };
+      // Declared-but-unloaded evidence is NOT resolved (review finding 7):
+      // without the loaded bytes there is no content hash, so the citation
+      // takes the missing lane like any other unloaded source.
+      return resolution.provenance
+        ? {
+            candidateId: candidate.id,
+            status: 'resolved-evidence',
+            provenance: resolution.provenance,
+            reason: 'Cited file is supporting-evidence under the declared scope — evidence cannot originate a reportable primary finding.',
+          }
+        : {
+            candidateId: candidate.id,
+            status: 'missing',
+            reason: 'Cited file is declared as supporting evidence under the scope but its bytes were never loaded — needs context.',
+          };
     }
     return {
       candidateId: candidate.id,
@@ -369,9 +577,9 @@ export function resolveCandidateSourceEvidence(
         };
   }
 
-  // No source context at all (e.g. intra-coordinator dedup): assume loaded.
-  // Unresolved-source accounting only consumes claims built with a real
-  // policy/content context.
+  // No source context at all (e.g. unit-level canonicalization): assume
+  // loaded. Unresolved-source accounting only consumes claims built with a
+  // real policy/content context.
   return { candidateId: candidate.id, status: 'loaded' };
 }
 
@@ -406,10 +614,87 @@ export function defaultClaimRank(candidate: CandidateV2): number {
 }
 
 /**
+ * Canonical identity string for a fingerprint: the fields that define claim
+ * identity (never the candidate id). Drives the deterministic tie-breaker
+ * and the stable claimId hash.
+ */
+function fingerprintIdentity(fingerprint: ClaimFingerprint): string {
+  return [
+    fingerprint.family,
+    fingerprint.normalizedType,
+    fingerprint.file,
+    fingerprint.function ?? '',
+    fingerprint.span ? `${fingerprint.span.start}-${fingerprint.span.end}` : 'no-span',
+    fingerprint.invariantId ?? '',
+    fingerprint.sinkKey ?? '',
+    fingerprint.rootCauseKey ?? '',
+    fingerprint.actorKey ?? '',
+    fingerprint.assetKey ?? '',
+    [...fingerprint.semanticTokens].sort().join(' '),
+  ].join('::');
+}
+
+/** Stable claim identifier (review finding 13). */
+export function claimIdForFingerprint(fingerprint: ClaimFingerprint): string {
+  return `claim-${createHash('sha256').update(fingerprintIdentity(fingerprint)).digest('hex').slice(0, 16)}`;
+}
+
+interface PreparedCandidate {
+  candidate: CandidateV2;
+  fingerprint: ClaimFingerprint;
+  evidence: CandidateSourceEvidenceRecord;
+  identity: string;
+}
+
+interface ClaimCluster {
+  members: PreparedCandidate[];
+  merges: ClaimMergeRecord[];
+}
+
+/** Bucketing key (scalability note): pairwise comparison only happens within
+ * an immutable base-identity bucket — the comparator requires equal
+ * type/file/function anyway, so cross-bucket pairs can never merge. */
+function claimBucketKey(fingerprint: ClaimFingerprint): string {
+  return `${fingerprint.normalizedType}::${fingerprint.file}::${fingerprint.function ?? ''}`;
+}
+
+const KEY_AGREEMENT_ORDER: Record<KeyAgreement, number> = { exact: 2, semantic: 1, unknown: 0 };
+
+/**
+ * A candidate may join a cluster only when it is compatible with EVERY
+ * current member's fingerprint (review finding 3) — representative-based
+ * greedy merging could bridge mutually-incompatible ranges
+ * (A(1-10)/B(8-20)/C(18-30)); member-wise compatibility cannot.
+ */
+function assessAgainstCluster(
+  fingerprint: ClaimFingerprint,
+  cluster: ClaimCluster,
+): ClaimCompatibilityAssessment | null {
+  let mode: 'concrete' | 'semantic' = 'concrete';
+  let keyAgreement: KeyAgreement = 'exact';
+  for (const member of cluster.members) {
+    const assessment = assessFingerprintPair(member.fingerprint, fingerprint);
+    if (!assessment) return null;
+    if (assessment.mode === 'semantic') mode = 'semantic';
+    if (KEY_AGREEMENT_ORDER[assessment.keyAgreement] < KEY_AGREEMENT_ORDER[keyAgreement]) {
+      keyAgreement = assessment.keyAgreement;
+    }
+  }
+  return { mode, keyAgreement };
+}
+
+const MERGE_ANNOTATION_MARKER = 'same canonical discovery claim';
+
+/**
  * Collapse raw candidates into canonical discovery claims using the shared
- * comparator. Every collapsed candidate contributes its ID, hunter, and
- * source-evidence record to the surviving claim — nothing is silently
- * dropped (rule 5).
+ * comparator. Every collapsed candidate contributes its ID, hunter, full
+ * contribution record, and source-evidence record to the surviving claim —
+ * nothing is silently dropped (rule 5).
+ *
+ * Deterministic by construction (review finding 12): candidates are
+ * processed in rank order with a normalized-fingerprint-identity +
+ * candidate-id tie-breaker, so the claim set, representatives, and claimIds
+ * are arrival-order independent for a fixed input set.
  */
 export function canonicalizeDiscoveryClaims(
   candidates: CandidateV2[],
@@ -417,44 +702,162 @@ export function canonicalizeDiscoveryClaims(
   options?: CanonicalizeOptions,
 ): CanonicalDiscoveryClaim[] {
   const rank = options?.rank ?? defaultClaimRank;
-  const claims: CanonicalDiscoveryClaim[] = [];
-  const fingerprints: ClaimFingerprint[] = [];
-
-  for (const candidate of candidates) {
+  const prepared: PreparedCandidate[] = candidates.map((candidate) => {
     const fingerprint = claimFingerprintForCandidate(candidate);
-    const evidence = resolveCandidateSourceEvidence(candidate, sourceContext);
-    const matchIndex = fingerprints.findIndex((existing) => claimFingerprintsMatch(existing, fingerprint));
+    return {
+      candidate,
+      fingerprint,
+      evidence: resolveCandidateSourceEvidence(candidate, sourceContext),
+      identity: fingerprintIdentity(fingerprint),
+    };
+  });
+  prepared.sort((left, right) =>
+    (rank(right.candidate) - rank(left.candidate)) ||
+    left.identity.localeCompare(right.identity) ||
+    left.candidate.id.localeCompare(right.candidate.id));
 
-    if (matchIndex === -1) {
-      fingerprints.push(fingerprint);
-      claims.push({
-        candidate,
-        mergedCandidateIds: [candidate.id],
-        contributingHunters: [...new Set([candidate.hunter])],
-        sourceEvidence: {
-          status: evidence.status,
-          provenance: evidence.provenance,
-          reason: evidence.reason,
-          records: [evidence],
-        },
-      });
+  const buckets = new Map<string, ClaimCluster[]>();
+  for (const item of prepared) {
+    const bucketKey = claimBucketKey(item.fingerprint);
+    let clusters = buckets.get(bucketKey);
+    if (!clusters) {
+      clusters = [];
+      buckets.set(bucketKey, clusters);
+    }
+    let target: ClaimCluster | undefined;
+    let assessment: ClaimCompatibilityAssessment | undefined;
+    for (const cluster of clusters) {
+      const result = assessAgainstCluster(item.fingerprint, cluster);
+      if (result) {
+        target = cluster;
+        assessment = result;
+        break;
+      }
+    }
+    if (!target || !assessment) {
+      clusters.push({ members: [item], merges: [] });
       continue;
     }
+    target.members.push(item);
+    target.merges.push({
+      candidateId: item.candidate.id,
+      mode: assessment.mode,
+      keyAgreement: assessment.keyAgreement,
+    });
+  }
 
-    const claim = claims[matchIndex];
-    claim.mergedCandidateIds.push(candidate.id);
-    if (!claim.contributingHunters.includes(candidate.hunter)) {
-      claim.contributingHunters.push(candidate.hunter);
-    }
-    claim.sourceEvidence.records.push(evidence);
-    if (rank(candidate) > rank(claim.candidate)) {
-      claim.candidate = candidate;
-      fingerprints[matchIndex] = fingerprint;
-      claim.sourceEvidence.status = evidence.status;
-      claim.sourceEvidence.provenance = evidence.provenance;
-      claim.sourceEvidence.reason = evidence.reason;
+  const claims: CanonicalDiscoveryClaim[] = [];
+  for (const clusters of buckets.values()) {
+    for (const cluster of clusters) {
+      // The representative is the first member: highest rank, ties broken by
+      // normalized fingerprint identity then candidate id — deterministic.
+      const representative = cluster.members[0];
+      const mergedCandidateIds = cluster.members.map((member) => member.candidate.id);
+      const contributingHunters = [...new Set(cluster.members.map((member) => member.candidate.hunter))];
+      if (cluster.members.length > 1) {
+        // Merge visibility annotation (moved here from coordinator's
+        // deduplicateCandidates): lead-queue novelty scoring and the report
+        // ledger read duplicateRisk, so the representative must carry the
+        // merge signal no matter which stage canonicalized.
+        const losers = mergedCandidateIds.filter((id) => id !== representative.candidate.id);
+        const annotation = `Deduped related candidate(s) ${losers.join(', ')} (hunters: ${contributingHunters.join(', ')}); same canonical discovery claim (family: ${representative.fingerprint.family}).`;
+        if (!representative.candidate.duplicateRisk?.includes(MERGE_ANNOTATION_MARKER)) {
+          representative.candidate.duplicateRisk = [representative.candidate.duplicateRisk, annotation]
+            .filter(Boolean)
+            .join(' ');
+        }
+      }
+      claims.push({
+        claimId: claimIdForFingerprint(representative.fingerprint),
+        fingerprint: representative.fingerprint,
+        candidate: representative.candidate,
+        mergedCandidateIds,
+        contributingHunters,
+        contributions: cluster.members.map((member) => ({
+          candidateId: member.candidate.id,
+          hunter: member.candidate.hunter,
+          round: member.candidate.round,
+          batch: member.candidate.batch,
+          evidence: member.candidate.evidence,
+          hypothesis: member.candidate.hypothesis,
+          nextProbe: member.candidate.nextProbe,
+          blocker: member.candidate.blocker,
+          rootCause: member.candidate.rootCause,
+          actor: member.candidate.actor,
+          asset: member.candidate.impactAsset,
+          sourceEvidence: member.evidence,
+        })),
+        mergeRationale: cluster.merges,
+        sourceEvidence: {
+          status: representative.evidence.status,
+          provenance: representative.evidence.provenance,
+          reason: representative.evidence.reason,
+          records: cluster.members.map((member) => member.evidence),
+        },
+      });
     }
   }
 
   return claims;
+}
+
+// ─── Serialization (reporting) ───────────────────────────────────────────────
+
+/** Cap on serialized contributions per claim — a pathologically merged
+ * claim would otherwise bloat the JSON report. In-memory claims keep the
+ * full list; only serialization truncates (with a count). */
+export const SERIALIZED_CONTRIBUTIONS_CAP = 25;
+
+/**
+ * JSON-serializable view of the canonical claim set (review finding 15):
+ * claimId, fingerprint identity fields, representative, structured
+ * contributions with per-contribution source status, and the merge rationale
+ * (concrete-vs-semantic + key agreement) so operators can audit every
+ * collapse decision. Contributions are capped at
+ * {@link SERIALIZED_CONTRIBUTIONS_CAP} with `contributionsTruncated`
+ * recording how many were omitted.
+ */
+export function serializeCanonicalClaims(claims: CanonicalDiscoveryClaim[]): Array<Record<string, unknown>> {
+  return claims.map((claim) => ({
+    claimId: claim.claimId,
+    fingerprint: {
+      family: claim.fingerprint.family,
+      normalizedType: claim.fingerprint.normalizedType,
+      file: claim.fingerprint.file,
+      function: claim.fingerprint.function,
+      span: claim.fingerprint.span,
+      invariantId: claim.fingerprint.invariantId,
+      sinkKey: claim.fingerprint.sinkKey,
+      rootCauseKey: claim.fingerprint.rootCauseKey,
+      actorKey: claim.fingerprint.actorKey,
+      assetKey: claim.fingerprint.assetKey,
+      semanticTokens: [...claim.fingerprint.semanticTokens].sort(),
+    },
+    representativeCandidateId: claim.candidate.id,
+    mergedCandidateIds: claim.mergedCandidateIds,
+    contributingHunters: claim.contributingHunters,
+    mergeRationale: claim.mergeRationale,
+    sourceEvidence: {
+      status: claim.sourceEvidence.status,
+      reason: claim.sourceEvidence.reason,
+      provenance: claim.sourceEvidence.provenance,
+    },
+    contributionsTruncated: Math.max(0, claim.contributions.length - SERIALIZED_CONTRIBUTIONS_CAP),
+    contributions: claim.contributions.slice(0, SERIALIZED_CONTRIBUTIONS_CAP).map((contribution) => ({
+      candidateId: contribution.candidateId,
+      hunter: contribution.hunter,
+      round: contribution.round,
+      batch: contribution.batch,
+      evidence: contribution.evidence,
+      hypothesis: contribution.hypothesis,
+      nextProbe: contribution.nextProbe,
+      blocker: contribution.blocker,
+      rootCause: contribution.rootCause,
+      actor: contribution.actor,
+      asset: contribution.asset,
+      sourceStatus: contribution.sourceEvidence.status,
+      sourceReason: contribution.sourceEvidence.reason,
+      provenance: contribution.sourceEvidence.provenance,
+    })),
+  }));
 }

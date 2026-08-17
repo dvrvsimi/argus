@@ -77,6 +77,8 @@ export interface LeadQueueEntry {
   impactAsset?: string;
   runtimeDependency?: string;
   duplicateRisk?: string;
+  /** Roadmap §Phase 4: stable canonical claim id for candidate-sourced leads. */
+  claimId?: string;
   proofObligations: ProofObligation[];
   discoveryScore?: number;
   scoreBreakdown?: Record<string, number>;
@@ -573,7 +575,7 @@ function buildSemanticDepthLeads(graph: RelationalGraph | undefined): LeadQueueE
   return entries;
 }
 
-function fromCandidate(candidate: CandidateV2): LeadQueueEntry | null {
+function fromCandidate(candidate: CandidateV2, claimId?: string): LeadQueueEntry | null {
   const lowConcreteDiscovery = isConcreteLowSeverityDiscovery(candidate);
   if (!['critical', 'high', 'medium'].includes(candidate.severityGuess ?? '') && !lowConcreteDiscovery) return null;
   return {
@@ -594,6 +596,7 @@ function fromCandidate(candidate: CandidateV2): LeadQueueEntry | null {
     impactAsset: candidate.impactAsset,
     runtimeDependency: candidate.runtimeDependency,
     duplicateRisk: candidate.duplicateRisk ?? candidate.auditRediscoveryMatch?.matchedClass ?? candidate.notABugRuleMatch?.ruleId,
+    claimId,
     proofObligations: candidateObligations(candidate),
     sourceRef: {
       hunter: candidate.hunter,
@@ -622,11 +625,17 @@ function isConcreteLowSeverityDiscovery(candidate: CandidateV2): boolean {
     );
 }
 
-export function buildLeadQueue(context: AuditContext, candidates: CandidateV2[]): LeadQueueEntry[] {
+export function buildLeadQueue(
+  context: AuditContext,
+  candidates: CandidateV2[],
+  /** Roadmap §Phase 4: candidate id → canonical claimId (from the single
+   * canonicalization boundary), stamped onto candidate-sourced leads. */
+  claimIds?: ReadonlyMap<string, string>,
+): LeadQueueEntry[] {
   const entries: LeadQueueEntry[] = [];
 
   for (const candidate of candidates) {
-    const entry = fromCandidate(candidate);
+    const entry = fromCandidate(candidate, claimIds?.get(candidate.id));
     if (entry) entries.push(entry);
   }
 

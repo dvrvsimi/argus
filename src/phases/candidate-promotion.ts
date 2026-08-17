@@ -1,9 +1,7 @@
 import type { CandidateV2 } from '../agents/coordinator.js';
-import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { AuditContext, FileContent, FindingV2 } from '../types/index.js';
 import { detectSourceNotLoadedSelfAck, runSourceReadGate } from '../verify/source-read-gate.js';
 import {
-  canonicalizeDiscoveryClaims,
   candidateMatchesFindingClaim,
   defaultClaimRank,
   type CanonicalDiscoveryClaim,
@@ -219,47 +217,52 @@ function findingPromotionPathKey(finding: FindingV2): string {
 // candidatesDescribeSamePath, promotionSemanticTokens/semanticContainment)
 // moved to the single shared implementation in ./canonical-claims.js.
 // candidateMatchesFindingClaim is the thin wrapper call sites use.
-
-export interface CandidatePromotionScopeContext {
-  /**
-   * Repository access policy for this audit. The primary-only promotion
-   * gate (roadmap §1.3) applies only when `policy.scoped` is true;
-   * whole-repo audits keep the legacy loaded-set behavior.
-   */
-  policy?: RepositoryAccessPolicy | null;
-  /** Orchestrator-loaded evidence corpus (path → content), used to hash evidence-cited provenance. */
-  evidenceContents?: ReadonlyMap<string, string>;
-}
+//
+// Phase 4 rework: promotion no longer canonicalizes. It consumes THE
+// canonical claim set built once by the orchestrator (after invariant
+// enrichment, with the audit's source context) — each claim already carries
+// its resolved SourceEvidenceStatus, structured contributions, and real
+// contributingHunters, so there is exactly one canonicalization boundary
+// and convergence metadata survives intact.
 
 export interface CandidatePromotionResult {
   promoted: FindingV2[];
   /**
-   * Promotable candidates whose cited file resolves to the EVIDENCE corpus
-   * under a scoped policy. Visible, never promotable — evidence can
-   * strengthen or disprove a primary claim but cannot originate one.
+   * Candidates (promotable or not) whose cited file resolves to the
+   * EVIDENCE corpus under a scoped policy. Visible, never promotable —
+   * evidence can strengthen or disprove a primary claim but cannot
+   * originate one.
    */
   evidenceOnlyCandidates: CandidateV2[];
   /**
-   * Promotable candidates whose cited file is outside the declared scope
-   * (undeclared/excluded). Visible as scope risk, never promotable.
+   * Candidates (promotable or not) whose cited file is outside the declared
+   * scope (undeclared/excluded). Visible as scope risk, never promotable.
    */
   outOfScopeCandidates: CandidateV2[];
   /**
-   * Promotable candidates whose cited source is 'missing' (whole-repo file
-   * never loaded, or primary-declared-but-unloaded under a scoped policy)
-   * or 'unsafe' (citation path fails containment normalization). Forced to
-   * `needs-context` and kept VISIBLE — roadmap §Phase 4: missing/unsafe
-   * claims become needs-context rather than disappearing.
+   * Candidates (promotable OR NOT — source status applies to EVERY
+   * canonical claim before promotion eligibility) whose cited source is
+   * 'missing' (never loaded, or declared-but-unloaded under a scoped
+   * policy) or 'unsafe' (citation path fails containment normalization).
+   * Forced to `needs-context` and kept VISIBLE — roadmap §Phase 4:
+   * missing/unsafe claims become needs-context rather than disappearing.
    */
   needsContextCandidates: CandidateV2[];
+  /**
+   * Canonical claims the comparator deliberately kept DISTINCT (e.g.
+   * conflicting root cause/asset on overlapping ranges) that share one
+   * exact invariant path key with a higher-scored claim. Only the
+   * higher-scored claim promotes, but the loser stays VISIBLE here with a
+   * reason — never silently discarded.
+   */
+  withheldPathCollisionCandidates: CandidateV2[];
 }
 
 export function promoteHighEvidenceCandidates(
-  candidates: CandidateV2[],
+  claims: CanonicalDiscoveryClaim[],
   existingFindings: FindingV2[],
   context: AuditContext,
   files: FileContent[],
-  scopeContext?: CandidatePromotionScopeContext,
 ): CandidatePromotionResult {
   const existingKeys = new Set(existingFindings.map(findingPromotionPathKey));
   const bestByInvariantPath = new Map<string, CanonicalDiscoveryClaim>();
@@ -275,35 +278,33 @@ export function promoteHighEvidenceCandidates(
   // ledger honest — self-admitted dead leads no longer inflate the count.
   const droppedBySelfAck: Array<{ candidate: CandidateV2; quote: string }> = [];
   const fileContentMap = new Map<string, string>(files.map((f) => [f.path, f.content]));
-  // Roadmap §Phase 4: canonicalize discovery claims BEFORE promotion. One
-  // shared comparator decides which candidates describe the same claim, and
-  // each claim carries a SourceEvidenceStatus resolved through the PR-1
-  // policy/provenance layer. The status drives the gate below:
+  // Roadmap §Phase 4 (rework): claims arrive ALREADY canonical with their
+  // SourceEvidenceStatus resolved through the PR-1 policy/provenance layer
+  // at the single orchestrator boundary. The status drives the gate below:
   //   resolved-primary / loaded → promotable lane;
   //   resolved-evidence         → evidenceOnlyCandidates (context-only);
   //   out-of-scope              → outOfScopeCandidates (visible scope risk);
   //   missing / unsafe          → needsContextCandidates (needs-context,
-  //                               NEVER silently dropped — replaces the old
-  //                               droppedByMissingFile lane and moves
-  //                               primary-declared-but-unloaded out of the
-  //                               out-of-scope bucket).
-  const claims = canonicalizeDiscoveryClaims(
-    candidates,
-    {
-      policy: scopeContext?.policy ?? null,
-      primaryContents: fileContentMap,
-      evidenceContents: scopeContext?.evidenceContents ?? new Map<string, string>(),
-    },
-    { rank: candidateScore },
-  );
+  //                               NEVER silently dropped).
+  // ALL source-status lanes apply to EVERY canonical claim BEFORE promotion
+  // eligibility — a non-promotable (e.g. low-severity) candidate citing an
+  // evidence-corpus / out-of-scope / missing / unsafe source still lands in
+  // its visible bucket instead of being silently dropped from every lane.
   const evidenceOnlyCandidates: CandidateV2[] = [];
   const outOfScopeCandidates: CandidateV2[] = [];
   const needsContextCandidates: CandidateV2[] = [];
+  const withheldPathCollisionCandidates: CandidateV2[] = [];
   for (const claim of claims) {
     const candidate = claim.candidate;
-    if (!isPromotableCandidate(candidate)) continue;
     const evidence = claim.sourceEvidence;
     if (evidence.provenance) candidate.provenance = evidence.provenance;
+    if (evidence.status === 'missing' || evidence.status === 'unsafe') {
+      candidate.status = 'needs-context';
+      candidate.promotionReason = evidence.reason ??
+        'Cited source could not be resolved — needs context, not promoted.';
+      needsContextCandidates.push(candidate);
+      continue;
+    }
     if (evidence.status === 'resolved-evidence') {
       candidate.promotionReason = evidence.reason ??
         'Cited file is supporting-evidence under the declared scope — evidence cannot originate a reportable primary finding.';
@@ -316,13 +317,7 @@ export function promoteHighEvidenceCandidates(
       outOfScopeCandidates.push(candidate);
       continue;
     }
-    if (evidence.status === 'missing' || evidence.status === 'unsafe') {
-      candidate.status = 'needs-context';
-      candidate.promotionReason = evidence.reason ??
-        'Cited source could not be resolved — needs context, not promoted.';
-      needsContextCandidates.push(candidate);
-      continue;
-    }
+    if (!isPromotableCandidate(candidate)) continue;
     const selfAckQuote = detectSourceNotLoadedSelfAck(candidateClaimText(candidate));
     if (selfAckQuote) {
       droppedBySelfAck.push({ candidate, quote: selfAckQuote });
@@ -333,12 +328,25 @@ export function promoteHighEvidenceCandidates(
       existingKeys.has(exactKey) ||
       existingFindings.some((finding) => candidateMatchesFindingClaim(candidate, finding))
     ) continue;
-    // Claims are already canonical, so no semantic re-merge is needed here;
-    // distinct claims can still share an exact invariant path key (e.g.
-    // overlapping ranges with conflicting root causes), so keep best-of.
+    // Claims are already canonical, so no semantic re-merge happens here.
+    // Distinct claims can still share an exact invariant path key (e.g.
+    // overlapping ranges with conflicting root causes): keep the
+    // higher-scored claim for promotion, but the loser stays VISIBLE on
+    // withheldPathCollisionCandidates with a reason — not discarded.
     const current = bestByInvariantPath.get(exactKey);
     if (!current || candidateScore(candidate) > candidateScore(current.candidate)) {
+      if (current) {
+        current.candidate.promotionReason =
+          `Withheld: shares invariant path key '${exactKey}' with higher-scored canonical claim ${claim.claimId} ` +
+          `(kept distinct by the claim comparator — visible, not promoted).`;
+        withheldPathCollisionCandidates.push(current.candidate);
+      }
       bestByInvariantPath.set(exactKey, claim);
+    } else {
+      candidate.promotionReason =
+        `Withheld: shares invariant path key '${exactKey}' with higher-scored canonical claim ${current.claimId} ` +
+        `(kept distinct by the claim comparator — visible, not promoted).`;
+      withheldPathCollisionCandidates.push(candidate);
     }
   }
 
@@ -463,5 +471,13 @@ export function promoteHighEvidenceCandidates(
     );
   }
 
-  return { promoted, evidenceOnlyCandidates, outOfScopeCandidates, needsContextCandidates };
+  if (withheldPathCollisionCandidates.length > 0) {
+    console.error(
+      `[PROMOTE] ${withheldPathCollisionCandidates.length} distinct canonical claim(s) share an ` +
+      `invariant path key with a higher-scored claim — visible on withheldPathCollisionCandidates, ` +
+      `NOT promoted. First: ${withheldPathCollisionCandidates[0].file}`
+    );
+  }
+
+  return { promoted, evidenceOnlyCandidates, outOfScopeCandidates, needsContextCandidates, withheldPathCollisionCandidates };
 }

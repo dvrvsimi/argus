@@ -26,6 +26,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  normalizeContainedRepoPath,
   resolveScopeDeclaration,
   ScopeResolutionError,
   type ScopeDeclaration,
@@ -332,6 +333,17 @@ describe('caller-file adapter containment', () => {
     );
 
     expect(resolved.inScope).toEqual(['src/A.sol']);
+  });
+
+  it('rejects Win32 drive-letter and UNC absolutes on any host', () => {
+    // Same platform-native isAbsolute weakness as the canonical-claims
+    // unsafe-citation check: on POSIX these would otherwise pass as
+    // "relative" paths and resolve inside the repo.
+    expect(normalizeContainedRepoPath('/repo', 'C:\\repos\\Vault.sol')).toBeNull();
+    expect(normalizeContainedRepoPath('/repo', 'C:/repos/Vault.sol')).toBeNull();
+    expect(normalizeContainedRepoPath('/repo', '\\\\server\\share\\Vault.sol')).toBeNull();
+    // Ordinary relative paths still normalize.
+    expect(normalizeContainedRepoPath('/repo', 'src/A.sol')).toBe('src/A.sol');
   });
 
   it('fails closed when the caller file resolves zero primary files', async () => {

@@ -21,7 +21,7 @@
  */
 
 import { existsSync, realpathSync, statSync } from 'fs';
-import { isAbsolute, posix, relative, resolve } from 'path';
+import { isAbsolute, posix, relative, resolve, win32 } from 'path';
 import { glob } from 'glob';
 
 // ─── Types (roadmap §1.1) ────────────────────────────────────────────────────
@@ -90,7 +90,10 @@ export class ScopeResolutionError extends Error {
 
 /** Normalize a file selector and reject traversal outside the audited repository. */
 export function normalizeContainedRepoPath(repoPath: string, value: string): string | null {
-  if (!value || value.includes('\0') || isAbsolute(value)) return null;
+  // Reject absolute paths under BOTH platform semantics: a Win32 drive-letter
+  // or UNC path on a POSIX host must not pass as a safe relative path (same
+  // fix as canonical-claims' unsafe-citation check).
+  if (!value || value.includes('\0') || isAbsolute(value) || win32.isAbsolute(value)) return null;
   const slashPath = value.replace(/\\/g, '/');
   const normalized = posix.normalize(slashPath);
   if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
