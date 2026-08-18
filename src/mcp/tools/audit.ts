@@ -60,7 +60,7 @@ export async function getAuditFromCacheOrDisk(auditId: string): Promise<AuditCac
 }
 
 export function mapMcpAuditArgsToOptions(args: {
-  provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex';
+  provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
   chain?: 'evm' | 'solana' | 'stellar';
   scope?: string[];
   exclude?: string[];
@@ -127,7 +127,7 @@ const auditCodebaseSchema = {
     },
     provider: {
       type: 'string',
-      enum: ['auto', 'anthropic', 'claude-direct', 'openai', 'codex'],
+      enum: ['auto', 'anthropic', 'claude-direct', 'openai', 'codex', 'kimi'],
       default: 'auto',
       description: 'Model provider; auto uses credential-aware routing.',
     },
@@ -152,7 +152,7 @@ const auditCodebaseSchema = {
       default: 'balanced',
       description: 'Audit depth: fast=quick scan, balanced=standard audit, thorough=deep analysis',
     },
-    memory: { type: 'boolean', description: 'Use historical audit memory and circuit-breaker policy; thorough defaults to clean-room mode.' },
+    memory: { type: 'boolean', description: 'Store this run in local post-run history; stored history never affects audit decisions.' },
     recon_narrow: { type: 'boolean', description: 'Allow recon to reduce the primary hunt set.' },
     slot_graph_refresh: { type: 'boolean', description: 'Force fresh slot-graph extraction.' },
     execute_target: { type: 'boolean', description: 'Run target build/tests and compiler-backed analyzers; enable only for trusted or externally sandboxed clones.' },
@@ -198,7 +198,7 @@ Progress phases:
 
   async handler(args: {
     path: string;
-    provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex';
+    provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
     chain?: 'evm' | 'solana' | 'stellar';
     scope?: string[];
     exclude?: string[];

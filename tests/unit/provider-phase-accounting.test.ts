@@ -605,8 +605,9 @@ describe('providerExecution aggregation (roadmap §2.5)', () => {
     expect(summary.byPhase.hunter).toMatchObject({ calls: 2, completed: 1, refused: 1 });
     expect(summary.byPhase.falsifier).toMatchObject({ calls: 1, failed: 1 });
 
-    // byProvider attributes by terminal attempt: anthropic 4, openai 1.
-    expect(summary.byProvider.anthropic).toMatchObject({ calls: 4, completed: 1, refused: 2, failed: 1 });
+    // byProvider is attempt-based: fallback/retry failures stay attributed to
+    // the provider that physically received them.
+    expect(summary.byProvider.anthropic).toMatchObject({ calls: 5, attempts: 6, completed: 1, refused: 2, failed: 3 });
     expect(summary.byProvider.openai).toMatchObject({ calls: 1, completed: 1 });
   });
 
@@ -616,6 +617,35 @@ describe('providerExecution aggregation (roadmap §2.5)', () => {
     expect(summary.byProvider).toEqual({});
     expect(summary.byPhase).toEqual({});
     expect(summary.failuresByKind).toEqual({});
+  });
+
+  it('keeps pre-route capability failures visible with zero physical attempts', () => {
+    const ledger = new AttemptLedger();
+    const capabilityFailure: ProviderFailure = {
+      kind: 'capability_mismatch',
+      provider: 'openai',
+      model: 'claude-only-model',
+      message: 'unsupported model',
+      retryableSameProvider: false,
+      fallbackEligible: false,
+    };
+    ledger.record(record('hunter_preflight', {
+      kind: 'failed',
+      failure: capabilityFailure,
+      attempts: [],
+    }));
+
+    const summary = summarizeAttemptLedger(ledger);
+    expect(summary).toMatchObject({ calls: 1, attempts: 0, failed: 1 });
+    expect(summary.byProvider.openai).toEqual({
+      calls: 1,
+      attempts: 0,
+      completed: 0,
+      refused: 0,
+      failed: 1,
+    });
+    expect(summary.byPhase.hunter.failed).toBe(1);
+    expect(summary.failuresByKind.capability_mismatch).toBe(1);
   });
 
   it('infers phases from call names', () => {

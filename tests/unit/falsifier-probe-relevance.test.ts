@@ -52,6 +52,19 @@ function probe(id: string, reason: string, command: string[]): InvariantExecutio
       reason,
       source: 'profile',
       executable: true,
+      artifactKind: 'executable-test',
+      binding: {
+        targetIds: [], targetFiles: [], claimIds: [], findingIds: [],
+        expectedTests: [], assertionIds: [], polarity: 'diagnostic-only',
+      },
+    },
+    verification: {
+      proofCapable: false,
+      identityVerified: false,
+      observedTests: [],
+      observedAssertions: [],
+      verdict: 'diagnostic',
+      reason: 'test fixture',
     },
   };
 }

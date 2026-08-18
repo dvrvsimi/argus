@@ -5,6 +5,10 @@
  */
 
 import { getAuditFromCacheOrDisk } from './audit.js';
+import {
+  effectiveFindingExcluded,
+  effectiveFindingExclusionReason,
+} from '../../verify/evidence-ledger.js';
 
 // ─── Schema ─────────────────────────────────────────────────────────────────
 
@@ -165,6 +169,7 @@ Use after audit_codebase to drill into specific findings.`,
 
       // Falsification (FindingV2)
       falsification: finding.falsification,
+      derived: finding.derived,
 
       // Remediation
       recommendation: finding.recommendation,
@@ -172,8 +177,8 @@ Use after audit_codebase to drill into specific findings.`,
 
       // Status
       validated: finding.validated,
-      excluded: finding.excluded,
-      exclusion_reason: finding.exclusionReason,
+      excluded: effectiveFindingExcluded(finding),
+      exclusion_reason: effectiveFindingExclusionReason(finding),
 
       // Related
       related_findings: finding.relatedFindings,

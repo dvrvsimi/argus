@@ -572,6 +572,7 @@ function buildFileTools(cwd: string, policy?: RepositoryAccessPolicy): ToolDefin
   return [
     {
       name: 'Read',
+      effect: 'read-only',
       description:
         'Read a text file from the repository or local filesystem. Use this when you need exact code, line numbers, or surrounding context from a specific file. Prefer targeted reads with offset and limit when the file is large or when you already know the relevant region. This tool returns numbered lines only and does not summarize or interpret the file for you.' +
         (policy
@@ -590,6 +591,7 @@ function buildFileTools(cwd: string, policy?: RepositoryAccessPolicy): ToolDefin
     },
     {
       name: 'Grep',
+      effect: 'read-only',
       description:
         'Search file contents using ripgrep-compatible regular expressions across the codebase. Use this to find patterns, identifiers, function names, modifiers, storage accesses, and repeated security-relevant constructs before deciding which files to read. You can restrict the search with path, glob, type, pagination, case-insensitive matching, and multiline mode. Prefer this over broad file reads when you are exploring where a pattern appears.' +
         scopeNote,
@@ -621,6 +623,7 @@ function buildFileTools(cwd: string, policy?: RepositoryAccessPolicy): ToolDefin
     },
     {
       name: 'Glob',
+      effect: 'read-only',
       description:
         'Find files by path pattern using fast glob-style matching backed by ripgrep file discovery. Use this when you know the filename shape or directory pattern you want, such as contracts, tests, interfaces, deploy scripts, or upgrade modules. This tool returns matching paths only, so pair it with Read or Grep when you need file contents.' +
         scopeNote,

@@ -1,5 +1,6 @@
 import type { CandidateV2 } from '../agents/coordinator.js';
 import type { FindingV2 } from '../types/index.js';
+import { effectiveFindingStatus } from '../verify/evidence-ledger.js';
 import {
   canonicalizeDiscoveryClaims,
   discoveryFamilyForCandidate,
@@ -202,7 +203,7 @@ export function summarizeDiscoveryRecall(
       family,
       file: finding.file,
       function: finding.function,
-      status: finding.falsification?.status,
+      status: effectiveFindingStatus(finding),
       severity: finding.severity,
       lifecycleStage: finding.validated ? 'confirmed' : undefined,
       invariantTargetId: finding.invariantTargetId,

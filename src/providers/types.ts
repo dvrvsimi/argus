@@ -24,12 +24,21 @@ export type {
 
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
+/** Replay safety of an in-process tool handler. Omitted metadata is unsafe. */
+export type ToolEffect = 'read-only' | 'idempotent' | 'non-idempotent';
+
 // ─── Tool Definitions ───────────────────────────────────────────────────────
 
 export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /**
+   * Whether replaying this handler is safe. Providers/runners MUST treat an
+   * omitted value as `non-idempotent`; arbitrary handlers may commit state
+   * before returning or throwing.
+   */
+  effect?: ToolEffect;
   handler: (args: Record<string, unknown>) => Promise<ToolResult>;
 }
 
@@ -173,6 +182,27 @@ export interface ModelProvider {
    */
   supportsBuiltInTools(): boolean;
 
+  /** Provider-native default chosen only for a role-default call. */
+  defaultModelForRole?(role: ProviderRole): string;
+
+  /** Hard routing capability checks used by ProviderCallRunner. */
+  supportsStructuredOutput?(): boolean;
+  /** In-process ToolDefinition handlers supplied through ModelCallOptions.tools. */
+  supportsCustomTools?(): boolean;
+  /** Provider-native MCP server configuration supplied through mcpServers. */
+  supportsMcpServers?(): boolean;
+  supportsNativeFileInspection?(): boolean;
+
+  /** Synchronous credential/binary preflight used for automatic routing. */
+  isAvailable?(): boolean;
+
+  /**
+   * Effective effort sent by this provider for one requested level/model.
+   * `null` means the provider/model cannot apply an effort control. This is
+   * recorded separately from the request so deliberate downgrades are visible.
+   */
+  effectiveEffort?(model: string, requested: EffortLevel): EffortLevel | null;
+
   /**
    * Execute a model call.
    * @param options Call configuration
@@ -202,7 +232,7 @@ export type ProviderRole = 'recon' | 'hunter' | 'falsifier' | 'validator';
 
 // ─── Router Configuration ───────────────────────────────────────────────────
 
-export type ProviderName = 'anthropic' | 'openai' | 'codex' | 'claude-direct' | 'auto';
+export type ProviderName = 'anthropic' | 'openai' | 'codex' | 'claude-direct' | 'kimi' | 'auto';
 
 export interface RouterConfig {
   /** Default provider for all roles. */
@@ -222,9 +252,13 @@ export interface RouterConfig {
    */
   providerFallback?: boolean;
   /**
-   * Runner-level retry budget per provider. Providers own their internal
-   * retry loops, so the default is 1 (a thrown error already exhausted the
-   * adapter's retries); raise only for adapters without internal retries.
+   * Runner-level retry budget per provider. Adapter-internal retry loops are
+   * disabled so every physical attempt is visible here.
+   * The built-in default is 4; set 1 to disable same-provider retries.
    */
   maxAttemptsPerProvider?: number;
+  /** Initial delay before a same-provider transient retry. Default: 5 seconds. */
+  retryBaseDelayMs?: number;
+  /** Upper bound for exponential backoff / Retry-After delays. Default: 60 seconds. */
+  retryMaxDelayMs?: number;
 }

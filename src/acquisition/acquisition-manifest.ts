@@ -30,10 +30,19 @@
  * presence: no manifest ⇒ caller falls back to its existing behavior.
  */
 
-import { readFile, readdir } from 'fs/promises';
-import { existsSync, realpathSync, statSync, type Dirent } from 'fs';
-import { isAbsolute, join, posix, relative } from 'path';
-import { ScopeResolutionError } from '../context/scope-resolver.js';
+import { readdir } from 'fs/promises';
+import { type Dirent } from 'fs';
+import { join, posix } from 'path';
+import {
+  resolveScopeDeclaration,
+  ScopeResolutionError,
+  isContainedRegularFile,
+  isRuntimeArtifactPath,
+  readContainedTextFile,
+  type ResolvedScope,
+  type ScopePatternDiagnostic,
+} from '../context/scope-resolver.js';
+import { extractSolidityImportSpecifiers } from '../context/source-imports.js';
 
 /** One acquisition-manifest entry: an in-scope deployed contract. */
 export interface AcquisitionManifestEntry {
@@ -72,6 +81,8 @@ export interface ManifestScopeResult {
    * hunt targets.
    */
   evidenceFiles: string[];
+  /** Unified authoritative resolution used by the repository access policy. */
+  resolved: ResolvedScope | null;
 }
 
 /** Default cap on closure-derived evidence files (mirrors the orchestrator's
@@ -79,6 +90,9 @@ export interface ManifestScopeResult {
 const DEFAULT_EVIDENCE_CAP = 160;
 
 const MANIFEST_FILENAME = 'argus-acquisition.json';
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+const MAX_BUILD_CONFIG_BYTES = 1024 * 1024;
+const MAX_CLOSURE_SOURCE_BYTES = 2 * 1024 * 1024;
 
 /** Directories we never recurse into when resolving the import closure. */
 const CLOSURE_SKIP_DIRS = new Set([
@@ -146,19 +160,19 @@ export async function discoverManifests(rootPath: string): Promise<DiscoveredMan
 
   const tryDir = async (absDir: string, dirRel: string): Promise<void> => {
     const manifestPath = join(absDir, MANIFEST_FILENAME);
-    if (!existsSync(manifestPath)) return;
     // A discovered manifest is an authoritative scope declaration: unreadable
     // or malformed bytes fail closed (ScopeResolutionError propagates) rather
     // than silently falling back to broad whole-repo behavior.
-    let raw: string;
-    try {
-      raw = await readFile(manifestPath, 'utf-8');
-    } catch (e) {
+    const manifestRead = await readContainedTextFile(absDir, MANIFEST_FILENAME, {
+      maxBytes: MAX_MANIFEST_BYTES,
+    });
+    if (!manifestRead.ok) {
+      if (manifestRead.reason === 'missing') return;
       throw new ScopeResolutionError(
-        `Acquisition manifest ${manifestPath} exists but is unreadable: ${e instanceof Error ? e.message : String(e)}`,
+        `Acquisition manifest ${manifestPath} exists but is not a safe bounded file: ${manifestRead.detail}`,
       );
     }
-    const entries = parseManifest(raw, manifestPath);
+    const entries = parseManifest(manifestRead.content, manifestPath);
     if (entries.length > 0) {
       found.push({ dirRel, manifestPath, entries });
     }
@@ -174,9 +188,9 @@ export async function discoverManifests(rootPath: string): Promise<DiscoveredMan
   } catch {
     return found;
   }
-  for (const entry of entries) {
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isDirectory()) continue;
-    if (CLOSURE_SKIP_DIRS.has(entry.name)) continue;
+    if (CLOSURE_SKIP_DIRS.has(entry.name) || isRuntimeArtifactPath(entry.name)) continue;
     await tryDir(join(rootPath, entry.name), entry.name);
   }
 
@@ -187,35 +201,43 @@ export async function discoverManifests(rootPath: string): Promise<DiscoveredMan
  * tree directory into prefix→target pairs. Best-effort; missing file ⇒ []. */
 async function loadRemappings(treeAbsDir: string): Promise<Array<{ from: string; to: string }>> {
   const remappings: Array<{ from: string; to: string }> = [];
-  const remapPath = join(treeAbsDir, 'remappings.txt');
-  if (existsSync(remapPath)) {
-    try {
-      const raw = await readFile(remapPath, 'utf-8');
-      for (const line of raw.split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        const eq = trimmed.indexOf('=');
-        if (eq <= 0) continue;
-        remappings.push({ from: trimmed.slice(0, eq), to: trimmed.slice(eq + 1) });
-      }
-    } catch {
-      // ignore
+  const addRemapping = (value: string): void => {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.startsWith('#')) return;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) return;
+    remappings.push({ from: trimmed.slice(0, eq), to: trimmed.slice(eq + 1) });
+  };
+
+  const remappingsRead = await readContainedTextFile(treeAbsDir, 'remappings.txt', {
+    maxBytes: MAX_BUILD_CONFIG_BYTES,
+  });
+  if (remappingsRead.ok) {
+    for (const line of remappingsRead.content.split('\n')) {
+      addRemapping(line);
     }
   }
-  // Longest prefix first so the most specific remapping wins.
-  remappings.sort((a, b) => b.from.length - a.from.length);
-  return remappings;
-}
 
-/** Extract import target specifiers from Solidity source. */
-function extractSolidityImports(content: string): string[] {
-  const imports: string[] = [];
-  const re = /import\s+(?:{[^}]*}\s+from\s+)?["']([^"']+)["']/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(content)) !== null) {
-    imports.push(m[1]);
+  // Foundry also permits inline remappings in foundry.toml, commonly as a
+  // single-line or multi-line array under [profile.default]. Keep this parser
+  // deliberately narrow: only quoted array members are accepted, so unrelated
+  // target-controlled TOML cannot become a path declaration accidentally.
+  const foundryRead = await readContainedTextFile(treeAbsDir, 'foundry.toml', {
+    maxBytes: MAX_BUILD_CONFIG_BYTES,
+  });
+  if (foundryRead.ok) {
+    const arrays = foundryRead.content.matchAll(/\bremappings\s*=\s*\[([\s\S]*?)\]/g);
+    for (const array of arrays) {
+      const body = array[1];
+      const quoted = body.matchAll(/(["'])(.*?)\1/g);
+      for (const value of quoted) addRemapping(value[2]);
+    }
   }
-  return imports;
+
+  // Exact duplicates are common when remappings.txt mirrors foundry.toml.
+  const deduped = new Map(remappings.map((entry) => [`${entry.from}\0${entry.to}`, entry]));
+  // Longest prefix first so the most specific remapping wins.
+  return [...deduped.values()].sort((a, b) => b.from.length - a.from.length);
 }
 
 /**
@@ -248,9 +270,8 @@ function resolveImportSpecifier(
     }
   }
 
-  if (!candidateTreeRel || candidateTreeRel.startsWith('..')) return null;
-  const abs = join(treeAbsDir, candidateTreeRel);
-  if (!existsSync(abs)) return null;
+  if (!candidateTreeRel || candidateTreeRel.startsWith('..') || isRuntimeArtifactPath(candidateTreeRel)) return null;
+  if (!isContainedRegularFile(treeAbsDir, candidateTreeRel)) return null;
   return candidateTreeRel.split('\\').join('/');
 }
 
@@ -271,14 +292,12 @@ async function computeImportClosure(
 
   while (queue.length > 0 && closure.size < cap) {
     const current = queue.shift()!;
-    const abs = join(treeAbsDir, current);
-    let content: string;
-    try {
-      content = await readFile(abs, 'utf-8');
-    } catch {
-      continue;
-    }
-    for (const spec of extractSolidityImports(content)) {
+    const sourceRead = await readContainedTextFile(treeAbsDir, current, {
+      maxBytes: MAX_CLOSURE_SOURCE_BYTES,
+      allowContainedSymlinks: true,
+    });
+    if (!sourceRead.ok) continue;
+    for (const spec of extractSolidityImportSpecifiers(sourceRead.content)) {
       const resolved = resolveImportSpecifier(spec, current, treeAbsDir, remappings);
       if (!resolved || seen.has(resolved)) continue;
       // Skip closure into build-artifact dirs (defensive — imports rarely
@@ -311,20 +330,6 @@ function safeTreeRelativePath(value: string): string | null {
   return normalized;
 }
 
-function isContainedRegularFile(rootPath: string, candidatePath: string): boolean {
-  try {
-    const rootReal = realpathSync(rootPath);
-    const candidateReal = realpathSync(candidatePath);
-    const fromRoot = relative(rootReal, candidateReal);
-    if (fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
-      return false;
-    }
-    return statSync(candidateReal).isFile();
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Resolve manifest-driven scope for an audit root.
  *
@@ -341,26 +346,59 @@ export async function resolveManifestScope(
   const manifests = await discoverManifests(rootPath);
 
   if (manifests.length === 0) {
-    return { found: false, manifests: [], contractCount: 0, primaryFiles: [], evidenceFiles: [] };
+    return { found: false, manifests: [], contractCount: 0, primaryFiles: [], evidenceFiles: [], resolved: null };
   }
 
-  const primary = new Set<string>();
+  const declaredEntries: string[] = [];
+  const adapterDiagnostics: ScopePatternDiagnostic[] = [];
   const evidence = new Set<string>();
-  let contractCount = 0;
+  const contractCount = manifests.reduce((sum, manifest) => sum + manifest.entries.length, 0);
+
+  // First resolve the complete manifest set through the same authoritative
+  // resolver as every other declaration. This is deliberately global rather
+  // than per-manifest: excluding one deployed tree remains valid when another
+  // manifest still contributes primary targets, but excluding/staling the
+  // entire authoritative set fails closed.
+  for (const manifest of manifests) {
+    for (const entry of manifest.entries) {
+      const entryTreeRel = safeTreeRelativePath(entry.entry);
+      if (!entryTreeRel) {
+        adapterDiagnostics.push({
+          pattern: entry.entry,
+          polarity: 'include',
+          matches: [],
+          status: 'unsafe',
+          reason: `manifest entry escapes its acquisition tree (${manifest.manifestPath})`,
+        });
+        continue;
+      }
+      declaredEntries.push(toAuditRootRel(manifest.dirRel, entryTreeRel));
+    }
+  }
+
+  const declaration = {
+    source: manifests.map((manifest) => manifest.manifestPath).join(', '),
+    kind: 'acquisition-manifest' as const,
+    platform: 'unknown' as const,
+    includes: declaredEntries,
+    excludes: [],
+    authoritative: true,
+  };
+  const initialResolved = await resolveScopeDeclaration(rootPath, declaration, {
+    callerExcludes: excludedPaths,
+  });
+  initialResolved.diagnostics.unshift(...adapterDiagnostics);
+  const primary = new Set(initialResolved.primaryFiles);
 
   for (const manifest of manifests) {
     const treeAbsDir = manifest.dirRel ? join(rootPath, manifest.dirRel) : rootPath;
     const validEntryTreeRel: string[] = [];
 
     for (const entry of manifest.entries) {
-      contractCount++;
       const entryTreeRel = safeTreeRelativePath(entry.entry);
       if (!entryTreeRel) continue;
-      const entryAbs = join(treeAbsDir, entryTreeRel);
-      if (!isContainedRegularFile(treeAbsDir, entryAbs)) continue; // stale/escaping entry — skip
       const auditRel = toAuditRootRel(manifest.dirRel, entryTreeRel);
-      if (excludedPaths.has(auditRel)) continue;
-      primary.add(auditRel);
+      if (!primary.has(auditRel)) continue;
       validEntryTreeRel.push(entryTreeRel);
     }
 
@@ -378,12 +416,19 @@ export async function resolveManifestScope(
     }
   }
 
+  const resolved = await resolveScopeDeclaration(rootPath, {
+    ...declaration,
+    evidenceIncludes: [...evidence],
+  }, { callerExcludes: excludedPaths });
+  resolved.diagnostics.unshift(...adapterDiagnostics);
+
   return {
     found: true,
     manifests,
     contractCount,
-    primaryFiles: [...primary].sort(),
-    evidenceFiles: [...evidence].sort(),
+    primaryFiles: resolved.primaryFiles,
+    evidenceFiles: resolved.evidenceFiles,
+    resolved,
   };
 }
 

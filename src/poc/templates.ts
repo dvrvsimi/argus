@@ -15,6 +15,17 @@
  *     reports (roadmap §3.2).
  */
 
+import {
+  editableSectionBegin,
+  editableSectionEnd,
+  needsTotalsInterface,
+  renderObservationAssertions,
+  renderObservationCapture,
+  renderObservationCompletion,
+  type ObservationRenderContext,
+  type ObservationSpec,
+} from './observation-harness.js';
+
 // ─── Types ──────────────────────────────────────────────────────────────────
 
 export interface ContractRef {
@@ -24,6 +35,8 @@ export interface ContractRef {
   address: string;
   /** Interface / contract type name for casting (e.g., "IVault") */
   interfaceName?: string;
+  /** Conservative ABI signatures Argus can safely declare for this target. */
+  functionSignatures?: string[];
 }
 
 export interface TokenRef {
@@ -54,6 +67,14 @@ export interface TemplateParams {
   economicContext: string;
   /** Vulnerability type (for template selection and LLM guidance) */
   vulnType: string;
+  /**
+   * Roadmap §6.4 observation plan. When present, the immutable wrapper owns
+   * pre/post observation capture, ARGUS:<id> assertions, and structured
+   * argusobs_* events, and the model fills ONLY the delimited editable
+   * sections. When absent, the legacy balance-tracking + assertion
+   * placeholder layout is emitted (direct/template-level consumers).
+   */
+  observations?: import('./observation-harness.js').ObservationSpec[];
 }
 
 // ─── Escape helper ──────────────────────────────────────────────────────────
@@ -80,6 +101,40 @@ function forkSetupLines(blockNumber: number, chainId: number): string {
         require(block.chainid == ${chainId}, "RPC chain != --chain-id"); // [CORR-6] make the required chainId load-bearing`;
 }
 
+// ─── §6.4 immutable observation wrapper ─────────────────────────────────────
+
+const TOTALS_INTERFACE = `
+interface IArgusTotals {
+    function totalAssets() external view returns (uint256);
+    function totalLiabilities() external view returns (uint256);
+}
+`;
+
+interface RenderedObservations {
+  captureBefore: string;
+  captureAfter: string;
+  assertions: string;
+  totalsInterface: string;
+}
+
+/**
+ * Render the immutable observation instrumentation for a template. Subject
+ * expressions differ per template (generic: the test contract is the
+ * attacker; reentrancy: the deployed Attacker contract).
+ */
+function renderObservations(
+  observations: ObservationSpec[] | undefined,
+  context: ObservationRenderContext,
+): RenderedObservations | null {
+  if (!observations || observations.length === 0) return null;
+  return {
+    captureBefore: renderObservationCapture(observations, 'before', context),
+    captureAfter: renderObservationCapture(observations, 'after', context),
+    assertions: renderObservationAssertions(observations),
+    totalsInterface: needsTotalsInterface(observations) ? TOTALS_INTERFACE : '',
+  };
+}
+
 // ─── Generic Template ───────────────────────────────────────────────────────
 
 /**
@@ -93,6 +148,12 @@ function forkSetupLines(blockNumber: number, chainId: number): string {
  * the LLM never writes setUp() or assertion boilerplate.
  */
 export function genericTemplate(params: TemplateParams): string {
+  const targetInterfaces = params.contracts
+    .filter((contract) => contract.interfaceName && contract.functionSignatures?.length)
+    .map((contract) => `interface ${contract.interfaceName} {\n${contract.functionSignatures!
+      .map((signature) => `    function ${signature} external payable;`)
+      .join('\n')}\n}`)
+    .join('\n\n');
   const contractDecls = params.contracts.map(c => {
     const iface = c.interfaceName || 'address';
     if (iface === 'address') {
@@ -101,17 +162,46 @@ export function genericTemplate(params: TemplateParams): string {
     return `    ${iface} public ${c.name} = ${iface}(${c.address});`;
   }).join('\n');
 
-  const balanceBefore = params.tokens.map(t =>
-    `        uint256 ${t.symbol}_before = IERC20(${t.address}).balanceOf(address(this));`
-  ).join('\n');
+  // §6.4: with an observation plan the immutable wrapper owns pre/post
+  // capture, assertions, and structured events; the model fills only the
+  // delimited editable section. Without a plan, the legacy balance tracking
+  // and assertion placeholder remain (direct/template-level consumers).
+  const observations = renderObservations(params.observations, {
+    subjects: {
+      attacker: 'address(this)',
+      victim: 'address(this)',
+      protocol: params.contracts[0]?.name ?? 'address(this)',
+      target: params.contracts[0]?.name ?? 'address(this)',
+    },
+  });
 
-  const balanceAfter = params.tokens.map(t =>
-    `        uint256 ${t.symbol}_after = IERC20(${t.address}).balanceOf(address(this));`
-  ).join('\n');
+  const balanceBefore = observations
+    ? observations.captureBefore
+    : params.tokens.map(t =>
+      `        uint256 ${t.symbol}_before = IERC20(${t.address}).balanceOf(address(this));`
+    ).join('\n');
 
-  const balanceLog = params.tokens.map(t =>
-    `        emit log_named_int("${t.symbol} delta", int256(${t.symbol}_after) - int256(${t.symbol}_before));`
-  ).join('\n');
+  const balanceAfter = observations
+    ? observations.captureAfter
+    : params.tokens.map(t =>
+      `        uint256 ${t.symbol}_after = IERC20(${t.address}).balanceOf(address(this));`
+    ).join('\n');
+
+  const balanceLog = observations
+    ? ''
+    : params.tokens.map(t =>
+      `        emit log_named_int("${t.symbol} delta", int256(${t.symbol}_after) - int256(${t.symbol}_before));`
+    ).join('\n');
+
+  const verificationBlock = observations
+    ? `${observations.assertions}\n${renderObservationCompletion()}`
+    : `${balanceLog}
+
+        // Add at least one explicit forge-std assertion that proves the
+        // claimed unauthorized state change, loss, freeze, or invariant
+        // violation. A test that merely executes without reverting is not a
+        // vulnerability proof.
+        // YOUR EXPLOIT ASSERTION HERE`;
 
   return `// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
@@ -125,7 +215,8 @@ interface IERC20 {
     function transferFrom(address, address, uint256) external returns (bool);
     function decimals() external view returns (uint8);
 }
-
+${targetInterfaces}
+${observations?.totalsInterface ?? ''}
 contract ExploitTest is Test {
     // ─── Contract References ─────────────────────────────────
 ${contractDecls}
@@ -135,11 +226,23 @@ ${contractDecls}
     }
 
     function test_exploit() public {
-        // ─── Record initial state ────────────────────────────
+        // ─── [ARGUS IMMUTABLE] Pre-observations ──────────────
 ${balanceBefore}
 
-        // ══════════════════════════════════════════════════════
-        // EXPLOIT LOGIC — FILL THIS SECTION
+        // The editable action runs behind a helper-call boundary. A return
+        // inside model code returns only from the helper; it cannot skip the
+        // immutable post-observations, assertions, or completion marker.
+        _argusExecuteAction();
+
+        // ─── [ARGUS IMMUTABLE] Post-observations + assertions ─
+${balanceAfter}
+${verificationBlock}
+    }
+
+    function _argusExecuteAction() internal {
+        ${editableSectionBegin(0)}
+        // EXPLOIT LOGIC — the model edits ONLY between the
+        // ARGUS EDITABLE SECTION 0 markers.
         //
         // Vulnerability type: ${solidityComment(params.vulnType)}
         // Entry point: ${solidityComment(params.entryPoint)}
@@ -152,25 +255,14 @@ ${balanceBefore}
         // ${solidityComment(params.economicContext)}
         //
         // CONSTRAINTS:
-        // - Do NOT modify setUp() or balance tracking
+        // - Do NOT modify setUp(), observation capture, or assertions
         // - Use vm.prank()/vm.startPrank() for caller impersonation
-        // - Use deal() to set token balances if flash loan simulation needed
-        // - All exploit logic must be ATOMIC (single test function)
-        // ══════════════════════════════════════════════════════
+        // - Do NOT use deal()/vm.deal()/hoax() or state-forging cheatcodes;
+        //   verdict-grade observations must result from on-fork target actions
+        // - All exploit logic must be ATOMIC (single action helper)
 
         // YOUR EXPLOIT CODE HERE
-
-        // ══════════════════════════════════════════════════════
-
-        // ─── Verify the broken invariant ─────────────────────
-${balanceAfter}
-${balanceLog}
-
-        // Add at least one explicit forge-std assertion that proves the
-        // claimed unauthorized state change, loss, freeze, or invariant
-        // violation. A test that merely executes without reverting is not a
-        // vulnerability proof.
-        // YOUR EXPLOIT ASSERTION HERE
+        ${editableSectionEnd(0)}
     }
 
     // Helper: receive ETH
@@ -191,6 +283,12 @@ ${balanceLog}
  * (attacker contract + callback) that the generic template doesn't capture.
  */
 export function reentrancyTemplate(params: TemplateParams): string {
+  const targetInterfaces = params.contracts
+    .filter((contract) => contract.interfaceName && contract.functionSignatures?.length)
+    .map((contract) => `interface ${contract.interfaceName} {\n${contract.functionSignatures!
+      .map((signature) => `    function ${signature} external payable;`)
+      .join('\n')}\n}`)
+    .join('\n\n');
   const contractDecls = params.contracts.map(c => {
     const iface = c.interfaceName || 'address';
     if (iface === 'address') {
@@ -199,17 +297,45 @@ export function reentrancyTemplate(params: TemplateParams): string {
     return `    ${iface} public ${c.name} = ${iface}(${c.address});`;
   }).join('\n');
 
-  const balanceBefore = params.tokens.map(t =>
-    `        uint256 ${t.symbol}_before = IERC20(${t.address}).balanceOf(address(attacker));`
-  ).join('\n');
+  const observations = renderObservations(params.observations, {
+    subjects: {
+      attacker: 'address(attacker)',
+      victim: 'address(this)',
+      protocol: params.contracts[0]?.name ?? 'address(this)',
+      target: params.contracts[0]?.name ?? 'address(this)',
+    },
+    reentryCounterExpression: 'attacker.reentryCount()',
+  });
 
-  const balanceAfter = params.tokens.map(t =>
-    `        uint256 ${t.symbol}_after = IERC20(${t.address}).balanceOf(address(attacker));`
-  ).join('\n');
+  const balanceBefore = observations
+    ? observations.captureBefore
+    : params.tokens.map(t =>
+      `        uint256 ${t.symbol}_before = IERC20(${t.address}).balanceOf(address(attacker));`
+    ).join('\n');
 
-  const balanceLog = params.tokens.map(t =>
-    `        emit log_named_int("${t.symbol} delta", int256(${t.symbol}_after) - int256(${t.symbol}_before));`
-  ).join('\n');
+  const balanceAfter = observations
+    ? observations.captureAfter
+    : params.tokens.map(t =>
+      `        uint256 ${t.symbol}_after = IERC20(${t.address}).balanceOf(address(attacker));`
+    ).join('\n');
+
+  const balanceLog = observations
+    ? ''
+    : params.tokens.map(t =>
+      `        emit log_named_int("${t.symbol} delta", int256(${t.symbol}_after) - int256(${t.symbol}_before));`
+    ).join('\n');
+
+  // Legacy mode keeps the built-in reentry assertion; observation mode lets
+  // the immutable wrapper own all assertions (§6.4).
+  const verificationBlock = observations
+    ? `${observations.assertions}\n${renderObservationCompletion()}`
+    : `${balanceLog}
+        uint256 reentriesAfter = attacker.reentryCount();
+        assertGt(reentriesAfter, reentriesBefore, "No reentries occurred");`;
+
+  const reentriesBefore = observations
+    ? ''
+    : '        uint256 reentriesBefore = attacker.reentryCount();\n';
 
   return `// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
@@ -223,7 +349,8 @@ interface IERC20 {
     function transferFrom(address, address, uint256) external returns (bool);
     function decimals() external view returns (uint8);
 }
-
+${targetInterfaces}
+${observations?.totalsInterface ?? ''}
 // ─── Attacker Contract ──────────────────────────────────────
 // The attacker deploys this contract, which re-enters the target
 // during a callback (ETH receive, ERC-721/1155 hook, flash loan callback, etc.)
@@ -238,40 +365,43 @@ ${contractDecls}
         maxReentries = _maxReentries;
     }
 
-    // ══════════════════════════════════════════════════════
     // INITIAL TRIGGER — called by the test to start the attack
-    // ══════════════════════════════════════════════════════
     function attack() external {
         reentryCount = 0;
+        ${editableSectionBegin(0)}
         // YOUR INITIAL CALL HERE (e.g., target.withdraw(amount))
+        ${editableSectionEnd(0)}
     }
 
-    // ══════════════════════════════════════════════════════
-    // CALLBACK HOOKS — fill the one(s) that the target triggers
-    //
+    // CALLBACK HOOKS — fill the one(s) that the target triggers.
     // Vulnerability type: ${solidityComment(params.vulnType)}
     // Sink: ${solidityComment(params.sinkOperation)}
-    // ══════════════════════════════════════════════════════
 
     receive() external payable {
         if (reentryCount < maxReentries) {
-            reentryCount++;
+            ${editableSectionBegin(1)}
             // YOUR REENTRANT CALL HERE
+            ${editableSectionEnd(1)}
+            reentryCount++;
         }
     }
 
     fallback() external payable {
         if (reentryCount < maxReentries) {
-            reentryCount++;
+            ${editableSectionBegin(2)}
             // YOUR REENTRANT CALL HERE
+            ${editableSectionEnd(2)}
+            reentryCount++;
         }
     }
 
     // ERC-721 callback
     function onERC721Received(address, address, uint256, bytes calldata) external returns (bytes4) {
         if (reentryCount < maxReentries) {
-            reentryCount++;
+            ${editableSectionBegin(3)}
             // YOUR REENTRANT CALL HERE
+            ${editableSectionEnd(3)}
+            reentryCount++;
         }
         return this.onERC721Received.selector;
     }
@@ -279,8 +409,10 @@ ${contractDecls}
     // ERC-1155 callbacks
     function onERC1155Received(address, address, uint256, uint256, bytes calldata) external returns (bytes4) {
         if (reentryCount < maxReentries) {
-            reentryCount++;
+            ${editableSectionBegin(4)}
             // YOUR REENTRANT CALL HERE
+            ${editableSectionEnd(4)}
+            reentryCount++;
         }
         return this.onERC1155Received.selector;
     }
@@ -304,31 +436,28 @@ ${contractDecls}
         // Max reentries — adjust based on gas limit / exploit requirements
         attacker = new Attacker(3);
 
-        // ══════════════════════════════════════════════════
+        ${editableSectionBegin(5)}
         // SETUP: fund attacker, approve tokens, etc.
         //
         // Entry point: ${solidityComment(params.entryPoint)}
         // Exploit path: ${solidityComment(params.exploitPathSummary)}
         // Economic context: ${solidityComment(params.economicContext)}
         //
-        // Use deal() to give the attacker initial funds if needed:
-        //   deal(address(token), address(attacker), initialAmount);
-        // ══════════════════════════════════════════════════
+        // Acquire any required initial capital through real on-fork actions;
+        // deal()/vm.deal()/hoax() cannot support verdict-grade proof.
+        ${editableSectionEnd(5)}
     }
 
     function test_reentrancy_exploit() public {
-        // ─── Record initial state ────────────────────────
+        // ─── [ARGUS IMMUTABLE] Pre-observations ──────────────
 ${balanceBefore}
-        uint256 reentriesBefore = attacker.reentryCount();
-
+${reentriesBefore}
         // ─── Execute attack ──────────────────────────────
         attacker.attack();
 
-        // ─── Verify profit ───────────────────────────────
+        // ─── [ARGUS IMMUTABLE] Post-observations + assertions ─
 ${balanceAfter}
-${balanceLog}
-        uint256 reentriesAfter = attacker.reentryCount();
-        assertGt(reentriesAfter, reentriesBefore, "No reentries occurred");
+${verificationBlock}
     }
 
     receive() external payable {}

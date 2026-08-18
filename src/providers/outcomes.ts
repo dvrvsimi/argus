@@ -27,15 +27,18 @@ import {
 
 export type ProviderFailureKind =
   | 'policy_refusal'
+  | 'content_filter'
   | 'authentication'
   | 'provider_unavailable'
   | 'rate_limit'
+  | 'quota_exhausted'
   | 'overloaded'
   | 'transport'
   | 'startup_timeout'
   | 'deadline_exceeded'
   | 'cancelled'
   | 'invalid_request'
+  | 'context_length'
   | 'capability_mismatch'
   | 'schema_contract'
   | 'output_parse'
@@ -63,6 +66,8 @@ export interface ProviderFailure {
   retryableSameProvider: boolean;
   /** A different provider may be able to serve the same logical call. */
   fallbackEligible: boolean;
+  /** Provider-requested retry delay, normalized to milliseconds when available. */
+  retryAfterMs?: number;
   rawStopReason?: string | null;
   rawProviderStatus?: string | null;
   diagnostics?: RedactedProviderDiagnostics;
@@ -80,6 +85,9 @@ export interface ProviderAttempt {
   outcome: 'completed' | 'refused' | 'failed' | 'cancelled';
   /** Why this provider/attempt was chosen (route-selected, retry, fallback). */
   routeReason: string;
+  /** Requested and provider-effective reasoning effort for this attempt. */
+  requestedEffort?: EffortLevel;
+  effectiveEffort?: EffortLevel | null;
   failure?: ProviderFailure;
   usage?: ModelCallResult['usage'];
   /** Cost of this attempt in USD, when the provider returned in-band. */
@@ -110,9 +118,12 @@ export interface CallIntent {
   requestedProvider?: Exclude<ProviderName, 'auto'>;
   requestedModel?: string;
   modelSource: 'explicit' | 'role-default';
+  /** Provider-native alternatives for the same fine-grained role on fallback. */
+  fallbackModels?: Partial<Record<Exclude<ProviderName, 'auto'>, string>>;
   requirements: {
     structuredOutput?: boolean;
     customTools?: boolean;
+    mcpServers?: boolean;
     nativeFileInspection?: boolean;
     effort?: EffortLevel;
   };
@@ -126,15 +137,18 @@ const PROVIDER_FAILURE_KIND_DEFAULTS: Record<
   { retryableSameProvider: boolean; fallbackEligible: boolean }
 > = {
   policy_refusal: { retryableSameProvider: false, fallbackEligible: false },
+  content_filter: { retryableSameProvider: false, fallbackEligible: true },
   authentication: { retryableSameProvider: false, fallbackEligible: true },
   provider_unavailable: { retryableSameProvider: true, fallbackEligible: true },
   rate_limit: { retryableSameProvider: true, fallbackEligible: true },
+  quota_exhausted: { retryableSameProvider: false, fallbackEligible: true },
   overloaded: { retryableSameProvider: true, fallbackEligible: true },
   transport: { retryableSameProvider: true, fallbackEligible: true },
   startup_timeout: { retryableSameProvider: true, fallbackEligible: true },
   deadline_exceeded: { retryableSameProvider: false, fallbackEligible: true },
   cancelled: { retryableSameProvider: false, fallbackEligible: false },
   invalid_request: { retryableSameProvider: false, fallbackEligible: false },
+  context_length: { retryableSameProvider: false, fallbackEligible: false },
   capability_mismatch: { retryableSameProvider: false, fallbackEligible: false },
   schema_contract: { retryableSameProvider: false, fallbackEligible: false },
   output_parse: { retryableSameProvider: false, fallbackEligible: false },
@@ -266,6 +280,42 @@ function extractStringField(err: unknown, field: string): string | null | undefi
   return undefined;
 }
 
+function parseRetryAfter(value: unknown, nowMs = Date.now()): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    // SDK numeric Retry-After values are conventionally seconds.
+    return Math.round(value * 1_000);
+  }
+  if (typeof value !== 'string' || value.trim() === '') return undefined;
+  const trimmed = value.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1_000);
+  const dateMs = Date.parse(trimmed);
+  return Number.isFinite(dateMs) ? Math.max(0, dateMs - nowMs) : undefined;
+}
+
+/** Extract a standard Retry-After hint from common SDK error/header shapes. */
+export function retryAfterMsFromError(err: unknown): number | undefined {
+  if (err === null || typeof err !== 'object') return undefined;
+  const record = err as Record<string, unknown>;
+  for (const field of ['retryAfter', 'retry_after', 'retryAfterSeconds']) {
+    const parsed = parseRetryAfter(record[field]);
+    if (parsed !== undefined) return parsed;
+  }
+  const headers = record.headers;
+  if (headers !== null && typeof headers === 'object') {
+    const get = (headers as { get?: unknown }).get;
+    if (typeof get === 'function') {
+      const parsed = parseRetryAfter(
+        (get as (name: string) => unknown).call(headers, 'retry-after'),
+      );
+      if (parsed !== undefined) return parsed;
+    }
+    const headerRecord = headers as Record<string, unknown>;
+    return parseRetryAfter(headerRecord['retry-after'] ?? headerRecord['Retry-After']);
+  }
+  return undefined;
+}
+
 /**
  * Classify an arbitrary thrown error into a ProviderFailureKind using HTTP
  * status (when present) and message content. Provider adapters with richer
@@ -343,6 +393,7 @@ export function classifyProviderError(
     message: errorMessage(err),
     retryableSameProvider: defaults.retryableSameProvider,
     fallbackEligible: defaults.fallbackEligible,
+    retryAfterMs: retryAfterMsFromError(err),
     rawStopReason: extractStringField(err, 'stopReason'),
     rawProviderStatus: extractStringField(err, 'providerStatus'),
     diagnostics: redactDiagnostics(
@@ -381,6 +432,34 @@ export function refusalFailureFromResult(
       `(stopReason=${result.stopReason ?? 'null'}, providerStatus=${result.providerStatus ?? 'null'})`,
     retryableSameProvider: false,
     fallbackEligible: false,
+    rawStopReason: result.stopReason,
+    rawProviderStatus: result.providerStatus ?? null,
+    diagnostics: redactDiagnostics(result.diagnostics),
+  };
+}
+
+/**
+ * A platform filter is a provider coverage failure, distinct from a model
+ * refusal. Kimi can return a useful partial result after completed tool turns;
+ * the runner records the failed lane while legacy callers retain that partial
+ * result for triage.
+ */
+export function contentFilterFailureFromResult(
+  provider: Exclude<ProviderName, 'auto'>,
+  model: string,
+  result: ModelCallResult,
+): (ProviderFailure & { kind: 'content_filter' }) | null {
+  const values = [result.stopReason, result.providerStatus]
+    .filter((value): value is string => typeof value === 'string')
+    .map((value) => value.trim().toLowerCase().replace(/-/gu, '_'));
+  if (!values.includes('content_filter')) return null;
+  return {
+    kind: 'content_filter',
+    provider,
+    model,
+    message: `Provider '${provider}' filtered the call at the platform boundary`,
+    retryableSameProvider: false,
+    fallbackEligible: true,
     rawStopReason: result.stopReason,
     rawProviderStatus: result.providerStatus ?? null,
     diagnostics: redactDiagnostics(result.diagnostics),

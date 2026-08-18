@@ -21,7 +21,7 @@ import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { sanitizedTargetEnv } from './child-env.js';
+import { sanitizedTargetEnvFor } from './child-env.js';
 import { redactSecrets, SecretValue } from './secrets.js';
 
 export type TargetRunner = 'foundry' | 'slither' | 'cargo' | 'npm' | 'anchor';
@@ -99,7 +99,7 @@ export async function createTargetExecutionContext(
       if (disposed) {
         throw new Error('TargetExecutionContext is disposed; refusing to build a target environment');
       }
-      const env = sanitizedTargetEnv({}, source, homeDir);
+      const env = sanitizedTargetEnvFor(runner, {}, source, homeDir);
       // Scratch space is per-audit so target-controlled builds cannot
       // predict or share temp paths with other processes of this UID.
       env.TMPDIR = tempDir;

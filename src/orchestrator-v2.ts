@@ -17,29 +17,30 @@
  */
 
 import 'dotenv/config';
-import { readFile, readdir, mkdir } from 'fs/promises';
+import { readFile, readdir, mkdir, open } from 'fs/promises';
 import { resolve, join, relative, dirname, basename } from 'path';
 import { existsSync } from 'fs';
 import { randomUUID } from 'crypto';
 import chalk from 'chalk';
-import { glob } from 'glob';
 
 // Engine
 import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, setRepositoryAccessPolicy, clearRepositoryAccessPolicy, type EffortLevel } from './engine/sdk-client.js';
 import { AttemptLedger, clearAttemptLedger, getAttemptLedger, setAttemptLedger, summarizeAttemptLedger, type ProviderExecutionSummary } from './providers/attempt-ledger.js';
 import { errorFromFailure, extractProviderFailure, refusalFailureFromResult } from './providers/outcomes.js';
 import { isPolicyRefusalReason, isPolicyRefusalStopReason } from './providers/refusal.js';
-import { getRouter, initRouterFromEnv, loadConfigFromEnv, type ProviderName } from './providers/index.js';
+import { getGlobalRouterSnapshot, getRouter, loadConfigFromEnv, type ProviderName } from './providers/index.js';
 
 // Tracing (Phase 1)
 import { Tracer } from './trace/tracer.js';
 import { ensureRuntimeScaffold, reportsDir, runtimePath } from './runtime/paths.js';
+import { getAuditRuntimeState, runWithAuditRuntimeState } from './runtime/audit-runtime-state.js';
 
 // Feedback (Phase 2)
 import { VerdictStore } from './feedback/store.js';
 import type { Verdict, VerdictStatus } from './feedback/verdicts.js';
 
 import type { InvariantExecutionProbeResult } from './verify/execution.js';
+import { effectiveFindingStatus } from './verify/evidence-ledger.js';
 
 // Coordinator (Phase 5)
 import { runCoordinator, type CandidateV2, type HunterOutputIssue } from './agents/coordinator.js';
@@ -49,9 +50,14 @@ import { CircuitBreaker } from './breaker/rules.js';
 
 // Metrics
 import { buildAuditMetrics } from './metrics/tracker.js';
-import { MemoryStore, formatHuntMemoryContext } from './memory/store.js';
-import { AttackMemoryStore, formatAttackMemoryContext } from './memory/attack-memory.js';
+import { MemoryStore } from './memory/store.js';
+import { AttackMemoryStore } from './memory/attack-memory.js';
 import { writeAuditOutputs } from './report/output.js';
+import {
+  buildAuditReportV3,
+  deriveAuditCoverage,
+  type AuditCoverageSummary,
+} from './report/schema-v3.js';
 import { promoteHighEvidenceCandidates } from './phases/candidate-promotion.js';
 import { summarizeDiscoveryRecall } from './phases/discovery-recall.js';
 import {
@@ -72,8 +78,7 @@ import {
 } from './phases/lead-queue.js';
 import {
   executePostHuntPhases,
-  partitionFindings as partitionFindingsShared,
-  type FindingPartitions,
+  partitionFindings,
 } from './phases/post-hunt.js';
 import {
   buildProtocolSynthesisPrompt,
@@ -85,7 +90,7 @@ import {
 } from './orchestrator/prompt-builders.js';
 
 // Kept from v1
-import { extractDeterministic } from './context/deterministic.js';
+import { extractCallGraph, extractDeterministic } from './context/deterministic.js';
 import { runRelationalPipeline } from './context/relational-pipeline.js';
 import { findGuardAsymmetries } from './static-analysis/guard-asymmetry.js';
 import { findLiabilityOmissions } from './static-analysis/liability-omission.js';
@@ -97,7 +102,6 @@ import {
   findStateMachineTransitionLeads,
 } from './static-analysis/structural-breadth.js';
 import { findApprovalDrains } from './static-analysis/approval-drain.js';
-import { buildRelationalSeeds } from './memory/relational-seeds.js';
 import type { RankableHunter } from './context/relational-rank.js';
 import { augmentMatchWithPublicSources, matchProtocol, type ProtocolEntry, type ProtocolMatch, type SpecificCheckEntry } from './context/protocol-context.js';
 import {
@@ -112,15 +116,22 @@ import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, t
 import {
   resolveScopeDeclaration,
   ScopeResolutionError,
-  BUILD_ARTIFACT_GLOBS,
   isBuildArtifactOrDependencyPath,
   isContainedRegularFile,
+  isRuntimeArtifactPath,
   normalizeContainedRepoPath,
+  readContainedTextFile,
   type ResolvedScope,
   type ScopeDeclaration,
   type ScopePlatform,
 } from './context/scope-resolver.js';
-import { buildRepositoryAccessPolicy } from './context/repository-access-policy.js';
+import {
+  bindRepositoryAccessPolicyCorpora,
+  buildRepositoryAccessPolicy,
+  extendRepositoryAccessPolicyEvidence,
+  isPolicyReadAllowed,
+  type RepositoryAccessPolicy,
+} from './context/repository-access-policy.js';
 
 // Shared containment/artifact helpers live in context/scope-resolver.ts (the
 // single scope-resolution pipeline, roadmap §1.1). Re-exported here for
@@ -298,17 +309,71 @@ const SKIP_DIRS = new Set([
   'out', 'artifacts', 'cache',     // forge/hardhat build artifacts
 ]);
 
+const MAX_RECON_CONFIG_BYTES = 1024 * 1024;
+const MAX_SOURCE_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_PRIMARY_CORPUS_BYTES = 64 * 1024 * 1024;
+const MAX_EVIDENCE_CORPUS_BYTES = 16 * 1024 * 1024;
+
+async function readRepositoryText(
+  repoPath: string,
+  path: string,
+  maxBytes: number,
+): Promise<Awaited<ReturnType<typeof readContainedTextFile>>> {
+  return readContainedTextFile(repoPath, path, {
+    maxBytes,
+    // Source trees produced by package managers and verified-source
+    // acquisition can legitimately contain contained symlink dependencies.
+    // The reader still resolves and verifies that the final file stays under
+    // the repository root before materializing any bytes.
+    allowContainedSymlinks: true,
+  });
+}
+
+async function readBoundedLocalTextFile(path: string, maxBytes: number): Promise<string> {
+  const handle = await open(path, 'r');
+  try {
+    const before = await handle.stat();
+    if (!before.isFile()) throw new Error('path is not a regular file');
+    if (before.size > maxBytes) {
+      throw new Error(`file is ${before.size} bytes; limit is ${maxBytes}`);
+    }
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let bytes = 0;
+    while (bytes < buffer.length) {
+      const chunk = await handle.read(buffer, bytes, buffer.length - bytes, null);
+      if (chunk.bytesRead === 0) break;
+      bytes += chunk.bytesRead;
+    }
+    if (bytes > maxBytes) throw new Error(`file grew beyond the ${maxBytes}-byte limit while being read`);
+    const after = await handle.stat();
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs ||
+      before.ctimeMs !== after.ctimeMs
+    ) {
+      throw new Error('file changed while being read');
+    }
+    return buffer.subarray(0, bytes).toString('utf8');
+  } finally {
+    await handle.close();
+  }
+}
+
 async function getAllFiles(dir: string, base: string = dir): Promise<string[]> {
   const entries = await readdir(dir, { withFileTypes: true });
   const files: string[] = [];
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const fullPath = join(dir, entry.name);
+    const repoRelativePath = relative(base, fullPath);
+    if (isRuntimeArtifactPath(repoRelativePath)) continue;
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue;
       files.push(...await getAllFiles(fullPath, base));
     } else {
-      files.push(relative(base, fullPath));
+      files.push(repoRelativePath);
     }
   }
   return files;
@@ -336,12 +401,6 @@ function preferCanonicalCandidates(candidates: string[]): string[] {
 
 function normalizeRepoPath(path: string): string {
   return path.replace(/\\/g, '/');
-}
-
-function normalizeProtocolIdFromTarget(target: string): string {
-  if (!target) return 'unknown';
-  const leaf = basename(target).toLowerCase();
-  return leaf.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'unknown';
 }
 
 function profilePathMatches(candidate: string, profileFile: string): boolean {
@@ -547,10 +606,6 @@ function maybeApplySurfaceConditioning(
   };
 }
 
-function partitionFindings(findings: FindingV2[]): FindingPartitions {
-  return partitionFindingsShared(findings);
-}
-
 // ─── Recon ───────────────────────────────────────────────────────────────────
 
 interface ReconResult {
@@ -588,6 +643,16 @@ interface ReconResult {
   };
   programs: Array<{ name: string; entryPoints: string[] }>;
   hunters: string[];
+}
+
+/** Filter the repository index before it is rendered into the recon prompt. */
+export function selectReconVisibleFiles(
+  files: readonly string[],
+  accessPolicy?: RepositoryAccessPolicy,
+): string[] {
+  return accessPolicy
+    ? files.filter((path) => isPolicyReadAllowed(accessPolicy, path))
+    : [...files];
 }
 
 const RECON_OUTPUT_SCHEMA: Record<string, unknown> = {
@@ -738,6 +803,7 @@ async function runRecon(
   scopeContext?: string,
   preferredChain?: ChainType,
   effortProfile: AuditEffort = 'balanced',
+  accessPolicy?: RepositoryAccessPolicy,
 ): Promise<ReconResult> {
   log('\n[RECON] Scanning repository...');
 
@@ -755,7 +821,13 @@ async function runRecon(
 
   const spanId = tracer.startSpan('phase', 'recon', parentSpanId);
   const reconPrompt = await loadPrompt('recon');
-  const allFiles = await getAllFiles(repoPath);
+  const enumeratedFiles = await getAllFiles(repoPath);
+  // Recon is itself a repository consumer. Its prompt must never enumerate,
+  // preview, or read a path that the already-installed access policy denies;
+  // provider-side scoped tools are a second boundary, not a substitute for
+  // constraining the prompt assembled locally here.
+  const allFiles = selectReconVisibleFiles(enumeratedFiles, accessPolicy);
+  const allowedFiles = new Set(allFiles);
 
   // Build context: config files + source previews
   let contextFiles = '';
@@ -763,9 +835,13 @@ async function runRecon(
 
   for (const configFile of configFiles) {
     const configPath = join(repoPath, configFile);
-    if (existsSync(configPath)) {
-      const content = await readFile(configPath, 'utf-8');
-      contextFiles += `\n### ${configFile}\n\`\`\`\n${content}\n\`\`\`\n`;
+    if (allowedFiles.has(configFile) && existsSync(configPath)) {
+      const configRead = await readRepositoryText(repoPath, configFile, MAX_RECON_CONFIG_BYTES);
+      if (configRead.ok) {
+        contextFiles += `\n### ${configFile}\n\`\`\`\n${configRead.content}\n\`\`\`\n`;
+      } else {
+        log(`[RECON] Skipped config ${configFile}: ${configRead.reason} (${configRead.detail})`);
+      }
     }
   }
 
@@ -788,11 +864,11 @@ async function runRecon(
   }
 
   for (const srcFile of previewFiles) {
-    try {
-      const content = await readFile(join(repoPath, srcFile), 'utf-8');
-      const preview = content.slice(0, 2000);
+    const sourceRead = await readRepositoryText(repoPath, srcFile, MAX_SOURCE_FILE_BYTES);
+    if (sourceRead.ok) {
+      const preview = sourceRead.content.slice(0, 2000);
       contextFiles += `\n### ${srcFile} (preview)\n\`\`\`\n${preview}\n\`\`\`\n`;
-    } catch { /* skip unreadable files */ }
+    }
   }
 
   // Build prompt with optional scope context
@@ -937,6 +1013,7 @@ async function synthesizeProtocolEntry(
         model: resolveModelForRole('recon'),
         systemPrompt,
         callName: 'protocol-synthesis',
+        providerRole: 'recon',
         maxTurns: 1,
         effort: DEFAULT_EFFORT.recon,
       },
@@ -1045,6 +1122,7 @@ function buildCodebaseProfile(recon: ReconResult): CodebaseProfile {
 export function buildScopeReportMetadata(
   detectedScope: DetectedScope | null,
   evidenceFiles: ReadonlyArray<{ path: string }>,
+  finalResolvedScope?: ResolvedScope | null,
 ): {
   source: string;
   platform: ScopePlatform;
@@ -1056,15 +1134,21 @@ export function buildScopeReportMetadata(
   diagnostics: ResolvedScope['diagnostics'];
 } | null {
   if (!detectedScope) return null;
+  const resolvedScope = finalResolvedScope === undefined
+    ? detectedScope.resolved ?? null
+    : finalResolvedScope;
+  const useFinalResolution = finalResolvedScope !== undefined && resolvedScope !== null;
   return {
-    source: detectedScope.source,
-    platform: detectedScope.platform,
+    source: resolvedScope?.declaration.source ?? detectedScope.source,
+    platform: resolvedScope?.declaration.platform ?? detectedScope.platform,
     explicit: detectedScope.explicit,
-    declaration_kind: detectedScope.resolved?.declaration.kind ?? null,
-    in_scope: detectedScope.inScope,
-    out_of_scope: detectedScope.outOfScope,
-    evidence_files: evidenceFiles.map((file) => file.path),
-    diagnostics: detectedScope.resolved?.diagnostics ?? [],
+    declaration_kind: resolvedScope?.declaration.kind ?? null,
+    in_scope: useFinalResolution ? resolvedScope.primaryFiles : detectedScope.inScope,
+    out_of_scope: useFinalResolution ? resolvedScope.excludedFiles : detectedScope.outOfScope,
+    evidence_files: useFinalResolution
+      ? resolvedScope.evidenceFiles
+      : evidenceFiles.map((file) => file.path),
+    diagnostics: resolvedScope?.diagnostics ?? [],
   };
 }
 
@@ -1114,6 +1198,8 @@ export function generateMarkdownReport(
    * candidateArtifactFamilies measure the true emitted→canonical collapse.
    */
   rawCandidates?: CandidateV2[],
+  /** Single coverage summary shared by markdown, JSON, metrics, and result. */
+  coverage?: AuditCoverageSummary,
 ): string {
   const lines: string[] = [];
 
@@ -1196,7 +1282,23 @@ export function generateMarkdownReport(
   const uniqueClaimCount = Object.values(discoveryRecall.v2.uniqueClaimFamilies).reduce((a, b) => a + b, 0);
   lines.push(`**Canonical claims:** ${uniqueClaimCount} unique claim(s), ${discoveryRecall.v2.duplicatesCollapsed} duplicate artifact(s) collapsed, ${discoveryRecall.v2.unresolvedSourceCandidates} unresolved-source candidate(s)`);
   lines.push(`**Excluded after validation:** ${survivedExcluded.length} surviving findings excluded (${excludedArtifact.length} artifact/context, ${excludedBreaker.length} circuit breaker)`);
+  if (coverage) {
+    lines.push(`**Audit coverage status:** ${coverage.status.toUpperCase()} (${coverage.gaps.length} explicit gap class${coverage.gaps.length === 1 ? '' : 'es'})`);
+  }
   lines.push('');
+
+  if (coverage && coverage.gaps.length > 0) {
+    lines.push(`## Coverage Status`);
+    lines.push('');
+    lines.push(`Overall: **${coverage.status.toUpperCase()}**`);
+    lines.push('');
+    lines.push('| Phase | Gap | Count | Blocking |');
+    lines.push('|---|---|---:|:---:|');
+    for (const gap of coverage.gaps) {
+      lines.push(`| ${gap.phase} | ${gap.code}: ${gap.detail.replace(/\|/g, '\\|')} | ${gap.count} | ${gap.blocking ? 'yes' : 'no'} |`);
+    }
+    lines.push('');
+  }
 
   // ─── Roadmap §2.5: coverage / provider-health section ────────────────
   // Rendered whenever ANY provider call was refused/failed, any hunter lane
@@ -1558,7 +1660,7 @@ export function generateMarkdownReport(
     for (const f of excludedArtifact) {
       lines.push(`### ⚠️ ${f.id}: ${f.type} (${f.severity.toUpperCase()}) — EXCLUDED`);
       lines.push('');
-      lines.push(`**Status Before Exclusion:** ${f.falsification?.status?.toUpperCase() ?? 'UNKNOWN'}`);
+      lines.push(`**Status Before Exclusion:** ${effectiveFindingStatus(f)?.toUpperCase() ?? 'UNKNOWN'}`);
       lines.push(`**Reason:** ${f.exclusionReason ?? 'artifact/context exclusion'}`);
       lines.push(`**File:** ${f.file}${f.function ? ` | **Function:** ${f.function}` : ''}`);
       lines.push('');
@@ -1577,7 +1679,7 @@ export function generateMarkdownReport(
     for (const f of excludedBreaker) {
       lines.push(`### ⚠️ ${f.id}: ${f.type} (${f.severity.toUpperCase()}) — DEMOTED`);
       lines.push('');
-      lines.push(`**Status Before Demotion:** ${f.falsification?.status?.toUpperCase() ?? 'UNKNOWN'}`);
+      lines.push(`**Status Before Demotion:** ${effectiveFindingStatus(f)?.toUpperCase() ?? 'UNKNOWN'}`);
       lines.push(`**Reason:** ${f.exclusionReason ?? 'high historical FP rate'}`);
       lines.push(`**File:** ${f.file}${f.function ? ` | **Function:** ${f.function}` : ''}`);
       lines.push('');
@@ -1677,7 +1779,7 @@ function renderFinding(f: FindingV2, lines: string[]): void {
 
   // Falsification result
   if (f.falsification) {
-    lines.push(`**Falsification:** ${f.falsification.status.toUpperCase()} (${f.falsification.attempts.length} attempts)`);
+    lines.push(`**Falsification:** ${(effectiveFindingStatus(f) ?? 'unknown').toUpperCase()} (${f.falsification.attempts.length} attempts)`);
     // H3: a contested finding is not ordinary needs-context — conflicting
     // valid evidence both binds to the current claim. Surface the derived
     // technical state and verdict basis distinctly.
@@ -1729,6 +1831,12 @@ function renderFinding(f: FindingV2, lines: string[]): void {
 export interface AuditOptions {
   /** Model provider. `auto` performs credential-aware router selection. */
   provider?: ProviderName;
+  /** Explicit provider retry/fallback policy. All defaults are fail-closed. */
+  providerRouting?: {
+    refusalFallback?: boolean;
+    providerFallback?: boolean;
+    maxAttemptsPerProvider?: number;
+  };
   /** PoC generation options. */
   poc?: {
     rpcUrl: string;
@@ -1749,7 +1857,7 @@ export interface AuditOptions {
   exclude?: string[];
   /** Audit depth profile. */
   effortProfile?: AuditEffort;
-  /** Disable historical reports, learned routing, and circuit-breaker demotion. */
+  /** Enable/disable local post-run memory indexing. Stored history never affects audits. */
   memoryMode?: 'on' | 'off';
   /** Override recon narrowing. Explicit scopes default to no narrowing. */
   reconNarrow?: boolean;
@@ -1856,18 +1964,15 @@ function scanSiblingPatternCandidates(
  * slot-graph compile.
  */
 
-async function resolveGlobs(repoPath: string, patterns: string[]): Promise<string[]> {
-  if (patterns.length === 0) return [];
-
-  const matched = await glob(patterns, {
-    cwd: repoPath,
-    nodir: true,
-    dot: false,
-    ignore: BUILD_ARTIFACT_GLOBS,
-    posix: true,
+async function resolveCallerExclusions(repoPath: string, patterns: string[]): Promise<ResolvedScope> {
+  return resolveScopeDeclaration(repoPath, {
+    source: 'caller exclusions',
+    kind: 'caller-globs',
+    platform: 'unknown',
+    includes: [],
+    excludes: patterns,
+    authoritative: false,
   });
-
-  return [...new Set(matched)].sort();
 }
 
 export interface ExplicitScopeFileResolution {
@@ -1934,6 +2039,8 @@ export async function resolveExplicitScopeFile(
 export interface AuditResult {
   /** Unique audit identifier. */
   auditId: string;
+  /** Final scope after deterministic filtering/recon narrowing and evidence loading. */
+  scopeResolution: ResolvedScope | null;
   /** All findings after falsification (includes survived, demoted, disproved). */
   findings: FindingV2[];
   /** Concrete unconfirmed attack paths preserved from hunter rounds. */
@@ -1974,6 +2081,10 @@ export interface AuditResult {
   rawCandidates: CandidateV2[];
   /** Durable discovery leads from hunters and deterministic detectors. */
   leadQueue: LeadQueueEntry[];
+  /** Deterministic micro-tasks retained with structured analysis facts. */
+  targetedDiscoveryTasks: import('./agents/targeted-discovery.js').DiscoveryTask[];
+  /** Full arithmetic analysis, including guarded facts that did not create tasks. */
+  arithmeticBoundaryFacts: import('./static-analysis/arithmetic-boundaries.js').ArithmeticBoundaryFact[];
   /** Findings that survived falsification and aren't demoted. */
   confirmedFindings: FindingV2[];
   /** Findings grouped by falsification status for machine consumers. */
@@ -2042,6 +2153,8 @@ export interface AuditResult {
   hunterOutputIssues: HunterOutputIssue[];
   /** Provider-health aggregation over the attempt ledger (roadmap §2.5). */
   providerExecution?: ProviderExecutionSummary;
+  /** Explicit machine-readable coverage state shared with JSON/metrics. */
+  coverage: AuditCoverageSummary;
   /** Path to the markdown report. */
   reportPath: string;
   /** The full markdown report content. */
@@ -2059,30 +2172,68 @@ export interface AuditResult {
 export async function audit(
   repoPath: string,
   outputPath?: string,
-  _options?: AuditOptions,
+  options?: AuditOptions,
 ): Promise<AuditResult> {
-  const auditId = randomUUID().slice(0, 8);
+  const auditId = randomUUID();
+  const hasAuditRouterOverride = Boolean(options?.provider || options?.providerRouting);
+  const inheritedRouter = hasAuditRouterOverride ? undefined : getGlobalRouterSnapshot();
+  return runWithAuditRuntimeState({
+    auditId,
+    router: inheritedRouter?.router,
+    routerConfigSignature: inheritedRouter?.configSignature,
+    routerEnabled:
+      hasAuditRouterOverride ||
+      inheritedRouter !== undefined ||
+      process.env.ARGUS_USE_ROUTER === 'true' ||
+      process.env.ARGUS_USE_DIRECT_CLAUDE === 'true',
+    accessPolicy: null,
+    attemptLedger: null,
+    providerState: new Map(),
+  }, () => runAudit(repoPath, outputPath, options, auditId));
+}
+
+async function runAudit(
+  repoPath: string,
+  outputPath?: string,
+  _options?: AuditOptions,
+  auditId = randomUUID(),
+): Promise<AuditResult> {
   const startTime = Date.now();
 
   // Initialize infrastructure
-  if (_options?.provider) {
-    getRouter({ ...loadConfigFromEnv(), defaultProvider: _options.provider });
-    process.env.ARGUS_USE_ROUTER = 'true';
+  const environmentRouterConfig = loadConfigFromEnv();
+  if (_options?.provider || _options?.providerRouting) {
+    getRouter({
+      ...environmentRouterConfig,
+      ..._options.providerRouting,
+      ...(_options.provider ? { defaultProvider: _options.provider } : {}),
+    });
   } else {
-    initRouterFromEnv(); // Load provider config from env once — reused for all calls
+    getRouter(environmentRouterConfig); // Load provider config from env once — reused for all calls
+  }
+  // Environment-only provider settings are explicit routing intent too. The
+  // async audit state is authoritative inside agentCallAuto, so synchronize
+  // it after reading the environment rather than leaving a configured router
+  // stranded behind the legacy provider path.
+  if (environmentRouterConfig) {
+    const auditState = getAuditRuntimeState();
+    if (auditState) auditState.routerEnabled = true;
   }
   const effortProfile = _options?.effortProfile ?? 'balanced';
   const effortDefaults = auditEffortDefaults(effortProfile);
-  const memoryEnabled = _options?.memoryMode
+  const memoryStorageEnabled = _options?.memoryMode
     ? _options.memoryMode === 'on'
     : process.env.ARGUS_MEMORY_MODE
       ? process.env.ARGUS_MEMORY_MODE !== 'off'
       : effortDefaults.useHistoricalMemory;
   const tracer = new Tracer();
   const verdictStore = new VerdictStore();
-  const memoryStore = new MemoryStore(memoryEnabled);
-  const attackMemoryStore = new AttackMemoryStore(memoryEnabled);
-  const breaker = new CircuitBreaker();
+  // Historical audit material is storage-only. The pipeline receives an
+  // explicitly empty store with bundled/contextual memories disabled, while
+  // the storage instances may persist this run after all decisions finish.
+  const memoryStore = new MemoryStore(false, false);
+  const storageMemoryStore = new MemoryStore(memoryStorageEnabled, false);
+  const attackMemoryStore = new AttackMemoryStore(memoryStorageEnabled);
 
   // Root span
   const rootSpanId = tracer.startSpan('audit', `audit_${auditId}`);
@@ -2107,21 +2258,9 @@ export async function audit(
     // credential-bearing host config roots withheld.
     executionContext = await createTargetExecutionContext();
 
-    const memorySnapshot = await memoryStore.syncFromReports(memoryEnabled ? verdictStore : undefined);
-    log(memoryEnabled
-      ? `\n[MEMORY] Synced ${memorySnapshot.findings.length} finding memories, ${memorySnapshot.lessons.length} lessons`
-      : '\n[MEMORY] Clean-room mode: historical memory and circuit-breaker demotion disabled');
-    const attackMemorySnapshot = await attackMemoryStore.loadSnapshot();
-    if (memoryEnabled) {
-      log(`[MEMORY] Synced attack memory: ${attackMemorySnapshot.attackPatterns.length} patterns, ${attackMemorySnapshot.probeRecipes.length} recipes, ${attackMemorySnapshot.candidateLedger.length} candidates, ${attackMemorySnapshot.stillSmells.length} smells`);
-    }
-
-    // Refresh circuit breaker from historical verdicts
-    if (memoryEnabled) await breaker.refresh(verdictStore);
-    const demotedTypes = breaker.getDemotedTypes();
-    if (demotedTypes.length > 0) {
-      log(`\n[BREAKER] Demoted finding types: ${demotedTypes.join(', ')}`);
-    }
+    log(memoryStorageEnabled
+      ? '\n[MEMORY] Storage-only mode: prior artifacts are excluded from prompts, routing, ranking, and suppression'
+      : '\n[MEMORY] Storage disabled: prior artifacts are excluded from all audit decisions');
 
     // ─── Scope Detection (pre-recon) ────────────────────────────────────
     let detectedScope: DetectedScope | null = null;
@@ -2133,9 +2272,9 @@ export async function audit(
     let manifestEvidencePaths: string[] = [];
 
     if (_options?.exclude && _options.exclude.length > 0) {
-      const resolvedExcludes = await resolveGlobs(effectiveRepoPath, _options.exclude);
-      excludedPaths = new Set(resolvedExcludes);
-      log(`\n[SCOPE] Applying ${resolvedExcludes.length} caller-specified exclusions`);
+      const resolvedExcludes = await resolveCallerExclusions(effectiveRepoPath, _options.exclude);
+      excludedPaths = new Set(resolvedExcludes.excludedFiles);
+      log(`\n[SCOPE] Applying ${resolvedExcludes.excludedFiles.length} caller-specified exclusions`);
     }
 
     // ─── Acquisition-manifest scoping (primary scope fix) ─────────────────
@@ -2157,13 +2296,14 @@ export async function audit(
     );
     if (!callerAssertedScope) {
       const manifestScope = await resolveManifestScope(effectiveRepoPath, excludedPaths);
-      if (manifestScope.found && manifestScope.primaryFiles.length > 0) {
+      if (manifestScope.found) {
         detectedScope = {
           platform: 'unknown',
           source: 'argus-acquisition.json',
           inScope: manifestScope.primaryFiles,
           outOfScope: [...excludedPaths],
           explicit: true,
+          resolved: manifestScope.resolved ?? undefined,
         };
         manifestEvidencePaths = manifestScope.evidenceFiles;
         const dirs = manifestScope.manifests
@@ -2178,10 +2318,16 @@ export async function audit(
       try {
         const localImmunefiScope = await createImmunefiScope(_options.immunefiUrl, repoPath);
         if (localImmunefiScope.inScope.length > 0) {
+          const localResolved = await resolveScopeDeclaration(
+            repoPath,
+            localImmunefiScope.resolved!.declaration,
+            { callerExcludes: excludedPaths },
+          );
           detectedScope = {
             ...localImmunefiScope,
-            inScope: localImmunefiScope.inScope.filter((file) => !excludedPaths.has(file)),
-            outOfScope: [...new Set([...localImmunefiScope.outOfScope, ...excludedPaths])],
+            inScope: localResolved.primaryFiles,
+            outOfScope: localResolved.excludedFiles,
+            resolved: localResolved,
           };
           log(`[SCOPE] Using local repo corpus with ${detectedScope.inScope.length} Immunefi-scoped files. Skipping remote acquisition.`);
         } else {
@@ -2209,75 +2355,50 @@ export async function audit(
           log(`[ACQUIRE] Using materialized corpus: ${effectiveRepoPath}`);
         }
         if (_options?.exclude && _options.exclude.length > 0) {
-          const resolvedExcludes = await resolveGlobs(effectiveRepoPath, _options.exclude);
-          excludedPaths = new Set(resolvedExcludes);
+          const resolvedExcludes = await resolveCallerExclusions(effectiveRepoPath, _options.exclude);
+          excludedPaths = new Set(resolvedExcludes.excludedFiles);
         }
+        const acquiredDeclaration: ScopeDeclaration = {
+          source: _options.immunefiUrl,
+          kind: 'immunefi',
+          platform: 'immunefi',
+          includes: detectedScope.inScope,
+          excludes: detectedScope.outOfScope,
+          authoritative: true,
+        };
+        const acquiredResolved = await resolveScopeDeclaration(
+          effectiveRepoPath,
+          acquiredDeclaration,
+          { callerExcludes: excludedPaths },
+        );
+        detectedScope = {
+          ...detectedScope,
+          inScope: acquiredResolved.primaryFiles,
+          outOfScope: acquiredResolved.excludedFiles,
+          explicit: true,
+          resolved: acquiredResolved,
+        };
       }
     }
 
     // Priority: CLI flags > auto-detection
     if (_options?.scope && _options.scope.length > 0) {
-      let inScope = await resolveGlobs(effectiveRepoPath, _options.scope);
-
-      // Anchor-mismatch recovery: a caller glob like `src/**/*.sol` matches 0
-      // when src/ lives one level down in each subtree (monorepo, or a
-      // repo dir holding several cloned trees — the Polymarket run was the
-      // smoking gun: 522 .sol existed but `src/**/*.sol` anchored at the
-      // parent matched none). Before failing, retry each unanchored
-      // pattern with a `**/` prefix so it can match at any depth. Patterns
-      // that are already absolute-anchored (`/...`) or already start with
-      // `**/` are left as-is.
-      if (inScope.length === 0) {
-        const reanchored = _options.scope
-          .filter((p) => !p.startsWith('**/') && !p.startsWith('/'))
-          .map((p) => `**/${p}`);
-        if (reanchored.length > 0) {
-          const retry = await resolveGlobs(effectiveRepoPath, reanchored);
-          if (retry.length > 0) {
-            log(`\n[SCOPE] Caller glob matched 0 files as written; recovered ${retry.length} via depth-anchored retry (${reanchored.join(', ')})`);
-            inScope = retry;
-          }
-        }
-      }
-
-      const inScopeFiltered = inScope.filter((file) => !excludedPaths.has(file));
-
-      // Hard-fail on a 0-match caller scope. Silently auditing the whole
-      // repo (the previous behavior) is the worst outcome: it burns the
-      // full token budget on out-of-scope code AND hides the operator's
-      // glob typo behind a green-looking run. A caller who passes --include
-      // is asserting intent; honor it or stop. Surface where .sol actually
-      // lives so the fix is a copy-paste away.
-      if (inScopeFiltered.length === 0) {
-        const allContractFiles = (await getAllFiles(effectiveRepoPath)).filter(isContractFile);
-        const dirCounts = new Map<string, number>();
-        for (const f of allContractFiles) {
-          const dir = f.includes('/') ? f.slice(0, f.indexOf('/')) : '.';
-          dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);
-        }
-        const topDirs = [...dirCounts.entries()]
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 8)
-          .map(([dir, n]) => `  ${dir}/  (${n} files)`)
-          .join('\n');
-        throw new Error(
-          `Caller scope glob(s) matched 0 files in ${effectiveRepoPath}.\n` +
-          `Patterns tried: ${_options.scope.join(', ')}\n` +
-          (allContractFiles.length > 0
-            ? `The repo has ${allContractFiles.length} contract file(s). Top-level dirs containing them:\n${topDirs}\n` +
-              `Globs are anchored at the target path. If your sources live one level down ` +
-              `(e.g. a monorepo or a dir holding several cloned trees), use a depth-anchored glob ` +
-              `like '**/*.sol' or '**/src/**/*.sol', or point the audit at the specific subtree.`
-            : `No contract files (${CONTRACT_EXTENSIONS.join(', ')}) were found anywhere in the repo.`)
-        );
-      }
+      const resolved = await resolveScopeDeclaration(effectiveRepoPath, {
+        source: 'caller scope globs',
+        kind: 'caller-globs',
+        platform: 'unknown',
+        includes: _options.scope,
+        excludes: [],
+        authoritative: true,
+      }, { callerExcludes: excludedPaths });
 
       detectedScope = {
         platform: 'unknown',
         source: 'caller scope globs',
-        inScope: inScopeFiltered,
-        outOfScope: [...excludedPaths],
+        inScope: resolved.primaryFiles,
+        outOfScope: resolved.excludedFiles,
         explicit: true,
+        resolved,
       };
       log(`\n[SCOPE] Using caller-specified scope globs (${detectedScope.inScope.length} files)`);
     } else if (_options?.immunefiUrl && !detectedScope) {
@@ -2302,14 +2423,20 @@ export async function audit(
           `Refusing whole-repository fallback.`,
         );
       }
-      immunefiScope.inScope = immunefiScope.inScope.filter((file) => !excludedPaths.has(file));
-      immunefiScope.outOfScope = [...new Set([...immunefiScope.outOfScope, ...excludedPaths])];
+      const immunefiResolved = await resolveScopeDeclaration(
+        effectiveRepoPath,
+        immunefiScope.resolved!.declaration,
+        { callerExcludes: excludedPaths },
+      );
+      immunefiScope.inScope = immunefiResolved.primaryFiles;
+      immunefiScope.outOfScope = immunefiResolved.excludedFiles;
+      immunefiScope.resolved = immunefiResolved;
       detectedScope = immunefiScope;
       log(`[SCOPE] Matched ${detectedScope.inScope.length} scoped files from Immunefi scope`);
     } else if (_options?.scopeFile) {
       let content: string;
       try {
-        content = await readFile(_options.scopeFile, 'utf-8');
+        content = await readBoundedLocalTextFile(_options.scopeFile, MAX_RECON_CONFIG_BYTES);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         throw new Error(`Could not read explicit scope file ${_options.scopeFile}: ${msg}`);
@@ -2518,12 +2645,23 @@ export async function audit(
 
     // ─── Step 3: Load Files From Disk ────────────────────────────────────
     let loadedFiles: FileContent[] = [];
+    let primaryCorpusBytes = 0;
     for (const filePath of selectedPaths) {
-      try {
-        const content = await readFile(join(effectiveRepoPath, filePath), 'utf-8');
-        loadedFiles.push({ path: filePath, content, chars: content.length });
-      } catch (err) {
-        log(`  Warning: Could not load ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+      const remainingBytes = MAX_PRIMARY_CORPUS_BYTES - primaryCorpusBytes;
+      if (remainingBytes <= 0) {
+        log(`  Warning: Primary corpus reached the ${MAX_PRIMARY_CORPUS_BYTES}-byte materialization limit; skipped ${filePath}`);
+        continue;
+      }
+      const sourceRead = await readRepositoryText(
+        effectiveRepoPath,
+        filePath,
+        Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
+      );
+      if (sourceRead.ok) {
+        loadedFiles.push({ path: filePath, content: sourceRead.content, chars: sourceRead.content.length });
+        primaryCorpusBytes += sourceRead.bytes;
+      } else {
+        log(`  Warning: Could not load ${filePath}: ${sourceRead.reason} (${sourceRead.detail})`);
       }
     }
 
@@ -2567,6 +2705,7 @@ export async function audit(
       scopeContext,
       _options?.preferredChain,
       effortProfile,
+      repositoryAccessPolicy,
     );
 
     // ─── Step 6: Scope Filter (deterministic, needs recon.chain) ─────────
@@ -2657,12 +2796,19 @@ export async function audit(
     if (!hasExplicitScope) {
       for (const p of reconValid) {
         if (!loadedPathSet.has(p) && !excludedPaths.has(p)) {
-          try {
-            const content = await readFile(join(effectiveRepoPath, p), 'utf-8');
-            loadedFiles.push({ path: p, content, chars: content.length });
+          const remainingBytes = MAX_PRIMARY_CORPUS_BYTES - primaryCorpusBytes;
+          if (remainingBytes <= 0) break;
+          const sourceRead = await readRepositoryText(
+            effectiveRepoPath,
+            p,
+            Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
+          );
+          if (sourceRead.ok) {
+            loadedFiles.push({ path: p, content: sourceRead.content, chars: sourceRead.content.length });
             loadedPathSet.add(p);
+            primaryCorpusBytes += sourceRead.bytes;
             reconAdditions++;
-          } catch { /* skip unreadable */ }
+          }
         }
       }
     }
@@ -2756,6 +2902,7 @@ export async function audit(
 
     const evidenceFiles: Array<FileContent & { evidenceClass?: EvidenceClass }> = [];
     const evidenceSeen = new Set<string>();
+    let evidenceCorpusBytes = 0;
     // Acquisition-manifest import-closure files come first — they are the
     // direct dependency surface of the in-scope entries (deps as context),
     // already capped by resolveManifestScope. They're loaded as evidence
@@ -2765,20 +2912,36 @@ export async function audit(
     );
     for (const evidencePath of [
       ...manifestEvidenceToLoad,
-      ...selectEvidencePaths(allRepoFiles, loadedPathSet, excludedPaths),
+      // A declared scope is an access boundary: do not enumerate/read generic
+      // repo-wide evidence merely because its filename looks interesting.
+      // Only resolver/manifest-declared evidence (plus later explicitly
+      // derived auxiliary evidence) is eligible. Whole-repo audits retain the
+      // existing bounded evidence selection.
+      ...(policyScope ? [] : selectEvidencePaths(allRepoFiles, loadedPathSet, excludedPaths)),
     ]) {
       if (evidenceSeen.has(evidencePath)) continue;
       evidenceSeen.add(evidencePath);
-      try {
-        const content = await readFile(join(effectiveRepoPath, evidencePath), 'utf-8');
+      const remainingBytes = MAX_EVIDENCE_CORPUS_BYTES - evidenceCorpusBytes;
+      if (remainingBytes <= 0) {
+        log(`[EVIDENCE] Reached the ${MAX_EVIDENCE_CORPUS_BYTES}-byte materialization limit; skipped ${evidencePath}`);
+        continue;
+      }
+      const evidenceRead = await readRepositoryText(
+        effectiveRepoPath,
+        evidencePath,
+        Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
+      );
+      if (evidenceRead.ok) {
         evidenceFiles.push({
           path: evidencePath,
-          content,
-          chars: content.length,
+          content: evidenceRead.content,
+          chars: evidenceRead.content.length,
           evidenceClass: classifyEvidenceClass(evidencePath),
         });
-      } catch {
+        evidenceCorpusBytes += evidenceRead.bytes;
+      } else {
         // Supporting evidence is best-effort; runtime source loading remains authoritative.
+        log(`[EVIDENCE] Skipped ${evidencePath}: ${evidenceRead.reason} (${evidenceRead.detail})`);
       }
     }
     if (evidenceFiles.length > 0) {
@@ -2821,6 +2984,12 @@ export async function audit(
     protocolMatch = await augmentMatchWithPublicSources(protocolMatch, {
       immunefiUrl: _options?.immunefiUrl,
       repoRoot: effectiveRepoPath,
+      repoAllowedPaths: activeRepositoryAccessPolicy.scoped
+        ? new Set([
+            ...activeRepositoryAccessPolicy.primary,
+            ...activeRepositoryAccessPolicy.evidence,
+          ])
+        : undefined,
     });
     const notABugAdded = protocolMatch.entry.notABug.length - notABugBeforeAugment;
 
@@ -2913,14 +3082,24 @@ export async function audit(
 
         for (const candidate of candidates) {
           if (loadedPathSet.has(candidate) || excludedPaths.has(candidate)) continue;
-          try {
-            const content = await readFile(join(effectiveRepoPath, candidate), 'utf-8');
-            loadedFiles.push({ path: candidate, content, chars: content.length });
+          const remainingBytes = MAX_PRIMARY_CORPUS_BYTES - primaryCorpusBytes;
+          if (remainingBytes <= 0) {
+            log(`  Warning: Primary corpus limit prevented profile-targeted load ${candidate}`);
+            continue;
+          }
+          const sourceRead = await readRepositoryText(
+            effectiveRepoPath,
+            candidate,
+            Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
+          );
+          if (sourceRead.ok) {
+            loadedFiles.push({ path: candidate, content: sourceRead.content, chars: sourceRead.content.length });
             loadedPathSet.add(candidate);
+            primaryCorpusBytes += sourceRead.bytes;
             injectedCount++;
             log(`  + ${candidate} [profile-scope] — targeted by aggressiveSearchAreas`);
-          } catch {
-            log(`  Warning: Could not load profile-targeted file ${candidate}`);
+          } else {
+            log(`  Warning: Could not load profile-targeted file ${candidate}: ${sourceRead.reason} (${sourceRead.detail})`);
           }
         }
       }
@@ -2955,21 +3134,31 @@ export async function audit(
       let auxiliaryEvidence = 0;
       for (const auxiliaryPath of auxiliaryPaths) {
         if (loadedPathSet.has(auxiliaryPath) || excludedPaths.has(auxiliaryPath)) continue;
-        try {
-          const content = await readFile(join(effectiveRepoPath, auxiliaryPath), 'utf-8');
+        const remainingBytes = MAX_EVIDENCE_CORPUS_BYTES - evidenceCorpusBytes;
+        if (remainingBytes <= 0) {
+          log(`  Warning: Evidence corpus limit prevented auxiliary load ${auxiliaryPath}`);
+          continue;
+        }
+        const evidenceRead = await readRepositoryText(
+          effectiveRepoPath,
+          auxiliaryPath,
+          Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
+        );
+        if (evidenceRead.ok) {
           if (!auxEvidencePathSet.has(auxiliaryPath)) {
             evidenceFiles.push({
               path: auxiliaryPath,
-              content,
-              chars: content.length,
+              content: evidenceRead.content,
+              chars: evidenceRead.content.length,
               evidenceClass: classifyEvidenceClass(auxiliaryPath),
             });
+            evidenceCorpusBytes += evidenceRead.bytes;
             auxEvidencePathSet.add(auxiliaryPath);
             auxiliaryEvidence++;
           }
           log(`  + ${auxiliaryPath} [explicit-scope-aux → evidence] — supporting context only`);
-        } catch {
-          log(`  Warning: Could not load auxiliary scoped evidence ${auxiliaryPath}`);
+        } else {
+          log(`  Warning: Could not load auxiliary scoped evidence ${auxiliaryPath}: ${evidenceRead.reason} (${evidenceRead.detail})`);
         }
       }
       if (auxiliaryEvidence > 0) {
@@ -2984,21 +3173,25 @@ export async function audit(
     // The initial policy was built BEFORE the evidence corpus existed: it
     // only knew resolver-declared / manifest evidence. General evidence
     // selection and explicit-scope auxiliary insertion ran above, so the
-    // actual evidence corpus is now final. Rebuild the policy against it so
+    // materialized corpus must now be bound into the policy so
     // every loaded evidence file classifies as 'evidence' (content-hashed
     // provenance, scoped-tool reads allowed, codex mirror inclusion,
-    // falsifier evidence labeling) instead of 'undeclared'. The final
-    // policy's evidence set IS the evidence corpus used downstream.
+    // falsifier evidence labeling) instead of 'undeclared'. Whole-repository
+    // audits remain unscoped while still carrying primary/evidence provenance.
+    let activeResolvedScope: ResolvedScope | null = policyScope;
     if (policyScope) {
-      const finalEvidencePaths = evidenceFiles.map((file) => file.path);
+      const finalEvidencePaths = [...new Set(evidenceFiles.map((file) => file.path))].sort();
       const finalEvidenceSet = new Set(finalEvidencePaths);
       const refreshedScope: ResolvedScope = {
         // Files demoted out of the primary hunt set (recon narrowing) were
         // re-loaded as evidence; they must classify as evidence now, not
         // linger as primary-but-unloaded.
-        primaryFiles: policyScope.primaryFiles.filter((p) => !finalEvidenceSet.has(p)),
+        primaryFiles: loadedFiles
+          .map((file) => file.path)
+          .filter((path) => !finalEvidenceSet.has(path))
+          .sort(),
         evidenceFiles: finalEvidencePaths,
-        excludedFiles: policyScope.excludedFiles,
+        excludedFiles: [...new Set([...policyScope.excludedFiles, ...excludedPaths])].sort(),
         declaration: policyScope.declaration,
         diagnostics: policyScope.diagnostics,
       };
@@ -3007,7 +3200,15 @@ export async function audit(
         refreshedScope,
         excludedPaths,
       );
-      setRepositoryAccessPolicy(activeRepositoryAccessPolicy);
+      activeResolvedScope = refreshedScope;
+      if (detectedScope) {
+        detectedScope = {
+          ...detectedScope,
+          inScope: refreshedScope.primaryFiles,
+          outOfScope: refreshedScope.excludedFiles,
+          resolved: refreshedScope,
+        };
+      }
       if (activeRepositoryAccessPolicy.evidence.size !== repositoryAccessPolicy.evidence.size) {
         log(
           `[SCOPE] Repository access policy refreshed with final evidence corpus: ` +
@@ -3015,18 +3216,101 @@ export async function audit(
         );
       }
     }
+    activeRepositoryAccessPolicy = bindRepositoryAccessPolicyCorpora(
+      activeRepositoryAccessPolicy,
+      loadedFiles.map((file) => file.path),
+      evidenceFiles.map((file) => file.path),
+    );
+    setRepositoryAccessPolicy(activeRepositoryAccessPolicy);
 
     // ─── Context Expansion (no API call) ─────────────────────────────────
+    // Derived imports/state dependencies may begin outside an explicit
+    // declaration's current primary/evidence sets. They are eligible for
+    // deterministic discovery only when they remain inside the repository,
+    // outside canonical runtime trees, and outside every explicit exclusion;
+    // successful materialization is then authorized as evidence below.
+    const contextExpansionCandidates = allRepoFiles.filter((path) =>
+      !isRuntimeArtifactPath(path) && !activeRepositoryAccessPolicy.excluded.has(path)
+    );
+    const contextGraph = extractCallGraph([...loadedFiles, ...evidenceFiles]);
+    const remainingEvidenceBytes = Math.max(0, MAX_EVIDENCE_CORPUS_BYTES - evidenceCorpusBytes);
     const expansion = await expandContext(
       loadedFiles,
-      allRepoFiles,
+      contextExpansionCandidates,
       // [CORR-2] every other post-acquisition disk path uses effectiveRepoPath (the
       // materialized corpus on acquired-code runs); align this one. (Currently inert —
       // expandContext's repoPath param is unread — but removes a latent trap.)
       effectiveRepoPath,
-      deterministicCtx.callGraph,
+      contextGraph,
       recon.chain,
+      {
+        maxAdditionalChars:
+          Math.min(
+            envNonNegativeInt('ARGUS_CONTEXT_EXPANSION_MAX_CHARS') ?? 250_000,
+            remainingEvidenceBytes,
+          ),
+        maxAdditionalFileBytes: Math.min(MAX_SOURCE_FILE_BYTES, remainingEvidenceBytes),
+        maxRing3Depth:
+          envNonNegativeInt('ARGUS_CONTEXT_EXPANSION_MAX_DEPTH') ?? 2,
+      },
     );
+    // Expansion files provide dependency context, not new primary finding
+    // origins. Merge their materialized bytes into the supporting-evidence
+    // corpus so hunters and falsifiers can inspect them with provenance intact.
+    const evidencePathSet = new Set(evidenceFiles.map((file) => file.path));
+    for (const file of expansion.additionalFiles) {
+      if (evidencePathSet.has(file.path)) continue;
+      const fileBytes = Buffer.byteLength(file.content, 'utf8');
+      if (evidenceCorpusBytes + fileBytes > MAX_EVIDENCE_CORPUS_BYTES) {
+        log(`[CONTEXT] Evidence corpus limit prevented retaining expanded dependency ${file.path}`);
+        continue;
+      }
+      evidencePathSet.add(file.path);
+      evidenceFiles.push({
+        path: file.path,
+        content: file.content,
+        chars: file.chars,
+        evidenceClass: classifyEvidenceClass(file.path),
+      });
+      evidenceCorpusBytes += fileBytes;
+    }
+
+    // Context expansion is evidence discovery, never primary-scope widening.
+    // Make the newly materialized dependencies available to scoped tools and
+    // record them in final scope/report provenance before any hunter runs.
+    activeRepositoryAccessPolicy = extendRepositoryAccessPolicyEvidence(
+      activeRepositoryAccessPolicy,
+      evidenceFiles.map((file) => file.path),
+    );
+    activeRepositoryAccessPolicy = bindRepositoryAccessPolicyCorpora(
+      activeRepositoryAccessPolicy,
+      loadedFiles.map((file) => file.path),
+      evidenceFiles.map((file) => file.path),
+    );
+    setRepositoryAccessPolicy(activeRepositoryAccessPolicy);
+    if (activeResolvedScope) {
+      activeResolvedScope = {
+        ...activeResolvedScope,
+        primaryFiles: [...activeRepositoryAccessPolicy.primary].sort(),
+        evidenceFiles: [...activeRepositoryAccessPolicy.evidence].sort(),
+        excludedFiles: [...activeRepositoryAccessPolicy.excluded].sort(),
+      };
+      if (detectedScope) {
+        detectedScope = {
+          ...detectedScope,
+          inScope: activeResolvedScope.primaryFiles,
+          outOfScope: activeResolvedScope.excludedFiles,
+          resolved: activeResolvedScope,
+        };
+      }
+    }
+    if (expansion.additionalFiles.length > 0 || expansion.truncated) {
+      log(
+        `[CONTEXT] Expanded ${expansion.additionalFiles.length} dependency file(s) ` +
+        `(${expansion.totalChars.toLocaleString()} chars)` +
+        (expansion.truncated ? ' [budget truncated]' : ''),
+      );
+    }
 
     // ─── Semantic Detection (no API call) ─────────────────────────────────
     const protocolHints = protocolMatch?.entry?.historicalExploitClasses ?? [];
@@ -3099,58 +3383,6 @@ export async function audit(
       log(`[HUNT] Surface-aware routing selected hunters: ${recon.hunters.join(', ')}`);
     }
 
-    const huntMemory = await memoryStore.retrieveForHunt({
-      chain: recon.chain,
-      protocolId: normalizeProtocolIdFromTarget(repoPath),
-      protocolType: protocolMatch?.entry.type,
-      surfaceFamilies: surfaceContext.surfaceFamilies,
-      evidenceClasses: surfaceContext.evidenceClassesPresent,
-      hunterTypes: recon.hunters ?? [],
-    });
-    const attackMemory = await attackMemoryStore.retrieve({
-      chain: recon.chain,
-      target: repoPath,
-      protocolId: normalizeProtocolIdFromTarget(repoPath),
-      protocolType: protocolMatch?.entry.type,
-      surfaceFamilies: surfaceContext.surfaceFamilies,
-      evidenceClasses: surfaceContext.evidenceClassesPresent,
-      hunterTypes: recon.hunters ?? [],
-      text: [
-        protocolMatch?.entry.type,
-        ...(surfaceContext.surfaceFamilies ?? []),
-        ...(recon.invariants ?? []).map((invariant) => invariant.property),
-        ...(recon.protocolContext?.valueLocations ?? []),
-      ].filter(Boolean).join(' '),
-    });
-    const memoryPolicyAdjustment = await memoryStore.derivePolicy({
-      chain: recon.chain,
-      protocolId: normalizeProtocolIdFromTarget(repoPath),
-      protocolType: protocolMatch?.entry.type,
-      surfaceFamilies: surfaceContext.surfaceFamilies,
-      evidenceClasses: surfaceContext.evidenceClassesPresent,
-      hunterTypes: recon.hunters ?? [],
-    });
-    const huntMemoryContext = formatHuntMemoryContext(huntMemory);
-    const attackMemoryContext = formatAttackMemoryContext(attackMemory);
-    if (huntMemory.lessons.length > 0 || huntMemory.findings.length > 0 || huntMemory.hunterStats.length > 0) {
-      log(`[MEMORY] Hunt retrieval: ${huntMemory.lessons.length} lessons, ${huntMemory.findings.length} similar findings, ${huntMemory.hunterStats.length} hunter stats`);
-    }
-    if (
-      attackMemory.attackPatterns.length > 0 ||
-      attackMemory.probeRecipes.length > 0 ||
-      attackMemory.stillSmells.length > 0 ||
-      attackMemory.runtimeAssumptions.length > 0
-    ) {
-      log(`[MEMORY] Attack retrieval: ${attackMemory.attackPatterns.length} patterns, ${attackMemory.probeRecipes.length} recipes, ${attackMemory.stillSmells.length} smells, ${attackMemory.runtimeAssumptions.length} runtime blockers`);
-    }
-    if (memoryPolicyAdjustment.reasons.length > 0) {
-      log(`[MEMORY] Policy adjustments: ${memoryPolicyAdjustment.reasons.join(' | ')}`);
-    }
-    if (memoryPolicyAdjustment.policy.suppressedHunters && memoryPolicyAdjustment.policy.suppressedHunters.length > 0) {
-      recon.hunters = (recon.hunters ?? []).filter((hunter) => !memoryPolicyAdjustment.policy.suppressedHunters!.includes(hunter));
-      log(`[MEMORY] Suppressed hunters: ${memoryPolicyAdjustment.policy.suppressedHunters.join(', ')}`);
-    }
-
     // Slot-graph hunter is on by default. Disable via ARGUS_SLOT_GRAPH_OFF=1.
     // resolveHunters() includes it in the default EVM hunter set; this
     // block just guarantees the override-driven recon.hunters list also
@@ -3208,34 +3440,7 @@ export async function audit(
         tokenBudget: graphTokenBudget,
         allowTargetExecution: targetExecutionEnabled,
         executionContext,
-        // Memory-driven personalization: boost prior confirmed-finding
-        // locations, suppress prior notABug/disproved locations. Runs
-        // AFTER extraction so it can resolve (file, function) pairs from
-        // memory records to live graph node ids. Disable by setting
-        // ARGUS_RELATIONAL_MEMORY_SEEDS=0.
-        memorySeedsProvider: process.env.ARGUS_RELATIONAL_MEMORY_SEEDS === '0'
-          ? undefined
-          : async (graph) => {
-              const built = await buildRelationalSeeds(memoryStore, graph, {
-                // Memory records persist `target: repoPath` (see JSON report
-                // output below), NOT effectiveRepoPath. On Immunefi/acquired-code
-                // audits effectiveRepoPath is reassigned to `<acquired>/corpus`,
-                // so keying seeds on it returns ZERO records and silently no-ops
-                // the entire memory→PageRank personalization. Key on repoPath to
-                // match the persisted target (matches retrieveForHunt above).
-                target: repoPath,
-              });
-              return {
-                seeds: built.seeds,
-                stats: {
-                  confirmedRecords: built.stats.confirmedRecords,
-                  suppressedRecords: built.stats.suppressedRecords,
-                  skippedRecords: built.stats.skippedRecords,
-                  confirmedPrefixes: built.stats.resolvedConfirmedPrefixes,
-                  suppressedPrefixes: built.stats.resolvedSuppressedPrefixes,
-                },
-              };
-            },
+        memorySeedsProvider: undefined,
       });
       relationalGraph = pipelineResult.graph;
       relationalContextByHunter = pipelineResult.contextByHunter;
@@ -3443,9 +3648,6 @@ export async function audit(
       protocolRuntimeSignals: protocolMatch?.runtimeSignals,
       surfaceContext,
       testGapHints: testGapHints.length > 0 ? testGapHints : undefined,
-      huntMemoryContext: huntMemoryContext || undefined,
-      attackMemoryContext: attackMemoryContext || undefined,
-      memoryPolicy: memoryPolicyAdjustment.policy,
       hypotheses,
       invariantTargets,
       stateDependencies: expansion.stateDependencies,
@@ -3631,7 +3833,13 @@ export async function audit(
       chain: recon.chain,
       framework: recon.framework,
       files: loadedFiles,
-      allRepoFiles,
+      // In a declared-scope audit, invariant tests are evidence and must obey
+      // the same policy as model reads. Passing the full repository inventory
+      // here allowed an excluded/undeclared red test to confirm an in-scope
+      // finding merely through a filename overlap.
+      allRepoFiles: activeRepositoryAccessPolicy.scoped
+        ? allRepoFiles.filter((file) => isPolicyReadAllowed(activeRepositoryAccessPolicy, file))
+        : allRepoFiles,
       findings: coordResult.findings,
       invariantTargets: bugFindingInvariantTargets,
       protocolMatch,
@@ -3642,7 +3850,6 @@ export async function audit(
       relationalGraph,
       tracer,
       rootSpanId,
-      breaker,
       logger: log,
       poc: _options?.poc,
       scanSiblingPatternCandidates,
@@ -3660,6 +3867,8 @@ export async function audit(
       pocResults,
       invariantProbePlans,
       invariantProbeResults,
+      invariantProbeExecutionSkippedReason,
+      executionProbe,
       materializedProbeSet,
     } = postHunt;
 
@@ -3679,6 +3888,19 @@ export async function audit(
         `${providerExecution.fallbackSucceeded} fallback-succeeded)`,
       );
     }
+
+    const scopeReportMetadata = buildScopeReportMetadata(detectedScope, evidenceFiles, activeResolvedScope);
+    const coverage = deriveAuditCoverage({
+      providerExecution,
+      hunterOutputIssues: coordResult.hunterOutputIssues,
+      protocolContextDegraded,
+      scopeDiagnostics: activeResolvedScope?.diagnostics,
+      repositoryExecutionProbe: executionProbe,
+      invariantProbePlans,
+      invariantProbeResults,
+      invariantProbeExecutionSkippedReason,
+      findings: enrichedFindings,
+    });
 
     const markdown = generateMarkdownReport(
       auditId,
@@ -3705,6 +3927,7 @@ export async function audit(
       },
       canonicalClaims,
       coordResult.rawCandidates,
+      coverage,
     );
 
     // Build severity and type breakdowns
@@ -3751,6 +3974,8 @@ export async function audit(
       invariant_probe_artifacts: materializedProbeSet?.artifacts.length ?? 0,
       // Roadmap §2.5 provider-health summary on the trace root span.
       provider_execution: providerExecution,
+      coverage_status: coverage.status,
+      coverage_gaps: coverage.gaps.length,
     });
 
     // ─── Output ──────────────────────────────────────────────────────────
@@ -3777,19 +4002,23 @@ export async function audit(
       partitions.excludedBreaker.length,
       coordResult.totalCostUsd,
       verdictStore,
-      breaker,
+      // Historical breaker state is reporting/storage data only. It must not
+      // enter an active audit's metrics or decision path.
+      undefined,
       providerExecution,
       discoveryRecall.v2,
+      coverage,
     );
 
-    const jsonReport = {
+    const reportTimestamp = new Date().toISOString();
+    const jsonReportBody = {
       audit_id: auditId,
       target: repoPath,
-      timestamp: new Date().toISOString(),
+      timestamp: reportTimestamp,
       // Unified scope resolution metadata (roadmap §1.1): which declaration
       // drove scope, what it resolved to, and per-pattern diagnostics
       // (unmatched / unsafe / ambiguous / non-primary) for the audit trail.
-      scope: buildScopeReportMetadata(detectedScope, evidenceFiles),
+      scope: scopeReportMetadata,
       // [CORR-1] Serialize the protocol match so memory's inferProtocolType reads a real
       // protocol_type instead of falling back to normalizeProtocolId(target) (which made
       // protocol_type === protocol_id for every persisted finding, degenerating the
@@ -3895,6 +4124,18 @@ export async function audit(
         results: invariantProbeResults,
         materialized: materializedProbeSet,
       },
+      targeted_discovery: {
+        tasks: coordResult.targetedDiscoveryTasks.map((task) => ({
+          id: task.id,
+          source: task.source,
+          hunter: task.hunter,
+          score: task.score,
+          primaryFile: task.primaryFile,
+          primaryFunction: task.primaryFunction,
+          factIds: task.analysisFacts?.map((fact) => fact.id) ?? [],
+        })),
+        arithmeticFacts: coordResult.arithmeticBoundaryFacts,
+      },
       findings: enrichedFindings,
       candidates: coordResult.candidates,
       // Lists behind the summary counters above: which candidates the
@@ -3924,6 +4165,15 @@ export async function audit(
       hunter_output_issues: coordResult.hunterOutputIssues,
       poc_results: pocResults,
     };
+    const jsonReport = buildAuditReportV3({
+      auditId,
+      target: repoPath,
+      timestamp: reportTimestamp,
+      scopeResolution: scopeReportMetadata,
+      coverage,
+      findings: enrichedFindings,
+      body: jsonReportBody,
+    });
     const outputArtifacts = await writeAuditOutputs({
       auditId,
       outputPath,
@@ -3942,9 +4192,9 @@ export async function audit(
       candidates: coordResult.candidates,
       findings: enrichedFindings,
     });
-    if (memoryEnabled) {
+    if (memoryStorageEnabled) {
       log(`[MEMORY] Blackboard updated: ${blackboard.still_smells.length} smells, ${blackboard.runtime_dependencies.length} runtime dependencies`);
-      await memoryStore.syncFromReports(verdictStore);
+      await storageMemoryStore.syncFromReports(verdictStore);
     }
 
     log(`\n${chalk.bold('═'.repeat(60))}`);
@@ -3967,6 +4217,7 @@ export async function audit(
     // Return structured result for programmatic use (MCP, etc.)
     return {
       auditId,
+      scopeResolution: activeResolvedScope,
       findings: enrichedFindings,
       candidates: coordResult.candidates,
       evidenceOnlyCandidates: coordResult.evidenceOnlyCandidates ?? [],
@@ -3976,6 +4227,8 @@ export async function audit(
       canonicalClaims,
       rawCandidates: coordResult.rawCandidates ?? [],
       leadQueue,
+      targetedDiscoveryTasks: coordResult.targetedDiscoveryTasks,
+      arithmeticBoundaryFacts: coordResult.arithmeticBoundaryFacts,
       confirmedFindings: activeConfirmed,
       findingsByStatus: {
         confirmed: activeConfirmed,
@@ -4032,6 +4285,7 @@ export async function audit(
       },
       hunterOutputIssues: coordResult.hunterOutputIssues,
       providerExecution,
+      coverage,
       reportPath: outputBase,
       reportMarkdown: markdown,
       totalCostUsd: coordResult.totalCostUsd,
@@ -4090,14 +4344,10 @@ export async function audit(
 
     throw err; // re-throw so CLI exit code is non-zero
   } finally {
-    // The repository access policy is process-global (sdk-client). Clear it
-    // on EVERY exit path — success, handled error, crash — so a later audit
-    // or standalone model call in this process can never inherit this
-    // audit's scope. Argus supports one audit at a time per process; the
-    // stale-root tripwire in agentCall/agentCallRouted backs this up.
+    // Clear this audit's async-local repository policy on every exit path.
+    // Concurrent audits have independent bindings and are unaffected.
     clearRepositoryAccessPolicy();
-    // Same lifetime as the access policy: the attempt ledger must not leak
-    // into a later audit or standalone call in this process.
+    // Same lifetime as the access policy: clear only this audit's ledger.
     clearAttemptLedger();
     // Roadmap §3.1: remove the audit-scoped execution context (per-audit
     // HOME/scratch and any tool caches target builds wrote) on every exit
@@ -4132,11 +4382,23 @@ export async function verdictCommand(args: string[]): Promise<void> {
     return;
   }
 
+  if (args[0] === 'repair') {
+    const result = await store.repair();
+    if (!result.repaired) {
+      log(`Verdict store is valid (${result.retained} record(s)); no repair needed.`);
+      return;
+    }
+    log(`Verdict store repaired: retained ${result.retained}, discarded ${result.discarded}.`);
+    log(`Original quarantined at: ${result.quarantinePath}`);
+    return;
+  }
+
   // argus verdict <report.json> --finding <id> --status <status> [--reason <text>]
   const reportPath = args[0];
   if (!reportPath || !existsSync(reportPath)) {
     log('Usage: argus verdict <report.json> --finding <id> --status <status> [--reason <text>]');
     log('       argus verdict stats');
+    log('       argus verdict repair');
     return;
   }
 

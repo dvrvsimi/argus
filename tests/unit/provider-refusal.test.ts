@@ -28,6 +28,7 @@ describe('provider policy refusal handling', () => {
 
   it('recognizes top-level and nested provider refusal statuses', () => {
     expect(normalizePolicyStopReason(null, '', 'refusal')).toBe('refusal');
+    expect(normalizePolicyStopReason('content_filter', '', null)).toBe('content_filter');
     expect(isPolicyRefusalReason(Object.assign(new Error('provider process exited'), {
       providerStatus: 'refusal',
     }))).toBe(true);

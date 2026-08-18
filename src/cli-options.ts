@@ -72,6 +72,15 @@ export function buildAuditOptions(options: unknown): AuditOptions {
   if (opts.reconNarrow === true) auditOptions.reconNarrow = true;
   if (opts.slotGraphRefresh === true) auditOptions.slotGraphRefresh = true;
   if (opts.executeTarget === true) auditOptions.allowTargetExecution = true;
+  if (opts.refusalFallback === true || opts.providerFallback === true || opts.providerAttempts !== undefined) {
+    auditOptions.providerRouting = {
+      ...(opts.refusalFallback === true ? { refusalFallback: true } : {}),
+      ...(opts.providerFallback === true ? { providerFallback: true } : {}),
+      ...(opts.providerAttempts !== undefined
+        ? { maxAttemptsPerProvider: parseRequiredInteger(opts.providerAttempts, '--provider-attempts', 1) }
+        : {}),
+    };
+  }
   const include = stringArray(opts.include);
   if (include) auditOptions.scope = include;
 

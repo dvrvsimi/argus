@@ -1,0 +1,787 @@
+import { createHash } from 'node:crypto';
+
+import type { Tracer } from '../trace/tracer.js';
+import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
+import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
+import {
+  attachProviderFailure,
+  classifyProviderError,
+  redactDiagnostics,
+  type ProviderFailure,
+} from './outcomes.js';
+import {
+  defaultKimiModel,
+  inferKimiSurface,
+  KIMI_SURFACE_DEFAULTS,
+  kimiLane,
+  loadKimiConfig,
+  supportedKimiModels,
+  type KimiProviderConfig,
+  type KimiSurface,
+} from './kimi-config.js';
+import {
+  classifyKimiError,
+  KimiContentFilterError,
+  KimiProviderError,
+} from './kimi-errors.js';
+import {
+  joinCacheableUserPrompt,
+  normalizeJsonSchemaForOpenAI,
+} from './transport-helpers.js';
+import type {
+  EffortLevel,
+  ModelCallOptions,
+  ModelCallResult,
+  ModelProvider,
+  ProviderRole,
+  ToolCallRecord,
+  ToolDefinition,
+  ToolResult,
+} from './types.js';
+
+interface KimiToolCall {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+}
+
+interface KimiToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export interface KimiStreamAccumulator {
+  reasoning: string;
+  content: string;
+  refusal: string | null;
+  toolCalls: Map<number, { id: string; name: string; args: string }>;
+  finishReason: string | null;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens: number;
+  } | null;
+  requestId: string | null;
+}
+
+export interface KimiClientLike {
+  chat: {
+    completions: {
+      create(body: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<unknown>;
+    };
+  };
+}
+
+export interface KimiProviderDependencies {
+  loadConfig?: (roleOrCallName?: string | ProviderRole) => KimiProviderConfig;
+  createClient?: (config: KimiProviderConfig) => Promise<KimiClientLike> | KimiClientLike;
+}
+
+export interface KimiRepeatTracker {
+  signature: string;
+  resultHash: string;
+  consecutive: number;
+}
+
+export class KimiLaneFilterCircuitBreaker {
+  private readonly stats = new Map<string, {
+    filtered: number;
+    total: number;
+    consecutiveFiltered: number;
+  }>();
+
+  constructor(
+    private readonly maxConsecutiveFiltered = 2,
+    private readonly maxRate = 0.5,
+    private readonly minSamples = 4,
+  ) {}
+
+  record(lane: string, filtered: boolean): void {
+    const current = this.stats.get(lane) ?? {
+      filtered: 0,
+      total: 0,
+      consecutiveFiltered: 0,
+    };
+    current.total++;
+    if (filtered) {
+      current.filtered++;
+      current.consecutiveFiltered++;
+    } else {
+      current.consecutiveFiltered = 0;
+    }
+    this.stats.set(lane, current);
+  }
+
+  isOpen(lane: string): boolean {
+    const current = this.stats.get(lane);
+    if (!current) return false;
+    if (current.consecutiveFiltered >= this.maxConsecutiveFiltered) return true;
+    return current.total >= this.minSamples && current.filtered / current.total > this.maxRate;
+  }
+
+  snapshot(lane: string): { filtered: number; total: number; consecutiveFiltered: number } {
+    return { ...(this.stats.get(lane) ?? { filtered: 0, total: 0, consecutiveFiltered: 0 }) };
+  }
+}
+
+const ARGUS_USER_AGENT = 'argus-audit/2.0.0';
+
+function emptyAccumulator(): KimiStreamAccumulator {
+  return {
+    reasoning: '',
+    content: '',
+    refusal: null,
+    toolCalls: new Map(),
+    finishReason: null,
+    usage: null,
+    requestId: null,
+  };
+}
+
+function markToolEffectsCommitted<T>(error: T): T {
+  if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
+    (error as { toolEffectsCommitted?: boolean }).toolEffectsCommitted = true;
+  }
+  return error;
+}
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, entry]) => [key, canonicalize(entry)]),
+    );
+  }
+  return value;
+}
+
+function stableStringify(value: unknown): string {
+  return JSON.stringify(canonicalize(value));
+}
+
+function hashText(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+export function applyKimiRepeatGuard(
+  tracker: KimiRepeatTracker,
+  toolName: string,
+  args: Record<string, unknown>,
+  toolResultText: string,
+): { text: string; warning: boolean } {
+  const signature = `${toolName}:${stableStringify(args)}`;
+  const resultHash = hashText(toolResultText);
+  if (signature === tracker.signature && resultHash === tracker.resultHash) {
+    tracker.consecutive += 1;
+  } else {
+    tracker.signature = signature;
+    tracker.resultHash = resultHash;
+    tracker.consecutive = 1;
+  }
+  if (tracker.consecutive >= 5) {
+    throw new KimiProviderError(
+      'unknown',
+      'kimi_repeated_tool_call: identical call and result repeated 5 times',
+    );
+  }
+  if (tracker.consecutive >= 3) {
+    return {
+      warning: true,
+      text:
+        `Error: no new information. This exact call returned identical output ` +
+        `${tracker.consecutive} times. Change approach, request different evidence, or conclude.`,
+    };
+  }
+  return { text: toolResultText, warning: false };
+}
+
+export function mapKimiEffort(effort: EffortLevel): 'low' | 'high' | 'max' {
+  switch (effort) {
+    case 'low': return 'low';
+    case 'medium':
+    case 'high': return 'high';
+    case 'xhigh':
+    case 'max': return 'max';
+  }
+}
+
+export function estimateKimiCost(
+  surface: KimiSurface,
+  usage: { prompt: number; completion: number; cached: number },
+): number {
+  // Membership usage is quota-backed, but retaining the public-platform
+  // equivalent makes cross-provider audit accounting comparable.
+  void surface;
+  const cached = Math.min(Math.max(0, usage.cached), Math.max(0, usage.prompt));
+  const uncached = Math.max(0, usage.prompt - cached);
+  return (cached / 1_000_000) * 0.30 +
+    (uncached / 1_000_000) * 3.00 +
+    (Math.max(0, usage.completion) / 1_000_000) * 15.00;
+}
+
+function streamUsage(chunk: Record<string, unknown>): KimiStreamAccumulator['usage'] {
+  const usage = chunk.usage;
+  if (!usage || typeof usage !== 'object') return null;
+  const record = usage as Record<string, unknown>;
+  const details = record.prompt_tokens_details;
+  const detailRecord = details && typeof details === 'object'
+    ? details as Record<string, unknown>
+    : {};
+  return {
+    promptTokens: typeof record.prompt_tokens === 'number' ? record.prompt_tokens : 0,
+    completionTokens: typeof record.completion_tokens === 'number' ? record.completion_tokens : 0,
+    cachedTokens: typeof detailRecord.cached_tokens === 'number'
+      ? detailRecord.cached_tokens
+      : typeof record.cached_tokens === 'number' ? record.cached_tokens : 0,
+  };
+}
+
+export async function accumulateKimiStream(
+  stream: AsyncIterable<unknown>,
+  idleTimeoutMs: number,
+  controller: AbortController,
+): Promise<KimiStreamAccumulator> {
+  const accumulator = emptyAccumulator();
+  const iterator = stream[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const idle = new Promise<never>((_resolve, reject) => {
+        idleTimer = setTimeout(() => {
+          controller.abort();
+          reject(new KimiProviderError(
+            'network',
+            `idle timeout: no Kimi stream event for ${idleTimeoutMs}ms`,
+          ));
+        }, idleTimeoutMs);
+      });
+      const next = await Promise.race([iterator.next(), idle])
+        .finally(() => { if (idleTimer) clearTimeout(idleTimer); });
+      if (controller.signal.aborted) {
+        throw new KimiProviderError('network', 'Kimi stream aborted');
+      }
+      if (next.done) break;
+      if (!next.value || typeof next.value !== 'object') continue;
+      const chunk = next.value as Record<string, unknown>;
+      if (typeof chunk.id === 'string') accumulator.requestId = chunk.id;
+      const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+      const choice = choices[0] && typeof choices[0] === 'object'
+        ? choices[0] as Record<string, unknown>
+        : undefined;
+      const delta = choice?.delta && typeof choice.delta === 'object'
+        ? choice.delta as Record<string, unknown>
+        : undefined;
+      if (typeof delta?.reasoning_content === 'string') accumulator.reasoning += delta.reasoning_content;
+      if (typeof delta?.content === 'string') accumulator.content += delta.content;
+      if (typeof delta?.refusal === 'string' && delta.refusal) accumulator.refusal = delta.refusal;
+      const fragments = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
+      for (const fragment of fragments) {
+        if (!fragment || typeof fragment !== 'object') continue;
+        const record = fragment as Record<string, unknown>;
+        const index = typeof record.index === 'number' ? record.index : 0;
+        const slot = accumulator.toolCalls.get(index) ?? { id: '', name: '', args: '' };
+        if (typeof record.id === 'string' && record.id) slot.id = record.id;
+        const fn = record.function && typeof record.function === 'object'
+          ? record.function as Record<string, unknown>
+          : {};
+        if (typeof fn.name === 'string') slot.name += fn.name;
+        if (typeof fn.arguments === 'string') slot.args += fn.arguments;
+        accumulator.toolCalls.set(index, slot);
+      }
+      if (typeof choice?.finish_reason === 'string') accumulator.finishReason = choice.finish_reason;
+      const usage = streamUsage(chunk);
+      if (usage) accumulator.usage = usage;
+    }
+    return accumulator;
+  } catch (error) {
+    if (error !== null && typeof error === 'object') {
+      (error as { kimiPartial?: KimiStreamAccumulator }).kimiPartial = accumulator;
+    }
+    throw error;
+  }
+}
+
+function toolCallsFromAccumulator(accumulator: KimiStreamAccumulator): KimiToolCall[] {
+  return [...accumulator.toolCalls.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([, value]) => value)
+    .filter((value) => value.id && value.name)
+    .map((value) => ({
+      id: value.id,
+      type: 'function' as const,
+      function: { name: value.name, arguments: value.args },
+    }));
+}
+
+export function buildKimiAssistantMessage(accumulator: KimiStreamAccumulator): Record<string, unknown> {
+  const toolCalls = toolCallsFromAccumulator(accumulator);
+  return {
+    role: 'assistant',
+    content: accumulator.content || null,
+    // Protocol state required by K3 multi-turn calls. It is intentionally
+    // absent from ModelCallResult and every report-facing output.
+    reasoning_content: accumulator.reasoning,
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+  };
+}
+
+export function detectKimiRefusal(
+  accumulator: KimiStreamAccumulator,
+): 'content_filter' | 'refusal' | null {
+  if (accumulator.finishReason === 'content_filter' || accumulator.finishReason === 'content-filter') {
+    return 'content_filter';
+  }
+  if (accumulator.refusal) return 'refusal';
+  if (
+    accumulator.toolCalls.size === 0 &&
+    accumulator.content.length < 600 &&
+    /\b(can(?:not|'?t)|unable to|must decline|not able to)\b/i.test(accumulator.content)
+  ) return 'refusal';
+  return null;
+}
+
+function responseAccumulator(response: unknown): KimiStreamAccumulator {
+  if (!response || typeof response !== 'object') {
+    throw new KimiProviderError('unknown', 'Kimi returned a non-object response');
+  }
+  const record = response as Record<string, unknown>;
+  const choices = Array.isArray(record.choices) ? record.choices : [];
+  const choice = choices[0] && typeof choices[0] === 'object'
+    ? choices[0] as Record<string, unknown>
+    : undefined;
+  if (!choice) throw new KimiProviderError('unknown', 'Kimi returned an empty choices array');
+  const message = choice.message && typeof choice.message === 'object'
+    ? choice.message as Record<string, unknown>
+    : {};
+  const accumulator = emptyAccumulator();
+  accumulator.requestId = typeof record.id === 'string' ? record.id : null;
+  accumulator.reasoning = typeof message.reasoning_content === 'string' ? message.reasoning_content : '';
+  accumulator.content = typeof message.content === 'string' ? message.content : '';
+  accumulator.refusal = typeof message.refusal === 'string' ? message.refusal : null;
+  accumulator.finishReason = typeof choice.finish_reason === 'string' ? choice.finish_reason : null;
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  calls.forEach((call, index) => {
+    if (!call || typeof call !== 'object') return;
+    const callRecord = call as Record<string, unknown>;
+    const fn = callRecord.function && typeof callRecord.function === 'object'
+      ? callRecord.function as Record<string, unknown>
+      : {};
+    accumulator.toolCalls.set(index, {
+      id: typeof callRecord.id === 'string' ? callRecord.id : '',
+      name: typeof fn.name === 'string' ? fn.name : '',
+      args: typeof fn.arguments === 'string' ? fn.arguments : '',
+    });
+  });
+  accumulator.usage = streamUsage(record);
+  return accumulator;
+}
+
+function structuredOutput(schema: Record<string, unknown>): Record<string, unknown> {
+  return {
+    type: 'json_schema',
+    json_schema: {
+      name: 'argus_output',
+      strict: true,
+      schema: normalizeJsonSchemaForOpenAI(schema),
+    },
+  };
+}
+
+export class KimiProvider implements ModelProvider {
+  readonly name = 'kimi';
+
+  private clientPromise: Promise<KimiClientLike> | null = null;
+  private clientSignature: string | null = null;
+  private readonly standaloneFilterCircuit = new KimiLaneFilterCircuitBreaker();
+  private readonly dependencies: Required<KimiProviderDependencies>;
+
+  constructor(dependencies: KimiProviderDependencies = {}) {
+    this.dependencies = {
+      loadConfig: dependencies.loadConfig ?? ((role) => loadKimiConfig(role)),
+      createClient: dependencies.createClient ?? (async (config) => {
+        const OpenAI = (await import('openai')).default;
+        return new OpenAI({
+          apiKey: config.apiKey,
+          baseURL: config.baseUrl,
+          maxRetries: 0,
+          defaultHeaders: { 'User-Agent': ARGUS_USER_AGENT },
+        }) as unknown as KimiClientLike;
+      }),
+    };
+  }
+
+  supportsModel(model: string): boolean {
+    try {
+      return supportedKimiModels().includes(model);
+    } catch {
+      return false;
+    }
+  }
+
+  supportsEffort(): boolean { return true; }
+  supportsBuiltInTools(): boolean { return false; }
+  supportsStructuredOutput(): boolean { return true; }
+  supportsCustomTools(): boolean { return true; }
+  supportsMcpServers(): boolean { return false; }
+  supportsNativeFileInspection(): boolean { return false; }
+
+  isAvailable(): boolean {
+    try {
+      const surface = inferKimiSurface();
+      return surface === 'kimi-code'
+        ? Boolean(process.env.KIMI_CODE_API_KEY?.trim())
+        : Boolean(process.env.MOONSHOT_API_KEY?.trim());
+    } catch {
+      return false;
+    }
+  }
+
+  defaultModelForRole(role: ProviderRole): string {
+    const lane = kimiLane(role);
+    return process.env[`ARGUS_KIMI_MODEL_${lane.toUpperCase()}`]?.trim() || defaultKimiModel();
+  }
+
+  effectiveEffort(_model: string, requested: EffortLevel): EffortLevel {
+    return mapKimiEffort(requested);
+  }
+
+  classifyError(err: unknown, model: string): ProviderFailure {
+    const classified = classifyKimiError(err);
+    const byKind: Record<typeof classified.kind, Pick<ProviderFailure, 'kind' | 'retryableSameProvider' | 'fallbackEligible'>> = {
+      content_filter: { kind: 'content_filter', retryableSameProvider: false, fallbackEligible: true },
+      context_length: { kind: 'context_length', retryableSameProvider: false, fallbackEligible: false },
+      quota_exhausted: { kind: 'quota_exhausted', retryableSameProvider: false, fallbackEligible: true },
+      auth: { kind: 'authentication', retryableSameProvider: false, fallbackEligible: true },
+      rate_limit: { kind: 'rate_limit', retryableSameProvider: true, fallbackEligible: true },
+      server: { kind: 'provider_unavailable', retryableSameProvider: true, fallbackEligible: true },
+      network: { kind: 'transport', retryableSameProvider: true, fallbackEligible: true },
+      unknown: { kind: 'provider_internal', retryableSameProvider: false, fallbackEligible: true },
+    };
+    const policy = byKind[classified.kind];
+    const generic = classifyProviderError(err, 'kimi', model);
+    return {
+      ...generic,
+      ...policy,
+      provider: 'kimi',
+      model,
+      message: classified.message,
+      diagnostics: redactDiagnostics({
+        status: classified.status,
+        requestId: classified.requestId,
+        kimiErrorKind: classified.kind,
+      }),
+    };
+  }
+
+  async call(
+    options: ModelCallOptions,
+    tracer?: Tracer,
+    parentSpanId?: string,
+  ): Promise<ModelCallResult> {
+    const spanId = tracer && parentSpanId
+      ? tracer.startSpan('agent_call', options.callName, parentSpanId)
+      : undefined;
+    let config: KimiProviderConfig | undefined;
+    const lane = kimiLane(options.callName);
+    const filterCircuit = this.filterCircuit();
+    try {
+      if (filterCircuit.isOpen(lane)) {
+        throw new KimiContentFilterError(
+          `[kimi] content-filter circuit is open for lane '${lane}' in this audit`,
+        );
+      }
+      config = this.dependencies.loadConfig(options.callName);
+      if (!KIMI_SURFACE_DEFAULTS[config.surface].models.includes(options.model)) {
+        throw new KimiProviderError(
+          'unknown',
+          `[kimi] model '${options.model}' is incompatible with configured surface ${config.surface}`,
+        );
+      }
+      const result = await this.execute(options, { ...config, model: options.model });
+      filterCircuit.record(lane, result.stopReason === 'content_filter');
+      if (spanId && tracer) {
+        tracer.endSpan(spanId, {
+          model: options.model,
+          provider: 'kimi',
+          surface: config.surface,
+          lane: options.callName,
+          requested_effort: options.effort,
+          effective_effort: options.effort ? mapKimiEffort(options.effort) : null,
+          token_usage: result.usage,
+          cost_usd: result.costUsd,
+          stop_reason: result.stopReason,
+          content_filtered: result.stopReason === 'content_filter',
+          filtered_at_turn: result.diagnostics?.filtered_at_turn ?? null,
+          filter_circuit: filterCircuit.snapshot(lane),
+          request_id: result.diagnostics?.request_id ?? null,
+          num_turns: result.numTurns,
+        });
+      }
+      return result;
+    } catch (error) {
+      const failure = this.classifyError(error, options.model);
+      filterCircuit.record(lane, failure.kind === 'content_filter');
+      if (spanId && tracer) {
+        tracer.endSpan(spanId, {
+          provider: 'kimi',
+          surface: config?.surface ?? null,
+          error: failure.message,
+          failure_kind: failure.kind,
+          request_id: failure.diagnostics?.requestId ?? null,
+        });
+      }
+      throw attachProviderFailure(error, failure);
+    }
+  }
+
+  private filterCircuit(): KimiLaneFilterCircuitBreaker {
+    const auditState = getAuditRuntimeState();
+    if (!auditState) return this.standaloneFilterCircuit;
+    const key = 'kimi:lane-filter-circuit';
+    const existing = auditState.providerState?.get(key);
+    if (existing instanceof KimiLaneFilterCircuitBreaker) return existing;
+    const circuit = new KimiLaneFilterCircuitBreaker();
+    if (!auditState.providerState) auditState.providerState = new Map();
+    auditState.providerState.set(key, circuit);
+    return circuit;
+  }
+
+  private buildTools(options: ModelCallOptions): ToolDefinition[] {
+    const tools = [...(options.tools ?? [])];
+    if (options.cwd) {
+      tools.push(...(options.accessPolicy
+        ? createScopedFileTools(options.accessPolicy)
+        : createFileTools(options.cwd)));
+    }
+    return tools;
+  }
+
+  private async getClient(config: KimiProviderConfig): Promise<KimiClientLike> {
+    const signature = `${config.surface}\u0000${config.baseUrl}\u0000${config.apiKey}`;
+    if (!this.clientPromise || signature !== this.clientSignature) {
+      this.clientSignature = signature;
+      this.clientPromise = Promise.resolve(this.dependencies.createClient(config));
+    }
+    return this.clientPromise;
+  }
+
+  private async execute(
+    options: ModelCallOptions,
+    config: KimiProviderConfig,
+  ): Promise<ModelCallResult> {
+    const startMs = Date.now();
+    const controller = new AbortController();
+    let absoluteTimedOut = false;
+    let absoluteTimer: ReturnType<typeof setTimeout> | undefined;
+    const absoluteDeadline = new Promise<never>((_resolve, reject) => {
+      absoluteTimer = setTimeout(() => {
+        absoluteTimedOut = true;
+        controller.abort();
+        reject(new KimiProviderError(
+          'network',
+          `absolute timeout: Kimi call exceeded ${config.absoluteTimeoutMs}ms`,
+        ));
+      }, config.absoluteTimeoutMs);
+    });
+    const tools = this.buildTools(options);
+    const toolHandlers = new Map(tools.map((tool) => [tool.name, tool.handler]));
+    const apiTools: KimiToolDefinition[] = tools.map((tool) => ({
+      type: 'function',
+      function: {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.inputSchema,
+      },
+    }));
+    const messages: Array<Record<string, unknown>> = [
+      { role: 'system', content: options.systemPrompt },
+      { role: 'user', content: joinCacheableUserPrompt(options) },
+    ];
+    const allToolCalls: ToolCallRecord[] = [];
+    const repeat: KimiRepeatTracker = { signature: '', resultHash: '', consecutive: 0 };
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let cachedTokens = 0;
+    let requestsMade = 0;
+    let lastText = '';
+    let stopReason: string | null = null;
+    let turnCount = 0;
+    let lastRequestId: string | null = null;
+    let repeatedWarnings = 0;
+    let filteredAtTurn: number | null = null;
+
+    const buildResult = (): ModelCallResult => ({
+      text: lastText,
+      toolCalls: allToolCalls,
+      costUsd: estimateKimiCost(config.surface, {
+        prompt: promptTokens,
+        completion: completionTokens,
+        cached: cachedTokens,
+      }),
+      usage: {
+        input_tokens: promptTokens,
+        output_tokens: completionTokens,
+        ...(cachedTokens > 0 ? { cache_read_input_tokens: cachedTokens } : {}),
+      },
+      durationMs: Date.now() - startMs,
+      stopReason,
+      sessionId: null,
+      numTurns: turnCount,
+      providerStatus: stopReason,
+      diagnostics: {
+        api: config.streaming ? 'chat-stream' : 'chat',
+        surface: config.surface,
+        lane: kimiLane(options.callName),
+        tool_calls: allToolCalls.length,
+        requests_made: requestsMade,
+        cached_tokens: cachedTokens,
+        repeated_call_warnings: repeatedWarnings,
+        filtered_at_turn: filteredAtTurn,
+        request_id: lastRequestId,
+      },
+    });
+
+    try {
+      const maxTurns = options.maxTurns ?? 1;
+      for (let turn = 0; turn < maxTurns; turn++) {
+        turnCount++;
+        requestsMade++;
+        const requestBody: Record<string, unknown> = {
+          model: config.model,
+          messages,
+          max_completion_tokens: config.maxCompletionTokens,
+          stream: config.streaming,
+          ...(config.streaming ? { stream_options: { include_usage: true } } : {}),
+          ...(apiTools.length > 0 ? { tools: apiTools, tool_choice: 'auto' } : {}),
+          ...(options.effort ? { reasoning_effort: mapKimiEffort(options.effort) } : {}),
+          ...(options.outputSchema ? { response_format: structuredOutput(options.outputSchema) } : {}),
+        };
+
+        let accumulator: KimiStreamAccumulator;
+        try {
+          accumulator = await Promise.race([
+            (async () => {
+              const client = await this.getClient(config);
+              const response = await client.chat.completions.create(requestBody, {
+                signal: controller.signal,
+              });
+              return config.streaming
+                ? await accumulateKimiStream(
+                    response as AsyncIterable<unknown>,
+                    config.idleTimeoutMs,
+                    controller,
+                  )
+                : responseAccumulator(response);
+            })(),
+            absoluteDeadline,
+          ]);
+        } catch (rawError) {
+          if (absoluteTimedOut) {
+            throw new KimiProviderError(
+              'network',
+              `absolute timeout: Kimi call exceeded ${config.absoluteTimeoutMs}ms`,
+            );
+          }
+          const classified = classifyKimiError(rawError);
+          if (
+            classified instanceof KimiContentFilterError &&
+            turnCount > 1 &&
+            (allToolCalls.length > 0 || lastText)
+          ) {
+            stopReason = 'content_filter';
+            filteredAtTurn = turnCount;
+            return buildResult();
+          }
+          throw classified;
+        }
+
+        if (accumulator.usage) {
+          promptTokens += accumulator.usage.promptTokens;
+          completionTokens += accumulator.usage.completionTokens;
+          cachedTokens += accumulator.usage.cachedTokens;
+        }
+        if (accumulator.requestId) lastRequestId = accumulator.requestId;
+
+        const refusal = detectKimiRefusal(accumulator);
+        if (refusal === 'content_filter') {
+          if (turnCount > 1 && (allToolCalls.length > 0 || lastText)) {
+            stopReason = 'content_filter';
+            filteredAtTurn = turnCount;
+            return buildResult();
+          }
+          throw new KimiContentFilterError(
+            'Kimi filtered the first response before a complete turn was available',
+            400,
+            accumulator.requestId ?? undefined,
+          );
+        }
+        if (refusal === 'refusal') {
+          lastText = accumulator.refusal ?? accumulator.content;
+          stopReason = 'refusal';
+          break;
+        }
+
+        if (accumulator.content) lastText = accumulator.content;
+        stopReason = accumulator.finishReason;
+        const toolCalls = toolCallsFromAccumulator(accumulator);
+        if (toolCalls.length === 0) break;
+
+        // Only complete turns enter history; partial/aborted stream state is
+        // discarded by the catch path above.
+        messages.push(buildKimiAssistantMessage(accumulator));
+        for (const toolCall of toolCalls) {
+          const name = toolCall.function.name;
+          const handler = toolHandlers.get(name);
+          let parsedArgs: Record<string, unknown> | null;
+          try {
+            const parsed = JSON.parse(toolCall.function.arguments || '{}') as unknown;
+            parsedArgs = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? parsed as Record<string, unknown>
+              : null;
+          } catch {
+            parsedArgs = null;
+          }
+
+          let toolResultText: string;
+          if (!parsedArgs) {
+            toolResultText = `Error: malformed JSON arguments for tool '${name}'`;
+          } else if (!handler) {
+            toolResultText = `Error: unknown tool '${name}'`;
+          } else {
+            let result: ToolResult;
+            try {
+              result = await handler(parsedArgs);
+            } catch (error) {
+              throw markToolEffectsCommitted(error);
+            }
+            toolResultText = result.content.map((content) => content.text).join('\n');
+            allToolCalls.push({ toolName: name, input: parsedArgs });
+            try {
+              const guarded = applyKimiRepeatGuard(repeat, name, parsedArgs, toolResultText);
+              toolResultText = guarded.text;
+              if (guarded.warning) repeatedWarnings++;
+            } catch (error) {
+              throw markToolEffectsCommitted(error);
+            }
+          }
+          messages.push({
+            role: 'tool',
+            content: toolResultText,
+            tool_call_id: toolCall.id,
+          });
+        }
+
+        if (turn === maxTurns - 1) stopReason = 'max_turns';
+      }
+      return buildResult();
+    } finally {
+      if (absoluteTimer) clearTimeout(absoluteTimer);
+    }
+  }
+}

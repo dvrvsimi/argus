@@ -28,6 +28,12 @@ const ambient: NodeJS.ProcessEnv = {
   AWS_PROFILE: 'production',
   SSH_AUTH_SOCK: '/tmp/agent.sock',
   HTTP_PROXY: 'http://proxy.example:8080',
+  CC: '/host/bin/cc',
+  CXX: '/host/bin/cxx',
+  LD: '/host/bin/ld',
+  SOLC: '/host/bin/solc',
+  RUSTC: '/host/bin/rustc',
+  RUSTFLAGS: '-C linker=/host/bin/linker',
 };
 
 async function withContext(
@@ -85,6 +91,9 @@ describe('TargetExecutionContext', () => {
       // SOLC_PATH is never inherited (crytic-compile honors it as the
       // compiler binary); solc resolves via PATH instead.
       expect(env.SOLC_PATH).toBeUndefined();
+      for (const compilerChannel of ['CC', 'CXX', 'LD', 'SOLC', 'RUSTC', 'RUSTFLAGS']) {
+        expect(env).not.toHaveProperty(compilerChannel);
+      }
       // No RPC URL without the typed option.
       expect(env).not.toHaveProperty('RPC_URL');
     });
@@ -185,6 +194,7 @@ describe('target env override rejection (roadmap §3.2)', () => {
     // (deliberate change): `-C linker=` is arbitrary code execution during
     // target builds. SOLC_PATH selects the crytic-compile compiler binary.
     'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'SOLC_PATH',
+    'CC', 'CXX', 'LD', 'SOLC', 'RUSTC',
     'NODE_PATH', 'PYTHONHOME',
     'PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL',
     'npm_config_registry', 'NPM_CONFIG_REGISTRY',

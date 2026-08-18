@@ -19,12 +19,19 @@ import { AnthropicProvider } from './anthropic.js';
 import { OpenAIProvider } from './openai.js';
 import { CodexProvider } from './codex.js';
 import { ClaudeDirectProvider } from './claude-direct.js';
+import { KimiProvider } from './kimi.js';
 import type { Tracer } from '../trace/tracer.js';
+import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
 
 // ─── Default Configuration ──────────────────────────────────────────────────
 
 const DEFAULT_CONFIG: RouterConfig = {
   defaultProvider: 'anthropic',
+  // Adapters execute one physical attempt. Transient retries are centralized
+  // in ProviderCallRunner so every billed request is represented in the ledger.
+  maxAttemptsPerProvider: 4,
+  retryBaseDelayMs: 5_000,
+  retryMaxDelayMs: 60_000,
   providerOverrides: {
     // Example: use OpenAI for falsifier to burn free credits
     // falsifier: 'openai',
@@ -46,6 +53,7 @@ export class ModelRouter {
     this.register(new AnthropicProvider());
     this.register(new OpenAIProvider());
     this.register(new CodexProvider());
+    this.register(new KimiProvider());
     if (process.env.ANTHROPIC_API_KEY) {
       this.register(new ClaudeDirectProvider());
     }
@@ -245,6 +253,19 @@ export class ModelRouter {
 let routerInstance: ModelRouter | null = null;
 let routerConfigSignature: string | null = null;
 
+/** Return the process-level router without creating one. Audit contexts use
+ * this to inherit an explicitly configured programmatic router by reference. */
+export function getGlobalRouterSnapshot(): {
+  router: ModelRouter;
+  configSignature: string | undefined;
+} | undefined {
+  if (!routerInstance) return undefined;
+  return {
+    router: routerInstance,
+    configSignature: routerConfigSignature ?? undefined,
+  };
+}
+
 function configSignature(config: Partial<RouterConfig> | undefined): string {
   if (!config) return 'default';
   const overrides = config.providerOverrides ?? {};
@@ -254,7 +275,37 @@ function configSignature(config: Partial<RouterConfig> | undefined): string {
     refusalFallback: config.refusalFallback ?? null,
     providerFallback: config.providerFallback ?? null,
     maxAttemptsPerProvider: config.maxAttemptsPerProvider ?? null,
+    retryBaseDelayMs: config.retryBaseDelayMs ?? null,
+    retryMaxDelayMs: config.retryMaxDelayMs ?? null,
   });
+}
+
+function envBoolean(name: string): boolean | undefined {
+  const raw = process.env[name]?.trim().toLowerCase();
+  if (raw === undefined || raw === '') return undefined;
+  if (raw === 'true' || raw === '1') return true;
+  if (raw === 'false' || raw === '0') return false;
+  throw new Error(`${name} must be true/false or 1/0`);
+}
+
+function envPositiveInteger(name: string): number | undefined {
+  const raw = process.env[name]?.trim();
+  if (raw === undefined || raw === '') return undefined;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return parsed;
+}
+
+function envNonNegativeInteger(name: string): number | undefined {
+  const raw = process.env[name]?.trim();
+  if (raw === undefined || raw === '') return undefined;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  return parsed;
 }
 
 /**
@@ -264,6 +315,17 @@ function configSignature(config: Partial<RouterConfig> | undefined): string {
  */
 export function getRouter(config?: Partial<RouterConfig>): ModelRouter {
   const signature = configSignature(config);
+  const auditState = getAuditRuntimeState();
+  if (auditState) {
+    if (
+      !auditState.router ||
+      (config !== undefined && signature !== auditState.routerConfigSignature)
+    ) {
+      auditState.router = new ModelRouter(config);
+      auditState.routerConfigSignature = signature;
+    }
+    return auditState.router;
+  }
   // Repeated agent calls commonly re-read the same environment configuration.
   // Preserve the singleton unless the effective configuration actually changes.
   if (!routerInstance || (config !== undefined && signature !== routerConfigSignature)) {
@@ -278,6 +340,12 @@ export function getRouter(config?: Partial<RouterConfig>): ModelRouter {
  * Useful for testing.
  */
 export function resetRouter(): void {
+  const auditState = getAuditRuntimeState();
+  if (auditState) {
+    auditState.router = undefined;
+    auditState.routerConfigSignature = undefined;
+    return;
+  }
   routerInstance = null;
   routerConfigSignature = null;
 }
@@ -288,11 +356,14 @@ export function resetRouter(): void {
  * Load router configuration from environment variables.
  * Returns undefined if no configuration is set (avoids recreating router).
  *
- * ARGUS_PROVIDER=anthropic|openai|codex|claude-direct|auto
- * ARGUS_RECON_PROVIDER=anthropic|openai|codex|claude-direct
- * ARGUS_HUNTER_PROVIDER=anthropic|openai|codex|claude-direct
- * ARGUS_FALSIFIER_PROVIDER=anthropic|openai|codex|claude-direct
- * ARGUS_VALIDATOR_PROVIDER=anthropic|openai|codex|claude-direct
+ * ARGUS_PROVIDER=anthropic|openai|codex|claude-direct|kimi|auto
+ * ARGUS_RECON_PROVIDER=anthropic|openai|codex|claude-direct|kimi
+ * ARGUS_HUNTER_PROVIDER=anthropic|openai|codex|claude-direct|kimi
+ * ARGUS_FALSIFIER_PROVIDER=anthropic|openai|codex|claude-direct|kimi
+ * ARGUS_VALIDATOR_PROVIDER=anthropic|openai|codex|claude-direct|kimi
+ * ARGUS_PROVIDER_MAX_ATTEMPTS=<positive integer>
+ * ARGUS_PROVIDER_RETRY_BASE_MS=<non-negative integer>
+ * ARGUS_PROVIDER_RETRY_MAX_MS=<non-negative integer>
  */
 export function loadConfigFromEnv(): Partial<RouterConfig> | undefined {
   const defaultProvider =
@@ -304,9 +375,17 @@ export function loadConfigFromEnv(): Partial<RouterConfig> | undefined {
   const hunterProvider = process.env.ARGUS_HUNTER_PROVIDER as ProviderName | undefined;
   const falsifierProvider = process.env.ARGUS_FALSIFIER_PROVIDER as ProviderName | undefined;
   const validatorProvider = process.env.ARGUS_VALIDATOR_PROVIDER as ProviderName | undefined;
+  const refusalFallback = envBoolean('ARGUS_REFUSAL_FALLBACK');
+  const providerFallback = envBoolean('ARGUS_PROVIDER_FALLBACK');
+  const maxAttemptsPerProvider = envPositiveInteger('ARGUS_PROVIDER_MAX_ATTEMPTS');
+  const retryBaseDelayMs = envNonNegativeInteger('ARGUS_PROVIDER_RETRY_BASE_MS');
+  const retryMaxDelayMs = envNonNegativeInteger('ARGUS_PROVIDER_RETRY_MAX_MS');
 
   // If no env vars set, return undefined to avoid recreating the router
-  if (!defaultProvider && !reconProvider && !hunterProvider && !falsifierProvider && !validatorProvider) {
+  if (!defaultProvider && !reconProvider && !hunterProvider && !falsifierProvider &&
+      !validatorProvider && refusalFallback === undefined && providerFallback === undefined &&
+      maxAttemptsPerProvider === undefined && retryBaseDelayMs === undefined &&
+      retryMaxDelayMs === undefined) {
     return undefined;
   }
 
@@ -325,6 +404,13 @@ export function loadConfigFromEnv(): Partial<RouterConfig> | undefined {
   if (Object.keys(overrides).length > 0) {
     config.providerOverrides = overrides;
   }
+  if (refusalFallback !== undefined) config.refusalFallback = refusalFallback;
+  if (providerFallback !== undefined) config.providerFallback = providerFallback;
+  if (maxAttemptsPerProvider !== undefined) {
+    config.maxAttemptsPerProvider = maxAttemptsPerProvider;
+  }
+  if (retryBaseDelayMs !== undefined) config.retryBaseDelayMs = retryBaseDelayMs;
+  if (retryMaxDelayMs !== undefined) config.retryMaxDelayMs = retryMaxDelayMs;
 
   return config;
 }

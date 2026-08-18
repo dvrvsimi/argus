@@ -57,9 +57,10 @@ import {
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from './execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
 import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
-import { classifyProbeFailure, formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
+import { formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
 import {
   finalizeFalsificationOutcome,
+  effectiveFindingStatus,
   invariantProbeAttemptRecord,
   type ProofAttemptRecord,
 } from './evidence-ledger.js';
@@ -88,9 +89,9 @@ export interface FalsificationContext {
   invariantTargets?: InvariantTarget[];
   /** Runtime EVM protocol signals derived from the loaded code/config. */
   protocolRuntimeSignals?: string[];
-  /** Retrieved memory hints relevant to validation of this audit or finding class. */
+  /** @deprecated Historical material is never injected into falsifier prompts. */
   memoryContext?: string;
-  /** Per-finding memory context keyed by finding id for sharper retrieval. */
+  /** @deprecated Historical material is never injected into falsifier prompts. */
   memoryContextByFindingId?: Map<string, string>;
   /**
    * Categorical out-of-scope attack classes derived from the program's
@@ -401,7 +402,11 @@ function appendInvariantProbeAttempt(
     invariantTargets,
   );
   if (relevantProbeResults.length === 0) return parsed;
-  const proofBackedFailure = relevantProbeResults.some(isProofBackedInvariantFailure);
+  const proofBackedFailure = relevantProbeResults.some(
+    (probe) =>
+      isProofBackedInvariantFailure(probe) &&
+      isFindingSpecificInvariantProbe(finding, probe, invariantTargets),
+  );
 
   return {
     ...parsed,
@@ -429,13 +434,7 @@ function appendInvariantProbeAttempt(
 }
 
 export function isProofBackedInvariantFailure(probe: InvariantExecutionProbeResult): boolean {
-  if (probe.status !== 'failed') return false;
-  const failureKind = probe.failureKind ?? classifyProbeFailure(probe);
-  if (failureKind === 'proof-failure') return true;
-  if (failureKind !== 'unknown-failure') return false;
-
-  return probe.plan.kind === 'profile-provided' &&
-    /\b(exploit|poc|proof|invariant|fork|fuzz|property)\b/i.test(probe.plan.reason);
+  return probe.status === 'failed' && probe.verification?.verdict === 'claim-supported';
 }
 
 function plannedProbeText(plan: InvariantProbePlan): string {
@@ -495,6 +494,10 @@ export function isInvariantProbeRelevantToFinding(
   probe: Pick<InvariantExecutionProbeResult, 'targetIds' | 'plan'>,
   invariantTargets: InvariantTarget[] | undefined = [],
 ): boolean {
+  // Explicit proof bindings are authoritative for attachment. The heuristic
+  // relevance lane below exists only to place diagnostic probes beside
+  // potentially related findings.
+  if (isFindingSpecificInvariantProbe(finding, probe, invariantTargets)) return true;
   const relevantTargetIds = invariantTargetIdsForFinding(finding, invariantTargets);
   const targetMatched =
     relevantTargetIds.size > 0 &&
@@ -525,18 +528,13 @@ export function isFindingSpecificInvariantProbe(
   probe: Pick<InvariantExecutionProbeResult, 'targetIds' | 'plan'>,
   invariantTargets: InvariantTarget[] | undefined = [],
 ): boolean {
+  const binding = probe.plan.binding;
+  if (!binding) return false;
+  if (binding.findingIds.includes(finding.id)) return true;
+  if (finding.claimId && binding.claimIds.includes(finding.claimId)) return true;
+  if (binding.targetFiles.includes(finding.file)) return true;
   const relevantTargetIds = invariantTargetIdsForFinding(finding, invariantTargets);
-  const targetMatched =
-    relevantTargetIds.size > 0 &&
-    (probe.targetIds.some((targetId) => relevantTargetIds.has(targetId)) ||
-      probe.plan.targetIds.some((targetId) => relevantTargetIds.has(targetId)));
-  const commandText = probe.plan.command.join(' ').toLowerCase();
-  const fileLeaf = finding.file.split('/').pop()?.toLowerCase();
-  const functionName = finding.function?.toLowerCase();
-  const directPathOrFunctionMatch =
-    Boolean(fileLeaf && commandText.includes(fileLeaf)) ||
-    Boolean(functionName && functionName.length >= 4 && commandText.includes(functionName));
-  return directPathOrFunctionMatch || targetMatched;
+  return relevantTargetIds.size > 0 && binding.targetIds.some((targetId) => relevantTargetIds.has(targetId));
 }
 
 function findingProbeText(finding: FindingV2): string {
@@ -614,14 +612,11 @@ function applyProofState(
 
   if (proofObligations.length === 0 && coverageWarnings.length === 0) return parsed;
 
-  const status = parsed.status === 'needs-context' || parsed.status === 'validator-inconclusive'
-    ? 'needs-poc'
-    : parsed.status;
-
   return {
     ...parsed,
-    status,
-    survived: parsed.survived || status === 'needs-poc',
+    // Proof obligations annotate the existing lifecycle outcome. They must
+    // not rewrite missing context or an inconclusive validator callback into
+    // a PoC-only problem; those are distinct coverage/reportability states.
     reportabilityBlocker: parsed.reportabilityBlocker ?? proofObligations[0] ?? coverageWarnings[0],
     proofObligations,
     coverageWarnings,
@@ -641,24 +636,33 @@ function applyProofState(
 }
 
 function strongestProofLevel(
+  finding: FindingV2,
   parsed: ValidatorLikeResult,
   taintTrace: TaintTraceResult | null,
   relevantProbeResults: InvariantExecutionProbeResult[],
+  invariantTargets: InvariantTarget[] | undefined,
 ): ProofLevel {
-  if (relevantProbeResults.some(isProofBackedInvariantFailure)) {
+  if (relevantProbeResults.some(
+    (probe) =>
+      isProofBackedInvariantFailure(probe) &&
+      isFindingSpecificInvariantProbe(finding, probe, invariantTargets),
+  )) {
     return 'invariant';
   }
-  if (parsed.proofLevel && parsed.proofLevel !== 'none') return parsed.proofLevel;
+  // The falsifier response is a judgment producer, not an artifact producer.
+  // Preserve its useful static/path signal, but never let a model-provided
+  // execution-class label manufacture proof ahead of the evidence ledger.
+  if (parsed.proofLevel === 'path-hint' || parsed.proofLevel === 'static') {
+    return parsed.proofLevel;
+  }
   if (taintTrace?.attempt.result === 'path-hint') return 'path-hint';
-  if (parsed.status === 'triage' || parsed.status === 'needs-poc' || parsed.status === 'needs-context') return 'static';
+  if (
+    parsed.status === 'confirmed' ||
+    parsed.status === 'triage' ||
+    parsed.status === 'needs-poc' ||
+    parsed.status === 'needs-context'
+  ) return 'static';
   return 'none';
-}
-
-function canConfirmWithProof(proofLevel: ProofLevel | undefined): boolean {
-  return proofLevel === 'executable' ||
-    proofLevel === 'fork' ||
-    proofLevel === 'invariant' ||
-    proofLevel === 'deterministic';
 }
 
 /**
@@ -670,7 +674,7 @@ function canConfirmWithProof(proofLevel: ProofLevel | undefined): boolean {
  * resurrectable.
  */
 export function isResurrectablePendingStatus(status: ValidatorLikeResult['status']): boolean {
-  return status === 'triage' || status === 'needs-poc' || status === 'needs-context';
+  return status === 'triage' || status === 'needs-poc';
 }
 
 /**
@@ -745,9 +749,20 @@ export function enforceProofFirstStatus(
     ctx.invariantProbeResults,
     ctx.invariantTargets,
   );
-  const proofLevel = strongestProofLevel(parsed, taintTrace, relevantProbeResults);
+  const verifiedArtifactAttached = relevantProbeResults.some(
+    (probe) =>
+      isProofBackedInvariantFailure(probe) &&
+      isFindingSpecificInvariantProbe(finding, probe, ctx.invariantTargets),
+  );
+  const proofLevel = strongestProofLevel(
+    finding,
+    parsed,
+    taintTrace,
+    relevantProbeResults,
+    ctx.invariantTargets,
+  );
 
-  if (parsed.status === 'confirmed' && !canConfirmWithProof(proofLevel)) {
+  if (parsed.status === 'confirmed' && !verifiedArtifactAttached) {
     const status = proofLevel === 'path-hint' || proofLevel === 'static' ? 'triage' : 'needs-poc';
     return {
       ...parsed,
@@ -776,12 +791,7 @@ export function enforceProofFirstStatus(
   //      an unrelated failing test must not confirm this finding.
   if (
     isResurrectablePendingStatus(parsed.status) &&
-    canConfirmWithProof(proofLevel) &&
-    relevantProbeResults.some(
-      (probe) =>
-        isProofBackedInvariantFailure(probe) &&
-        isFindingSpecificInvariantProbe(finding, probe, ctx.invariantTargets),
-    )
+    verifiedArtifactAttached
   ) {
     return {
       ...parsed,
@@ -1514,10 +1524,7 @@ export async function falsifyFinding(
       finding,
       ctx.invariantProbeResults,
       ctx.invariantTargets,
-    ).map((probe) => invariantProbeAttemptRecord(finding, probe, {
-      proofBacked: isProofBackedInvariantFailure(probe),
-      findingSpecific: isFindingSpecificInvariantProbe(finding, probe, ctx.invariantTargets),
-    }));
+    ).map((probe) => invariantProbeAttemptRecord(finding, probe));
 
     return attachProvenance(finalizeFalsificationOutcome({
       ...finding,
@@ -1621,7 +1628,7 @@ export async function falsifyFinding(
 /**
  * Run falsification on all findings — PARALLEL via Promise.allSettled.
  * Returns ALL findings with falsification results attached.
- * Caller should inspect f.falsification.status rather than treating every
+ * Caller should inspect the reducer-derived status rather than treating every
  * non-disproved item as confirmed.
  */
 export async function falsifyAll(
@@ -1684,7 +1691,7 @@ export async function falsifyAll(
   });
 
   const survived = results.filter((f) => {
-    const status = f.falsification?.status;
+    const status = effectiveFindingStatus(f);
     return status === 'confirmed' ||
       status === 'triage' ||
       status === 'needs-context' ||
@@ -1704,22 +1711,22 @@ export async function falsifyAll(
   // and not_a_bug exclusions into the disproved count — inflating the
   // falsification rate with non-evidence buckets.
   const disprovedCount = results.filter(
-    (f) => f.falsification?.status === 'disproved',
+    (f) => effectiveFindingStatus(f) === 'disproved',
   ).length;
   // §2.4: validator-parse-error findings whose cause was a provider-side
   // empty/anomalous response (unassessedReason 'provider-error') were never
   // actually assessed — count them with unassessed, not validator issues.
   const isProviderCausedParseError = (f: FindingV2) =>
-    f.falsification?.status === 'validator-parse-error' &&
+    effectiveFindingStatus(f) === 'validator-parse-error' &&
     f.falsification?.unassessedReason === 'provider-error';
   const unassessedCount = results.filter(
-    (f) => f.falsification?.status === 'unassessed' || isProviderCausedParseError(f),
+    (f) => effectiveFindingStatus(f) === 'unassessed' || isProviderCausedParseError(f),
   ).length;
   const validatorIssueCount = results.filter((f) =>
-    f.falsification?.status === 'validator-error' ||
-    (f.falsification?.status === 'validator-parse-error' && !isProviderCausedParseError(f)) ||
-    f.falsification?.status === 'validator-inconclusive' ||
-    f.falsification?.status === 'failed-validation',
+    effectiveFindingStatus(f) === 'validator-error' ||
+    (effectiveFindingStatus(f) === 'validator-parse-error' && !isProviderCausedParseError(f)) ||
+    effectiveFindingStatus(f) === 'validator-inconclusive' ||
+    effectiveFindingStatus(f) === 'failed-validation',
   ).length;
 
   tracer.endSpan(phaseSpanId, {
@@ -1747,12 +1754,6 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
 
   if (ctx.protocolMatch) {
     parts.push(buildValidatorContextBlock(ctx.protocolMatch));
-  }
-
-  const findingMemoryContext = ctx.memoryContextByFindingId?.get(finding.id) ?? ctx.memoryContext;
-  if (findingMemoryContext) {
-    parts.push('# Argus Memory\n');
-    parts.push(findingMemoryContext);
   }
 
   const relevantInvariantTargets = (ctx.invariantTargets ?? []).filter((target) =>

@@ -91,6 +91,11 @@ export function normalizePolicyStopReason(
   text: string,
   providerStatus?: string | null,
 ): string | null {
+  const normalizedStop = stopReason?.trim().toLowerCase().replace(/-/gu, '_');
+  const normalizedStatus = providerStatus?.trim().toLowerCase().replace(/-/gu, '_');
+  if (normalizedStop === 'content_filter' || normalizedStatus === 'content_filter') {
+    return 'content_filter';
+  }
   if (
     isPolicyRefusalStopReason(stopReason) ||
     isPolicyRefusalStopReason(providerStatus) ||

@@ -1,8 +1,8 @@
 import { realpathSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { resolveExecutable, runTargetProcess } from '../../src/utils/subprocess.js';
@@ -31,6 +31,35 @@ describe('resolveExecutable', () => {
   it('returns null for missing executables and non-executable paths', () => {
     expect(resolveExecutable('argus-definitely-not-a-real-binary')).toBeNull();
     expect(resolveExecutable('/definitely/not/here')).toBeNull();
+  });
+
+  it('resolves relative executable paths against the child cwd', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'argus-subprocess-cwd-'));
+    tmpDirs.push(dir);
+    await mkdir(join(dir, 'bin'));
+    const executable = join(dir, 'bin', 'runner');
+    await writeFile(executable, '#!/bin/sh\nprintf cwd-relative');
+    await chmod(executable, 0o755);
+    expect(resolveExecutable('./bin/runner', undefined, dir)).toBe(executable);
+    const result = await runTargetProcess({ command: './bin/runner', args: [], cwd: dir });
+    expect(result.status).toBe('ok');
+    expect(result.stdout).toBe('cwd-relative');
+  });
+
+  it('ignores relative PATH entries instead of resolving tools from the child cwd', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'argus-subprocess-path-'));
+    tmpDirs.push(dir);
+    const fakeNode = join(dir, 'node');
+    await writeFile(fakeNode, '#!/bin/sh\nprintf target-controlled');
+    await chmod(fakeNode, 0o755);
+
+    const resolved = resolveExecutable(
+      'node',
+      ['.', dirname(NODE)].join(delimiter),
+      dir,
+    );
+    expect(realpathSync(resolved!)).toBe(realpathSync(NODE));
+    expect(resolved).not.toBe(fakeNode);
   });
 });
 
@@ -77,6 +106,32 @@ describe('runTargetProcess', () => {
     });
     expect(result.status).toBe('timeout');
     expect(Date.now() - started).toBeLessThan(10_000);
+    expect(result.signal === 'SIGTERM' || result.signal === 'SIGKILL').toBe(true);
+  });
+
+  it('returns a distinct cancelled result for an already-aborted signal', async () => {
+    const controller = new AbortController();
+    controller.abort(new Error('operator cancelled'));
+    const result = await runTargetProcess({
+      command: NODE,
+      args: ['-e', 'setTimeout(() => {}, 30_000)'],
+      signal: controller.signal,
+    });
+    expect(result.status).toBe('cancelled');
+    expect(result.error).toContain('operator cancelled');
+  });
+
+  it('cancels a running process through AbortSignal', async () => {
+    const controller = new AbortController();
+    const pending = runTargetProcess({
+      command: NODE,
+      args: ['-e', 'setTimeout(() => {}, 30_000)'],
+      timeoutMs: 30_000,
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 100);
+    const result = await pending;
+    expect(result.status).toBe('cancelled');
     expect(result.signal === 'SIGTERM' || result.signal === 'SIGKILL').toBe(true);
   });
 
@@ -138,6 +193,17 @@ describe('runTargetProcess', () => {
     expect(result.stdoutBytes).toBe(100_000);
     expect(result.stdoutTruncated).toBe(true);
     expect(result.stdout.length).toBe(10_000);
+  });
+
+  it('preserves UTF-8 characters split across stdout chunks', async () => {
+    const result = await runTargetProcess({
+      command: NODE,
+      args: ['-e', 'process.stdout.write(Buffer.from([0xe2])); setTimeout(() => process.stdout.write(Buffer.from([0x82, 0xac])), 20)'],
+      capture: 'full',
+    });
+    expect(result.status).toBe('ok');
+    expect(result.stdout).toBe('€');
+    expect(result.stdout).not.toContain('�');
   });
 
   it('redacts secrets from captured output and error text', async () => {

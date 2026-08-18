@@ -77,6 +77,24 @@ function proofProbe(opts: {
       reason,
       source: 'profile',
       executable: true,
+      artifactKind: 'executable-test',
+      binding: {
+        targetIds: opts.targetIds,
+        targetFiles: [],
+        claimIds: [],
+        findingIds: [],
+        expectedTests: ['test_claim'],
+        assertionIds: ['ARGUS_ASSERT_CLAIM'],
+        polarity: 'failure-proves-violation',
+      },
+    },
+    verification: {
+      proofCapable: true,
+      identityVerified: true,
+      observedTests: ['test_claim'],
+      observedAssertions: ['ARGUS_ASSERT_CLAIM'],
+      verdict: 'claim-supported',
+      reason: 'explicit fixture binding',
     },
   };
 }
@@ -129,12 +147,39 @@ describe('enforceProofFirstStatus — resurrection gate (end-to-end)', () => {
     });
     const out = enforceProofFirstStatus(finding(), parsed('needs-poc'), ctx([genericProbe]), null);
     expect(out.status).toBe('needs-poc');
+    expect(out.proofLevel).not.toBe('invariant');
+  });
+
+  it('demotes a model-only deterministic confirmation until a verified artifact is attached', () => {
+    const claimed = parsed('confirmed');
+    claimed.proofLevel = 'deterministic';
+    const out = enforceProofFirstStatus(finding(), claimed, ctx([]), null);
+    expect(out.status).toBe('triage');
+    expect(out.proofLevel).toBe('static');
+  });
+
+  it('keeps a confirmation when an exact verified probe artifact is attached', () => {
+    const claimed = parsed('confirmed');
+    claimed.proofLevel = 'deterministic';
+    const out = enforceProofFirstStatus(finding(), claimed, ctx([specificProbe]), null);
+    expect(out.status).toBe('confirmed');
+    expect(out.proofLevel).toBe('invariant');
+  });
+
+  it('does not erase a needs-context blocker merely because technical proof exists', () => {
+    const unresolved = parsed('needs-context');
+    unresolved.survived = true;
+    unresolved.reportabilityBlocker = 'deployment identity unresolved';
+    const out = enforceProofFirstStatus(finding(), unresolved, ctx([specificProbe]), null);
+    expect(out.status).toBe('needs-context');
+    expect(out.proofLevel).toBe('invariant');
+    expect(out.reportabilityBlocker).toBe('deployment identity unresolved');
   });
 });
 
 describe('isResurrectablePendingStatus (helper)', () => {
   it('allows only genuinely-pending statuses', () => {
-    for (const s of ['triage', 'needs-poc', 'needs-context'] as FalsificationStatus[]) {
+    for (const s of ['triage', 'needs-poc'] as FalsificationStatus[]) {
       expect(isResurrectablePendingStatus(s)).toBe(true);
     }
   });
@@ -146,6 +191,7 @@ describe('isResurrectablePendingStatus (helper)', () => {
       'validator-error',
       'validator-parse-error',
       'validator-inconclusive',
+      'needs-context',
       'confirmed',
       'pre-deployment-regression',
     ] as FalsificationStatus[]) {
@@ -163,11 +209,31 @@ describe('isFindingSpecificInvariantProbe (helper)', () => {
     expect(isFindingSpecificInvariantProbe(finding(), p)).toBe(true);
   });
 
-  it('accepts a probe whose command references the finding function', () => {
+  it('rejects a probe whose command merely references the finding function without a binding', () => {
     const p = proofProbe({
       targetIds: ['unrelated-target'],
       command: ['forge', 'test', '--match-test', 'test_delegatePool_rounding'],
     });
+    expect(isFindingSpecificInvariantProbe(finding(), p)).toBe(false);
+  });
+
+  it('accepts an exact target-file binding', () => {
+    const p = proofProbe({
+      targetIds: ['unrelated-target'],
+      command: ['forge', 'test', '--match-test', 'test_claim'],
+    });
+    p.plan.binding.targetFiles = ['src/staking/HorizonStaking.sol'];
+    expect(isFindingSpecificInvariantProbe(finding(), p)).toBe(true);
+  });
+
+  it('attaches an exact finding binding even without lexical or target overlap', () => {
+    const p = proofProbe({
+      targetIds: ['unrelated-target'],
+      command: ['forge', 'test', '--match-test', 'test_completely_opaque'],
+      reason: 'opaque generated probe',
+    });
+    p.plan.binding.findingIds = ['cand-x'];
+    expect(isInvariantProbeRelevantToFinding(finding(), p)).toBe(true);
     expect(isFindingSpecificInvariantProbe(finding(), p)).toBe(true);
   });
 

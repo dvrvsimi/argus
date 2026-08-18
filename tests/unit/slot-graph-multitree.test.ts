@@ -12,7 +12,7 @@
  * detection, subtree discovery (scope-intersection), and artifact combining.
  */
 
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -22,8 +22,10 @@ import {
   isFrameworkRoot,
   discoverFrameworkSubtrees,
   combineArtifacts,
+  loadSlotGraphMultiTree,
 } from '../../src/static-analysis/slot-graph-loader.js';
 import type { SlotGraphArtifact, SiteDescriptor } from '../../src/static-analysis/slot-graph-types.js';
+import { createTargetExecutionContext } from '../../src/utils/execution-context.js';
 
 const TMP_ROOT = resolve(tmpdir(), 'argus-slot-multitree-tests');
 
@@ -124,8 +126,8 @@ describe('combineArtifacts', () => {
     return {
       schemaVersion: '2.0',
       generatedAt: '2026-01-01T00:00:00Z',
-      repoPath: `/tmp/${name}`,
-      scopeGlobs: [`${name}/**`],
+      repoPath: `/tmp/parent/${name}`,
+      scopeGlobs: ['src/**'],
       slitherVersion: '0.10.0',
       slots: [],
       writes: sites.writes,
@@ -143,7 +145,7 @@ describe('combineArtifacts', () => {
     expect(combined.repoPath).toBe('/tmp/parent');
     expect(combined.writes).toHaveLength(1);
     expect(combined.reads).toHaveLength(1);
-    expect(combined.scopeGlobs).toEqual(['a/**', 'b/**']);
+    expect(combined.scopeGlobs).toEqual(['a/src/**', 'b/src/**']);
     // Per-tree diagnostics are preserved.
     expect(combined.diagnostics.some((d) => d.message === 'a diag')).toBe(true);
     expect(combined.diagnostics.some((d) => d.message === 'b diag')).toBe(true);
@@ -155,5 +157,91 @@ describe('combineArtifacts', () => {
     const b = artifact('b', { writes: [], reads: [site('B', 'getX', 's1')] });
     const combined = combineArtifacts('/tmp/parent', [a, b]);
     expect(combined.diagnostics.some((d) => /cross-tree/.test(d.message))).toBe(true);
+  });
+
+  it('re-anchors all file-bearing provenance to the parent repository', () => {
+    const root = join(TMP_ROOT, 'parent');
+    const a = artifact('a', { writes: [site('A', 'setX', 's1')], reads: [] });
+    const b = artifact('b', { writes: [], reads: [site('B', 'getX', 's1')] });
+    a.repoPath = join(root, 'tree-a');
+    b.repoPath = join(root, 'tree-b');
+    a.writes[0].file = 'src/A.sol';
+    b.reads[0].file = 'src/B.sol';
+    a.pairs.push({
+      slotId: 's1',
+      write: a.writes[0],
+      read: { ...a.writes[0], function: 'getX', file: 'src/A.sol' },
+      reentrant: false,
+      viaCallback: false,
+      extractedGates: [{
+        kind: 'require',
+        file: 'src/Auth.sol',
+        line: 4,
+        predicate: 'msg.sender == owner',
+        readsSlots: [],
+      }],
+    });
+    a.diagnostics.push({ level: 'warn', message: 'source diagnostic', file: 'src/A.sol' });
+
+    const combined = combineArtifacts(root, [a, b]);
+
+    expect(combined.writes[0].file).toBe('tree-a/src/A.sol');
+    expect(combined.reads[0].file).toBe('tree-b/src/B.sol');
+    expect(combined.pairs[0].write.file).toBe('tree-a/src/A.sol');
+    expect(combined.pairs[0].extractedGates?.[0].file).toBe('tree-a/src/Auth.sol');
+    expect(combined.diagnostics.find((d) => d.message === 'source diagnostic')?.file)
+      .toBe('tree-a/src/A.sol');
+    expect(combined.crossTreeChains?.[0].seedWrite.file).toBe('tree-a/src/A.sol');
+    expect(combined.crossTreeChains?.[0].crossSites[0].file).toBe('tree-b/src/B.sol');
+    expect(combined.scopeGlobs).toEqual(['tree-a/src/**', 'tree-b/src/**']);
+  });
+
+  it('preserves sibling provenance inside the parent and drops paths outside it', () => {
+    const root = join(TMP_ROOT, 'parent-provenance');
+    const a = artifact('a', {
+      writes: [site('A', 'setShared', 's1'), site('A', 'setOutside', 's2')],
+      reads: [],
+    });
+    a.repoPath = join(root, 'tree-a');
+    a.writes[0].file = '../shared/Shared.sol';
+    a.writes[1].file = '../../../outside/Outside.sol';
+
+    const combined = combineArtifacts(root, [a]);
+
+    expect(combined.writes.map((site) => site.file)).toEqual(['shared/Shared.sol']);
+    expect(combined.scopeGlobs).toEqual(['tree-a/src/**']);
+    expect(combined.diagnostics.some((diagnostic) => /Dropped 1/.test(diagnostic.message))).toBe(true);
+  });
+});
+
+describe('loadSlotGraphMultiTree', () => {
+  it('propagates the audit execution context into subtree extraction', async () => {
+    const root = join(TMP_ROOT, 'context-parent');
+    await write(join(root, 'tree-a/foundry.toml'));
+    await write(join(root, 'tree-a/src/A.sol'), 'contract A {}');
+    const fakeExtractor = join(TMP_ROOT, 'context-extractor.sh');
+    await write(fakeExtractor, `#!/bin/sh
+printf '{"schemaVersion":"2.0","generatedAt":"2026-01-01T00:00:00Z","repoPath":"%s","scopeGlobs":[],"slitherVersion":"fake","slots":[],"writes":[],"reads":[],"pairs":[],"diagnostics":[{"level":"info","message":"HOME=%s"}]}' "$2" "$HOME"
+`);
+    await chmod(fakeExtractor, 0o755);
+    const executionContext = await createTargetExecutionContext();
+    try {
+      const outcome = await loadSlotGraphMultiTree({
+        repoPath: root,
+        scopeFiles: ['tree-a/src/A.sol'],
+        pythonBin: fakeExtractor,
+        cacheDir: join(TMP_ROOT, 'context-cache'),
+        skipApiProbe: true,
+        forceRefresh: true,
+        executionContext,
+      });
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) return;
+      expect(outcome.result.artifact.diagnostics.some(
+        (diagnostic) => diagnostic.message === `HOME=${executionContext.homeDir}`,
+      )).toBe(true);
+    } finally {
+      await executionContext.dispose();
+    }
   });
 });

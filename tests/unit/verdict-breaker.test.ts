@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -81,6 +81,83 @@ describe('verdict store concurrency', () => {
       new VerdictStore(storePath).addVerdict(verdict({ finding_id: 'F-new' })),
     ).rejects.toThrow(/invalid entry at index 1/i);
     expect(await readFile(storePath, 'utf-8')).toBe(malformed);
+  });
+
+  it('rejects an invalid incoming verdict before creating or locking the store', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'argus-verdicts-invalid-input-'));
+    const storePath = join(dir, 'verdicts.json');
+    await expect(new VerdictStore(storePath).addVerdict({
+      ...verdict(),
+      timestamp: 'not-a-date',
+    })).rejects.toThrow(/invalid verdict/i);
+    await expect(stat(storePath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('refreshes already-loaded readers after another instance commits', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'argus-verdicts-refresh-'));
+    const storePath = join(dir, 'verdicts.json');
+    const reader = new VerdictStore(storePath);
+    expect(await reader.getVerdicts()).toEqual([]);
+    await new VerdictStore(storePath).addVerdict(verdict({ finding_id: 'F-external' }));
+    expect((await reader.getVerdicts()).map((entry) => entry.finding_id)).toEqual(['F-external']);
+  });
+
+  it('publishes verdict history with private permissions', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'argus-verdicts-mode-'));
+    const storePath = join(dir, 'verdicts.json');
+    await new VerdictStore(storePath).addVerdict(verdict());
+    expect((await stat(storePath)).mode & 0o777).toBe(0o600);
+  });
+
+  it('does not steal an expired-looking lease from a live local owner', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'argus-verdicts-live-lease-'));
+    const storePath = join(dir, 'verdicts.json');
+    const lockPath = `${storePath}.lock`;
+    let clock = Date.now() + 100_000;
+    await writeFile(lockPath, JSON.stringify({
+      version: 1, token: 'live', pid: process.pid, hostname: 'unit-host',
+      createdAt: 0, heartbeatAt: 0,
+    }));
+    const store = new VerdictStore(storePath, {
+      now: () => clock,
+      hostname: () => 'unit-host',
+      isProcessAlive: () => true,
+      sleep: async (ms) => { clock += ms; },
+      lockTimeoutMs: 50,
+      leaseDurationMs: 10,
+    });
+    await expect(store.addVerdict(verdict())).rejects.toThrow(/timed out acquiring/i);
+    expect(JSON.parse(await readFile(lockPath, 'utf-8')).token).toBe('live');
+  });
+
+  it('recovers an expired lease whose local owner is dead', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'argus-verdicts-dead-lease-'));
+    const storePath = join(dir, 'verdicts.json');
+    await writeFile(`${storePath}.lock`, JSON.stringify({
+      version: 1, token: 'dead', pid: 999_999, hostname: 'unit-host',
+      createdAt: 0, heartbeatAt: 0,
+    }));
+    const store = new VerdictStore(storePath, {
+      now: () => Date.now() + 100_000,
+      hostname: () => 'unit-host',
+      isProcessAlive: () => false,
+      leaseDurationMs: 10,
+    });
+    await store.addVerdict(verdict({ finding_id: 'F-recovered' }));
+    expect((await store.getVerdicts())[0].finding_id).toBe('F-recovered');
+  });
+
+  it('repairs only on explicit request and quarantines the original', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'argus-verdicts-repair-'));
+    const storePath = join(dir, 'verdicts.json');
+    await writeFile(storePath, JSON.stringify([verdict(), { finding_id: 'invalid' }]), 'utf-8');
+    const store = new VerdictStore(storePath);
+    await expect(store.getVerdicts()).rejects.toThrow(/invalid entry/i);
+    const repaired = await store.repair();
+    expect(repaired).toMatchObject({ repaired: true, retained: 1, discarded: 1 });
+    expect(repaired.quarantinePath).toBeTruthy();
+    expect((await store.getVerdicts()).map((entry) => entry.finding_id)).toEqual(['F-1']);
+    expect(await readFile(repaired.quarantinePath!, 'utf-8')).toContain('invalid');
   });
 });
 

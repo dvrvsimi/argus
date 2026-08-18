@@ -191,6 +191,42 @@ describe('resolveManifestScope', () => {
     expect(result.evidenceFiles.length).toBeLessThanOrEqual(1);
   });
 
+  it('resolves remappings declared inline in foundry.toml', async () => {
+    const root = join(TMP_ROOT, 'inline-remappings');
+    await write(
+      join(root, 'argus-acquisition.json'),
+      JSON.stringify([{ contract: 'A', address: '0x1', entry: 'src/A.sol' }]),
+    );
+    await write(
+      join(root, 'foundry.toml'),
+      '[profile.default]\nremappings = [\n  "@pkg/=lib/pkg/src/",\n]\n',
+    );
+    await write(
+      join(root, 'src/A.sol'),
+      'import { B } from "@pkg/B.sol";\ncontract A is B {}',
+    );
+    await write(join(root, 'lib/pkg/src/B.sol'), 'contract B {}');
+
+    const result = await resolveManifestScope(root);
+    expect(result.evidenceFiles).toContain('lib/pkg/src/B.sol');
+  });
+
+  it('includes namespace-imported Solidity files in the evidence closure', async () => {
+    const root = join(TMP_ROOT, 'namespace-import');
+    await write(
+      join(root, 'argus-acquisition.json'),
+      JSON.stringify([{ contract: 'A', address: '0x1', entry: 'src/A.sol' }]),
+    );
+    await write(
+      join(root, 'src/A.sol'),
+      'import * as Helpers from "./Helpers.sol";\ncontract A {}',
+    );
+    await write(join(root, 'src/Helpers.sol'), 'library Helpers {}');
+
+    const result = await resolveManifestScope(root);
+    expect(result.evidenceFiles).toContain('src/Helpers.sol');
+  });
+
   it('returns found=false on a manifest-free repo', async () => {
     const root = join(TMP_ROOT, 'bare');
     await write(join(root, 'src/Foo.sol'), 'contract Foo {}');

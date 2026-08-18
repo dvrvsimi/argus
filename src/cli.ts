@@ -41,7 +41,7 @@ program
   .option('--include <glob...>', 'Include only files matching glob(s) relative to the target repo')
   .option('--exclude <glob...>', 'Exclude files matching glob(s) relative to the target repo')
   .option('-i, --immunefi <url>', 'Immunefi bounty URL (fetches scope automatically)')
-  .option('-p, --provider <name>', 'Model provider (auto, anthropic, claude-direct, openai, codex)', 'auto')
+  .option('-p, --provider <name>', 'Model provider (auto, anthropic, claude-direct, openai, codex, kimi)', 'auto')
   .option('-e, --effort <level>', 'Audit effort (fast, balanced, thorough)', 'balanced')
   .option('-m, --model <name>', 'Override the default model for all phases')
   .option('--recon-model <name>', 'Override the recon model')
@@ -49,6 +49,9 @@ program
   .option('--hunter-adversarial-model <name>', 'Override the adversarial hunter model')
   .option('--falsifier-model <name>', 'Override the falsifier model')
   .option('--validator-model <name>', 'Override the validator model')
+  .option('--refusal-fallback', 'Allow one cross-provider retry after a policy refusal')
+  .option('--provider-fallback', 'Allow fallback from an explicitly selected provider')
+  .option('--provider-attempts <number>', 'Maximum physical attempts per provider for retryable failures')
   .option('--rpc-url <url>', 'EVM RPC URL for executable Foundry PoC generation')
   .option('--fork-block <number>', 'Fork block number for executable Foundry PoC generation')
   .option('--chain-id <number>', 'EVM chain ID for executable Foundry PoC generation')
@@ -56,7 +59,7 @@ program
   .option('--recon-narrow', 'Allow recon to reduce the primary hunt set')
   .option('--slot-graph-refresh', 'Force fresh slot-graph extraction')
   .option('--execute-target', 'Run target build/tests and compiler-backed analyzers (only for trusted or externally sandboxed clones)')
-  .option('--no-memory', 'Disable historical audit memory, learned routing, and circuit-breaker demotion')
+  .option('--no-memory', 'Disable local post-run memory indexing (stored history never affects audits)')
   .option('--verdict-store <path>', 'Override the verdict store path (defaults to ~/.argus/verdicts.json)')
   .action(async (path: string, options) => {
     const absolutePath = resolve(path);
@@ -127,13 +130,16 @@ program
   .command('verdict [report]')
   .description('Manage audit verdicts')
   .option('-f, --finding <id>', 'Finding ID (e.g., REENT-001)')
-  .option('-s, --status <status>', 'Verdict status (true_positive, false_positive, needs_investigation)')
+  .option('-s, --status <status>', 'Verdict status (true_positive, true_but_known, false_positive, not_applicable, submitted, accepted, rejected, pending)')
   .option('-r, --reason <text>', 'Free-text reason for the verdict')
   .option('--stats', 'Show verdict statistics')
+  .option('--repair', 'Quarantine and repair a malformed verdict store')
   .action(async (report: string | undefined, options) => {
     // Re-use existing verdict logic from orchestrator
     const args: string[] = [];
-    if (options.stats) {
+    if (options.repair) {
+      args.push('repair');
+    } else if (options.stats) {
       args.push('stats');
     } else {
       if (report) args.push(report);

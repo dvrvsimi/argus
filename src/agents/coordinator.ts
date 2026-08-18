@@ -57,6 +57,10 @@ import {
   formatDiscoveryTaskPrompt,
   type DiscoveryTask,
 } from './targeted-discovery.js';
+import {
+  analyzeArithmeticBoundaryFacts,
+  type ArithmeticBoundaryFact,
+} from '../static-analysis/arithmetic-boundaries.js';
 import { agentCallAuto, type AgentCallResult, type EffortLevel } from '../engine/sdk-client.js';
 import { isPolicyRefusalReason, isPolicyRefusalText } from '../providers/refusal.js';
 import { extractProviderFailure } from '../providers/outcomes.js';
@@ -68,7 +72,6 @@ import { CandidateSchema, FindingSchema, type RawCandidate, type RawFinding } fr
 import type { Tracer } from '../trace/tracer.js';
 import type { AuditContext, FindingV2, SourceProvenance } from '../types/index.js';
 import { inferReasoningFromRawFinding } from '../reasoning/chains.js';
-import { capSeverity } from '../memory/store.js';
 import { citedGraphNodes } from '../verify/static-checks.js';
 import { preserveForTrace } from '../trace/tracer.js';
 import {
@@ -190,8 +193,11 @@ export function pushFailedHunterResult(
   const attemptCount = ledgerRecord?.outcome.attempts.length ?? 0;
   const costUsd = ledgerRecord?.outcome.attempts.at(-1)?.costUsd ?? 0;
   const failureKind = failure?.kind;
+  const outputStatus: HunterOutputStatus = failureKind === 'content_filter'
+    ? 'content-filter'
+    : 'provider-failure';
   const detail =
-    `provider call failed; no hunter output was produced` +
+    `${failureKind === 'content_filter' ? 'provider platform filtered this lane' : 'provider call failed'}; no hunter output was produced` +
     ` (provider=${provider ?? 'unknown'}, model=${model}, kind=${failureKind ?? 'unknown'}, attempts=${attemptCount}, durationMs=${durationMs})`;
 
   results.push({
@@ -215,7 +221,7 @@ export function pushFailedHunterResult(
     round: params.round,
     batch: params.batch,
     model,
-    outputStatus: 'provider-failure',
+    outputStatus,
     invalidCandidates: 0,
     normalizationWarnings: [detail],
     rawOutputChars: 0,
@@ -331,6 +337,10 @@ export interface CoordinatorResult {
    * invariant path key. Visible with a reason — never silently discarded.
    */
   withheldPathCollisionCandidates?: CandidateV2[];
+  /** Deterministic micro-tasks, including their structured analysis facts. */
+  targetedDiscoveryTasks: DiscoveryTask[];
+  /** Full structured arithmetic fact set, including guarded/non-actionable facts. */
+  arithmeticBoundaryFacts: ArithmeticBoundaryFact[];
   /** Pre-dedup count (sum across all rounds). */
   totalFindingsRaw: number;
   hunterResults: HunterRunResult[];
@@ -364,7 +374,7 @@ export interface HunterRunResult {
   attemptCount?: number;
 }
 
-type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated' | 'policy-refusal' | 'empty-suspicious' | 'provider-failure';
+type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated' | 'policy-refusal' | 'content-filter' | 'empty-suspicious' | 'provider-failure';
 
 export interface CandidateV2 {
   id: string;
@@ -997,6 +1007,7 @@ export function parseDirectHunterFindings(
   hunterType: string,
   meta?: { stopReason?: string | null; outputTokens?: number; toolCalls?: number },
 ): ParsedHunterOutput {
+  const contentFiltered = meta?.stopReason === 'content_filter' || meta?.stopReason === 'content-filter';
   if (meta?.stopReason === 'refusal' || isPolicyRefusalText(text)) {
     return {
       findings: [],
@@ -1008,6 +1019,15 @@ export function parseDirectHunterFindings(
   }
   const stripped = stripMarkdownFences(text);
   if (!stripped) {
+    if (contentFiltered) {
+      return {
+        findings: [],
+        candidates: [],
+        invalidCandidates: 0,
+        normalizationWarnings: ['provider platform filtered this lane; no complete parseable output was available'],
+        outputStatus: 'content-filter',
+      };
+    }
     const likelyTruncated =
       meta?.stopReason === 'max_tokens' ||
       (meta?.outputTokens ?? 0) >= 4000;
@@ -1040,6 +1060,11 @@ export function parseDirectHunterFindings(
   const candidate = Number.isFinite(startIdx) ? stripped.slice(startIdx) : stripped;
 
   const normalizationWarnings: string[] = [];
+  if (contentFiltered) {
+    normalizationWarnings.push(
+      'provider platform filtered a later turn; complete prior output was retained for triage and lane coverage remains degraded',
+    );
+  }
 
   try {
     const repaired = jsonrepair(candidate);
@@ -1079,7 +1104,9 @@ export function parseDirectHunterFindings(
       candidates,
       invalidCandidates,
       normalizationWarnings,
-      outputStatus: invalidCandidates > 0 ? 'partial-invalid' : 'ok',
+      outputStatus: contentFiltered
+        ? 'content-filter'
+        : invalidCandidates > 0 ? 'partial-invalid' : 'ok',
     };
   } catch {
     const likelyTruncated =
@@ -1094,7 +1121,9 @@ export function parseDirectHunterFindings(
           ? 'output: model likely exhausted output budget before finishing direct JSON'
           : 'output: failed to parse direct hunter JSON',
       ],
-      outputStatus: likelyTruncated ? 'truncated' : 'parse-failed',
+      outputStatus: contentFiltered
+        ? 'content-filter'
+        : likelyTruncated ? 'truncated' : 'parse-failed',
     };
   }
 }
@@ -1394,29 +1423,14 @@ export async function runCoordinator(
   const effortProfile = options.effortProfile ?? 'balanced';
   const roundsToRun = effortProfile === 'fast' ? 2 : HUNTER_ROUNDS;
   const runMetaHunters = effortProfile !== 'fast';
-  const suppressedHunters = new Set(context.memoryPolicy?.suppressedHunters ?? []);
-  const boostedHunters = new Set(context.memoryPolicy?.boostedHunters ?? []);
-  const cappedHunters = new Set(context.memoryPolicy?.cappedHunters ?? []);
-  const disabledMetaHunters = new Set(context.memoryPolicy?.disabledMetaHunters ?? []);
-
   // 1. Resolve hunters from recon
   const allConfigs = resolveHunters(
     context.recon.hunters,
     context.profile.chain,
     context.recon.hunterSelectionMode ?? 'default',
-  )
-    .filter((config) => !suppressedHunters.has(config.type))
-    .map((config) => ({
-      ...config,
-      effort:
-        boostedHunters.has(config.type)
-          ? 'xhigh'
-          : cappedHunters.has(config.type)
-            ? 'medium'
-            : config.effort,
-    }));
+  );
   const { pattern, meta: _meta } = partitionHunters(allConfigs);
-  const metaConfigs = _meta.filter((config) => !disabledMetaHunters.has(config.type));
+  const metaConfigs = _meta;
   const reconSelectedHunters = new Set(context.recon.hunters);
 
   // 2. Batch source files per hunter using surface-aware narrowing
@@ -1510,10 +1524,14 @@ export async function runCoordinator(
   let cumulativeRejections: PriorRejection[] = [];
   let cumulativeCandidates: PriorCandidate[] = [];
 
+  const arithmeticBoundaryFacts = analyzeArithmeticBoundaryFacts(context.files);
   const targetedTasks = buildTargetedDiscoveryTasks(
     context,
     context.files,
-    auditEffortDefaults(effortProfile).targetedDiscovery,
+    {
+      ...auditEffortDefaults(effortProfile).targetedDiscovery,
+      analysisFacts: arithmeticBoundaryFacts,
+    },
   );
   if (targetedTasks.length > 0) {
     const targetedSpanId = tracer.startSpan('phase', 'hunt_targeted_discovery', phaseSpanId);
@@ -1684,14 +1702,6 @@ export async function runCoordinator(
       }
 
       const roundConfigs = buildRoundConfigs(config);
-      if (boostedHunters.has(config.type)) {
-        roundConfigs[0].effortOverride = 'medium';
-        roundConfigs[1].effortOverride = 'high';
-      }
-      if (cappedHunters.has(config.type)) {
-        roundConfigs[1].effortOverride = 'medium';
-        roundConfigs[2].effortOverride = 'high';
-      }
       const rc = roundConfigs[roundNum - 1];
       const batches = hunterBatches.get(config.type) ?? [];
 
@@ -2260,8 +2270,8 @@ export async function runCoordinator(
   //
   // FINDINGS are tagged elsewhere: the falsifier audit-rediscovery gate
   // (src/verify/falsifier.ts) handles already-elevated findings during
-  // falsification, setting `falsification.status = 'triage' | 'needs-context'`
-  // and `reportabilityBlocker = 'AUDIT-REDISCOVERY: ...'`. Doing it twice
+  // falsification, recording a triage/needs-context adjudication that the
+  // evidence reducer publishes with an AUDIT-REDISCOVERY blocker. Doing it twice
   // here would double-prefix the blocker string. Single source of truth
   // per finding.
   const protocolEntry = context.protocolMatch?.entry;
@@ -2377,6 +2387,8 @@ export async function runCoordinator(
   return {
     findings: deduped,
     candidates: rawCandidates,
+    targetedDiscoveryTasks: targetedTasks,
+    arithmeticBoundaryFacts,
     totalFindingsRaw: allFindings.length,
     hunterResults: allHunterResults,
     hunterOutputIssues,
@@ -2978,10 +2990,7 @@ function rawFindingToV2(
     // Base Finding fields
     id: raw.id,
     type: raw.type as FindingV2['type'],
-    severity: capSeverity(
-      raw.severity as FindingV2['severity'],
-      context.memoryPolicy?.hunterSeverityCaps?.[hunterType],
-    ) as FindingV2['severity'],
+    severity: raw.severity as FindingV2['severity'],
     confidence: 0, // deprecated in v2 — use reasoning chain instead
     chain: context.profile.chain,
     file: raw.location.file,

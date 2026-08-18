@@ -13,10 +13,10 @@
 
 import { readFile } from 'fs/promises';
 import { dirname, join } from 'path';
-import { existsSync } from 'fs';
 import { glob } from 'glob';
 import {
   resolveScopeDeclaration,
+  readContainedTextFile,
   ScopeResolutionError,
   type ResolvedScope,
   type ScopeDeclaration,
@@ -24,6 +24,8 @@ import {
 } from './scope-resolver.js';
 
 export type { ScopePlatform } from './scope-resolver.js';
+
+const MAX_SCOPE_DECLARATION_BYTES = 1024 * 1024;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -103,9 +105,10 @@ export interface DetectedScope {
 
 /**
  * Result of parsing a recognized scope file, before glob resolution.
- * `ambiguous` holds include-paths lifted from Markdown code blocks OUTSIDE
- * any in-scope/out-of-scope section — they keep the legacy include behavior
- * but are surfaced as `ambiguous` diagnostics (roadmap §1.2).
+ * `ambiguous` holds paths lifted from Markdown tables/code blocks OUTSIDE any
+ * in-scope/out-of-scope section. They are authorized as evidence only: an
+ * unsectioned mention is useful context, but is not an affirmative grant to
+ * originate a reportable finding.
  */
 interface ParsedScopeFile {
   inScope: string[];
@@ -118,7 +121,6 @@ function normalizeScopePath(rawPath: string): string {
     .trim()
     .replace(/\\/g, '/')
     .replace(/^\.\//, '')
-    .replace(/^\/+/, '')
     .replace(/\/+/g, '/');
 }
 
@@ -149,42 +151,29 @@ export async function detectScope(repoPath: string): Promise<DetectedScope | nul
 
   for (const check of checks) {
     const filePath = join(repoPath, check.file);
-    if (!existsSync(filePath)) continue;
-
-    let content: string;
-    try {
-      content = await readFile(filePath, 'utf-8');
-    } catch (e) {
+    const scopeRead = await readContainedTextFile(repoPath, check.file, {
+      maxBytes: MAX_SCOPE_DECLARATION_BYTES,
+    });
+    if (!scopeRead.ok) {
+      if (scopeRead.reason === 'missing') continue;
       // Recognized but unreadable authoritative declaration — stop before
       // recon instead of silently falling to a lower-priority source.
       throw new ScopeResolutionError(
-        `Recognized scope file ${check.file} exists but is unreadable: ${e instanceof Error ? e.message : String(e)}`,
+        `Recognized scope file ${check.file} exists but is not a safe bounded file: ${scopeRead.detail}`,
       );
     }
 
-    const parsed = check.parser(content);
+    const parsed = check.parser(scopeRead.content);
     const declaration: ScopeDeclaration = {
       source: filePath,
       kind: check.kind,
       platform: check.platform,
       includes: parsed.inScope,
+      ambiguousIncludes: parsed.ambiguous,
       excludes: parsed.outOfScope,
       authoritative: true,
     };
     const resolved = await resolveScopeDeclaration(repoPath, declaration);
-
-    // Markdown section provenance: paths lifted from code blocks OUTSIDE any
-    // in-scope/out-of-scope section keep the legacy include behavior but are
-    // surfaced as ambiguous in diagnostics.
-    if (parsed.ambiguous && parsed.ambiguous.length > 0) {
-      const ambiguousSet = new Set(parsed.ambiguous);
-      for (const d of resolved.diagnostics) {
-        if (d.polarity === 'include' && d.status === 'matched' && ambiguousSet.has(d.pattern)) {
-          d.status = 'ambiguous';
-          d.reason = 'declared outside any in-scope/out-of-scope section; treated as in-scope';
-        }
-      }
-    }
 
     return {
       platform: check.platform,
@@ -198,10 +187,13 @@ export async function detectScope(repoPath: string): Promise<DetectedScope | nul
 
   // Check for contest.json (Code4rena v2 format)
   const contestJson = join(repoPath, 'contest.json');
-  if (existsSync(contestJson)) {
+  const contestRead = await readContainedTextFile(repoPath, 'contest.json', {
+    maxBytes: MAX_SCOPE_DECLARATION_BYTES,
+  });
+  if (contestRead.ok) {
     let content: { scope?: unknown; outOfScope?: unknown };
     try {
-      content = JSON.parse(await readFile(contestJson, 'utf-8'));
+      content = JSON.parse(contestRead.content);
     } catch (e) {
       throw new ScopeResolutionError(
         `Recognized scope file contest.json exists but is malformed: ${e instanceof Error ? e.message : String(e)}`,
@@ -245,6 +237,10 @@ export async function detectScope(repoPath: string): Promise<DetectedScope | nul
     throw new ScopeResolutionError(
       'Recognized scope file contest.json exists but declares no `scope` array (zero usable in-scope entries); refusing whole-repository fallback',
     );
+  } else if (contestRead.reason !== 'missing') {
+    throw new ScopeResolutionError(
+      `Recognized scope file contest.json exists but is not a safe bounded file: ${contestRead.detail}`,
+    );
   }
 
   return null;
@@ -285,8 +281,8 @@ export function parseScopeTxt(content: string): ParsedScopeFile {
  * inside an out-of-scope section are EXCLUDES, not includes (previously every
  * fenced .sol/.rs path-like line entered inScope regardless of the section it
  * appeared in). Code blocks in an in-scope section are includes; code blocks
- * outside any scope section keep the legacy include behavior but are recorded
- * in `ambiguous` so the resolver surfaces them in diagnostics.
+ * outside any scope section are evidence-only and recorded in `ambiguous` so
+ * the resolver preserves their weaker provenance.
  */
 function parseScopeMd(content: string): ParsedScopeFile {
   const inScope: string[] = [];
@@ -299,6 +295,7 @@ function parseScopeMd(content: string): ParsedScopeFile {
   // 'in' = in-scope section, 'out' = out-of-scope section, null = no or
   // unrelated section. A new non-scope header ends the current section.
   let section: 'in' | 'out' | null = null;
+  let sectionHeadingLevel: number | null = null;
   let inCodeBlock = false;
 
   for (const line of lines) {
@@ -318,13 +315,12 @@ function parseScopeMd(content: string): ParsedScopeFile {
       if (trimmed && (trimmed.endsWith('.sol') || trimmed.endsWith('.rs') || trimmed.includes('/'))) {
         if (section === 'out') {
           if (!outOfScope.includes(trimmed)) outOfScope.push(trimmed);
-        } else {
+        } else if (section === 'in') {
           if (!inScope.includes(trimmed) && !outOfScope.includes(trimmed)) {
             inScope.push(trimmed);
           }
-          if (section !== 'in' && !ambiguous.includes(trimmed)) {
-            ambiguous.push(trimmed);
-          }
+        } else if (!ambiguous.includes(trimmed)) {
+          ambiguous.push(trimmed);
         }
       }
       continue;
@@ -335,13 +331,25 @@ function parseScopeMd(content: string): ParsedScopeFile {
     // or "out of scope" (e.g. "This attack is out of scope because…") must
     // NOT flip the section, or table rows / code blocks that follow would be
     // misclassified as excludes.
-    if (lower.startsWith('#')) {
-      if (lower.includes('out of scope') || lower.includes('out-of-scope')) {
+    const heading = lower.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (heading) {
+      const headingLevel = heading[1].length;
+      const headingText = heading[2].trim();
+      if (headingText.includes('out of scope') || headingText.includes('out-of-scope')) {
         section = 'out';
-      } else if (lower.includes('in scope') || lower.includes('in-scope')) {
+        sectionHeadingLevel = headingLevel;
+      } else if (
+        headingText.includes('in scope') ||
+        headingText.includes('in-scope') ||
+        /^(?:audit\s+)?scope$/.test(headingText)
+      ) {
         section = 'in';
-      } else {
+        sectionHeadingLevel = headingLevel;
+      } else if (sectionHeadingLevel === null || headingLevel <= sectionHeadingLevel) {
+        // A sibling/ancestor heading ends the section; a deeper child heading
+        // (e.g. `# Scope` → `## Smart Contracts`) inherits its scope role.
         section = null;
+        sectionHeadingLevel = null;
       }
     }
 
@@ -378,8 +386,10 @@ function parseScopeMd(content: string): ParsedScopeFile {
         ) {
           if (section === 'out') {
             outOfScope.push(path);
-          } else {
+          } else if (section === 'in') {
             inScope.push(path);
+          } else {
+            ambiguous.push(path);
           }
         }
       }
@@ -652,20 +662,12 @@ export interface RepoKnownIssuesFile {
 export async function findKnownIssuesInRepo(
   repoRoot: string,
   maxFileBytes = 256 * 1024,
+  allowedPaths?: ReadonlySet<string>,
 ): Promise<RepoKnownIssuesFile[]> {
-  // Many monorepos place the audit/known-issues docs at the repo root and the
-  // contracts in a subdir like `contracts/` or `packages/foo/`. If the caller
-  // points us at a subdir, also try the ancestor directories up to the
-  // nearest .git boundary (capped at 4 levels to avoid runaway scans).
+  // The supplied repo root is an authorization boundary. Do not walk ancestors:
+  // a caller auditing `repo/contracts` has not thereby authorized reading
+  // `repo/SECURITY.md`, and repository docs are target-controlled input.
   const rootsToScan: string[] = [repoRoot];
-  let current = repoRoot;
-  for (let i = 0; i < 4; i++) {
-    const parent = dirname(current);
-    if (parent === current) break; // hit filesystem root
-    rootsToScan.push(parent);
-    if (existsSync(join(parent, '.git'))) break;
-    current = parent;
-  }
 
   const found = new Map<string, RepoKnownIssuesFile>();
 
@@ -673,22 +675,21 @@ export async function findKnownIssuesInRepo(
     for (const dir of KNOWN_ISSUES_SCAN_ROOTS) {
       for (const pattern of KNOWN_ISSUES_FILENAME_PATTERNS) {
         const subRelative = dir ? `${dir}/${pattern}` : pattern;
-        const absPath = join(root, subRelative);
-        if (!existsSync(absPath)) continue;
+        if (allowedPaths && !allowedPaths.has(subRelative)) continue;
         try {
-          const stat = await readFile(absPath).then((b) => b.byteLength).catch(() => -1);
-          if (stat < 0 || stat > maxFileBytes) continue;
-          const content = await readFile(absPath, 'utf8');
+          const fileRead = await readContainedTextFile(root, subRelative, {
+            maxBytes: maxFileBytes,
+          });
+          if (!fileRead.ok) continue;
           // Dedup by ABSOLUTE path (different roots may resolve to the same
           // file via symlinks; case-insensitive for filename quirks).
-          const dedupKey = absPath.toLowerCase();
+          const dedupKey = fileRead.realPath.toLowerCase();
           if (!found.has(dedupKey)) {
-            // Use the path relative to the SHALLOWEST root that resolves it,
-            // so citations are stable across runs.
-            const relativePath = absPath.startsWith(repoRoot + '/')
-              ? absPath.slice(repoRoot.length + 1)
-              : absPath;
-            found.set(dedupKey, { path: absPath, relativePath, content });
+            found.set(dedupKey, {
+              path: fileRead.realPath,
+              relativePath: subRelative,
+              content: fileRead.content,
+            });
           }
         } catch {
           // unreadable file — skip silently
@@ -1446,12 +1447,22 @@ export async function createImmunefiScope(
   const matchedFiles = await matchContractNamesToFiles(contractNames, repoPath);
   const completedFiles = await completeScopedContractFamilies(contractNames, matchedFiles, repoPath);
   const files = await expandArtifactBackedScope(completedFiles, repoPath);
+  const declaration: ScopeDeclaration = {
+    source: immunefiUrl,
+    kind: 'immunefi',
+    platform: 'immunefi',
+    includes: files,
+    excludes: [],
+    authoritative: true,
+  };
+  const resolved = await resolveScopeDeclaration(repoPath, declaration);
 
   return {
     platform: 'immunefi',
     source: immunefiUrl,
-    inScope: files,
-    outOfScope: [],
-    explicit: files.length > 0,
+    inScope: resolved.primaryFiles,
+    outOfScope: resolved.excludedFiles,
+    explicit: true,
+    resolved,
   };
 }

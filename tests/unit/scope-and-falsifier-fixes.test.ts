@@ -41,7 +41,12 @@ import {
   matchProtocol,
 } from '../../src/context/protocol-context.js';
 import { detectDeploymentStatus, runStaticFindingChecks } from '../../src/verify/static-checks.js';
-import { applyPoCResultsToFindings, partitionFindings } from '../../src/phases/post-hunt.js';
+import {
+  applyPoCResultsToFindings,
+  partitionFindings,
+  resolvePoCEntrySignature,
+  verificationFilesForPolicy,
+} from '../../src/phases/post-hunt.js';
 import { findClaimBoundPoCObservation, type PoCFinding } from '../../src/poc/poc-generator.js';
 import {
   buildRepositoryAccessPolicy,
@@ -50,6 +55,7 @@ import {
 import type { ScopeSourceKind } from '../../src/context/scope-resolver.js';
 import type { DeterministicContext } from '../../src/context/deterministic.js';
 import type { FindingV2 } from '../../src/types/index.js';
+import { finalizeFalsificationOutcome } from '../../src/verify/evidence-ledger.js';
 
 // ─── Shared finding builder ─────────────────────────────────────────────────
 
@@ -112,6 +118,28 @@ function scopedPolicy(
     diagnostics: [],
   }, new Set());
 }
+
+describe('post-hunt scoped verification boundary', () => {
+  it('passes only policy-readable paths to invariant preflight for scoped audits', () => {
+    const policy = scopedPolicy('/tmp/repo', {
+      primary: ['contracts/InScope.sol'],
+      evidence: ['docs/approved.md'],
+      excluded: ['contracts/Excluded.sol'],
+    });
+    const allRepoFiles = [
+      'contracts/InScope.sol',
+      'docs/approved.md',
+      'contracts/Excluded.sol',
+      'contracts/Undeclared.sol',
+    ];
+
+    expect(verificationFilesForPolicy(allRepoFiles, policy)).toEqual([
+      'contracts/InScope.sol',
+      'docs/approved.md',
+    ]);
+    expect(verificationFilesForPolicy(allRepoFiles, null)).toEqual(allRepoFiles);
+  });
+});
 
 // ─── BUG-1: Scope resolver prefers contracts/ over build/ ───────────────────
 
@@ -935,11 +963,44 @@ describe('BUG-4: report summary counters by deployment status', () => {
     expect(partitions.survivedTotal).toEqual([active]);
     expect(partitions.submittableNow).toEqual([active]);
   });
+
+  it('partitions from reducer-derived state when legacy mirror fields disagree', () => {
+    const reduced = finalizeFalsificationOutcome(
+      falsifiedFinding('contracts/A.sol', 'needs-context', 'deployed'),
+      {
+        finding_id: 'F-test', trace_id: 'trace', survived: true,
+        status: 'needs-context', proofLevel: 'static', attempts: [],
+      },
+    );
+    expect(reduced.derived?.status).toBe('needs-context');
+
+    // Simulate a stale compatibility consumer mutating only the old mirror.
+    reduced.falsification!.status = 'confirmed';
+    reduced.proofStatus = 'confirmed';
+    reduced.excluded = true;
+    reduced.deploymentStatus = 'local-only';
+
+    const partitions = partitionFindings([reduced]);
+    expect(partitions.needsContext).toEqual([reduced]);
+    expect(partitions.confirmed).toEqual([]);
+    expect(partitions.deploymentDeployed).toEqual([reduced]);
+    expect(partitions.deploymentLocalOnly).toEqual([]);
+  });
 });
 
 describe('proof-first PoC lifecycle', () => {
-  it('promotes a needs-poc finding after a successful executable PoC', () => {
+  it('resolves bare entry points only from a typed source declaration', () => {
+    expect(resolvePoCEntrySignature(finding({
+      codeSnippet: 'function presentPOI(uint allocationID, address payable indexer) public {}',
+    }))).toBe('presentPOI(uint256,address)');
+    expect(resolvePoCEntrySignature(finding({
+      codeSnippet: 'function unrelated() public {}',
+    }))).toBeNull();
+  });
+
+  it('retains a successful executable PoC without promoting a needs-poc finding', () => {
     const pending = finding({
+      codeSnippet: 'function presentPOI() public { /* stub */ }',
       falsification: {
         finding_id: 'F-poc', trace_id: 'trace', survived: true,
         status: 'needs-poc', proofLevel: 'static',
@@ -964,8 +1025,8 @@ describe('proof-first PoC lifecycle', () => {
       evidence: {},
       brokenAssumption: pending.brokenAssumption ?? '',
       exploit_path: {
-        entry_point: 'AllocationHandler.presentPOI',
-        data_flow: [{ step: 1, function_signature: 'presentPOI', location: `${pending.file}:1`, attacker_control: 'partial', state_change: pending.brokenAssumption ?? '' }],
+        entry_point: 'presentPOI()',
+        data_flow: [{ step: 1, function_signature: 'presentPOI()', location: `${pending.file}:1`, attacker_control: 'partial', state_change: pending.brokenAssumption ?? '' }],
         sink_reached: false,
         sink_operation: 'GraphToken.mint',
         attacker_control_at_sink: 'partial',
@@ -982,13 +1043,51 @@ describe('proof-first PoC lifecycle', () => {
       testSource,
       execution: { passed: true, output: '1 passed', gasUsed: 1, balanceDeltas: [] },
       observationProof: observationProof!,
+      // §6.3: promotion requires a populated execution proof (fork identity +
+      // traced configured-target call) bound to this finding and harness.
+      executionProof: {
+        fork: {
+          chainId: 1,
+          blockNumber: 19_000_000,
+          blockHash: `0x${'ab'.repeat(32)}`,
+          rpcFingerprint: 'f'.repeat(64),
+          targets: [{
+            role: 'primary-target',
+            address: '0x1111111111111111111111111111111111111111',
+            codeHash: `0x${'cd'.repeat(32)}`,
+          }],
+        },
+        findingId: pending.id,
+        claimHash: 'c'.repeat(64),
+        sourceHash: observationProof!.sourceHash,
+        harnessHash: observationProof!.sourceHash,
+        executedTest: 'test/Exploit.t.sol',
+        executedTestCount: 1,
+        targetCalls: [{
+          address: '0x1111111111111111111111111111111111111111',
+          selector: '0xa9059cbb',
+          method: 'presentPOI',
+          traceOffset: 3,
+        }],
+        observations: [{
+          id: 'attacker-gain',
+          metric: 'erc20-balance',
+          subject: 'attacker',
+          before: '1',
+          after: '2',
+          delta: '1',
+          claimComponent: 'affected-asset',
+        }],
+        traceHash: 'e'.repeat(64),
+      },
     }]);
 
-    expect(changes).toEqual({ promoted: 1 });
-    expect(pending.falsification?.status).toBe('confirmed');
-    expect(pending.proofLevel).toBe('executable');
-    expect(pending.reportabilityBlocker).toBeUndefined();
-    expect(pending.derived?.verdictBasis).toBe('execution-artifact');
+    expect(changes).toEqual({ promoted: 0 });
+    expect(pending.falsification?.status).toBe('needs-poc');
+    expect(pending.proofLevel).toBe('static');
+    expect(pending.reportabilityBlocker).toBe('Executable proof required');
+    expect(pending.proofAttempts?.at(-1)?.result.disposition).toBe('triage-only');
+    expect(pending.falsification?.attempts.at(-1)?.result).toBe('inconclusive');
   });
 
   it('refuses to promote a vacuous passing PoC', () => {
@@ -1041,5 +1140,87 @@ describe('proof-first PoC lifecycle', () => {
       expect(confirmed.proofLevel).toBe('deterministic');
       expect(confirmed.falsification?.attempts.at(-1)?.result).toBe('inconclusive');
     }
+  });
+
+  it('appends triage-only PoCs without changing a confirmed finding', () => {
+    const confirmed = finding({
+      codeSnippet: 'function presentPOI() public {}',
+      falsification: {
+        finding_id: 'F-triage-only', trace_id: 'trace', survived: true,
+        status: 'confirmed', proofLevel: 'deterministic', attempts: [],
+      },
+      proofStatus: 'confirmed',
+      proofLevel: 'deterministic',
+    });
+    const changes = applyPoCResultsToFindings([confirmed], [{
+      findingId: confirmed.id,
+      success: false,
+      compilerRounds: [],
+      testSource: 'contract Diagnostic {}',
+      triageOnly: {
+        reasons: ['state-forging'],
+        summary: 'state-forging diagnostic retained',
+      },
+    }]);
+    expect(changes).toEqual({ promoted: 0 });
+    expect(confirmed.falsification?.status).toBe('confirmed');
+    expect(confirmed.proofLevel).toBe('deterministic');
+    expect(confirmed.proofAttempts?.at(-1)?.result.disposition).toBe('triage-only');
+  });
+
+  it('keeps reentrancy activity as a non-promoting triage signal', () => {
+    const pending = finding({
+      type: 'reentrancy',
+      codeSnippet: 'function presentPOI() public {}',
+      falsification: {
+        finding_id: 'F-reentry-signal', trace_id: 'trace', survived: true,
+        status: 'needs-poc', proofLevel: 'static', attempts: [],
+      },
+      proofStatus: 'needs-poc', proofLevel: 'static',
+    });
+    const changes = applyPoCResultsToFindings([pending], [{
+      findingId: pending.id,
+      success: true,
+      compilerRounds: [],
+      testSource: 'contract Signal {}',
+      execution: { passed: true, output: '[PASS] test_reentrancy_exploit()', balanceDeltas: [] },
+      triageOnly: {
+        reasons: ['reentrancy-signal-only'],
+        summary: 'nested call observed without separate impact proof',
+      },
+    }]);
+    expect(changes).toEqual({ promoted: 0 });
+    expect(pending.falsification?.status).toBe('needs-poc');
+    expect(pending.proofAttempts?.at(-1)?.result.disposition).toBe('triage-only');
+  });
+
+  it('retains a qualified PoC counterexample without auto-disproving the finding', () => {
+    const pending = finding({
+      falsification: {
+        finding_id: 'F-counterexample', trace_id: 'trace', survived: true,
+        status: 'needs-poc', proofLevel: 'static', attempts: [],
+      },
+      proofStatus: 'needs-poc',
+      proofLevel: 'static',
+    });
+    const changes = applyPoCResultsToFindings([pending], [{
+      findingId: pending.id,
+      success: false,
+      compilerRounds: [],
+      counterexample: {
+        kind: 'necessary-premise-blocked',
+        reachedEntryPoint: true,
+        blocker: { sourceLocation: `${pending.file}:1`, guardId: 'dominant-guard' },
+        invalidatedPremise: 'the dominant guard prevents every path to the claimed sink',
+        coverage: { mode: 'necessary-premise', alternativesChecked: ['direct', 'relay'], residualPaths: [] },
+      },
+    }]);
+
+    expect(changes).toEqual({ promoted: 0 });
+    expect(pending.falsification?.status).toBe('needs-poc');
+    const refreshed = partitionFindings([pending]);
+    expect(refreshed.needsPoc).toEqual([pending]);
+    expect(refreshed.disproved).toEqual([]);
+    expect(pending.proofAttempts?.at(-1)?.result.disposition).toBe('triage-only');
   });
 });

@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   compileTest,
+  canonicalPoCFunctionSignature,
+  editableHarnessIntegrityFlags,
   executeTest,
   forgeBuildArgs,
   forgeTestArgs,
@@ -14,6 +16,8 @@ import {
   hasExecutablePoCProofStructure,
   hasExplicitPoCAssertion,
   hasPoCTargetInteraction,
+  markPoCForReview,
+  parseForgeTestOutcome,
   validatePoCConfig,
   type PoCFinding,
 } from '../../src/poc/poc-generator.js';
@@ -111,6 +115,58 @@ describe('PoC proof integrity', () => {
     expect(hasExecutablePoCProofStructure(interacting)).toBe(true);
   });
 
+  it('never fabricates zero-argument ABI calls from bare names', () => {
+    expect(canonicalPoCFunctionSignature('Vault.withdraw')).toBeNull();
+    expect(canonicalPoCFunctionSignature('withdraw(uint amount, address payable recipient)'))
+      .toBe('withdraw(uint256,address)');
+    expect(canonicalPoCFunctionSignature('withdraw()')).toBe('withdraw()');
+    expect(canonicalPoCFunctionSignature('withdraw(bytes calldata payload)')).toBeNull();
+  });
+
+  it('parses only one anchored Foundry pass result', () => {
+    expect(parseForgeTestOutcome('[PASS] test_exploit() (gas: 1)').isSingleStructuredPass).toBe(true);
+    expect(parseForgeTestOutcome('console: [PASS] test_exploit()').isSingleStructuredPass).toBe(false);
+    expect(parseForgeTestOutcome('[PASS] test_exploit()\n[PASS] test_other()').isSingleStructuredPass).toBe(false);
+    expect(parseForgeTestOutcome('[SKIP] test_exploit()').isSingleStructuredPass).toBe(false);
+  });
+
+  it('tags editable code that can bypass or counterfeit the immutable wrapper', () => {
+    const terminating = genericTemplate(params).replace(
+      '// YOUR EXPLOIT CODE HERE',
+      'assembly { stop() }',
+    );
+    const spoofed = genericTemplate(params).replace(
+      '// YOUR EXPLOIT CODE HERE',
+      'emit log("argus_wrapper_complete");',
+    );
+    const ordinaryReturn = genericTemplate(params).replace(
+      '// YOUR EXPLOIT CODE HERE',
+      'if (block.timestamp == 0) return;',
+    );
+
+    expect(editableHarnessIntegrityFlags(terminating)).toContain('terminating-assembly');
+    expect(editableHarnessIntegrityFlags(spoofed)).toContain('reserved-observation-marker');
+    expect(editableHarnessIntegrityFlags(ordinaryReturn)).toEqual([]);
+  });
+
+  it('marks every PoC lifecycle result as a hash-bound human-review artifact', () => {
+    const source = genericTemplate(params);
+    const reviewed = markPoCForReview({
+      findingId: finding.id,
+      success: true,
+      testSource: source,
+      compilerRounds: [{ round: 1, success: true, errors: [] }],
+    });
+
+    expect(reviewed.triageOnly).toMatchObject({
+      reviewRequired: true,
+      quality: 'compiled',
+      reasons: ['human-review-required'],
+    });
+    expect(reviewed.triageOnly?.sourceHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(reviewed.triageOnly?.harnessHash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   it('binds executable proof to an asserted before/after target observation', () => {
     const source = `contract T {
       function testExploit() public {
@@ -195,6 +251,14 @@ describe('generated source credential containment (review C1)', () => {
       expect(source).not.toMatch(/https?:\/\//);
       expect(source).not.toContain('wss://');
     }
+  });
+
+  it('records a callback only after the editable reentrant action returns', () => {
+    const source = reentrancyTemplate(params);
+    const receiveBody = source.slice(source.indexOf('receive() external payable {'), source.indexOf('fallback() external payable {'));
+    expect(receiveBody.indexOf('// ==== ARGUS EDITABLE SECTION 1 END ====')).toBeLessThan(
+      receiveBody.indexOf('reentryCount++;'),
+    );
   });
 
   it('asserts the raw RPC URL out of generated source before persisting', () => {

@@ -38,6 +38,7 @@ import type {
   ModelProvider,
   ModelCallOptions,
   ModelCallResult,
+  EffortLevel,
   ToolCallRecord,
   ToolDefinition,
   ToolResult,
@@ -49,11 +50,13 @@ import {
   attachProviderFailure,
   classifyProviderError,
   providerFailureKindDefaults,
+  retryAfterMsFromError,
   type ProviderFailure,
   type ProviderFailureKind,
 } from './outcomes.js';
 
-const MAX_RETRIES = 3;
+// Physical retries are owned by ProviderCallRunner so each request is ledgered.
+const MAX_RETRIES = 0;
 const INITIAL_BACKOFF_MS = 5_000;
 const PER_CALL_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_TOKENS = 16_000;
@@ -98,6 +101,13 @@ function isRetryable(err: unknown): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function markToolEffectsCommitted<T>(error: T): T {
+  if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
+    (error as { toolEffectsCommitted?: boolean }).toolEffectsCommitted = true;
+  }
+  return error;
 }
 
 async function withAbortableTimeout<T>(
@@ -192,17 +202,26 @@ function isOpusModel(model: string): boolean {
  * silent downgrades for unsupported levels. Logs a warning once per
  * (model, requested) pair so the user knows what was downgraded.
  */
+function effectiveEffortForModel(
+  model: string,
+  effort: ModelCallOptions['effort'],
+): EffortLevel | null {
+  if (!effort || !supportsEffortParam(model)) return null;
+
+  if (effort === 'xhigh' && !isOpus47(model)) return 'high';
+  if (effort === 'max' && !isOpusModel(model)) return 'high';
+  return effort;
+}
+
 function mapEffort(
   model: string,
   effort: ModelCallOptions['effort'],
 ): 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined {
-  if (!effort) return undefined;
-  if (!supportsEffortParam(model)) {
-    return undefined;
-  }
+  const effective = effectiveEffortForModel(model, effort);
+  if (!effort || effective === null) return undefined;
 
   // xhigh is Opus 4.7-only. Downgrade to high on 4.6/4.5, max on no model.
-  if (effort === 'xhigh' && !isOpus47(model)) {
+  if (effort === 'xhigh' && effective !== effort) {
     const key = `${model}:xhigh-downgrade`;
     if (!warnedEffortDowngrades.has(key)) {
       warnedEffortDowngrades.add(key);
@@ -210,11 +229,10 @@ function mapEffort(
         `[Claude Direct] effort=xhigh requested on ${model}; downgrading to "high" (xhigh is Opus 4.7-only).`,
       );
     }
-    return 'high';
   }
 
   // max is Opus-tier only. Downgrade to high on Sonnet/Haiku.
-  if (effort === 'max' && !isOpusModel(model)) {
+  if (effort === 'max' && effective !== effort) {
     const key = `${model}:max-downgrade`;
     if (!warnedEffortDowngrades.has(key)) {
       warnedEffortDowngrades.add(key);
@@ -222,10 +240,9 @@ function mapEffort(
         `[Claude Direct] effort=max requested on ${model}; downgrading to "high" (max is Opus-tier only).`,
       );
     }
-    return 'high';
   }
 
-  return effort;
+  return effective;
 }
 
 /**
@@ -342,6 +359,19 @@ export class ClaudeDirectProvider implements ModelProvider {
     return false;
   }
 
+  defaultModelForRole(role: import('./types.js').ProviderRole): string {
+    return role === 'recon' ? 'claude-haiku-4-5-20251001' : 'claude-sonnet-4-6';
+  }
+
+  supportsStructuredOutput(): boolean { return true; }
+  supportsCustomTools(): boolean { return true; }
+  supportsMcpServers(): boolean { return false; }
+  supportsNativeFileInspection(): boolean { return false; }
+  isAvailable(): boolean { return Boolean(process.env.ANTHROPIC_API_KEY); }
+  effectiveEffort(model: string, requested: EffortLevel): EffortLevel | null {
+    return effectiveEffortForModel(model, requested);
+  }
+
   async call(
     options: ModelCallOptions,
     tracer?: Tracer,
@@ -360,6 +390,11 @@ export class ClaudeDirectProvider implements ModelProvider {
         tracer.endSpan(spanId, {
           model: options.model,
           provider: 'claude-direct',
+          effort: options.effort,
+          requested_effort: options.effort,
+          effective_effort: options.effort
+            ? this.effectiveEffort(options.model, options.effort)
+            : null,
           token_usage: result.usage,
           cost_usd: result.costUsd,
           stop_reason: result.stopReason,
@@ -417,6 +452,7 @@ export class ClaudeDirectProvider implements ModelProvider {
         provider: 'claude-direct',
         model,
         message: err instanceof Error ? err.message : String(err),
+        retryAfterMs: retryAfterMsFromError(err),
         ...defaults,
       };
     }
@@ -623,7 +659,9 @@ export class ClaudeDirectProvider implements ModelProvider {
         (signal) => this.client.messages.create(request, { signal }),
         PER_CALL_TIMEOUT_MS,
         `claude_direct_${options.callName}_turn${turn}`,
-      );
+      ).catch((error) => {
+        throw allToolCalls.length > 0 ? markToolEffectsCommitted(error) : error;
+      });
 
       totalInputTokens += totalUsageInputTokens(response.usage);
       totalOutputTokens += response.usage.output_tokens;
@@ -681,7 +719,12 @@ export class ClaudeDirectProvider implements ModelProvider {
         let result: ToolResult;
 
         if (handler) {
-          result = await handler((block.input as Record<string, unknown>) ?? {});
+          try {
+            result = await handler((block.input as Record<string, unknown>) ?? {});
+          } catch (error) {
+            // A handler can commit before rejecting; never replay the call.
+            throw markToolEffectsCommitted(error);
+          }
           allToolCalls.push({
             toolName: block.name,
             input: (block.input as Record<string, unknown>) ?? {},

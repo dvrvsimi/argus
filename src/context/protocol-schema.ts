@@ -75,6 +75,12 @@ const executableProbeSchema = z
     timeoutMs: z.number().optional(),
     invariantToAssert: z.string().optional(),
     targetFiles: z.array(z.string()).optional(),
+    expectedTests: z.array(z.string()).optional(),
+    assertionIds: z.array(z.string()).optional(),
+    proofPolarity: z.enum(['failure-proves-violation', 'diagnostic-only']).optional(),
+    targetIds: z.array(z.string()).optional(),
+    claimIds: z.array(z.string()).optional(),
+    findingIds: z.array(z.string()).optional(),
   })
   .passthrough();
 

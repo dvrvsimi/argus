@@ -11,12 +11,14 @@ import {
   clearAttemptLedger,
   getAttemptLedger,
   setAttemptLedger,
+  summarizeAttemptLedger,
 } from '../../src/providers/attempt-ledger.js';
 import {
   attachProviderFailure,
   classifyProviderError,
   extractProviderFailure,
   redactDiagnostics,
+  retryAfterMsFromError,
 } from '../../src/providers/outcomes.js';
 import type {
   CallIntent,
@@ -91,7 +93,14 @@ function makeRouter(
   providers: ModelProvider[],
   config: Partial<RouterConfig> = {},
 ): ModelRouter {
-  const router = new ModelRouter({ defaultProvider: 'anthropic', ...config });
+  const router = new ModelRouter({
+    defaultProvider: 'anthropic',
+    // Unit retries should stay instant unless a test is specifically asserting
+    // the production backoff policy.
+    retryBaseDelayMs: 0,
+    retryMaxDelayMs: 0,
+    ...config,
+  });
   for (const provider of providers) router.register(provider);
   return router;
 }
@@ -249,6 +258,23 @@ describe('provider error classification', () => {
     expect(classifyProviderError(err, 'openai', 'gpt-5')).toBe(failure);
     expect(extractProviderFailure(new Error('plain'))).toBeUndefined();
   });
+
+  it('normalizes Retry-After hints from SDK error headers', () => {
+    const err = Object.assign(new Error('429 rate limit'), {
+      headers: { 'retry-after': '2.5' },
+    });
+    expect(retryAfterMsFromError(err)).toBe(2_500);
+    expect(classifyProviderError(err, 'openai', 'gpt-5').retryAfterMs).toBe(2_500);
+  });
+
+  it('advertises local-tool and MCP capabilities independently', () => {
+    expect(new AnthropicProvider().supportsCustomTools?.()).toBe(false);
+    expect(new AnthropicProvider().supportsMcpServers?.()).toBe(true);
+    expect(new OpenAIProvider().supportsCustomTools?.()).toBe(true);
+    expect(new OpenAIProvider().supportsMcpServers?.()).toBe(false);
+    expect(new CodexProvider().supportsCustomTools?.()).toBe(true);
+    expect(new CodexProvider().supportsMcpServers?.()).toBe(false);
+  });
 });
 
 // ─── Runner state machine (roadmap §2.2/§2.3) ───────────────────────────────
@@ -271,7 +297,7 @@ describe('ProviderCallRunner state machine', () => {
       okResult({ text: REFUSAL_BANNER, stopReason: 'refusal', providerStatus: 'refusal' }),
     );
     const openai = mockProvider('openai', async () => okResult({ text: 'should not run' }));
-    const runner = new ProviderCallRunner(makeRouter([anthropic, openai]));
+    const runner = new ProviderCallRunner(makeRouter([anthropic, openai], { maxAttemptsPerProvider: 1 }));
     const run = await runner.runForResult(
       callIntent({ providerMode: 'auto', requestedProvider: undefined }),
       callOptions(),
@@ -306,6 +332,23 @@ describe('ProviderCallRunner state machine', () => {
     expect(run.outcome.attempts[1].routeReason).toContain('retry-same-provider');
   });
 
+  it('waits before a same-provider transient retry', async () => {
+    const callTimes: number[] = [];
+    const anthropic = mockProvider('anthropic', async () => {
+      callTimes.push(Date.now());
+      if (callTimes.length === 1) throw new Error('429 rate limit exceeded');
+      return okResult();
+    });
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic],
+      { maxAttemptsPerProvider: 2, retryBaseDelayMs: 25, retryMaxDelayMs: 25 },
+    ));
+    const run = await runner.runForResult(callIntent(), callOptions());
+    expect(run.outcome.kind).toBe('completed');
+    expect(callTimes).toHaveLength(2);
+    expect(callTimes[1] - callTimes[0]).toBeGreaterThanOrEqual(20);
+  });
+
   it('failed-terminal on a non-retryable, non-fallback-eligible failure', async () => {
     const anthropic = mockProvider('anthropic', async () => {
       throw new Error('invalid_request: bad params');
@@ -327,7 +370,9 @@ describe('ProviderCallRunner state machine', () => {
       throw new Error('529 overloaded_error');
     });
     const openai = mockProvider('openai', async () => okResult({ text: 'via fallback' }));
-    const runner = new ProviderCallRunner(makeRouter([anthropic, openai]));
+    const runner = new ProviderCallRunner(
+      makeRouter([anthropic, openai], { maxAttemptsPerProvider: 1 }),
+    );
     const run = await runner.runForResult(
       callIntent({ providerMode: 'auto', requestedProvider: undefined }),
       callOptions(),
@@ -347,17 +392,53 @@ describe('ProviderCallRunner state machine', () => {
     });
     const openai = mockProvider('openai', async () => okResult({ text: 'via fallback' }));
 
-    const strictRunner = new ProviderCallRunner(makeRouter([anthropic, openai]));
+    const strictRunner = new ProviderCallRunner(makeRouter([anthropic, openai], { maxAttemptsPerProvider: 1 }));
     const strictRun = await strictRunner.runForResult(callIntent(), callOptions());
     expect(strictRun.outcome.kind).toBe('failed');
     expect(strictRun.outcome.attempts).toHaveLength(1);
 
     const optInRunner = new ProviderCallRunner(
-      makeRouter([anthropic, openai], { providerFallback: true }),
+      makeRouter([anthropic, openai], { providerFallback: true, maxAttemptsPerProvider: 1 }),
     );
     const optInRun = await optInRunner.runForResult(callIntent(), callOptions());
     expect(optInRun.outcome.kind).toBe('completed');
     expect(optInRun.outcome.attempts).toHaveLength(2);
+  });
+
+  it('providerFallback recovers when the explicitly requested provider is unregistered', async () => {
+    const savedKey = process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      let openaiCalls = 0;
+      const openai = mockProvider('openai', async () => {
+        openaiCalls++;
+        return okResult({ text: 'available fallback' });
+      });
+      const unavailableAnthropic = mockProvider(
+        'anthropic',
+        async () => {
+          throw new Error('must not run');
+        },
+        { models: [] },
+      );
+      const runner = new ProviderCallRunner(
+        makeRouter([unavailableAnthropic, openai], { providerFallback: true }),
+      );
+      const run = await runner.runForResult(
+        callIntent({ requestedProvider: 'claude-direct' }),
+        callOptions(),
+      );
+
+      expect(run.outcome.kind).toBe('completed');
+      expect(run.result?.text).toBe('available fallback');
+      expect(openaiCalls).toBe(1);
+      expect(run.outcome.attempts).toHaveLength(1);
+      expect(run.outcome.attempts[0].provider).toBe('openai');
+      expect(run.outcome.attempts[0].routeReason).toContain('preflight-provider-fallback');
+    } finally {
+      if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = savedKey;
+    }
   });
 
   it('never falls back after non-idempotent tool effects are committed', async () => {
@@ -397,6 +478,22 @@ describe('ProviderCallRunner state machine', () => {
     expect(run.outcome.attempts[1].routeReason).toContain('refusal-fallback');
   });
 
+  it('classifies a thrown refusal as refused and applies the same one-time fallback policy', async () => {
+    const refusal = classifyProviderError(new Error(REFUSAL_BANNER), 'anthropic', 'mock-model');
+    const anthropic = mockProvider('anthropic', async () => {
+      throw attachProviderFailure(new Error('provider was refused'), refusal);
+    });
+    const openai = mockProvider('openai', async () => okResult({ text: 'recovered' }));
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai],
+      { refusalFallback: true, maxAttemptsPerProvider: 1 },
+    ));
+    const run = await runner.runForResult(callIntent(), callOptions());
+    expect(run.outcome.kind).toBe('completed');
+    expect(run.outcome.attempts.map((attempt) => attempt.outcome)).toEqual(['refused', 'completed']);
+    expect(run.outcome.attempts[0].failure?.kind).toBe('policy_refusal');
+  });
+
   it('cancelled attempts are never retried or replayed elsewhere', async () => {
     const anthropic = mockProvider('anthropic', async () => {
       throw new Error('AbortError: aborted by caller');
@@ -433,7 +530,7 @@ describe('ProviderCallRunner state machine', () => {
     expect(run.outcome.attempts).toHaveLength(0);
   });
 
-  it('preserves the intentional model-based reroute to a supporting provider', async () => {
+  it('fails a strict provider/model mismatch instead of silently rerouting', async () => {
     const anthropic = mockProvider('anthropic', async () => okResult(), { models: ['mock-model'] });
     const openai = mockProvider('openai', async () => okResult({ text: 'rerouted' }), {
       models: ['other-model'],
@@ -443,9 +540,159 @@ describe('ProviderCallRunner state machine', () => {
       callIntent({ requestedModel: 'other-model', modelSource: 'explicit' }),
       callOptions({ model: 'other-model' }),
     );
+    expect(run.outcome.kind).toBe('failed');
+    expect(run.outcome.attempts).toHaveLength(0);
+    if (run.outcome.kind === 'failed') {
+      expect(run.outcome.failure.kind).toBe('capability_mismatch');
+      expect(run.outcome.failure.provider).toBe('anthropic');
+    }
+  });
+
+  it('preserves the initially resolved model and uses the next provider role default on fallback', async () => {
+    const seenModels: string[] = [];
+    const anthropic: ModelProvider = {
+      ...mockProvider('anthropic', async (options) => {
+        seenModels.push(options.model);
+        throw new Error('529 overloaded_error');
+      }, { models: ['claude-resolved'] }),
+      defaultModelForRole: () => 'claude-default',
+    };
+    const openai: ModelProvider = {
+      ...mockProvider('openai', async (options) => {
+        seenModels.push(options.model);
+        return okResult();
+      }, { models: ['gpt-default'] }),
+      defaultModelForRole: () => 'gpt-default',
+    };
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai],
+      { maxAttemptsPerProvider: 1 },
+    ));
+    const run = await runner.runForResult(
+      callIntent({ providerMode: 'auto', requestedProvider: undefined, requestedModel: undefined }),
+      callOptions({ model: 'claude-resolved' }),
+    );
+    expect(run.outcome.kind).toBe('completed');
+    expect(seenModels).toEqual(['claude-resolved', 'gpt-default']);
+    expect(run.outcome.attempts.map((attempt) => attempt.model)).toEqual(seenModels);
+  });
+
+  it('uses fine-grained fallback models without replacing the initial adversarial model', async () => {
+    const seenModels: string[] = [];
+    const anthropic = mockProvider('anthropic', async (options) => {
+      seenModels.push(options.model);
+      throw new Error('529 overloaded_error');
+    }, { models: ['claude-opus-adversarial'] });
+    const openai = mockProvider('openai', async (options) => {
+      seenModels.push(options.model);
+      return okResult();
+    }, { models: ['gpt-adversarial'] });
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai],
+      { maxAttemptsPerProvider: 1 },
+    ));
+    const run = await runner.runForResult(
+      callIntent({
+        providerMode: 'auto',
+        requestedProvider: undefined,
+        requestedModel: 'claude-opus-adversarial',
+        fallbackModels: { anthropic: 'claude-opus-adversarial', openai: 'gpt-adversarial' },
+      }),
+      callOptions({ model: 'claude-opus-adversarial' }),
+    );
+    expect(run.outcome.kind).toBe('completed');
+    expect(seenModels).toEqual(['claude-opus-adversarial', 'gpt-adversarial']);
+  });
+
+  it('honors providerFallback for a strict preflight model mismatch', async () => {
+    let anthropicCalls = 0;
+    const anthropic = mockProvider('anthropic', async () => {
+      anthropicCalls++;
+      return okResult();
+    }, { models: ['claude-only'] });
+    const openai = mockProvider('openai', async () => okResult({ text: 'rerouted' }), {
+      models: ['gpt-only'],
+    });
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai],
+      { providerFallback: true },
+    ));
+    const run = await runner.runForResult(
+      callIntent({ requestedModel: 'gpt-only', modelSource: 'explicit' }),
+      callOptions({ model: 'gpt-only' }),
+    );
+    expect(run.outcome.kind).toBe('completed');
+    expect(anthropicCalls).toBe(0);
+    expect(run.outcome.attempts[0].provider).toBe('openai');
+    expect(run.outcome.attempts[0].routeReason).toContain('preflight-model-fallback');
+  });
+
+  it('honors providerFallback for a strict preflight capability mismatch', async () => {
+    let anthropicCalls = 0;
+    const anthropic = mockProvider('anthropic', async () => {
+      anthropicCalls++;
+      return okResult();
+    });
+    const openai: ModelProvider = {
+      ...mockProvider('openai', async () => okResult({ text: 'tool-capable' })),
+      supportsCustomTools: () => true,
+    };
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai],
+      { providerFallback: true },
+    ));
+    const run = await runner.runForResult(
+      callIntent({ requirements: { customTools: true } }),
+      callOptions(),
+    );
+    expect(run.outcome.kind).toBe('completed');
+    expect(anthropicCalls).toBe(0);
+    expect(run.outcome.attempts[0].provider).toBe('openai');
+    expect(run.outcome.attempts[0].routeReason).toContain('preflight-capability-fallback');
+  });
+
+  it('fails before invocation when a required capability is unavailable', async () => {
+    let calls = 0;
+    const anthropic = mockProvider('anthropic', async () => {
+      calls++;
+      return okResult();
+    });
+    const runner = new ProviderCallRunner(makeRouter([anthropic]));
+    const run = await runner.runForResult(
+      callIntent({ requirements: { structuredOutput: true } }),
+      callOptions({ outputSchema: { type: 'object' } }),
+    );
+    expect(run.outcome.kind).toBe('failed');
+    expect(run.outcome.attempts).toHaveLength(0);
+    expect(calls).toBe(0);
+    if (run.outcome.kind === 'failed') {
+      expect(run.outcome.failure.kind).toBe('capability_mismatch');
+    }
+  });
+
+  it('auto mode selects an alternate provider that satisfies hard requirements', async () => {
+    let anthropicCalls = 0;
+    const anthropic = mockProvider('anthropic', async () => {
+      anthropicCalls++;
+      return okResult();
+    });
+    const openai: ModelProvider = {
+      ...mockProvider('openai', async () => okResult({ text: 'structured' })),
+      supportsStructuredOutput: () => true,
+    };
+    const runner = new ProviderCallRunner(makeRouter([anthropic, openai]));
+    const run = await runner.runForResult(
+      callIntent({
+        providerMode: 'auto',
+        requestedProvider: undefined,
+        requirements: { structuredOutput: true },
+      }),
+      callOptions({ outputSchema: { type: 'object' } }),
+    );
     expect(run.outcome.kind).toBe('completed');
     expect(run.outcome.attempts[0].provider).toBe('openai');
-    expect(run.outcome.attempts[0].routeReason).toBe('model-reroute');
+    expect(run.outcome.attempts[0].routeReason).toContain('auto-capability-selection');
+    expect(anthropicCalls).toBe(0);
   });
 
   it('never falls back when a non-idempotent call THROWS after the provider was attempted', async () => {
@@ -479,6 +726,8 @@ describe('ProviderCallRunner state machine', () => {
   });
 
   it('a post-processing error is failed-terminal: exactly one outcome, one attempt, no re-execution', async () => {
+    const ledger = new AttemptLedger();
+    setAttemptLedger(ledger);
     let calls = 0;
     // The result's `text` getter throws when refusal detection reads it —
     // an internal post-processing failure AFTER the provider returned.
@@ -509,6 +758,71 @@ describe('ProviderCallRunner state machine', () => {
     expect(run.outcome.attempts[0].outcome).toBe('completed');
     expect(calls).toBe(1);
     expect(run.error?.message).toContain('poisoned getter');
+    expect(extractProviderFailure(run.error)?.kind).toBe('provider_internal');
+    expect(summarizeAttemptLedger(ledger).failuresByKind.provider_internal).toBe(1);
+  });
+
+  it('does not reread a poisoned toolCalls getter while failing post-processing', async () => {
+    let toolCallReads = 0;
+    const poisoned = {
+      ...okResult(),
+      get toolCalls(): ModelCallResult['toolCalls'] {
+        toolCallReads++;
+        throw new Error('poisoned toolCalls getter');
+      },
+    } as ModelCallResult;
+    const anthropic = mockProvider('anthropic', async () => poisoned);
+    const runner = new ProviderCallRunner(
+      makeRouter([anthropic], { maxAttemptsPerProvider: 3, providerFallback: true }),
+    );
+
+    const run = await runner.runForResult(
+      callIntent({ sideEffectClass: 'non-idempotent' }),
+      callOptions(),
+    );
+
+    expect(run.outcome.kind).toBe('failed');
+    expect(run.outcome.attempts).toHaveLength(1);
+    expect(run.outcome.attempts[0]).toMatchObject({
+      outcome: 'completed',
+      toolEffectsCommitted: true,
+    });
+    expect(toolCallReads).toBe(1);
+    expect(extractProviderFailure(run.error)?.kind).toBe('provider_internal');
+  });
+
+  it('records requested and provider-effective effort separately', async () => {
+    const anthropic: ModelProvider = {
+      ...mockProvider('anthropic', async () => okResult()),
+      effectiveEffort: (_model, requested) => requested === 'max' ? 'high' : requested,
+    };
+    const runner = new ProviderCallRunner(makeRouter([anthropic]));
+
+    const run = await runner.runForResult(
+      callIntent(),
+      callOptions({ effort: 'max' }),
+    );
+
+    expect(run.outcome.kind).toBe('completed');
+    expect(run.outcome.attempts[0].requestedEffort).toBe('max');
+    expect(run.outcome.attempts[0].effectiveEffort).toBe('high');
+  });
+
+  it('records effective effort as null without failing a best-effort request', async () => {
+    const anthropic: ModelProvider = {
+      ...mockProvider('anthropic', async () => okResult()),
+      effectiveEffort: () => null,
+    };
+    const runner = new ProviderCallRunner(makeRouter([anthropic]));
+
+    const run = await runner.runForResult(
+      callIntent(),
+      callOptions({ effort: 'low' }),
+    );
+
+    expect(run.outcome.kind).toBe('completed');
+    expect(run.outcome.attempts[0].requestedEffort).toBe('low');
+    expect(run.outcome.attempts[0].effectiveEffort).toBeNull();
   });
 
   it('a throwing adapter classifier degrades to provider_internal instead of escaping', async () => {
@@ -556,7 +870,7 @@ describe('ProviderCallRunner state machine', () => {
         makeRouter([anthropic], { providerOverrides: { hunter: 'claude-direct' } }),
       );
       const run = await runner.runForResult(
-        callIntent({ providerMode: 'auto', requestedProvider: undefined }),
+        callIntent({ providerMode: 'strict', requestedProvider: undefined }),
         callOptions(),
       );
       expect(run.outcome.kind).toBe('failed');

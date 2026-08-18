@@ -1056,11 +1056,11 @@ export interface AuditContext {
   hunterSurfaceIntents?: Record<string, HunterSurfaceIntent>;
   /** Lightweight notes about asymmetric or missing regression coverage in loaded tests. */
   testGapHints?: string[];
-  /** Retrieved structured memory context for hunters. */
+  /** @deprecated Historical material is never injected into audit prompts. */
   huntMemoryContext?: string;
-  /** Retrieved attack-memory context with probe recipes, still-smells, and runtime blockers. */
+  /** @deprecated Historical material is never injected into audit prompts. */
   attackMemoryContext?: string;
-  /** Memory-derived runtime policy adjustments. */
+  /** @deprecated Historical material never changes routing, severity, or suppression. */
   memoryPolicy?: MemoryPolicy;
   /** Vulnerability hypotheses from semantic detector (graph-traversal). */
   hypotheses?: import('../context/semantic-detector.js').VulnerabilityHypothesis[];

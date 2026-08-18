@@ -961,7 +961,7 @@ function pass5StateAccessExtraction(files: FileContent[], functions: FunctionSco
  * Main Call Graph Extraction — Multi-Pass approach.
  * Orchestrates all five passes in sequence.
  */
-function extractCallGraph(files: FileContent[]): CallGraph {
+export function extractCallGraph(files: FileContent[]): CallGraph {
   // Pass 1: Structure Extraction
   const functions = pass1StructureExtraction(files);
 

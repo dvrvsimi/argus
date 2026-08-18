@@ -23,6 +23,7 @@ import { homedir } from 'os';
 import { join, resolve } from 'path';
 import {
   getRouter,
+  defaultKimiModel,
   AnthropicProvider,
   ProviderCallRunner,
   errorFromFailure,
@@ -38,22 +39,18 @@ import {
 } from '../providers/index.js';
 import { normalizePolicyStopReason } from '../providers/refusal.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
+import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
 
 // ─── Audit-Scoped Repository Access Policy (roadmap §1.3) ────────────────────
 //
-// Module-level policy set by the orchestrator immediately after scope
-// resolution, mirroring the other audit-scoped singletons in this module
-// (provider instance, research-context cache). Every embedded audit model
-// call — recon, hunters, falsifier — flows through agentCall/agentCallRouted
-// below and inherits the policy, so providers can enforce scope in their
-// filesystem tools without each call site threading it through.
+// The orchestrator stores this binding in AuditRuntimeState. The module-level
+// slot below remains only for standalone calls/tests outside an audit context.
+// Every embedded audit model call inherits the async-local policy so providers
+// can enforce scope without sharing it with concurrent audits.
 //
-// LIFETIME: the policy is process-global, and Argus supports ONE audit at a
-// time per process. The orchestrator clears it in a `finally` via
-// clearRepositoryAccessPolicy() so a later standalone call can never inherit
-// a previous audit's scope. As a tripwire for missed cleanup (and for
-// concurrent-audit misuse, which is NOT supported), agentCall/agentCallRouted
-// throw when the attached policy's root does not match the call's cwd.
+// LIFETIME: audit-local bindings live for one async audit context and are
+// cleared in its `finally`. The root check below remains a fail-closed tripwire
+// for stale standalone bindings and incorrect call cwd values.
 
 let currentAccessPolicy: RepositoryAccessPolicy | null = null;
 
@@ -62,6 +59,11 @@ let currentAccessPolicy: RepositoryAccessPolicy | null = null;
  * filesystem tools for all subsequent audit calls in this process.
  */
 export function setRepositoryAccessPolicy(policy: RepositoryAccessPolicy | null): void {
+  const auditState = getAuditRuntimeState();
+  if (auditState) {
+    auditState.accessPolicy = policy;
+    return;
+  }
   currentAccessPolicy = policy;
 }
 
@@ -71,11 +73,18 @@ export function setRepositoryAccessPolicy(policy: RepositoryAccessPolicy | null)
  * crashed audit) never inherit stale scope state.
  */
 export function clearRepositoryAccessPolicy(): void {
+  const auditState = getAuditRuntimeState();
+  if (auditState) {
+    auditState.accessPolicy = null;
+    return;
+  }
   currentAccessPolicy = null;
 }
 
 /** Visible for tests/diagnostics: the currently attached policy, if any. */
 export function getRepositoryAccessPolicy(): RepositoryAccessPolicy | null {
+  const auditState = getAuditRuntimeState();
+  if (auditState) return auditState.accessPolicy ?? null;
   return currentAccessPolicy;
 }
 
@@ -92,7 +101,7 @@ export function getRepositoryAccessPolicy(): RepositoryAccessPolicy | null {
 export function resolveAccessPolicyForCall(
   options: Pick<AgentCallOptions, 'cwd' | 'callName'>,
 ): RepositoryAccessPolicy | undefined {
-  const policy = currentAccessPolicy;
+  const policy = getRepositoryAccessPolicy();
   if (!policy) return undefined;
   if (options.cwd) {
     const callRoot = resolve(options.cwd);
@@ -105,8 +114,8 @@ export function resolveAccessPolicyForCall(
       const message =
         `[SCOPE] Stale repository access policy detected: attached policy is rooted at ` +
         `${policyRoot} but call '${options.callName}' runs with cwd ${callRoot}. ` +
-        `This means a previous audit's policy was never cleared (or two audits share ` +
-        `this process, which is not supported). Refusing to run the call under the ` +
+        `This means a stale standalone binding or incorrect audit cwd was used. ` +
+        `Refusing to run the call under the ` +
         `wrong scope.`;
       console.error(message);
       throw new Error(message);
@@ -151,6 +160,13 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
     hunter_adversarial: 'gpt-5',
     validator: 'gpt-5',
     falsifier: 'gpt-5',
+  },
+  kimi: {
+    recon: 'kimi-k3',
+    hunter: 'kimi-k3',
+    hunter_adversarial: 'kimi-k3',
+    validator: 'kimi-k3',
+    falsifier: 'kimi-k3',
   },
   codex: {
     recon: 'gpt-5.4-mini',
@@ -250,6 +266,11 @@ function getEnvModelOverride(role: ModelRole): string | undefined {
   return process.env[specificKey] ?? process.env.ARGUS_MODEL;
 }
 
+function kimiDefaultModelForRole(role: ModelRole): string {
+  const lane = role === 'hunter_adversarial' ? 'ADVERSARIAL' : role.toUpperCase();
+  return process.env[`ARGUS_KIMI_MODEL_${lane}`]?.trim() || defaultKimiModel();
+}
+
 /**
  * Resolve the concrete model name for a role.
  *
@@ -271,6 +292,9 @@ export function resolveModelForRole(role: ModelRole): string {
   const provider = router.getProviderForRole(modelRoleToProviderRole(role)).name;
   if (provider === 'codex') {
     return pickSupportedCodexModel(role);
+  }
+  if (provider === 'kimi') {
+    return kimiDefaultModelForRole(role);
   }
   if (provider === 'openai' || provider === 'claude-direct') {
     return PROVIDER_DEFAULT_MODELS[provider][role];
@@ -307,10 +331,18 @@ export interface AgentCallOptions {
   cacheableUserPrefix?: string;
   /** Which model to use. */
   model: string;
+  /**
+   * Whether `model` is pinned across providers or is the already-resolved
+   * default for this call's role. Environment overrides are inferred as
+   * explicit; programmatic callers can set this when pinning a model.
+   */
+  modelSource?: 'explicit' | 'role-default';
   /** System prompt for this call. */
   systemPrompt: string;
   /** Identifier for this call (used in span names, NOT the system prompt). */
   callName: string;
+  /** Explicit routing/accounting role. Prefer this over call-name inference. */
+  providerRole?: ProviderRole;
   /** MCP servers to attach (e.g., the finding reporter tool). */
   mcpServers?: Record<string, McpSdkServerConfig>;
   /** Provider-agnostic custom tools. */
@@ -515,6 +547,8 @@ export async function agentCall(
  * Set ARGUS_USE_ROUTER=true to use the multi-provider router.
  */
 export function isRouterEnabled(): boolean {
+  const auditState = getAuditRuntimeState();
+  if (auditState) return auditState.routerEnabled;
   return process.env.ARGUS_USE_ROUTER === 'true';
 }
 
@@ -528,11 +562,37 @@ export function isDirectModeEnabled(): boolean {
  */
 function inferRole(callName: string): ProviderRole {
   const lower = callName.toLowerCase();
-  if (lower.includes('recon')) return 'recon';
+  if (lower.includes('recon') || lower.includes('synthesis')) return 'recon';
   if (lower.includes('hunter')) return 'hunter';
   if (lower.includes('falsif')) return 'falsifier';
   if (lower.includes('valid')) return 'validator';
   return 'hunter'; // Default to hunter for unmatched calls
+}
+
+/** Resolve the routing role, preferring an explicit caller-supplied value. */
+export function providerRoleForCall(
+  options: Pick<AgentCallOptions, 'callName' | 'providerRole'>,
+): ProviderRole {
+  return options.providerRole ?? inferRole(options.callName);
+}
+
+/**
+ * Classify replay safety for the complete call. MCP servers are conservative
+ * because their tool metadata is opaque here. Custom tools must opt into a
+ * replay-safe effect; missing metadata is non-idempotent by default.
+ */
+export function sideEffectClassForCall(
+  options: Pick<AgentCallOptions, 'mcpServers' | 'customTools' | 'cwd'>,
+): CallIntent['sideEffectClass'] {
+  const hasMcpServers =
+    options.mcpServers !== undefined && Object.keys(options.mcpServers).length > 0;
+  const customTools = options.customTools ?? [];
+  const hasPossiblyNonIdempotentCustomTool = customTools.some(
+    (tool) => (tool.effect ?? 'non-idempotent') === 'non-idempotent',
+  );
+  if (hasMcpServers || hasPossiblyNonIdempotentCustomTool) return 'non-idempotent';
+  if (customTools.length > 0 || options.cwd) return 'idempotent';
+  return 'none';
 }
 
 // ─── Typed-outcome wiring (roadmap §2.2–§2.3) ────────────────────────────────
@@ -551,9 +611,19 @@ function buildCallIntent(
   options: AgentCallOptions,
   routing: { providerMode: 'strict' | 'auto'; requestedProvider?: Exclude<ProviderName, 'auto'> },
 ): CallIntent {
-  const role = inferRole(options.callName);
-  const envModel =
-    process.env[`ARGUS_${role.toUpperCase()}_MODEL`] ?? process.env.ARGUS_MODEL;
+  const role = providerRoleForCall(options);
+  const lowerCallName = options.callName.toLowerCase();
+  const modelRole: ModelRole = role === 'hunter' && lowerCallName.includes('adversarial')
+    ? 'hunter_adversarial'
+    : role;
+  const explicitModel = lowerCallName.includes('poc')
+    ? process.env.ARGUS_POC_MODEL ?? getEnvModelOverride(modelRole)
+    : getEnvModelOverride(modelRole);
+  const modelSource = options.modelSource ?? (
+    explicitModel !== undefined && explicitModel === options.model
+      ? 'explicit'
+      : 'role-default'
+  );
   const hasMcpServers =
     options.mcpServers !== undefined && Object.keys(options.mcpServers).length > 0;
   const hasCustomTools = (options.customTools?.length ?? 0) > 0;
@@ -562,17 +632,37 @@ function buildCallIntent(
     providerMode: routing.providerMode,
     ...(routing.requestedProvider ? { requestedProvider: routing.requestedProvider } : {}),
     requestedModel: options.model,
-    modelSource: envModel ? 'explicit' : 'role-default',
+    modelSource,
+    ...(modelSource === 'role-default'
+      ? {
+          fallbackModels: {
+            anthropic: PROVIDER_DEFAULT_MODELS.anthropic[modelRole],
+            openai: PROVIDER_DEFAULT_MODELS.openai[modelRole],
+            kimi: kimiDefaultModelForRole(modelRole),
+            codex: pickSupportedCodexModel(modelRole),
+            'claude-direct': PROVIDER_DEFAULT_MODELS['claude-direct'][modelRole],
+          },
+        }
+      : {}),
     requirements: {
-      ...(options.outputSchema ? { structuredOutput: true } : {}),
-      ...(hasCustomTools || hasMcpServers ? { customTools: true } : {}),
-      ...(options.cwd ? { nativeFileInspection: true } : {}),
-      ...(options.effort ? { effort: options.effort } : {}),
+      // Anthropic's Agent SDK cannot combine outputFormat with an active tool
+      // loop. In that mode outputSchema remains a parser/prompt contract rather
+      // than a hard transport capability.
+      ...(options.outputSchema && !hasInteractiveTooling(options)
+        ? { structuredOutput: true }
+        : {}),
+      ...(hasCustomTools ? { customTools: true } : {}),
+      ...(hasMcpServers ? { mcpServers: true } : {}),
+      ...(options.cwd && process.env.ARGUS_CODEX_NATIVE_MODE === 'true'
+        ? { nativeFileInspection: true }
+        : {}),
+      // Normal pipeline effort is best-effort. The runner still records the
+      // requested and provider-effective values (including effective=null),
+      // but a model such as Claude Haiku must not fail recon merely because
+      // it has no explicit effort knob. Handcrafted CallIntents may declare a
+      // hard `requirements.effort` when exact effort control is mandatory.
     },
-    // MCP tools (report_finding) commit audit state; file/custom tools are
-    // reads. Once a non-idempotent call commits tool effects the runner must
-    // not fall back (roadmap §2.3).
-    sideEffectClass: hasMcpServers ? 'non-idempotent' : hasCustomTools || options.cwd ? 'idempotent' : 'none',
+    sideEffectClass: sideEffectClassForCall(options),
   };
 }
 
@@ -607,11 +697,11 @@ export async function agentCallRouted(
   tracer?: Tracer,
   parentSpanId?: string,
 ): Promise<AgentCallResult> {
-  // getRouter() reuses the existing singleton. initRouterFromEnv() should be
-  // called once at startup (in the orchestrator), not on every call.
+  // getRouter() reuses the router initialized once by the audit entrypoint;
+  // individual calls never rebuild configuration from ambient state.
   const accessPolicy = resolveAccessPolicyForCall(options);
   const router = getRouter();
-  const role = inferRole(options.callName);
+  const role = providerRoleForCall(options);
 
   // Construct allowedTools the same way as agentCall:
   // Both MCP tool names and built-in tool names must be included

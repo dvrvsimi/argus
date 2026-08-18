@@ -13,8 +13,8 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { mkdir, readFile, readdir, realpath, writeFile, stat } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { mkdtemp, readFile, readdir, realpath, rm, writeFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -24,17 +24,30 @@ import {
 } from './slot-graph-types.js';
 import { mergeSlotGraphs, type CrossTreeOptions } from './cross-tree-slot-graph.js';
 import { runtimePath } from '../runtime/paths.js';
+import {
+  isRuntimeArtifactPath,
+  readContainedTextFile,
+} from '../context/scope-resolver.js';
+import { extractSolidityImportSpecifiers } from '../context/source-imports.js';
 import { writeFileAtomically } from '../utils/atomic-file.js';
-import { sanitizedTargetEnv } from '../utils/child-env.js';
+import { sanitizedTargetEnvFor } from '../utils/child-env.js';
+import { envPositiveInt } from '../utils/env.js';
 import { runTargetProcess } from '../utils/subprocess.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
 
 const SCRIPT_REL_PATH = 'scripts/slither-slot-graph.py';
 const PROBE_REL_PATH = 'scripts/slither-api-probe.py';
+const DEFAULT_STATIC_PROBE_TIMEOUT_MS = 10_000;
+const MAX_CACHE_SOURCE_BYTES = 4 * 1024 * 1024;
+
+/** Timeout shared by lightweight host-tool version/static probes. */
+export function staticProbeTimeoutMs(): number {
+  return envPositiveInt('ARGUS_STATIC_PROBE_TIMEOUT_MS') ?? DEFAULT_STATIC_PROBE_TIMEOUT_MS;
+}
 
 /** Environment for lightweight toolchain version probes (roadmap §3.3). */
 function versionProbeEnv(executionContext?: TargetExecutionContext): NodeJS.ProcessEnv {
-  return executionContext?.envFor('slither') ?? sanitizedTargetEnv();
+  return executionContext?.envFor('slither') ?? sanitizedTargetEnvFor('slither');
 }
 
 /**
@@ -91,7 +104,7 @@ export async function detectSolcVersion(executionContext?: TargetExecutionContex
     command: 'solc',
     args: ['--version'],
     env: versionProbeEnv(executionContext),
-    timeoutMs: 10_000,
+    timeoutMs: staticProbeTimeoutMs(),
   });
   if (probe.status !== 'ok') return 'unknown';
   const m = probe.stdout.match(/Version:\s*([^\s]+)/);
@@ -153,7 +166,7 @@ export async function resolveHostSolcVersion(executionContext?: TargetExecutionC
     command: 'solc-select',
     args: ['versions'],
     env: versionProbeEnv(executionContext),
-    timeoutMs: 10_000,
+    timeoutMs: staticProbeTimeoutMs(),
   });
   if (probe.status !== 'ok') {
     hostSolcVersionCache = '';
@@ -197,7 +210,7 @@ export async function buildSlitherEnv(
   if (executionContext) {
     return executionContext.envFor('slither', { compilerVersion: solc || undefined });
   }
-  return sanitizedTargetEnv(solc ? { SOLC_VERSION: solc } : {});
+  return sanitizedTargetEnvFor('slither', solc ? { SOLC_VERSION: solc } : {});
 }
 
 /** Best-effort slither version via `slither --version` (roadmap §3.3:
@@ -216,7 +229,7 @@ export async function detectSlitherVersion(
       command: bin,
       args: ['--version'],
       env: versionProbeEnv(executionContext),
-      timeoutMs: 10_000,
+      timeoutMs: staticProbeTimeoutMs(),
     });
     if (probe.status !== 'ok') continue;
     const trimmed = probe.stdout.trim();
@@ -358,6 +371,9 @@ export interface LoadOptions {
   /** Audit-scoped execution context (roadmap §3.1): the extractor and probe
    * run with the per-audit home/scratch dirs when provided. */
   executionContext?: TargetExecutionContext;
+  /** Containment boundary for compilation dependencies. Multi-tree loads set
+   * this to the parent audit root so sibling remappings can join cache identity. */
+  dependencyBoundary?: string;
 }
 
 export interface LoadResult {
@@ -401,7 +417,8 @@ export function normalizeRepoRelativeScopeFile(repoPath: string, value: string):
   if (!fromRoot || fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
     return null;
   }
-  return toPosix(fromRoot);
+  const repoRelative = toPosix(fromRoot);
+  return isRuntimeArtifactPath(repoRelative) ? null : repoRelative;
 }
 
 function normalizedScopeFiles(opts: LoadOptions): { files?: string[]; invalid: string[] } {
@@ -448,8 +465,15 @@ export async function validateRepoScopeFiles(
   return { files: lexical.files, invalid: [...new Set(invalid)] };
 }
 
-async function sourceInputsForCache(opts: LoadOptions): Promise<string[]> {
-  const sources: string[] = [];
+interface CacheSourceInput {
+  id: string;
+  fingerprint: string;
+}
+
+async function sourceInputsForCache(
+  opts: LoadOptions,
+): Promise<{ inputs: CacheSourceInput[]; cacheSafe: boolean }> {
+  const sourceCandidates: string[] = [];
   const walk = async (absDir: string, relDir: string): Promise<void> => {
     let entries;
     try {
@@ -461,18 +485,142 @@ async function sourceInputsForCache(opts: LoadOptions): Promise<string[]> {
       if (entry.isSymbolicLink()) continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (entry.name.startsWith('.') || NON_SOURCE_SUBTREE_DIRS.has(entry.name)) continue;
+        if (
+          entry.name.startsWith('.') ||
+          NON_SOURCE_SUBTREE_DIRS.has(entry.name) ||
+          isRuntimeArtifactPath(rel)
+        ) continue;
         await walk(resolve(absDir, entry.name), rel);
       } else if (entry.isFile() && /\.sol$/i.test(entry.name)) {
-        sources.push(toPosix(rel));
+        sourceCandidates.push(resolve(absDir, entry.name));
       }
     }
   };
-  await walk(opts.repoPath, '');
-  // Hash the full Solidity compilation tree, not only primary audit targets.
-  // A changed imported library/remapping dependency can alter Slither IR while
-  // the explicitly scoped entry files remain byte-identical.
-  return [...new Set([...sources, ...(opts.scopeFiles ?? []).map(toPosix)])].sort();
+  if (opts.scopeFiles && opts.scopeFiles.length > 0) {
+    sourceCandidates.push(...opts.scopeFiles.map((file) => resolve(opts.repoPath, file)));
+  } else {
+    await walk(opts.repoPath, '');
+  }
+
+  const boundary = resolve(opts.dependencyBoundary ?? opts.repoPath);
+  const boundaryReal = await realpath(boundary).catch(() => boundary);
+  const remappings = await loadCacheRemappings(opts.repoPath);
+  const queue = [...sourceCandidates];
+  const seenRealPaths = new Set<string>();
+  const inputs: CacheSourceInput[] = [];
+  let cacheSafe = true;
+
+  while (queue.length > 0) {
+    const candidate = queue.shift()!;
+    let candidateReal: string;
+    try {
+      candidateReal = await realpath(candidate);
+      const info = await stat(candidateReal);
+      if (!info.isFile()) continue;
+    } catch {
+      const missingId = toPosix(relative(boundary, candidate));
+      inputs.push({ id: missingId, fingerprint: '<missing>' });
+      continue;
+    }
+    const fromBoundary = relative(boundaryReal, candidateReal);
+    if (
+      !fromBoundary ||
+      fromBoundary === '..' ||
+      fromBoundary.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) ||
+      isAbsolute(fromBoundary) ||
+      isRuntimeArtifactPath(fromBoundary)
+    ) continue;
+    if (seenRealPaths.has(candidateReal)) continue;
+    seenRealPaths.add(candidateReal);
+
+    const sourceRead = await readContainedTextFile(boundaryReal, toPosix(fromBoundary), {
+      maxBytes: MAX_CACHE_SOURCE_BYTES,
+      allowContainedSymlinks: true,
+    });
+    if (!sourceRead.ok) {
+      // Never reuse or persist a cache entry whose full source/dependency
+      // corpus could not be content-hashed. Extraction may still proceed.
+      cacheSafe = false;
+      inputs.push({
+        id: toPosix(fromBoundary),
+        fingerprint: `<${sourceRead.reason}:${sourceRead.size ?? 'unknown'}>`,
+      });
+      continue;
+    }
+    inputs.push({ id: toPosix(fromBoundary), fingerprint: sourceRead.sha256 });
+    for (const specifier of extractSolidityImportSpecifiers(sourceRead.content)) {
+      const dependency = await resolveCacheImport(
+        specifier,
+        candidateReal,
+        opts.repoPath,
+        boundaryReal,
+        remappings,
+      );
+      if (dependency && !seenRealPaths.has(dependency)) queue.push(dependency);
+    }
+  }
+
+  return { inputs: inputs.sort((a, b) => a.id.localeCompare(b.id)), cacheSafe };
+}
+
+async function loadCacheRemappings(repoPath: string): Promise<Array<{ from: string; to: string }>> {
+  const remappings: Array<{ from: string; to: string }> = [];
+  const add = (raw: string): void => {
+    const value = raw.trim();
+    const separator = value.indexOf('=');
+    if (!value || value.startsWith('#') || separator <= 0) return;
+    remappings.push({ from: value.slice(0, separator), to: value.slice(separator + 1) });
+  };
+  const text = await readContainedTextFile(repoPath, 'remappings.txt', { maxBytes: 1024 * 1024 });
+  if (text.ok) text.content.split('\n').forEach(add);
+  const foundry = await readContainedTextFile(repoPath, 'foundry.toml', { maxBytes: 1024 * 1024 });
+  if (foundry.ok) {
+    for (const array of foundry.content.matchAll(/\bremappings\s*=\s*\[([\s\S]*?)\]/g)) {
+      for (const value of array[1].matchAll(/(["'])(.*?)\1/g)) add(value[2]);
+    }
+  }
+  return remappings.sort((a, b) => b.from.length - a.from.length);
+}
+
+async function resolveCacheImport(
+  specifier: string,
+  importingFile: string,
+  repoPath: string,
+  boundaryReal: string,
+  remappings: Array<{ from: string; to: string }>,
+): Promise<string | null> {
+  const candidates: string[] = [];
+  if (specifier.startsWith('.')) {
+    candidates.push(resolve(dirname(importingFile), specifier));
+  } else {
+    const remapping = remappings.find((entry) => specifier.startsWith(entry.from));
+    if (remapping) {
+      candidates.push(resolve(repoPath, remapping.to, specifier.slice(remapping.from.length)));
+    }
+    candidates.push(
+      resolve(repoPath, specifier),
+      resolve(repoPath, 'node_modules', specifier),
+      resolve(repoPath, 'lib', specifier),
+    );
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const candidateReal = await realpath(candidate);
+      const fromBoundary = relative(boundaryReal, candidateReal);
+      if (
+        !fromBoundary ||
+        fromBoundary === '..' ||
+        fromBoundary.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) ||
+        isAbsolute(fromBoundary) ||
+        isRuntimeArtifactPath(fromBoundary)
+      ) continue;
+      if ((await stat(candidateReal)).isFile()) return candidateReal;
+    } catch {
+      // Try the next resolution strategy.
+    }
+  }
+  return null;
 }
 
 /** Compute the stable cache key for a (repo, source, scope, toolchain) tuple.
@@ -495,7 +643,7 @@ async function computeCacheKey(
   scriptPath: string,
   slitherVersion: string,
   solcVersion: string,
-): Promise<string> {
+): Promise<{ key: string; cacheSafe: boolean }> {
   const h = createHash('sha256');
   h.update('argus-slot-graph-v2');
   h.update('\0');
@@ -507,25 +655,18 @@ async function computeCacheKey(
   }
   h.update('\0scope-files\0');
   const sourceInputs = await sourceInputsForCache(opts);
-  for (const f of sourceInputs) {
-    h.update(f);
+  for (const source of sourceInputs.inputs) {
+    h.update(source.id);
     h.update('\0');
-    try {
-      h.update(await readFile(resolve(opts.repoPath, f)));
-    } catch {
-      h.update('<missing>');
-    }
+    h.update(source.fingerprint);
     h.update('\0');
   }
   h.update('\0build-config\0');
   for (const config of ['foundry.toml', 'remappings.txt', 'hardhat.config.ts', 'hardhat.config.js', 'package.json']) {
     h.update(config);
     h.update('\0');
-    try {
-      h.update(await readFile(resolve(opts.repoPath, config)));
-    } catch {
-      h.update('<missing>');
-    }
+    const configRead = await readContainedTextFile(opts.repoPath, config, { maxBytes: 2 * 1024 * 1024 });
+    h.update(configRead.ok ? configRead.content : `<${configRead.reason}>`);
     h.update('\0');
   }
   h.update('\0toolchain\0');
@@ -538,7 +679,7 @@ async function computeCacheKey(
   } catch {
     // Missing script falls through to spawn() which will surface the error.
   }
-  return h.digest('hex').slice(0, 24);
+  return { key: h.digest('hex').slice(0, 24), cacheSafe: sourceInputs.cacheSafe };
 }
 
 function cachePath(opts: LoadOptions, key: string): string {
@@ -584,7 +725,6 @@ async function writeCache(path: string, artifact: SlotGraphArtifact): Promise<vo
 async function runExtractor(
   opts: LoadOptions,
   scriptPath: string,
-  cacheDirAbs: string,
   pythonBinOverride?: string,
 ): Promise<LoaderOutcome> {
   const args = [scriptPath, opts.repoPath];
@@ -595,109 +735,114 @@ async function runExtractor(
   // sidecar so the Python script can mmap-style read it instead of
   // bloating the CLI arg vector (some shells / OS impose argv length
   // limits ~256KB; a large monorepo's loaded-file list can exceed that).
-  let scopeFilePath: string | undefined;
-  if (opts.scopeFiles && opts.scopeFiles.length > 0) {
-    await mkdir(cacheDirAbs, { recursive: true });
-    const scopeDigest = createHash('sha256')
-      .update(opts.scopeFiles.map(toPosix).sort().join('\n'))
-      .digest('hex')
-      .slice(0, 16);
-    scopeFilePath = resolve(cacheDirAbs, `scope-files-${scopeDigest}.json`);
-    await writeFile(
-      scopeFilePath,
-      JSON.stringify(opts.scopeFiles.map((p) => p.replace(/\\/g, '/'))),
-      'utf-8',
-    );
-    args.push('--scope-file', scopeFilePath);
-  }
-  const pythonBin = pythonBinOverride ?? await detectPythonBin(opts.pythonBin);
-  const timeoutMs = opts.timeoutMs ?? 10 * 60 * 1000;
-  const extractorEnv = await buildSlitherEnv(opts.executionContext);
-
-  // Roadmap §3.3: absolute executable resolution, hard deadline with
-  // process-group kill (the extractor spawns solc children), and bounded
-  // capture — stdout carries the artifact JSON, so it uses the capped `full`
-  // mode rather than the rolling diagnostic tail.
-  const startedAt = Date.now();
-  const proc = await runTargetProcess({
-    command: pythonBin,
-    args,
-    env: extractorEnv,
-    timeoutMs,
-    capture: 'full',
-  });
-
-  if (proc.status === 'spawn-error' || proc.status === 'startup-timeout') {
-    // spawn-error means the resolved python wasn't found/executable at all.
-    return {
-      ok: false,
-      failure: { reason: 'extractor-failed', detail: proc.error ?? `${pythonBin} not found on PATH` },
-    };
-  }
-  if (proc.status === 'timeout') {
-    return {
-      ok: false,
-      failure: { reason: 'timeout', detail: `extractor exceeded ${timeoutMs}ms` },
-    };
-  }
-  const stderr = proc.stderr;
-  if (proc.code !== 0) {
-    // The script emits its structured-error JSON on stderr; if we can
-    // parse it we surface the typed reason. Otherwise it's generic.
-    let detail = stderr.trim() || `extractor exited with code ${proc.code}`;
-    let reason: LoadFailure['reason'] = 'extractor-failed';
-    try {
-      const errObj = JSON.parse(stderr) as { error?: string; detail?: string };
-      if (errObj.error === 'slither-not-installed') {
-        reason = 'slither-not-installed';
-        detail = errObj.detail ?? 'slither python package not importable';
-      } else if (errObj.detail) {
-        detail = errObj.detail;
-      }
-    } catch {
-      // not JSON — leave the raw stderr.
-    }
-    return { ok: false, failure: { reason, detail, stderr } };
-  }
-  if (proc.stdoutTruncated) {
-    return {
-      ok: false,
-      failure: {
-        reason: 'invalid-artifact',
-        detail: `extractor stdout exceeded the capture bound (${proc.stdoutBytes} bytes)`,
-        stderr,
-      },
-    };
-  }
-  const stdout = proc.stdout;
-  let parsed: unknown;
+  let scopeSidecarDir: string | undefined;
   try {
-    parsed = JSON.parse(stdout);
-  } catch (e) {
+    if (opts.scopeFiles && opts.scopeFiles.length > 0) {
+      scopeSidecarDir = await mkdtemp(resolve(
+        opts.executionContext?.tempDir ?? tmpdir(),
+        'argus-slot-scope-',
+      ));
+      const scopeFilePath = resolve(scopeSidecarDir, 'scope-files.json');
+      await writeFile(
+        scopeFilePath,
+        JSON.stringify(opts.scopeFiles.map((p) => p.replace(/\\/g, '/'))),
+        'utf-8',
+      );
+      args.push('--scope-file', scopeFilePath);
+    }
+    const pythonBin = pythonBinOverride ?? await detectPythonBin(opts.pythonBin);
+    const timeoutMs = opts.timeoutMs ?? 10 * 60 * 1000;
+    const extractorEnv = await buildSlitherEnv(opts.executionContext);
+
+    // Roadmap §3.3: absolute executable resolution, hard deadline with
+    // process-group kill (the extractor spawns solc children), and bounded
+    // capture — stdout carries the artifact JSON, so it uses the capped `full`
+    // mode rather than the rolling diagnostic tail.
+    const startedAt = Date.now();
+    const proc = await runTargetProcess({
+      command: pythonBin,
+      args,
+      env: extractorEnv,
+      timeoutMs,
+      capture: 'full',
+    });
+
+    if (proc.status === 'spawn-error' || proc.status === 'startup-timeout') {
+      // spawn-error means the resolved python wasn't found/executable at all.
+      return {
+        ok: false,
+        failure: { reason: 'extractor-failed', detail: proc.error ?? `${pythonBin} not found on PATH` },
+      };
+    }
+    if (proc.status === 'timeout') {
+      return {
+        ok: false,
+        failure: { reason: 'timeout', detail: `extractor exceeded ${timeoutMs}ms` },
+      };
+    }
+    const stderr = proc.stderr;
+    if (proc.code !== 0) {
+      // The script emits its structured-error JSON on stderr; if we can
+      // parse it we surface the typed reason. Otherwise it's generic.
+      let detail = stderr.trim() || `extractor exited with code ${proc.code}`;
+      let reason: LoadFailure['reason'] = 'extractor-failed';
+      try {
+        const errObj = JSON.parse(stderr) as { error?: string; detail?: string };
+        if (errObj.error === 'slither-not-installed') {
+          reason = 'slither-not-installed';
+          detail = errObj.detail ?? 'slither python package not importable';
+        } else if (errObj.detail) {
+          detail = errObj.detail;
+        }
+      } catch {
+        // not JSON — leave the raw stderr.
+      }
+      return { ok: false, failure: { reason, detail, stderr } };
+    }
+    if (proc.stdoutTruncated) {
+      return {
+        ok: false,
+        failure: {
+          reason: 'invalid-artifact',
+          detail: `extractor stdout exceeded the capture bound (${proc.stdoutBytes} bytes)`,
+          stderr,
+        },
+      };
+    }
+    const stdout = proc.stdout;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(stdout);
+    } catch (e) {
+      return {
+        ok: false,
+        failure: {
+          reason: 'invalid-artifact',
+          detail: `JSON parse failed: ${(e as Error).message}`,
+          stderr,
+        },
+      };
+    }
+    if (!isValidArtifact(parsed)) {
+      return {
+        ok: false,
+        failure: {
+          reason: 'invalid-artifact',
+          detail: 'extractor output did not match SlotGraphArtifact schema',
+          stderr,
+        },
+      };
+    }
+    const elapsed = Date.now() - startedAt;
     return {
-      ok: false,
-      failure: {
-        reason: 'invalid-artifact',
-        detail: `JSON parse failed: ${(e as Error).message}`,
-        stderr,
-      },
+      ok: true,
+      result: { artifact: parsed, cacheHit: false, extractionMs: elapsed },
     };
+  } finally {
+    if (scopeSidecarDir) {
+      await rm(scopeSidecarDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
-  if (!isValidArtifact(parsed)) {
-    return {
-      ok: false,
-      failure: {
-        reason: 'invalid-artifact',
-        detail: 'extractor output did not match SlotGraphArtifact schema',
-        stderr,
-      },
-    };
-  }
-  const elapsed = Date.now() - startedAt;
-  return {
-    ok: true,
-    result: { artifact: parsed, cacheHit: false, extractionMs: elapsed },
-  };
 }
 
 /**
@@ -766,9 +911,14 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
     detectSolcVersion(effectiveOpts.executionContext),
   ]);
 
-  const key = await computeCacheKey(effectiveOpts, scriptPath, slitherVersion, solcVersion);
+  const { key, cacheSafe } = await computeCacheKey(
+    effectiveOpts,
+    scriptPath,
+    slitherVersion,
+    solcVersion,
+  );
   const cachedPath = cachePath(effectiveOpts, key);
-  if (!effectiveOpts.forceRefresh) {
+  if (cacheSafe && !effectiveOpts.forceRefresh) {
     const t0 = Date.now();
     const cached = await readCache(cachedPath);
     if (cached) {
@@ -779,19 +929,26 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
     }
   }
 
-  const outcome = await runExtractor(effectiveOpts, scriptPath, dirname(cachedPath), pythonBin);
+  const outcome = await runExtractor(effectiveOpts, scriptPath, pythonBin);
   if (!outcome.ok) return outcome;
   // Surface toolchain on the artifact diagnostics for audit trail.
   outcome.result.artifact.diagnostics.push({
     level: 'info',
     message: `toolchain: slither=${slitherVersion} solc=${solcVersion}`,
   });
-  try {
-    await writeCache(cachedPath, outcome.result.artifact);
-  } catch (e) {
+  if (cacheSafe) {
+    try {
+      await writeCache(cachedPath, outcome.result.artifact);
+    } catch (e) {
+      outcome.result.artifact.diagnostics.push({
+        level: 'warn',
+        message: `Failed to write cache to ${cachedPath}: ${(e as Error).message}`,
+      });
+    }
+  } else {
     outcome.result.artifact.diagnostics.push({
       level: 'warn',
-      message: `Failed to write cache to ${cachedPath}: ${(e as Error).message}`,
+      message: `Slot-graph cache disabled: a source or dependency exceeded the ${MAX_CACHE_SOURCE_BYTES}-byte hashing bound or could not be read safely`,
     });
   }
   return outcome;
@@ -881,6 +1038,7 @@ export async function discoverFrameworkSubtrees(
       if (entry.name.startsWith('.')) continue;
       if (NON_SOURCE_SUBTREE_DIRS.has(entry.name)) continue;
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (isRuntimeArtifactPath(childRel)) continue;
       if (!intersectsScope(childRel)) continue;
       const childAbs = resolve(rootPath, childRel);
       if (isFrameworkRoot(childAbs)) {
@@ -904,6 +1062,128 @@ export function reanchorScopeFile(scopeFile: string, subtreeRel: string): string
   return f.slice(prefix.length);
 }
 
+/** Re-anchor an extractor-relative source path to the parent audit root.
+ * Sibling dependencies may legitimately escape the compilation subtree while
+ * remaining inside the parent audit root. Paths outside the parent are
+ * rejected rather than retained as misleading `../...` provenance. */
+function reanchorArtifactFile(rootPath: string, artifactRepoPath: string, file: string): string | null {
+  const root = resolve(rootPath);
+  const artifactRoot = resolve(artifactRepoPath);
+  const subtreeRel = relative(root, artifactRoot);
+  if (
+    subtreeRel === '..' ||
+    subtreeRel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) ||
+    isAbsolute(subtreeRel)
+  ) {
+    return null;
+  }
+
+  const candidate = isAbsolute(file) ? resolve(file) : resolve(artifactRoot, file);
+  const fileRel = relative(root, candidate);
+  if (
+    !fileRel ||
+    fileRel === '..' ||
+    fileRel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) ||
+    isAbsolute(fileRel)
+  ) {
+    return null;
+  }
+  return toPosix(fileRel);
+}
+
+/** Clone an artifact while preserving every file-bearing source location
+ * relative to the parent repository rather than its compilation subtree. */
+function reanchorArtifact(rootPath: string, artifact: SlotGraphArtifact): SlotGraphArtifact {
+  const subtreeRel = relative(resolve(rootPath), resolve(artifact.repoPath));
+  const artifactWithinRoot = !(
+    subtreeRel === '..' ||
+    subtreeRel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) ||
+    isAbsolute(subtreeRel)
+  );
+  let droppedSites = 0;
+  const reanchorSite = (
+    site: SlotGraphArtifact['writes'][number],
+  ): SlotGraphArtifact['writes'][number] | null => {
+    const file = reanchorArtifactFile(rootPath, artifact.repoPath, site.file);
+    if (!file) {
+      droppedSites++;
+      return null;
+    }
+    return { ...site, file };
+  };
+  const pairs = artifact.pairs.flatMap((pair) => {
+    const write = reanchorSite(pair.write);
+    const read = reanchorSite(pair.read);
+    if (!write || !read) return [];
+    return [{
+      ...pair,
+      write,
+      read,
+      extractedGates: pair.extractedGates?.flatMap((gate) => {
+        const file = reanchorArtifactFile(rootPath, artifact.repoPath, gate.file);
+        return file ? [{ ...gate, file }] : [];
+      }),
+      pathEdges: pair.pathEdges?.map((edge) => ({ ...edge })),
+    }];
+  });
+  const crossTreeChains = artifact.crossTreeChains?.flatMap((chain) => {
+    const seedWrite = reanchorSite(chain.seedWrite);
+    const crossSites = chain.crossSites.map(reanchorSite);
+    if (!seedWrite || crossSites.some((site) => site === null)) return [];
+    return [{
+      ...chain,
+      edges: chain.edges.map((edge) => ({ ...edge })),
+      seedWrite,
+      crossSites: crossSites.filter((site): site is NonNullable<typeof site> => site !== null),
+    }];
+  });
+  const subtreePrefix = artifactWithinRoot ? toPosix(subtreeRel) : '';
+  const scopeGlobs = artifactWithinRoot ? artifact.scopeGlobs.flatMap((glob) => {
+    const normalized = toPosix(glob).replace(/^\.\//, '');
+    if (!normalized || isAbsolute(normalized) || normalized === '..' || normalized.startsWith('../')) return [];
+    return [subtreePrefix ? `${subtreePrefix}/${normalized}` : normalized];
+  }) : [];
+  const diagnostics = artifact.diagnostics.map((diagnostic) => {
+    if (!diagnostic.file) return { ...diagnostic };
+    const file = reanchorArtifactFile(rootPath, artifact.repoPath, diagnostic.file);
+    return file
+      ? { ...diagnostic, file }
+      : {
+          ...diagnostic,
+          file: undefined,
+          context: [diagnostic.context, `source path rejected outside parent audit root: ${diagnostic.file}`]
+            .filter(Boolean)
+            .join('; '),
+        };
+  });
+  // Materialize top-level sites before emitting the rejection diagnostic;
+  // `reanchorSite` updates the dropped-site count as it filters them.
+  const writes = artifact.writes
+    .map(reanchorSite)
+    .filter((site): site is NonNullable<typeof site> => site !== null);
+  const reads = artifact.reads
+    .map(reanchorSite)
+    .filter((site): site is NonNullable<typeof site> => site !== null);
+  if (droppedSites > 0) {
+    diagnostics.push({
+      level: 'warn',
+      message: `Dropped ${droppedSites} slot-graph source site(s) outside the parent audit root`,
+    });
+  }
+
+  return {
+    ...artifact,
+    repoPath: rootPath,
+    scopeGlobs,
+    slots: artifact.slots.map((slot) => ({ ...slot, usedByContracts: [...slot.usedByContracts] })),
+    writes,
+    reads,
+    pairs,
+    diagnostics,
+    crossTreeChains,
+  };
+}
+
 /**
  * Combine N per-tree artifacts into a single SlotGraphArtifact whose
  * slots/writes/reads/pairs/diagnostics are the UNION across trees. The
@@ -917,24 +1197,25 @@ export function combineArtifacts(
   artifacts: SlotGraphArtifact[],
   crossTreeOptions: CrossTreeOptions = {},
 ): SlotGraphArtifact {
+  const reanchoredArtifacts = artifacts.map((artifact) => reanchorArtifact(rootPath, artifact));
   const combined: SlotGraphArtifact = {
     schemaVersion: '2.0',
     generatedAt: new Date().toISOString(),
     repoPath: rootPath,
-    scopeGlobs: [...new Set(artifacts.flatMap((a) => a.scopeGlobs))],
-    slitherVersion: artifacts.find((a) => a.slitherVersion && a.slitherVersion !== 'unknown')?.slitherVersion ?? 'unknown',
-    slots: artifacts.flatMap((a) => a.slots),
-    writes: artifacts.flatMap((a) => a.writes),
-    reads: artifacts.flatMap((a) => a.reads),
-    pairs: artifacts.flatMap((a) => a.pairs),
-    diagnostics: artifacts.flatMap((a) => a.diagnostics),
-    crossTreeChains: artifacts.flatMap((a) => a.crossTreeChains ?? []),
+    scopeGlobs: [...new Set(reanchoredArtifacts.flatMap((a) => a.scopeGlobs))],
+    slitherVersion: reanchoredArtifacts.find((a) => a.slitherVersion && a.slitherVersion !== 'unknown')?.slitherVersion ?? 'unknown',
+    slots: reanchoredArtifacts.flatMap((a) => a.slots),
+    writes: reanchoredArtifacts.flatMap((a) => a.writes),
+    reads: reanchoredArtifacts.flatMap((a) => a.reads),
+    pairs: reanchoredArtifacts.flatMap((a) => a.pairs),
+    diagnostics: reanchoredArtifacts.flatMap((a) => a.diagnostics),
+    crossTreeChains: reanchoredArtifacts.flatMap((a) => a.crossTreeChains ?? []),
   };
 
   // Cross-tree seams: a write in one tree read in another. Mechanical, no
   // wiring needed. Surface the stats + top chains as diagnostics.
   try {
-    const cross = mergeSlotGraphs(artifacts, crossTreeOptions);
+    const cross = mergeSlotGraphs(reanchoredArtifacts, crossTreeOptions);
     if (cross.chains.length > 0) {
       combined.diagnostics.push({
         level: 'info',
@@ -1021,6 +1302,8 @@ export async function loadSlotGraphMultiTree(
 
   const artifacts: SlotGraphArtifact[] = [];
   const failures: string[] = [];
+  let allCacheHits = true;
+  let totalExtractionMs = 0;
   for (const subtree of subtrees) {
     const subtreeAbs = resolve(opts.repoPath, subtree);
     // Re-anchor scope files to this subtree (drop those outside it).
@@ -1044,10 +1327,14 @@ export async function loadSlotGraphMultiTree(
       pythonBin: opts.pythonBin,
       timeoutMs: perSubtreeTimeoutMs,
       skipApiProbe: opts.skipApiProbe,
+      executionContext: opts.executionContext,
+      dependencyBoundary: opts.dependencyBoundary ?? opts.repoPath,
     };
     const outcome = await loadSlotGraph(subtreeOpts);
     if (outcome.ok) {
       artifacts.push(outcome.result.artifact);
+      allCacheHits = allCacheHits && outcome.result.cacheHit;
+      totalExtractionMs += outcome.result.extractionMs;
       onLog(`[SLOT-GRAPH]   ✓ ${subtree}: ${outcome.result.artifact.pairs.length} pairs${outcome.result.cacheHit ? ' (cache hit)' : ''}`);
     } else {
       failures.push(`${subtree}: ${outcome.failure.reason} — ${outcome.failure.detail}`);
@@ -1076,6 +1363,6 @@ export async function loadSlotGraphMultiTree(
   }
   return {
     ok: true,
-    result: { artifact: combined, cacheHit: false, extractionMs: 0 },
+    result: { artifact: combined, cacheHit: allCacheHits, extractionMs: totalExtractionMs },
   };
 }

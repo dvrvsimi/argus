@@ -40,6 +40,7 @@ export type TargetProcessStatus =
   | 'failed'
   | 'timeout'
   | 'startup-timeout'
+  | 'cancelled'
   | 'spawn-error';
 
 export interface TargetProcessOptions {
@@ -65,6 +66,8 @@ export interface TargetProcessOptions {
   maxCaptureBytes?: number;
   /** Secrets redacted from captured output and error text. */
   secrets?: Iterable<string | SecretValue>;
+  /** Cancels the process and its process group. */
+  signal?: AbortSignal;
   /** PATH value used for executable resolution (defaults to env.PATH/process PATH). */
   resolvePath?: string;
 }
@@ -105,13 +108,20 @@ function isExecutableFile(candidate: string): boolean {
 
 /**
  * Resolve an executable to an absolute path. Names are looked up against the
- * supplied PATH (or the process PATH); paths are verified directly. Returns
- * null when no executable file is found — callers surface this as
+ * supplied PATH (or the process PATH); paths are verified directly. Relative
+ * PATH entries are ignored: resolving `.`/`bin` against an audited checkout
+ * would let target-controlled files impersonate trusted host tools. Explicit
+ * relative command paths remain supported and resolve against the child cwd.
+ * Returns null when no executable file is found — callers surface this as
  * tool-missing rather than letting the child fail opaquely.
  */
-export function resolveExecutable(command: string, pathEnv?: string): string | null {
+export function resolveExecutable(
+  command: string,
+  pathEnv?: string,
+  cwd: string = process.cwd(),
+): string | null {
   if (command.includes('/') || command.includes('\\')) {
-    const absolute = isAbsolute(command) ? command : resolve(command);
+    const absolute = isAbsolute(command) ? command : resolve(cwd, command);
     return isExecutableFile(absolute) ? absolute : null;
   }
   const pathValue = pathEnv ?? process.env.PATH ?? '';
@@ -119,7 +129,7 @@ export function resolveExecutable(command: string, pathEnv?: string): string | n
     ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
     : [''];
   for (const directory of pathValue.split(delimiter)) {
-    if (!directory) continue;
+    if (!directory || !isAbsolute(directory)) continue;
     for (const extension of extensions) {
       const candidate = resolve(directory, command + extension);
       if (isExecutableFile(candidate)) return candidate;
@@ -149,8 +159,8 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
 class StreamCapture {
   total = 0;
   truncated = false;
-  private tail = '';
-  private full: string[] = [];
+  private tail = Buffer.alloc(0);
+  private full: Buffer[] = [];
   private fullLength = 0;
 
   constructor(
@@ -168,27 +178,35 @@ class StreamCapture {
         return;
       }
       if (chunk.length > remaining) {
-        this.full.push(chunk.subarray(0, remaining).toString('utf-8'));
+        this.full.push(Buffer.from(chunk.subarray(0, remaining)));
         this.fullLength += remaining;
         this.truncated = true;
         return;
       }
-      this.full.push(chunk.toString('utf-8'));
+      this.full.push(Buffer.from(chunk));
       this.fullLength += chunk.length;
       return;
     }
-    this.tail += chunk.toString('utf-8');
-    const excess = Buffer.byteLength(this.tail) - this.tailBytes;
+    this.tail = Buffer.concat([this.tail, chunk]);
+    const excess = this.tail.length - this.tailBytes;
     if (excess > 0) {
-      // Slice by characters; a boundary multi-byte sequence may produce a
-      // replacement character at the cut — acceptable for a diagnostic tail.
-      this.tail = this.tail.slice(excess);
+      this.tail = this.tail.subarray(excess);
       this.truncated = true;
     }
   }
 
   text(): string {
-    return this.mode === 'full' ? this.full.join('') : this.tail;
+    const bytes = this.mode === 'full' ? Buffer.concat(this.full) : this.tail;
+    if (this.mode === 'tail' && this.truncated) {
+      // A byte-bounded rolling tail may begin in the middle of a UTF-8 code
+      // point. Drop continuation bytes so diagnostics never acquire a bogus
+      // replacement character. Full captures retain exact bytes and decode
+      // only once, after all chunks have arrived.
+      let start = 0;
+      while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start += 1;
+      return bytes.subarray(start).toString('utf-8');
+    }
+    return bytes.toString('utf-8');
   }
 }
 
@@ -206,6 +224,7 @@ export function runTargetProcess(
   const resolved = resolveExecutable(
     options.command,
     options.resolvePath ?? options.env?.PATH,
+    options.cwd,
   );
   if (!resolved) {
     return Promise.resolve({
@@ -219,12 +238,35 @@ export function runTargetProcess(
       stdoutTruncated: false,
       stderrTruncated: false,
       durationMs: Date.now() - startedAt,
-      error: `${options.command} not found on PATH`,
+      error: redact(`${options.command} not found on PATH`),
     });
   }
 
-  const startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      status: 'cancelled',
+      code: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      durationMs: Date.now() - startedAt,
+      resolvedCommand: resolved,
+      error: redact(options.signal.reason instanceof Error ? options.signal.reason.message : 'Process cancelled'),
+    });
+  }
+
+  const startupTimeoutMs = options.startupTimeoutMs !== undefined &&
+    Number.isFinite(options.startupTimeoutMs) && options.startupTimeoutMs > 0
+    ? options.startupTimeoutMs
+    : DEFAULT_STARTUP_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs !== undefined &&
+    Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : DEFAULT_TIMEOUT_MS;
   const stdout = new StreamCapture(
     options.capture ?? 'tail',
     options.tailBytes ?? DEFAULT_TAIL_BYTES,
@@ -241,6 +283,7 @@ export function runTargetProcess(
     let spawned = false;
     let timedOut = false;
     let startupTimedOut = false;
+    let cancelled = false;
     let spawnError: Error | null = null;
     let code: number | null = null;
     let signal: NodeJS.Signals | null = null;
@@ -261,7 +304,8 @@ export function runTargetProcess(
       settled = true;
       clearTimeout(startupTimer);
       clearTimeout(deadlineTimer);
-      clearTimeout(escalateTimer);
+      if (!timedOut && !cancelled) clearTimeout(escalateTimer);
+      options.signal?.removeEventListener('abort', onAbort);
       resolvePromise({
         status,
         code,
@@ -283,14 +327,33 @@ export function runTargetProcess(
       killProcessGroup(child, 'SIGKILL');
     }, startupTimeoutMs);
 
-    let escalateTimer: ReturnType<typeof setTimeout>;
-    const deadlineTimer = setTimeout(() => {
-      timedOut = true;
+    let escalateTimer: ReturnType<typeof setTimeout> | undefined;
+    const terminate = (): void => {
       killProcessGroup(child, 'SIGTERM');
-      // Escalate to SIGKILL when the group ignores the graceful signal.
+      // Do not cancel this escalation merely because the group leader exits:
+      // a descendant may have ignored SIGTERM while remaining in the group.
       escalateTimer = setTimeout(() => killProcessGroup(child, 'SIGKILL'), 1_500);
       escalateTimer.unref?.();
+    };
+    const deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      terminate();
     }, timeoutMs);
+
+    const onAbort = (): void => {
+      if (settled || cancelled || timedOut || startupTimedOut) return;
+      cancelled = true;
+      spawnError = new Error(
+        options.signal?.reason instanceof Error
+          ? options.signal.reason.message
+          : 'Process cancelled',
+      );
+      terminate();
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    // Close the small race between the pre-spawn aborted check and listener
+    // installation.
+    if (options.signal?.aborted) onAbort();
 
     child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
@@ -316,6 +379,10 @@ export function runTargetProcess(
       // within budget, even if the 'error' event arrived afterwards.
       if (startupTimedOut) {
         finish('startup-timeout');
+        return;
+      }
+      if (cancelled) {
+        finish('cancelled');
         return;
       }
       if (spawnError && !spawned) {

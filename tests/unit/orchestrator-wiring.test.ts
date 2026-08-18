@@ -7,15 +7,12 @@ import { formatGuardAsymmetry, formatLiabilityOmission, formatApprovalDrain, for
 import type { AuditContext, GuardAsymmetryLead, LiabilityOmissionLead, ApprovalDrainLead } from '../../src/types/index.js';
 
 /**
- * The two "phantom connection" fixes — relational-seeds keyed on repoPath, and
- * the slot-graph ranker fed the protocol compositeAttackProfile — were
+ * The slot-graph ranker must receive the protocol compositeAttackProfile, and
+ * historical audit storage must remain disconnected from live audit context.
  * previously "guarded" by a source-text regex that proved a string was present,
  * not that data flowed. This file replaces that with:
  *   1. a BEHAVIORAL test that the profile actually changes the ranker's output
- *      (the relational-seeds target-key BEHAVIOR is proven in relational-seeds.test.ts),
- *   2. slim, honestly-labeled call-site guards that the orchestrator passes the
- *      right variable into each — the only part that can't be unit-tested without
- *      booting audit().
+ *   2. slim, honestly-labeled call-site guards for orchestration-only wiring.
  */
 
 // ─── 1. Behavioral: the compositeAttackProfile reaches AND changes the ranker ──
@@ -70,14 +67,13 @@ function blockAfter(marker: string, window = 400): string {
 }
 
 describe('orchestrator call-site guards', () => {
-  it('passes repoPath (not effectiveRepoPath) into buildRelationalSeeds', () => {
-    const block = blockAfter('buildRelationalSeeds(memoryStore, graph, {');
-    expect(block).not.toBe('');
-    // Must match the persisted report target (target: repoPath) so memory recall
-    // works on acquired-code/Immunefi audits. effectiveRepoPath = `<repo>/corpus`
-    // would silently no-op. (Behavioral proof: relational-seeds.test.ts.)
-    expect(block).toMatch(/target:\s*repoPath\b/);
-    expect(block).not.toMatch(/target:\s*effectiveRepoPath\b/);
+  it('keeps stored audit history out of prompts, policy, and graph ranking', () => {
+    expect(ORCH).not.toContain('retrieveForHunt(');
+    expect(ORCH).not.toContain('buildRelationalSeeds(');
+    expect(ORCH).toContain('memorySeedsProvider: undefined');
+    expect(COORDINATOR_PROMPTS).not.toContain('context.huntMemoryContext');
+    expect(COORDINATOR_PROMPTS).not.toContain('context.attackMemoryContext');
+    expect(COORDINATOR_PROMPTS).not.toContain('<post_mortem_attack_memory');
   });
 
   it('passes the protocol compositeAttackProfile into rankPairs', () => {

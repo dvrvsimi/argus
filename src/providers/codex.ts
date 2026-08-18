@@ -208,6 +208,13 @@ function shouldWrapWithToolProtocol(options: ModelCallOptions): boolean {
   return (options.tools?.length ?? 0) > 0;
 }
 
+function markToolEffectsCommitted<T>(error: T): T {
+  if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
+    (error as { toolEffectsCommitted?: boolean }).toolEffectsCommitted = true;
+  }
+  return error;
+}
+
 function buildToolProtocolPrompt(options: ModelCallOptions): string {
   const userPrompt = joinCacheableUserPrompt(options);
   const tools = options.tools ?? [];
@@ -322,9 +329,10 @@ export function shouldTerminateCodexForIdle(
 }
 
 function getRetryLimit(): number {
-  const envOverride = Number(process.env.ARGUS_CODEX_RETRY_LIMIT);
-  if (Number.isFinite(envOverride) && envOverride >= 0) return Math.floor(envOverride);
-  return 2;
+  // ProviderCallRunner owns the retry budget. Keeping this function at zero
+  // preserves the adapter's loop shape without hiding CLI invocations from
+  // the audit-scoped physical-attempt ledger.
+  return 0;
 }
 
 function mapEffortForCodex(effort: ModelCallOptions['effort']): 'low' | 'medium' | 'high' | 'xhigh' | null {
@@ -607,7 +615,13 @@ async function invokeLocalTools(
   for (const call of toolCalls) {
     const tool = tools.get(call.name);
     if (!tool) continue;
-    await tool.handler(call.arguments);
+    try {
+      await tool.handler(call.arguments);
+    } catch (error) {
+      // A local tool may have committed state before rejecting. Preserve that
+      // fact so the runner cannot replay the provider call elsewhere.
+      throw markToolEffectsCommitted(error);
+    }
     records.push({
       toolName: call.name,
       input: call.arguments,
@@ -1199,6 +1213,22 @@ export class CodexProvider implements ModelProvider {
     return false;
   }
 
+  defaultModelForRole(role: import('./types.js').ProviderRole): string {
+    return role === 'recon' ? 'gpt-5.4-mini' : 'gpt-5.5';
+  }
+
+  supportsStructuredOutput(): boolean { return true; }
+  supportsCustomTools(): boolean { return true; }
+  supportsMcpServers(): boolean { return false; }
+  supportsNativeFileInspection(): boolean { return true; }
+  isAvailable(): boolean { return CodexProvider.isAvailable(); }
+  effectiveEffort(
+    _model: string,
+    requested: import('./types.js').EffortLevel,
+  ): import('./types.js').EffortLevel | null {
+    return mapEffortForCodex(requested);
+  }
+
   static isAvailable(): boolean {
     if (!CodexProvider.hasCredentials()) return false;
     return isCodexBinaryOnPath();
@@ -1316,6 +1346,10 @@ export class CodexProvider implements ModelProvider {
           model: options.model,
           provider: 'codex',
           effort: options.effort,
+          requested_effort: options.effort,
+          effective_effort: options.effort
+            ? this.effectiveEffort(options.model, options.effort)
+            : null,
           findings_count: toolCalls.filter((t) => t.toolName === 'report_finding').length,
           cost_usd: 0,
           stop_reason: metadata.stopReason,

@@ -5,19 +5,24 @@ import { agentCallAuto, resolveModelForRole } from '../engine/sdk-client.js';
 import { isPolicyRefusalStopReason } from '../providers/refusal.js';
 import { errorFromFailure, refusalFailureFromResult } from '../providers/outcomes.js';
 import { getAttemptLedger } from '../providers/attempt-ledger.js';
-import { CircuitBreaker } from '../breaker/rules.js';
 import { runVerificationPreflight } from './verification-preflight.js';
 import { buildFalsificationContext } from './falsification-prep.js';
 import { falsifyAll } from '../verify/falsifier.js';
 import {
   appendProofAttempt,
+  effectiveFindingDeploymentStatus,
+  effectiveFindingExcluded,
+  effectiveFindingExclusionReason,
+  effectiveFindingStatus,
+  finalizeOperationalArtifactExclusion,
   pocAttemptRecord,
-  reduceFindingEvidence,
   seedEvidenceFromFalsification,
 } from '../verify/evidence-ledger.js';
 import {
   generateAllPoCs,
+  canonicalPoCFunctionSignature,
   findClaimBoundPoCObservation,
+  hasStateForgingPoCAction,
   hasExplicitPoCAssertion,
   type PoCConfig,
   type PoCFinding,
@@ -26,12 +31,14 @@ import {
 import type { Tracer } from '../trace/tracer.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
+import { isPolicyReadAllowed } from '../context/repository-access-policy.js';
 import type { MemoryStore } from '../memory/store.js';
 import type { CallGraph } from '../context/deterministic.js';
 import type {
   ChainType,
   FileContent,
   FalsificationAttempt,
+  FalsificationStatus,
   FindingV2,
   Framework,
   RelationalGraph,
@@ -40,6 +47,7 @@ import type {
 import type { InvariantTarget } from '../invariants/targets.js';
 import type { InvariantExecutionProbeResult } from '../verify/execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
+import { harnessIdentityHash } from '../poc/observation-harness.js';
 import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
 import { generatedProbesDir } from '../runtime/paths.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
@@ -82,37 +90,42 @@ export interface FindingPartitions {
 }
 
 export function partitionFindings(findings: FindingV2[]): FindingPartitions {
-  const confirmed = findings.filter((finding) => finding.falsification?.status === 'confirmed' && !finding.excluded);
-  const triage = findings.filter((finding) => finding.falsification?.status === 'triage' && !finding.excluded);
-  const needsPoc = findings.filter((finding) => finding.falsification?.status === 'needs-poc' && !finding.excluded);
-  const needsContext = findings.filter((finding) => finding.falsification?.status === 'needs-context' && !finding.excluded);
-  const preDeploymentRegression = findings.filter((finding) => finding.falsification?.status === 'pre-deployment-regression' && !finding.excluded);
-  const failedValidation = findings.filter((finding) => finding.falsification?.status === 'failed-validation' && !finding.excluded);
-  const validatorError = findings.filter((finding) => finding.falsification?.status === 'validator-error' && !finding.excluded);
-  const validatorParseError = findings.filter((finding) => finding.falsification?.status === 'validator-parse-error' && !finding.excluded);
-  const validatorInconclusive = findings.filter((finding) => finding.falsification?.status === 'validator-inconclusive' && !finding.excluded);
-  const unassessed = findings.filter((finding) => finding.falsification?.status === 'unassessed' && !finding.excluded);
-  const disproved = findings.filter((finding) => finding.falsification?.status === 'disproved' && !finding.excluded);
-  const excludedNotABug = findings.filter((finding) => finding.falsification?.status === 'excluded_notabug');
+  const active = (status: FalsificationStatus) =>
+    findings.filter((finding) => effectiveFindingStatus(finding) === status && !effectiveFindingExcluded(finding));
+  const excluded = (status: FalsificationStatus) =>
+    findings.filter((finding) => effectiveFindingStatus(finding) === status && effectiveFindingExcluded(finding));
 
-  const excludedConfirmed = findings.filter((finding) => finding.falsification?.status === 'confirmed' && finding.excluded);
-  const excludedTriage = findings.filter((finding) => finding.falsification?.status === 'triage' && finding.excluded);
-  const excludedNeedsPoc = findings.filter((finding) => finding.falsification?.status === 'needs-poc' && finding.excluded);
-  const excludedNeedsContext = findings.filter((finding) => finding.falsification?.status === 'needs-context' && finding.excluded);
-  const excludedPreDeploymentRegression = findings.filter((finding) => finding.falsification?.status === 'pre-deployment-regression' && finding.excluded);
-  const excludedFailedValidation = findings.filter((finding) => finding.falsification?.status === 'failed-validation' && finding.excluded);
-  const excludedValidatorError = findings.filter((finding) => finding.falsification?.status === 'validator-error' && finding.excluded);
-  const excludedValidatorParseError = findings.filter((finding) => finding.falsification?.status === 'validator-parse-error' && finding.excluded);
-  const excludedValidatorInconclusive = findings.filter((finding) => finding.falsification?.status === 'validator-inconclusive' && finding.excluded);
-  const excludedUnassessed = findings.filter((finding) => finding.falsification?.status === 'unassessed' && finding.excluded);
-  const excludedDisproved = findings.filter((finding) => finding.falsification?.status === 'disproved' && finding.excluded);
+  const confirmed = active('confirmed');
+  const triage = active('triage');
+  const needsPoc = active('needs-poc');
+  const needsContext = active('needs-context');
+  const preDeploymentRegression = active('pre-deployment-regression');
+  const failedValidation = active('failed-validation');
+  const validatorError = active('validator-error');
+  const validatorParseError = active('validator-parse-error');
+  const validatorInconclusive = active('validator-inconclusive');
+  const unassessed = active('unassessed');
+  const disproved = active('disproved');
+  const excludedNotABug = findings.filter((finding) => effectiveFindingStatus(finding) === 'excluded_notabug');
 
-  const excludedAll = findings.filter((finding) => finding.excluded);
+  const excludedConfirmed = excluded('confirmed');
+  const excludedTriage = excluded('triage');
+  const excludedNeedsPoc = excluded('needs-poc');
+  const excludedNeedsContext = excluded('needs-context');
+  const excludedPreDeploymentRegression = excluded('pre-deployment-regression');
+  const excludedFailedValidation = excluded('failed-validation');
+  const excludedValidatorError = excluded('validator-error');
+  const excludedValidatorParseError = excluded('validator-parse-error');
+  const excludedValidatorInconclusive = excluded('validator-inconclusive');
+  const excludedUnassessed = excluded('unassessed');
+  const excludedDisproved = excluded('disproved');
+
+  const excludedAll = findings.filter(effectiveFindingExcluded);
   const excludedArtifact = excludedAll.filter((finding) => !isBreakerExclusion(finding));
   const excludedBreaker = excludedAll.filter((finding) => isBreakerExclusion(finding));
   const survivedTotal = findings.filter((finding) => {
-    if (finding.excluded) return false;
-    const status = finding.falsification?.status;
+    if (effectiveFindingExcluded(finding)) return false;
+    const status = effectiveFindingStatus(finding);
     return status === 'confirmed' ||
       status === 'triage' ||
       status === 'needs-context' ||
@@ -127,14 +140,17 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
     ...excludedPreDeploymentRegression,
   ];
 
-  const deploymentDeployed = findings.filter((finding) => finding.deploymentStatus === 'deployed');
-  const deploymentLocalOnly = findings.filter((finding) => finding.deploymentStatus === 'local-only');
-  const deploymentBoth = findings.filter((finding) => finding.deploymentStatus === 'both');
-  const deploymentUnknown = findings.filter((finding) => !finding.deploymentStatus || finding.deploymentStatus === 'unknown');
+  const deploymentDeployed = findings.filter((finding) => effectiveFindingDeploymentStatus(finding) === 'deployed');
+  const deploymentLocalOnly = findings.filter((finding) => effectiveFindingDeploymentStatus(finding) === 'local-only');
+  const deploymentBoth = findings.filter((finding) => effectiveFindingDeploymentStatus(finding) === 'both');
+  const deploymentUnknown = findings.filter((finding) => {
+    const status = effectiveFindingDeploymentStatus(finding);
+    return !status || status === 'unknown';
+  });
 
   const survivedIds = new Set(survivedTotal.map((finding) => finding.id));
   const submittableNow = [...deploymentDeployed, ...deploymentBoth].filter((finding) =>
-    survivedIds.has(finding.id) && !finding.excluded,
+    survivedIds.has(finding.id) && !effectiveFindingExcluded(finding),
   );
 
   return {
@@ -190,7 +206,6 @@ export interface ExecutePostHuntInput {
   relationalGraph?: RelationalGraph;
   tracer: Tracer;
   rootSpanId: string;
-  breaker: CircuitBreaker;
   logger: (message: string) => void;
   poc?: {
     rpcUrl: string;
@@ -221,16 +236,33 @@ export interface ExecutePostHuntResult {
   activeConfirmed: FindingV2[];
   pocResults: PoCResult[];
   artifactExcludedIds: Set<string>;
-  breakerExcludedIds: Set<string>;
   executionProbe: Awaited<ReturnType<typeof runVerificationPreflight>>['executionProbe'];
   invariantProbePlans: InvariantProbePlan[];
   invariantProbeResults: InvariantExecutionProbeResult[];
+  invariantProbeExecutionSkippedReason?: string;
   materializedProbeSet: MaterializedProbeSet | null;
+}
+
+/** Defense-in-depth: invariant planning receives no undeclared scoped paths. */
+export function verificationFilesForPolicy(
+  allRepoFiles: readonly string[],
+  accessPolicy?: RepositoryAccessPolicy | null,
+): string[] {
+  if (!accessPolicy?.scoped) return [...allRepoFiles];
+  return allRepoFiles.filter((file) => isPolicyReadAllowed(accessPolicy, file));
 }
 
 export async function executePostHuntPhases(input: ExecutePostHuntInput): Promise<ExecutePostHuntResult> {
   input.logger(`\n[FALSIFY] Attempting to disprove ${input.findings.length} findings...`);
   input.logger(`\n[VERIFY PREFLIGHT] Running execution and invariant probes...`);
+
+  const primaryPaths = new Set(input.files.map((file) => file.path));
+  const verificationFiles = [
+    ...input.files,
+    ...(input.evidenceFiles ?? []).filter((evidence) =>
+      !primaryPaths.has(evidence.path)
+    ),
+  ];
 
   const verificationPreflight = await runVerificationPreflight({
     auditId: input.auditId,
@@ -239,10 +271,11 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     invariantTargets: input.invariantTargets,
     protocolMatch: input.protocolMatch,
     framework: input.framework,
-    files: input.files,
-    allRepoFiles: input.allRepoFiles,
+    files: verificationFiles,
+    allRepoFiles: verificationFilesForPolicy(input.allRepoFiles, input.accessPolicy),
     allowTargetExecution: input.allowTargetExecution,
     executionContext: input.executionContext,
+    accessPolicy: input.accessPolicy,
     logger: input.logger,
   });
 
@@ -279,23 +312,16 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     input.tracer,
     input.rootSpanId,
   );
-  const enrichedFindings = input.scanSiblingPatternCandidates(falsifiedFindings, input.files);
+  const artifactExclusionReason = 'demoted: artifact/indexing-only issue without concrete exploit-bearing implementation evidence';
+  const enrichedFindings = input.scanSiblingPatternCandidates(falsifiedFindings, input.files)
+    .map((finding) => isOperationalArtifactFinding(finding)
+      ? finalizeOperationalArtifactExclusion(finding, artifactExclusionReason)
+      : finding);
   const artifactExcludedIds = new Set<string>();
   for (const finding of enrichedFindings) {
-    if (isOperationalArtifactFinding(finding)) {
-      finding.excluded = true;
-      finding.exclusionReason = 'demoted: artifact/indexing-only issue without concrete exploit-bearing implementation evidence';
+    if (finding.derived?.reportability === 'artifact-only') {
       artifactExcludedIds.add(finding.id);
     }
-  }
-
-  const breakerExcludedIds = new Set<string>();
-  const confirmed = enrichedFindings.filter((finding) => finding.falsification?.status === 'confirmed');
-  for (const finding of confirmed) {
-    if (!input.breaker.isDemoted(finding.type) || finding.excluded) continue;
-    finding.excluded = true;
-    finding.exclusionReason = 'demoted by circuit breaker (high historical FP rate)';
-    breakerExcludedIds.add(finding.id);
   }
 
   let partitions = partitionFindings(enrichedFindings);
@@ -308,10 +334,6 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
   if (artifactExcludedIds.size > 0) {
     input.logger(`[EXCLUDE] ${artifactExcludedIds.size} artifact/context finding(s) excluded after validation`);
   }
-  if (breakerExcludedIds.size > 0) {
-    input.logger(`[BREAKER] ${breakerExcludedIds.size} finding(s) demoted by circuit breaker`);
-  }
-
   let activeConfirmed = partitions.confirmed;
   let pocResults: PoCResult[] = [];
 
@@ -335,26 +357,16 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
       );
       input.logger(`[POC] ${pocResults.filter((result) => result.success).length}/${pocResults.length} PoC(s) passed`);
       const pocChanges = applyPoCResultsToFindings(enrichedFindings, pocResults);
+      // PoCs are triage-first artifacts. This is intentionally zero today;
+      // keep the diagnostic explicit if a future change violates that rule.
       if (pocChanges.promoted > 0) {
-        // PoC-backed promotions must still honor the historical breaker when
-        // memory is enabled; proof changes status, not policy applicability.
-        for (const finding of enrichedFindings) {
-          if (finding.falsification?.status !== 'confirmed') continue;
-          if (!input.breaker.isDemoted(finding.type) || finding.excluded) continue;
-          finding.excluded = true;
-          finding.exclusionReason = 'demoted by circuit breaker (high historical FP rate)';
-          breakerExcludedIds.add(finding.id);
-        }
-        partitions = partitionFindings(enrichedFindings);
-        activeConfirmed = partitions.confirmed;
-        // M5: no demotion path exists — PoCResult carries no executed,
-        // vulnerability-specific counterexample artifact, so a
-        // non-reproducing PoC is inconclusive and never moves a confirmed
-        // finding anywhere.
-        input.logger(`[POC] ${pocChanges.promoted} finding(s) promoted by executable proof`);
+        input.logger(`[POC] WARNING: ${pocChanges.promoted} unexpected automatic PoC promotion(s)`);
       }
+      // Refresh for appended attempt metadata; statuses are unchanged.
+      partitions = partitionFindings(enrichedFindings);
+      activeConfirmed = partitions.confirmed;
     } else {
-      input.logger('[POC] Skipped: no confirmed findings had structured exploit paths');
+      input.logger('[POC] Skipped: no eligible findings had structured exploit paths');
     }
   } else if (input.poc && input.chain !== 'evm') {
     input.logger(`[POC] Skipped: existing PoC generator is EVM/Foundry-only, target chain is ${input.chain}`);
@@ -366,10 +378,10 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     activeConfirmed,
     pocResults,
     artifactExcludedIds,
-    breakerExcludedIds,
     executionProbe,
     invariantProbePlans: invariantProbeResults.plans,
     invariantProbeResults: invariantProbeResults.results,
+    invariantProbeExecutionSkippedReason: invariantProbeResults.executionSkippedReason,
     materializedProbeSet,
   };
 }
@@ -393,12 +405,34 @@ function isOperationalArtifactFinding(finding: FindingV2): boolean {
 }
 
 function isBreakerExclusion(finding: FindingV2): boolean {
-  return (finding.exclusionReason ?? '').toLowerCase().includes('circuit breaker');
+  return (effectiveFindingExclusionReason(finding) ?? '')
+    .toLowerCase()
+    .includes('circuit breaker');
+}
+
+export function resolvePoCEntrySignature(finding: FindingV2): string | null {
+  const path = finding.hunterExploitPath;
+  if (!path) return null;
+  const expectedName = (path.entryPoint.match(/([A-Za-z_]\w*)\s*(?:\(|$)/)?.[1]
+    ?? finding.function?.match(/([A-Za-z_]\w*)\s*(?:\(|$)/)?.[1])?.toLowerCase();
+  const direct = [path.entryPoint, finding.function ?? '']
+    .map(canonicalPoCFunctionSignature)
+    .find((signature) => !expectedName || signature?.slice(0, signature.indexOf('(')).toLowerCase() === expectedName);
+  if (direct) return direct;
+
+  for (const declaration of finding.codeSnippet.matchAll(/\bfunction\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/g)) {
+    if (expectedName && declaration[1].toLowerCase() !== expectedName) continue;
+    const canonical = canonicalPoCFunctionSignature(`${declaration[1]}(${declaration[2]})`);
+    if (canonical) return canonical;
+  }
+  return null;
 }
 
 function findingToPoCFinding(finding: FindingV2): PoCFinding | null {
   const path = finding.hunterExploitPath;
   if (!path) return null;
+  const entrySignature = resolvePoCEntrySignature(finding);
+  if (!entrySignature) return null;
 
   return {
     id: finding.id,
@@ -417,10 +451,10 @@ function findingToPoCFinding(finding: FindingV2): PoCFinding | null {
     },
     brokenAssumption: finding.brokenAssumption ?? '',
     exploit_path: {
-      entry_point: path.entryPoint,
+      entry_point: entrySignature,
       data_flow: [{
         step: 1,
-        function_signature: finding.function ?? path.entryPoint,
+        function_signature: entrySignature,
         location: `${finding.file}:${finding.lines[0]}`,
         attacker_control: path.attackerControlAtSink,
         state_change: finding.brokenAssumption ?? finding.description,
@@ -496,12 +530,22 @@ function createPoCClientAdapter() {
 function isExecutablePoCProof(result: PoCResult, finding: FindingV2): boolean {
   const pocFinding = findingToPoCFinding(finding);
   if (!pocFinding || typeof result.testSource !== 'string') return false;
+  if (result.triageOnly) return false;
+  if (hasStateForgingPoCAction(result.testSource)) return false;
   const verifiedObservation = findClaimBoundPoCObservation(result.testSource, pocFinding);
   return result.success &&
     result.execution?.passed === true &&
     result.observationProof?.findingId === result.findingId &&
     result.observationProof.sourceHash === createHash('sha256').update(result.testSource).digest('hex') &&
-    verifiedObservation?.sourceHash === result.observationProof.sourceHash;
+    verifiedObservation?.sourceHash === result.observationProof.sourceHash &&
+    // §6.3: executable proof additionally requires a populated execution
+    // proof — preflight fork identity plus a traced call to the configured
+    // target — bound to THIS finding and THIS harness source.
+    result.executionProof?.findingId === finding.id &&
+    result.executionProof.targetCalls.length > 0 &&
+    result.executionProof.observations.length > 0 &&
+    result.executionProof.sourceHash === result.observationProof.sourceHash &&
+    result.executionProof.harnessHash === harnessIdentityHash(result.testSource);
 }
 
 export function applyPoCResultsToFindings(
@@ -509,7 +553,7 @@ export function applyPoCResultsToFindings(
   pocResults: PoCResult[],
 ): { promoted: number } {
   const byId = new Map(pocResults.map((result) => [result.findingId, result]));
-  let promoted = 0;
+  const promoted = 0;
 
   for (const finding of findings) {
     const result = byId.get(finding.id);
@@ -518,17 +562,24 @@ export function applyPoCResultsToFindings(
 
     const attempt: FalsificationAttempt = {
       method: 'poc_execution',
-      description: executableProof
-        ? 'Generated executable PoC passed with a claim-bound state observation'
-        : result.success
-          ? 'PoC runner reported success but proof-integrity checks failed'
-          : 'PoC attempt did not produce claim-bound executable proof',
-      result: executableProof ? 'confirmed' : 'inconclusive',
+      description: result.triageOnly
+        ? `PoC retained for triage only: ${result.triageOnly.summary}`
+        : result.counterexample
+        ? `Executed PoC produced a candidate §6.5 counterexample for review: ${result.counterexample.invalidatedPremise}`
+        : executableProof
+          ? 'Generated executable PoC passed proof-integrity checks and was retained for review'
+          : result.success
+            ? 'PoC runner reported a candidate success but proof-integrity checks failed'
+            : 'PoC attempt was retained for review without claim-bound executable proof',
+      result: 'inconclusive',
       evidence: [
         `success=${result.success}`,
         `executionPassed=${result.execution?.passed === true}`,
         `explicitAssertion=${typeof result.testSource === 'string' && hasExplicitPoCAssertion(result.testSource)}`,
         `claimBoundObservation=${Boolean(result.observationProof)}`,
+        `executionProof=${Boolean(result.executionProof)}`,
+        result.triageOnly ? `triageOnly=${result.triageOnly.reasons.join(',')}` : '',
+        result.counterexample ? `counterexample=${result.counterexample.kind}` : '',
         result.observationProof ? `observation=${result.observationProof.observation}` : '',
         result.failureCategory ? `category=${result.failureCategory}` : '',
         result.failureReason ? `reason=${result.failureReason}` : '',
@@ -544,39 +595,15 @@ export function applyPoCResultsToFindings(
     // proof labels directly. The ledger is seeded from the existing
     // falsification outcome when the finding carries no recorded attempts
     // (e.g. deserialized or hand-built findings).
-    const priorStatus = finding.falsification.status;
     const seeded = finding.proofAttempts?.length
       ? finding.proofAttempts
       : seedEvidenceFromFalsification(finding);
     const record = pocAttemptRecord(finding, result, executableProof);
     const attempts = appendProofAttempt(seeded, record);
-    // M2: the current run's harness identity makes verdicts recorded against
-    // a DIFFERENT real harness stale for this reduction.
-    const harnessHash = 'binding' in record.result ? record.result.binding?.harnessHash : undefined;
-    const derived = reduceFindingEvidence(finding, attempts, { harnessHash });
-
-    if (
-      executableProof &&
-      derived.status === 'confirmed' &&
-      (priorStatus === 'needs-poc' || priorStatus === 'triage')
-    ) {
-      promoted++;
-    }
-
+    // All PoC records are triage-first. Append the structured diagnostic but
+    // do not invoke status reduction; explicit later review owns promotion or
+    // refutation. Existing status/proof/derived fields remain byte-for-byte.
     finding.proofAttempts = attempts;
-    finding.derived = derived;
-    finding.falsification.status = derived.status;
-    finding.falsification.survived = derived.survived;
-    finding.falsification.proofLevel = derived.proofLevel;
-    finding.falsification.reportabilityBlocker = derived.reportabilityBlocker;
-    finding.proofStatus = derived.status;
-    finding.proofLevel = derived.proofLevel;
-    finding.reportabilityBlocker = derived.reportabilityBlocker;
-
-    // Generation, eligibility, compilation, structure, and execution failures
-    // are inconclusive. PoCResult currently carries no executed,
-    // vulnerability-specific counterexample artifact, so it cannot demote a
-    // finding that was already confirmed by an earlier proof stage.
   }
 
   return { promoted };

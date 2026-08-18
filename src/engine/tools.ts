@@ -347,6 +347,7 @@ export function createArgusToolDefinitions(collector: FindingsCollector): ToolDe
         'If you cannot fill the required fields with concrete values, you do not have ' +
         'an exploit — use reject_hypothesis instead to record what you investigated.',
       inputSchema: z.toJSONSchema(FindingSchema),
+      effect: 'non-idempotent',
       handler: async (args) => reportFindingHandler(collector, args),
     },
     {
@@ -356,6 +357,7 @@ export function createArgusToolDefinitions(collector: FindingsCollector): ToolDe
         'Use this for near-misses, smells, scope-risk issues, low/QA candidates, and hypotheses that need a PoC/fork check. ' +
         'Candidates are preserved for later rounds; do not discard a concrete path just because it is not reportable yet.',
       inputSchema: z.toJSONSchema(CandidateSchema),
+      effect: 'non-idempotent',
       handler: async (args) => reportCandidateHandler(collector, args),
     },
     {
@@ -365,6 +367,7 @@ export function createArgusToolDefinitions(collector: FindingsCollector): ToolDe
         'This is different from not finding anything — it means you actively looked and found evidence against it. ' +
         'Use this to distinguish "found nothing" from "explicitly ruled out X."',
       inputSchema: z.toJSONSchema(z.object(RejectHypothesisSchemaShape)),
+      effect: 'non-idempotent',
       handler: async (args) => rejectHypothesisHandler(collector, args),
     },
   ];
@@ -394,7 +397,7 @@ export function createArgusToolServer(collector: FindingsCollector): McpSdkServe
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
-      idempotentHint: true,
+      idempotentHint: false,
     },
     handler: async (args) => (await reportFindingHandler(
       collector,
@@ -410,9 +413,9 @@ export function createArgusToolServer(collector: FindingsCollector): McpSdkServe
       'Use this to distinguish "found nothing" from "explicitly ruled out X."',
     inputSchema: RejectHypothesisSchemaShape,
     annotations: {
-      readOnlyHint: true,
+      readOnlyHint: false,
       destructiveHint: false,
-      idempotentHint: true,
+      idempotentHint: false,
     },
     handler: async (args) => (await rejectHypothesisHandler(
       collector,
@@ -430,7 +433,7 @@ export function createArgusToolServer(collector: FindingsCollector): McpSdkServe
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
-      idempotentHint: true,
+      idempotentHint: false,
     },
     handler: async (args) => (await reportCandidateHandler(
       collector,

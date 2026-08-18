@@ -25,11 +25,12 @@
  *     cannot silently originate a primary finding.
  */
 
-import { chmod, copyFile, mkdir, mkdtemp, rm } from 'fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import {
   isContainedRegularFile,
+  isRuntimeArtifactPath,
   normalizeContainedRepoPath,
   type ResolvedScope,
   type ScopeSourceKind,
@@ -124,6 +125,60 @@ export function buildRepositoryAccessPolicy(
   };
 }
 
+/** Add deterministically derived supporting files (imports/state dependencies)
+ * without changing whether undeclared files are generally readable. This is
+ * especially important for whole-repository audits: `scoped` remains false,
+ * but derived files still receive evidence-only provenance and tool labels. */
+export function extendRepositoryAccessPolicyEvidence(
+  policy: RepositoryAccessPolicy,
+  paths: Iterable<string>,
+): RepositoryAccessPolicy {
+  const evidence = new Set(policy.evidence);
+  for (const value of paths) {
+    const normalized = normalizeContainedRepoPath(policy.root, value);
+    if (
+      !normalized ||
+      isRuntimeArtifactPath(normalized) ||
+      policy.excluded.has(normalized) ||
+      policy.primary.has(normalized)
+    ) continue;
+    evidence.add(normalized);
+  }
+  return { ...policy, evidence };
+}
+
+/** Bind the exact corpora materialized for an audit run into provenance.
+ * Whole-repository policies intentionally begin with empty membership sets;
+ * this helper records the final loaded primary/evidence distinction without
+ * changing `scoped: false` into a deny-by-default policy. Explicit evidence
+ * wins over primary membership, while exclusions and runtime trees win over
+ * both. */
+export function bindRepositoryAccessPolicyCorpora(
+  policy: RepositoryAccessPolicy,
+  primaryPaths: Iterable<string>,
+  evidencePaths: Iterable<string>,
+): RepositoryAccessPolicy {
+  const primary = new Set(policy.primary);
+  const evidence = new Set(policy.evidence);
+  const normalizeAllowed = (value: string): string | null => {
+    const normalized = normalizeContainedRepoPath(policy.root, value);
+    if (!normalized || isRuntimeArtifactPath(normalized) || policy.excluded.has(normalized)) return null;
+    return normalized;
+  };
+
+  for (const value of primaryPaths) {
+    const normalized = normalizeAllowed(value);
+    if (normalized && !evidence.has(normalized)) primary.add(normalized);
+  }
+  for (const value of evidencePaths) {
+    const normalized = normalizeAllowed(value);
+    if (!normalized) continue;
+    primary.delete(normalized);
+    evidence.add(normalized);
+  }
+  return { ...policy, primary, evidence };
+}
+
 // ─── Classification ──────────────────────────────────────────────────────────
 
 /**
@@ -136,6 +191,7 @@ export function classifyPolicyPath(
   repoRelativePath: string,
 ): PolicyPathClass {
   const rel = repoRelativePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (isRuntimeArtifactPath(rel)) return 'excluded';
   if (policy.excluded.has(rel)) return 'excluded';
   if (policy.primary.has(rel)) return 'primary';
   if (policy.evidence.has(rel)) return 'evidence';
@@ -162,6 +218,38 @@ export interface ScopedAccessMirror {
   files: string[];
   /** Remove the mirror directory tree. Safe to call once in a `finally`. */
   cleanup: () => Promise<void>;
+}
+
+const SAFE_EXECUTION_CONFIGS = [
+  'foundry.toml',
+  'remappings.txt',
+  'hardhat.config.js',
+  'hardhat.config.ts',
+  'package.json',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'Cargo.toml',
+  'Cargo.lock',
+  'Anchor.toml',
+  'rust-toolchain',
+  'rust-toolchain.toml',
+] as const;
+
+async function copyMirrorFile(
+  policy: RepositoryAccessPolicy,
+  mirrorRoot: string,
+  declared: string,
+): Promise<string | null> {
+  if (policy.excluded.has(declared)) return null;
+  const rel = normalizeContainedRepoPath(policy.root, declared);
+  if (!rel || !isContainedRegularFile(policy.root, rel)) return null;
+  const source = join(policy.root, ...rel.split('/'));
+  const target = join(mirrorRoot, ...rel.split('/'));
+  await mkdir(dirname(target), { recursive: true });
+  await copyFile(source, target);
+  await chmod(target, 0o444);
+  return rel;
 }
 
 /**
@@ -192,11 +280,8 @@ export async function createScopedAccessMirror(
       // Reject symlink escapes and anything that is not a regular file
       // (also skips stale scope entries missing from disk).
       if (!isContainedRegularFile(policy.root, rel)) continue;
-      const segments = rel.split('/');
-      const target = join(root, ...segments);
-      await mkdir(dirname(target), { recursive: true });
-      await copyFile(join(policy.root, ...segments), target);
-      files.push(rel);
+      const copied = await copyMirrorFile(policy, root, rel);
+      if (copied) files.push(copied);
     }
   } catch (err) {
     await rm(root, { recursive: true, force: true }).catch(() => {});
@@ -210,4 +295,34 @@ export async function createScopedAccessMirror(
       await rm(root, { recursive: true, force: true });
     },
   };
+}
+
+/**
+ * Build an execution workspace from the same authorized corpus used by model
+ * tools. A small fixed set of root build descriptors is added so tools can
+ * resolve the copied corpus, but target dependencies are never linked back
+ * into the original checkout.
+ */
+export async function createScopedExecutionWorkspace(
+  policy: RepositoryAccessPolicy,
+): Promise<ScopedAccessMirror> {
+  const mirror = await createScopedAccessMirror(policy);
+  const copied = new Set(mirror.files);
+  try {
+    for (const config of SAFE_EXECUTION_CONFIGS) {
+      if (copied.has(config) || policy.excluded.has(config)) continue;
+      const source = join(policy.root, config);
+      try {
+        if ((await lstat(source)).isSymbolicLink()) continue;
+      } catch {
+        continue;
+      }
+      const added = await copyMirrorFile(policy, mirror.root, config);
+      if (added) copied.add(added);
+    }
+    return { ...mirror, files: [...copied].sort() };
+  } catch (error) {
+    await mirror.cleanup().catch(() => {});
+    throw error;
+  }
 }

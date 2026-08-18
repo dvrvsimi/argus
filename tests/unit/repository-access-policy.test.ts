@@ -6,8 +6,11 @@ import { tmpdir } from 'os';
 import { describe, expect, it } from 'vitest';
 import {
   buildRepositoryAccessPolicy,
+  bindRepositoryAccessPolicyCorpora,
   classifyPolicyPath,
   createScopedAccessMirror,
+  createScopedExecutionWorkspace,
+  extendRepositoryAccessPolicyEvidence,
   type RepositoryAccessPolicy,
 } from '../../src/context/repository-access-policy.js';
 import type { ResolvedScope } from '../../src/context/scope-resolver.js';
@@ -113,6 +116,35 @@ describe('buildRepositoryAccessPolicy', () => {
     expect(policy.excluded.has('secret/Owner.sol')).toBe(true);
     // Undeclared paths are allowed in whole-repo mode; only excluded is denied.
     expect(classifyPolicyPath(policy, 'other/Helper.sol')).toBe('undeclared');
+  });
+
+  it('binds whole-repo loaded corpora without making the policy scoped', async () => {
+    const repo = await makeRepo();
+    const policy = bindRepositoryAccessPolicyCorpora(
+      buildRepositoryAccessPolicy(repo, null, new Set(['secret/Owner.sol'])),
+      ['src/Token.sol', 'docs/spec.md', 'secret/Owner.sol', 'manual-run/output.sol'],
+      ['docs/spec.md'],
+    );
+
+    expect(policy.scoped).toBe(false);
+    expect(classifyPolicyPath(policy, 'src/Token.sol')).toBe('primary');
+    expect(classifyPolicyPath(policy, 'docs/spec.md')).toBe('evidence');
+    expect(classifyPolicyPath(policy, 'secret/Owner.sol')).toBe('excluded');
+    expect(classifyPolicyPath(policy, 'manual-run/output.sol')).toBe('excluded');
+  });
+
+  it('authorizes derived dependencies as evidence without widening other scoped paths', async () => {
+    const repo = await makeRepo();
+    const policy = extendRepositoryAccessPolicyEvidence(
+      buildRepositoryAccessPolicy(repo, makeResolvedScope(), new Set()),
+      ['other/Helper.sol', 'secret/Owner.sol', 'reports/stale.sol'],
+    );
+
+    expect(policy.scoped).toBe(true);
+    expect(classifyPolicyPath(policy, 'other/Helper.sol')).toBe('evidence');
+    expect(classifyPolicyPath(policy, 'secret/Owner.sol')).toBe('excluded');
+    expect(classifyPolicyPath(policy, 'reports/stale.sol')).toBe('excluded');
+    expect(classifyPolicyPath(policy, 'package.json')).toBe('undeclared');
   });
 });
 
@@ -301,5 +333,23 @@ describe('createScopedAccessMirror', () => {
       await mirror.cleanup();
     }
     expect(existsSync(mirror.root)).toBe(false);
+  });
+});
+
+describe('createScopedExecutionWorkspace', () => {
+  it('adds only fixed root build descriptors and never undeclared source', async () => {
+    const repo = await makeRepo();
+    await writeFile(join(repo, 'foundry.toml'), '[profile.default]\nsrc = "src"\n', 'utf-8');
+    const policy = buildRepositoryAccessPolicy(repo, makeResolvedScope(), new Set());
+
+    const workspace = await createScopedExecutionWorkspace(policy);
+    try {
+      expect(workspace.files).toContain('foundry.toml');
+      expect(workspace.files).toContain('src/Token.sol');
+      expect(workspace.files).not.toContain('other/Helper.sol');
+      expect(existsSync(join(workspace.root, 'other/Helper.sol'))).toBe(false);
+    } finally {
+      await workspace.cleanup();
+    }
   });
 });

@@ -24,7 +24,7 @@ import { joinCacheableUserPrompt } from './transport-helpers.js';
 import { createScopedFileTools } from '../utils/file-tools.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { Tracer } from '../trace/tracer.js';
-import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
+import { envPositiveInt } from '../utils/env.js';
 import {
   attachProviderFailure,
   classifyProviderError,
@@ -79,8 +79,11 @@ const HARD_CEILING_MS = envPositiveInt('ARGUS_HARD_CEILING_MS') ?? 2_700_000; //
 // the 45-min global net (a meta call that needs >40 min is almost certainly
 // stuck and the global ceiling still catches it).
 const META_HARD_CEILING_MS = envPositiveInt('ARGUS_META_HARD_CEILING_MS') ?? 2_400_000; // 40 min
-const MAX_RATE_LIMIT_RETRIES = envNonNegativeInt('ARGUS_RATE_LIMIT_RETRIES') ?? 3;
-const MAX_NETWORK_RETRIES = envNonNegativeInt('ARGUS_NETWORK_RETRIES') ?? 1;
+// Physical retries are owned by ProviderCallRunner so every SDK query is
+// represented as a distinct ProviderAttempt. Legacy retry env vars no longer
+// create invisible adapter-internal requests.
+const MAX_RATE_LIMIT_RETRIES = 0;
+const MAX_NETWORK_RETRIES = 0;
 const INITIAL_BACKOFF_MS = envPositiveInt('ARGUS_INITIAL_BACKOFF_MS') ?? 5_000;
 
 /**
@@ -261,6 +264,21 @@ export class AnthropicProvider implements ModelProvider {
 
   supportsBuiltInTools(): boolean {
     return true;
+  }
+
+  defaultModelForRole(role: import('./types.js').ProviderRole): string {
+    return role === 'recon' ? 'claude-haiku-4-5-20251001' : 'claude-sonnet-4-6';
+  }
+
+  supportsStructuredOutput(): boolean { return true; }
+  // Arbitrary ToolDefinition handlers are not bridged into the Agent SDK;
+  // callers must supply MCP servers on this transport.
+  supportsCustomTools(): boolean { return false; }
+  supportsMcpServers(): boolean { return true; }
+  supportsNativeFileInspection(): boolean { return true; }
+  isAvailable(): boolean { return true; }
+  effectiveEffort(_model: string, requested: import('./types.js').EffortLevel): import('./types.js').EffortLevel {
+    return requested;
   }
 
   /**
@@ -693,6 +711,10 @@ export class AnthropicProvider implements ModelProvider {
       tracer.endSpan(spanId, {
         model: options.model,
         effort: options.effort,
+        requested_effort: options.effort,
+        effective_effort: options.effort
+          ? this.effectiveEffort(options.model, options.effort)
+          : null,
         token_usage: usage,
         cost_usd: costUsd,
         stop_reason: stopReason,

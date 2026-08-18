@@ -1,10 +1,15 @@
-import { existsSync, readFileSync } from 'fs';
+import { existsSync } from 'fs';
 import { join } from 'path';
 import type { ExecutableProbeEntry, ProtocolMatch } from '../context/protocol-context.js';
 import { classifyEvidenceClass } from '../context/surface-context.js';
 import type { ChainType, FileContent, Framework } from '../types/index.js';
 import type { InvariantTarget } from './targets.js';
 import { selectGenericProbeRecipe, type GenericProbeRecipe } from './probe-recipes.js';
+import {
+  isPolicyReadAllowed,
+  type RepositoryAccessPolicy,
+} from '../context/repository-access-policy.js';
+import { normalizeContainedRepoPath } from '../context/scope-resolver.js';
 
 export type ProbePlanKind =
   | 'profile-provided'
@@ -16,6 +21,24 @@ export type ProbePlanKind =
   | 'static-only';
 
 export type ProbeRunner = 'hardhat' | 'foundry' | 'cargo' | 'anchor' | 'npm' | 'unknown';
+
+export type ProbeProofPolarity = 'failure-proves-violation' | 'diagnostic-only';
+export type ProbeArtifactKind = 'executable-test' | 'non-executable-blueprint';
+
+/**
+ * Verdict-grade probe identity. A plan is proof-capable only when every
+ * required identity is explicit; target/path similarity is discovery context,
+ * not an evidence binding.
+ */
+export interface ProbeBinding {
+  targetIds: string[];
+  targetFiles: string[];
+  claimIds: string[];
+  findingIds: string[];
+  expectedTests: string[];
+  assertionIds: string[];
+  polarity: ProbeProofPolarity;
+}
 
 export interface InvariantProbePlan {
   id: string;
@@ -35,6 +58,12 @@ export interface InvariantProbePlan {
   nonExecutableReason?: string;
   proofObligations?: InvariantTarget['proofObligations'];
   probeExecutableHint?: string;
+  /** Whether execution is proven path-bounded for the active audit scope. */
+  scopeStatus?: 'bounded' | 'unbounded' | 'needs-context';
+  /** Exact repository-relative paths that authorize this command. */
+  authorizedPaths?: string[];
+  artifactKind: ProbeArtifactKind;
+  binding: ProbeBinding;
 }
 
 export interface PlanInvariantProbesInput {
@@ -46,6 +75,67 @@ export interface PlanInvariantProbesInput {
   targets: InvariantTarget[];
   protocolMatch?: ProtocolMatch | null;
   maxPlans?: number;
+  accessPolicy?: RepositoryAccessPolicy | null;
+}
+
+function exactAuthorizedCommandPath(
+  plan: InvariantProbePlan,
+  policy: RepositoryAccessPolicy,
+): string | null {
+  let candidate: string | undefined;
+  if (plan.runner === 'foundry') {
+    const index = plan.command.indexOf('--match-path');
+    candidate = index >= 0 ? plan.command[index + 1] : undefined;
+  } else if (plan.runner === 'hardhat') {
+    const testIndex = plan.command.indexOf('test');
+    candidate = testIndex >= 0 ? plan.command[testIndex + 1] : undefined;
+  } else if (plan.runner === 'npm') {
+    const separator = plan.command.indexOf('--');
+    candidate = separator >= 0 ? plan.command[separator + 1] : undefined;
+  }
+  if (!candidate || /[*?{}[\]]/u.test(candidate)) return null;
+  const normalized = normalizeContainedRepoPath(policy.root, candidate);
+  if (!normalized || !isPolicyReadAllowed(policy, normalized)) return null;
+  return normalized;
+}
+
+function bindPlanToScope(
+  plan: InvariantProbePlan,
+  policy?: RepositoryAccessPolicy | null,
+): InvariantProbePlan {
+  if (!policy?.scoped) {
+    return {
+      ...plan,
+      scopeStatus: plan.executable ? 'unbounded' : 'needs-context',
+      authorizedPaths: [],
+      artifactKind: plan.executable ? plan.artifactKind : 'non-executable-blueprint',
+    };
+  }
+  if (!plan.executable || plan.command.length === 0) {
+    return {
+      ...plan,
+      scopeStatus: 'needs-context',
+      authorizedPaths: [],
+      artifactKind: 'non-executable-blueprint',
+    };
+  }
+  const authorizedPath = exactAuthorizedCommandPath(plan, policy);
+  if (!authorizedPath) {
+    return {
+      ...plan,
+      executable: false,
+      artifactKind: 'non-executable-blueprint',
+      scopeStatus: 'needs-context',
+      authorizedPaths: [],
+      nonExecutableReason:
+        'Scoped execution requires an exact authorized test path; broad profile/package commands are recommendations only.',
+    };
+  }
+  return {
+    ...plan,
+    scopeStatus: 'bounded',
+    authorizedPaths: [authorizedPath],
+  };
 }
 
 function slugify(value: string): string {
@@ -134,7 +224,7 @@ function targetIdsForProbeText(text: string, targets: InvariantTarget[]): string
     .sort((a, b) => b.score - a.score);
   return scored.length > 0
     ? scored.slice(0, 8).map((item) => item.target.id)
-    : targets.slice(0, 3).map((target) => target.id);
+    : [];
 }
 
 function targetPlanMetadata(targetIds: string[], targets: InvariantTarget[]): Pick<InvariantProbePlan, 'leadIds' | 'priorityScore' | 'scoreBreakdown' | 'proofObligations' | 'probeExecutableHint'> {
@@ -160,6 +250,47 @@ function targetPlanMetadata(targetIds: string[], targets: InvariantTarget[]): Pi
   };
 }
 
+function diagnosticBinding(targetIds: string[]): ProbeBinding {
+  return {
+    targetIds: [...targetIds],
+    targetFiles: [],
+    claimIds: [],
+    findingIds: [],
+    expectedTests: [],
+    assertionIds: [],
+    polarity: 'diagnostic-only',
+  };
+}
+
+function profileBinding(probe: ExecutableProbeEntry): ProbeBinding {
+  // Proof binding identifiers must be profile-authored. Inferred target IDs
+  // remain useful for scheduling/relevance, but cannot authorize a verdict.
+  const targetIds = [...new Set(probe.targetIds ?? [])];
+  const targetFiles = [...new Set((probe.targetFiles ?? []).map((value) => value.trim()).filter(Boolean))];
+  const expectedTests = [...new Set((probe.expectedTests ?? []).map((value) => value.trim()).filter(Boolean))];
+  const assertionIds = [...new Set([
+    ...(probe.assertionIds ?? []),
+    ...(probe.invariantToAssert ? [probe.invariantToAssert] : []),
+  ].map((value) => value.trim()).filter(Boolean))];
+  const requestedPolarity = probe.proofPolarity ?? 'diagnostic-only';
+  const polarity: ProbeProofPolarity =
+    requestedPolarity === 'failure-proves-violation' &&
+    expectedTests.length > 0 &&
+    assertionIds.length > 0 &&
+    (targetIds.length > 0 || targetFiles.length > 0 || (probe.claimIds?.length ?? 0) > 0 || (probe.findingIds?.length ?? 0) > 0)
+      ? 'failure-proves-violation'
+      : 'diagnostic-only';
+  return {
+    targetIds,
+    targetFiles,
+    claimIds: [...new Set(probe.claimIds ?? [])],
+    findingIds: [...new Set(probe.findingIds ?? [])],
+    expectedTests,
+    assertionIds,
+    polarity,
+  };
+}
+
 /**
  * Collect every contract/library/interface NAME defined in the repo (scoped source +
  * test .sol). Used to skip `forge test --match-contract <C>` probes whose target contract
@@ -167,8 +298,6 @@ function targetPlanMetadata(targetIds: string[], targets: InvariantTarget[]): Pi
  */
 function collectDefinedContracts(
   files: FileContent[],
-  allRepoFiles: string[],
-  repoPath: string,
 ): Set<string> {
   const names = new Set<string>();
   const re = /(?:abstract\s+)?(?:contract|library|interface)\s+([A-Za-z_]\w*)/g;
@@ -176,16 +305,7 @@ function collectDefinedContracts(
     let m: RegExpExecArray | null;
     while ((m = re.exec(content)) !== null) names.add(m[1]);
   };
-  const seen = new Set(files.map((f) => f.path));
   for (const f of files) scan(f.content);
-  for (const p of allRepoFiles) {
-    if (seen.has(p) || !p.endsWith('.sol') || /node_modules|\/lib\//.test(p)) continue;
-    try {
-      scan(readFileSync(join(repoPath, p), 'utf8'));
-    } catch {
-      // unreadable — skip
-    }
-  }
   return names;
 }
 
@@ -201,7 +321,10 @@ function profilePlans(
     const mcIdx = probe.command.indexOf('--match-contract');
     const wantedContract = mcIdx >= 0 ? probe.command[mcIdx + 1] : undefined;
     const contractMissing = wantedContract !== undefined && !definedContracts.has(wantedContract);
-    const targetIds = targetIdsForProbeText(text, targets);
+    const inferredTargetIds = targetIdsForProbeText(text, targets);
+    const targetIds = [...new Set([...(probe.targetIds ?? []), ...inferredTargetIds])];
+    const binding = profileBinding(probe);
+    const executable = probe.command.length > 0 && !contractMissing;
     return {
       id: `profile-${slugify(probe.name)}-${index + 1}`,
       kind: 'profile-provided',
@@ -213,8 +336,15 @@ function profilePlans(
         ? `${probe.reason} [SKIPPED: no contract '${wantedContract}' in scope — this probe is a template to author, not a runnable test]`
         : probe.reason,
       source: 'profile',
-      executable: probe.command.length > 0 && !contractMissing,
+      executable,
       timeoutMs: probe.timeoutMs,
+      artifactKind: executable ? 'executable-test' : 'non-executable-blueprint',
+      binding,
+      ...(!executable ? {
+        nonExecutableReason: contractMissing
+          ? `The selected contract '${wantedContract}' is absent from the loaded repository scope.`
+          : 'The profile entry does not declare an executable command.',
+      } : {}),
       ...targetPlanMetadata(targetIds, targets),
     };
   });
@@ -253,6 +383,8 @@ function existingTestPlans(
       reason: `Existing test path/content overlaps invariant target(s): ${targetIds.join(', ')}`,
       source: 'existing-tests',
       executable: true,
+      artifactKind: 'executable-test',
+      binding: diagnosticBinding(targetIds),
       ...targetPlanMetadata(targetIds, targets),
     });
   }
@@ -284,6 +416,8 @@ function recipePlans(
       source: 'generic-recipe',
       recipe,
       executable: false,
+      artifactKind: 'non-executable-blueprint',
+      binding: diagnosticBinding([target.id]),
       ...targetPlanMetadata([target.id], targets),
       nonExecutableReason: 'No matching executable test/harness was selected from loaded repository context.',
     };
@@ -312,26 +446,30 @@ function dedupePlans(plans: InvariantProbePlan[]): InvariantProbePlan[] {
 export function planInvariantProbes(input: PlanInvariantProbesInput): InvariantProbePlan[] {
   if (input.targets.length === 0) return [];
   const runners = detectProbeRunners(input.repoPath, input.files ?? []);
-  const definedContracts = collectDefinedContracts(input.files ?? [], input.allRepoFiles ?? [], input.repoPath);
-  const executable = [
+  const definedContracts = collectDefinedContracts(input.files ?? []);
+  const plannedTests = [
     ...profilePlans(input.protocolMatch, input.targets, definedContracts),
     ...existingTestPlans(input.files ?? [], input.allRepoFiles ?? [], input.targets, runners),
-  ].sort((a, b) => b.confidence - a.confidence);
+  ]
+    .sort((a, b) => b.confidence - a.confidence)
+    .map((plan) => bindPlanToScope(plan, input.accessPolicy));
 
-  const covered = new Set(executable.flatMap((plan) => plan.targetIds));
+  // Only a currently runnable, scope-bounded test covers a target. A disabled
+  // or unbounded profile entry remains a useful blueprint, but must not
+  // suppress generation of the target's explicit fallback work item.
+  const covered = new Set(
+    plannedTests.filter((plan) => plan.executable).flatMap((plan) => plan.targetIds),
+  );
   const uncoveredTargets = input.targets.filter((target) => !covered.has(target.id));
-  const recipes = recipePlans(uncoveredTargets, runners);
+  const recipes = recipePlans(uncoveredTargets, runners)
+    .map((plan) => bindPlanToScope(plan, input.accessPolicy));
 
-  return dedupePlans([...executable, ...recipes])
-    .slice(0, input.maxPlans ?? 16);
-}
-
-export function planToExecutableProbe(plan: InvariantProbePlan): ExecutableProbeEntry | null {
-  if (!plan.executable || plan.command.length === 0) return null;
-  return {
-    name: plan.id,
-    command: plan.command,
-    reason: plan.reason,
-    invariantKeywords: plan.targetIds,
-  };
+  // Keep runnable tests and target-specific fallback recipes ahead of stale
+  // profile blueprints so the plan cap cannot turn uncovered targets into a
+  // silent dead end.
+  return dedupePlans([
+    ...plannedTests.filter((plan) => plan.executable),
+    ...recipes,
+    ...plannedTests.filter((plan) => !plan.executable),
+  ]).slice(0, input.maxPlans ?? 16);
 }

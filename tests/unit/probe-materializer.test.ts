@@ -42,6 +42,11 @@ const plan: InvariantProbePlan = {
   source: 'generic-recipe',
   recipe: selectGenericProbeRecipe(target.property, target.breakSignals),
   executable: false,
+  artifactKind: 'non-executable-blueprint',
+  binding: {
+    targetIds: [target.id], targetFiles: [], claimIds: [], findingIds: [],
+    expectedTests: [], assertionIds: [], polarity: 'diagnostic-only',
+  },
 };
 
 const boundedTarget: InvariantTarget = {
@@ -69,6 +74,11 @@ const boundedPlan: InvariantProbePlan = {
   source: 'generic-recipe',
   recipe: selectGenericProbeRecipe(boundedTarget.property, boundedTarget.breakSignals),
   executable: false,
+  artifactKind: 'non-executable-blueprint',
+  binding: {
+    targetIds: [boundedTarget.id], targetFiles: [], claimIds: [], findingIds: [],
+    expectedTests: [], assertionIds: [], polarity: 'diagnostic-only',
+  },
 };
 
 describe('probe materializer', () => {
@@ -92,7 +102,7 @@ describe('probe materializer', () => {
       expect(set.manifestPath).toContain('manifest.json');
 
       const markdownPath = set.artifacts[0].files.find((file) => file.endsWith('.md'));
-      const skeletonPath = set.artifacts[0].files.find((file) => file.endsWith('.test.ts'));
+      const skeletonPath = set.artifacts[0].files.find((file) => file.endsWith('.blueprint.ts'));
       expect(markdownPath).toBeTruthy();
       expect(skeletonPath).toBeTruthy();
 
@@ -110,6 +120,7 @@ describe('probe materializer', () => {
       expect(skeleton).toContain('cross-path-reuse');
       expect(skeleton).toContain('test/fixtures/deployVault.ts');
       expect(skeleton).toContain('TODO: deploy or load target fixture');
+      expect(set.artifacts[0].artifactKind).toBe('non-executable-blueprint');
     } finally {
       await rm(outputDir, { recursive: true, force: true });
     }
@@ -125,7 +136,7 @@ describe('probe materializer', () => {
     );
 
     try {
-      const skeletonPath = set.artifacts[0].files.find((file) => file.endsWith('.t.sol'));
+      const skeletonPath = set.artifacts[0].files.find((file) => file.endsWith('.blueprint.sol'));
       expect(skeletonPath).toBeTruthy();
       const skeleton = await readFile(skeletonPath!, 'utf-8');
       expect(skeleton).toContain('ArgusBoundedViewArithmeticProbe');
@@ -135,6 +146,7 @@ describe('probe materializer', () => {
       expect(skeleton).toContain('BLUEPRINT ONLY');
       expect(skeleton).not.toContain('function testPublicPreview');
       expect(set.artifacts[0].executable).toBe(false);
+      expect(set.artifacts[0].artifactKind).toBe('non-executable-blueprint');
       expect(set.artifacts[0].reason).toContain('NON-EXECUTABLE BLUEPRINT');
     } finally {
       await rm(outputDir, { recursive: true, force: true });

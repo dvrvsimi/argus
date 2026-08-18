@@ -12,6 +12,14 @@ function toolByName(name: string) {
 }
 
 describe('repo-bounded file tools', () => {
+  it('marks repository inspection tools as read-only', () => {
+    expect(createFileTools('/tmp').map((tool) => [tool.name, tool.effect])).toEqual([
+      ['Read', 'read-only'],
+      ['Grep', 'read-only'],
+      ['Glob', 'read-only'],
+    ]);
+  });
+
   it('allows reads inside the audited repository', async () => {
     const repo = await mkdtemp(join(tmpdir(), 'argus-file-tools-'));
     await writeFile(join(repo, 'Contract.sol'), 'contract Contract {}\n', 'utf-8');

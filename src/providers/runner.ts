@@ -16,10 +16,8 @@
  *
  * Every logical call retains every physical attempt and ends with exactly one
  * terminal outcome. Rules enforced here (roadmap §2.3):
- *   - Explicit provider selection is strict: no failure fallback unless
- *     RouterConfig.providerFallback is explicitly enabled. (Model-based
- *     rerouting — the configured provider can't serve the requested model —
- *     is preserved from router.call; it is intentional.)
+ *   - Explicit provider/model selection is strict: no model rerouting and no
+ *     failure fallback unless RouterConfig.providerFallback is enabled.
  *   - The provider is selected before any role-default model; an explicitly
  *     requested model is preserved or the call fails clearly with
  *     capability_mismatch.
@@ -39,6 +37,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
   CallIntent,
+  EffortLevel,
   ModelCallOptions,
   ModelCallResult,
   ModelProvider,
@@ -50,6 +49,7 @@ import type {
 import {
   attachProviderFailure,
   classifyProviderError,
+  contentFilterFailureFromResult,
   errorFromFailure,
   providerFailureKindDefaults,
   refusalFailureFromResult,
@@ -76,10 +76,43 @@ export interface ProviderRunResult {
 
 interface RouteSelection {
   provider: ModelProvider;
+  model: string;
   routeReason: string;
 }
 
-const warnedRunnerCapabilities = new Set<string>();
+function safeErrorMessage(value: unknown): string {
+  try {
+    if (value instanceof Error) return String(value.message);
+    return String(value);
+  } catch {
+    return 'unknown post-processing error';
+  }
+}
+
+function errorFromUnknown(value: unknown, fallbackMessage: string): Error {
+  try {
+    if (value instanceof Error) return value;
+  } catch {
+    // Hostile proxies can throw during instanceof; wrap them below.
+  }
+  const wrapper = new Error(fallbackMessage);
+  try {
+    (wrapper as Error & { cause?: unknown }).cause = value;
+  } catch {
+    // Diagnostic-only: the typed provider failure remains on the wrapper.
+  }
+  return wrapper;
+}
+
+function ensureTypedError(error: Error, failure: ProviderFailure): Error {
+  try {
+    return attachProviderFailure(error, failure);
+  } catch {
+    const wrapper = errorFromFailure(failure);
+    (wrapper as Error & { cause?: unknown }).cause = error;
+    return wrapper;
+  }
+}
 
 export class ProviderCallRunner {
   private readonly extraProviders = new Map<string, ModelProvider>();
@@ -153,7 +186,11 @@ export class ProviderCallRunner {
     };
 
     const failTerminal = (failure: ProviderFailure, error?: Error): ProviderRunResult => {
-      const terminalError = error ?? errorFromFailure(failure);
+      const terminalError = error
+        ? ensureTypedError(error, failure)
+        : errorFromFailure(failure);
+      // Legacy throw-based consumers must receive the same typed terminal
+      // classification as the ledger, including post-processing failures.
       return finish({ kind: 'failed', failure, attempts }, undefined, terminalError);
     };
 
@@ -170,6 +207,13 @@ export class ProviderCallRunner {
     for (;;) {
       const provider = selection.provider;
       const providerName = provider.name as ConcreteProviderName;
+      const attemptModel = selection.model;
+      const requestedEffort = intent.requirements.effort ?? options.effort;
+      const effectiveEffort = this.resolveEffectiveEffort(
+        provider,
+        attemptModel,
+        requestedEffort,
+      );
       triedProviders.add(providerName);
       attemptsOnCurrentProvider++;
 
@@ -183,14 +227,15 @@ export class ProviderCallRunner {
       // and must never re-execute an already-terminal logical call.
       let result: ModelCallResult;
       try {
-        result = await provider.call(options, tracer, parentSpanId);
+        result = await provider.call({ ...options, model: attemptModel }, tracer, parentSpanId);
       } catch (caught) {
-        const failure = this.classify(provider, caught, options.model);
-        const error =
-          caught instanceof Error ? caught : new Error(failure.message);
+        const failure = this.classify(provider, caught, attemptModel);
+        const error = ensureTypedError(
+          caught instanceof Error ? caught : new Error(failure.message),
+          failure,
+        );
         // Ensure the thrown error carries the typed classification even when
         // the adapter didn't attach it itself.
-        attachProviderFailure(error, failure);
         // Conservative fallback gate (roadmap §2.3): reaching this catch
         // means the provider call WAS attempted, so a non-idempotent logical
         // call may already have committed tool effects (the model can execute
@@ -198,34 +243,69 @@ export class ProviderCallRunner {
         // as effects-committed — no fallback replay. Only pre-flight failures
         // (route/capability errors before any provider invocation) may fall
         // back; those never enter this loop.
-        const toolEffectsCommitted = intent.sideEffectClass === 'non-idempotent';
-        if (toolEffectsCommitted) {
+        const reportedToolEffects =
+          caught !== null && typeof caught === 'object' &&
+          (caught as { toolEffectsCommitted?: unknown }).toolEffectsCommitted === true;
+        const toolEffectsCommitted =
+          reportedToolEffects || intent.sideEffectClass === 'non-idempotent';
+        if (toolEffectsCommitted && intent.sideEffectClass === 'non-idempotent') {
           nonIdempotentEffectsCommitted = true;
         }
         attempts.push({
           attemptId,
           provider: providerName,
-          model: options.model,
+          model: attemptModel,
           startedAt: attemptStartedAt,
           durationMs: Date.now() - attemptStartMs,
           outcome: failure.kind === 'cancelled' ? 'cancelled' : 'failed',
           routeReason: selection.routeReason,
+          ...(requestedEffort ? { requestedEffort, effectiveEffort } : {}),
           failure,
           toolEffectsCommitted,
         });
+
+        // A thrown refusal is the same terminal semantic event as an in-band
+        // refusal. It must never be counted as a provider failure.
+        if (failure.kind === 'policy_refusal') {
+          attempts[attempts.length - 1] = {
+            ...attempts[attempts.length - 1],
+            outcome: 'refused',
+          };
+          const refusalFallbackAllowed =
+            config.refusalFallback === true &&
+            !refusalForwarded &&
+            !nonIdempotentEffectsCommitted;
+          if (refusalFallbackAllowed) {
+            const next = this.selectFallback(intent, options, triedProviders);
+            if (next) {
+              refusalForwarded = true;
+              attemptsOnCurrentProvider = 0;
+              selection = { ...next, routeReason: `refusal-fallback:${next.routeReason}` };
+              continue;
+            }
+          }
+          return finish(
+            { kind: 'refused', failure: failure as ProviderFailure & { kind: 'policy_refusal' }, attempts },
+            undefined,
+            error,
+          );
+        }
 
         // ── cancelled: never retried, never replayed elsewhere ──
         if (failure.kind === 'cancelled') {
           return failTerminal(failure, error);
         }
 
-        // ── retry-scheduled: providers own their internal retry loops, so
-        // this only fires when maxAttemptsPerProvider was explicitly raised ──
+        // ── retry-scheduled: physical retries are centralized here so every
+        // billed request is ledgered; transient attempts wait according to
+        // Retry-After or the configured exponential backoff. ──
         if (
           failure.retryableSameProvider &&
+          !nonIdempotentEffectsCommitted &&
           attemptsOnCurrentProvider < maxAttemptsPerProvider
         ) {
-          selection = { provider, routeReason: `retry-same-provider:${failure.kind}` };
+          await this.waitBeforeRetry(failure, attemptsOnCurrentProvider, config);
+          selection = { provider, model: attemptModel, routeReason: `retry-same-provider:${failure.kind}` };
           continue;
         }
 
@@ -258,18 +338,30 @@ export class ProviderCallRunner {
         const attemptBase = {
           attemptId,
           provider: providerName,
-          model: options.model,
+          model: attemptModel,
           startedAt: attemptStartedAt,
           durationMs: Date.now() - attemptStartMs,
           routeReason: selection.routeReason,
+          ...(requestedEffort ? { requestedEffort, effectiveEffort } : {}),
           usage: result.usage,
           costUsd: result.costUsd,
           toolEffectsCommitted,
         };
 
+        // A salvaged partial result can still carry completed tool-assisted
+        // work. Record the lane as a typed platform-filter failure while
+        // returning the partial payload to legacy callers for triage. Do not
+        // replay the whole call here; turn-level continuation is not safely
+        // portable across providers.
+        const contentFilter = contentFilterFailureFromResult(providerName, attemptModel, result);
+        if (contentFilter) {
+          attempts.push({ ...attemptBase, outcome: 'failed', failure: contentFilter });
+          return finish({ kind: 'failed', failure: contentFilter, attempts }, result);
+        }
+
         // In-band policy refusal → 'refused' terminal (unless explicitly
         // configured fallback forwards the bounded task once).
-        const refusal = refusalFailureFromResult(providerName, options.model, result);
+        const refusal = refusalFailureFromResult(providerName, attemptModel, result);
         if (refusal) {
           attempts.push({ ...attemptBase, outcome: 'refused', failure: refusal });
           const refusalFallbackAllowed =
@@ -297,27 +389,31 @@ export class ProviderCallRunner {
         // failed-terminal with NO retry/fallback — re-executing would replay
         // a call that already produced a result (and may have committed tool
         // effects). Exactly one terminal outcome per logical call (§2.2).
-        const message = postErr instanceof Error ? postErr.message : String(postErr);
+        const message = safeErrorMessage(postErr);
         attempts.push({
           attemptId,
           provider: providerName,
-          model: options.model,
+          model: attemptModel,
           startedAt: attemptStartedAt,
           durationMs: Date.now() - attemptStartMs,
           outcome: 'completed',
           routeReason: selection.routeReason,
-          toolEffectsCommitted: Array.isArray(result.toolCalls) && result.toolCalls.length > 0,
+          ...(requestedEffort ? { requestedEffort, effectiveEffort } : {}),
+          // Do not touch the provider result again in the recovery path: the
+          // accessor that threw may itself be result.toolCalls. Missing tool
+          // metadata is already classified non-idempotent by sdk-client.
+          toolEffectsCommitted: intent.sideEffectClass === 'non-idempotent',
         });
         return failTerminal(
           {
             kind: 'provider_internal',
             provider: providerName,
-            model: options.model,
+            model: attemptModel,
             message: `post-processing failed after provider '${providerName}' returned: ${message}`,
             retryableSameProvider: false,
             fallbackEligible: false,
           },
-          postErr instanceof Error ? postErr : new Error(message),
+          errorFromUnknown(postErr, message),
         );
       }
     }
@@ -331,8 +427,9 @@ export class ProviderCallRunner {
 
   /**
    * Initial route selection. Provider is chosen before the role-default model;
-   * an explicitly requested model is preserved (via the router's intentional
-   * model-based rerouting) or the call fails clearly with capability_mismatch.
+   * the already-resolved initial model is preserved. An eligible preflight
+   * fallback may choose a provider-native role default, while an explicit
+   * model remains pinned across providers.
    */
   private resolveRoute(
     intent: CallIntent,
@@ -344,11 +441,11 @@ export class ProviderCallRunner {
     // router's own auto-selection failed — an explicit unknown marker), or
     // the selected provider that couldn't serve the requested model. Never
     // guess a concrete provider we didn't try.
-    const fail = (message: string, failedProvider: ProviderName): { failure: ProviderFailure } => ({
+    const fail = (message: string, failedProvider: ProviderName, model = options.model): { failure: ProviderFailure } => ({
       failure: {
         kind: 'capability_mismatch',
         provider: failedProvider,
-        model: options.model,
+        model,
         message,
         retryableSameProvider: false,
         fallbackEligible: false,
@@ -361,6 +458,19 @@ export class ProviderCallRunner {
     if (intent.requestedProvider) {
       provider = this.getProvider(intent.requestedProvider);
       if (!provider) {
+        if (intent.providerMode === 'auto' || config.providerFallback === true) {
+          const alternate = this.selectFallback(
+            intent,
+            options,
+            new Set([intent.requestedProvider]),
+          );
+          if (alternate) {
+            return {
+              ...alternate,
+              routeReason: `preflight-provider-fallback:${alternate.routeReason}`,
+            };
+          }
+        }
         return fail(
           `Requested provider '${intent.requestedProvider}' is not registered`,
           intent.requestedProvider,
@@ -373,6 +483,15 @@ export class ProviderCallRunner {
       try {
         provider = this.router.getProviderForRole(intent.role);
       } catch (err) {
+        if (intent.providerMode === 'auto' || config.providerFallback === true) {
+          const alternate = this.selectFallback(intent, options, new Set([configured]));
+          if (alternate) {
+            return {
+              ...alternate,
+              routeReason: `preflight-provider-fallback:${alternate.routeReason}`,
+            };
+          }
+        }
         return fail(err instanceof Error ? err.message : String(err), configured);
       }
       routeReason =
@@ -383,56 +502,60 @@ export class ProviderCallRunner {
             : 'role-default';
     }
 
-    // Model capability. Preserves router.call's intentional behavior: when the
-    // selected provider can't serve the requested model, reroute to the
-    // provider that can — the requested model itself is never rewritten. With
-    // no supporting provider, fail clearly.
-    if (!provider.supportsModel(options.model)) {
-      try {
-        const alt = this.router.getProviderForModel(options.model);
-        console.warn(
-          `[Router] Configured provider '${provider.name}' doesn't support model '${options.model}', ` +
-            `using '${alt.name}' instead`,
-        );
-        provider = alt;
-        routeReason = 'model-reroute';
-      } catch {
-        return fail(
-          `No registered provider supports the requested model '${options.model}' ` +
-            `(modelSource: ${intent.modelSource})`,
-          provider.name as ConcreteProviderName,
-        );
+    // options.model has already been resolved for the initially selected
+    // provider (including sub-role choices such as adversarial hunters and
+    // Codex's locally available-model selection). Never replace it before the
+    // first physical attempt. Provider-native defaults are used only when a
+    // role-default call actually crosses providers below.
+    const model = intent.requestedModel ?? options.model;
+
+    if (!provider.supportsModel(model)) {
+      const fallbackAllowed =
+        intent.providerMode === 'auto' || config.providerFallback === true;
+      if (fallbackAllowed) {
+        const alternate = this.selectFallback(intent, options, new Set([provider.name]));
+        if (alternate) {
+          return {
+            ...alternate,
+            routeReason: `preflight-model-fallback:${alternate.routeReason}`,
+          };
+        }
       }
+      return fail(
+        `Provider '${provider.name}' does not support requested model '${model}'`,
+        provider.name as ConcreteProviderName,
+        model,
+      );
     }
 
-    // Capability warnings — same once-per-process behavior as router.call.
-    if (options.effort && !provider.supportsEffort()) {
-      const key = `${provider.name}:effort`;
-      if (!warnedRunnerCapabilities.has(key) && provider.name !== 'codex') {
-        warnedRunnerCapabilities.add(key);
-        console.warn(
-          `[Router] Provider '${provider.name}' doesn't support effort levels, ignoring`,
+    const requirementFailure = this.requirementFailure(provider, intent, model);
+    if (requirementFailure) {
+      if (intent.providerMode === 'auto' || config.providerFallback === true) {
+        const alternate = this.selectFallback(
+          intent,
+          options,
+          new Set([provider.name]),
         );
+        if (alternate) {
+          return {
+            ...alternate,
+            routeReason:
+              (intent.providerMode === 'auto'
+                ? 'auto-capability-selection'
+                : 'preflight-capability-fallback') + `:${alternate.routeReason}`,
+          };
+        }
       }
-    }
-    if (options.cwd && !provider.supportsBuiltInTools()) {
-      const key = `${provider.name}:builtin-tools`;
-      if (!warnedRunnerCapabilities.has(key)) {
-        warnedRunnerCapabilities.add(key);
-        const detail =
-          provider.name === 'codex'
-            ? "doesn't expose Anthropic-style Read/Grep/Glob tools through this provider; using Argus-provided source context (Codex native repo inspection is opt-in)"
-            : "doesn't have built-in file tools, using custom implementations";
-        console.warn(`[Router] Provider '${provider.name}' ${detail}`);
-      }
+      return { failure: requirementFailure };
     }
 
-    return { provider, routeReason };
+    return { provider, model, routeReason };
   }
 
   /**
    * Pick a fallback provider for the same logical call: not yet tried, and —
    * to preserve an explicitly requested model — able to serve options.model.
+   * Role-default calls use the fine-grained fallback model map when supplied.
    * Candidates satisfying declared effort / native-file requirements sort
    * first; registration order breaks ties.
    */
@@ -447,16 +570,70 @@ export class ProviderCallRunner {
       if (triedProviders.has(name)) continue;
       const provider = this.getProvider(name);
       if (!provider) continue;
-      if (!provider.supportsModel(options.model)) continue;
+      if (provider.isAvailable?.() === false) continue;
+      const model = intent.modelSource === 'explicit'
+        ? (intent.requestedModel ?? options.model)
+        : (intent.fallbackModels?.[name as ConcreteProviderName] ??
+          provider.defaultModelForRole?.(intent.role) ?? options.model);
+      if (!provider.supportsModel(model)) continue;
+      if (this.requirementFailure(provider, intent, model)) continue;
       candidates.push(provider);
     }
     if (candidates.length === 0) return null;
 
     const requirementScore = (provider: ModelProvider): number =>
-      (intent.requirements.effort && provider.supportsEffort() ? 1 : 0) +
-      (intent.requirements.nativeFileInspection && provider.supportsBuiltInTools() ? 1 : 0);
+      (intent.requirements.effort &&
+      this.resolveEffectiveEffort(
+        provider,
+        intent.modelSource === 'explicit'
+          ? (intent.requestedModel ?? options.model)
+          : (intent.fallbackModels?.[provider.name as ConcreteProviderName] ??
+            provider.defaultModelForRole?.(intent.role) ?? options.model),
+        intent.requirements.effort,
+      ) !== null ? 1 : 0) +
+      (intent.requirements.nativeFileInspection && provider.supportsNativeFileInspection?.() === true ? 1 : 0);
     candidates.sort((a, b) => requirementScore(b) - requirementScore(a));
-    return { provider: candidates[0], routeReason: 'fallback-candidate' };
+    const provider = candidates[0];
+    const model = intent.modelSource === 'explicit'
+      ? (intent.requestedModel ?? options.model)
+      : (intent.fallbackModels?.[provider.name as ConcreteProviderName] ??
+        provider.defaultModelForRole?.(intent.role) ?? options.model);
+    return { provider, model, routeReason: 'fallback-candidate' };
+  }
+
+  private requirementFailure(
+    provider: ModelProvider,
+    intent: CallIntent,
+    model: string,
+  ): ProviderFailure | null {
+    const missing: string[] = [];
+    if (
+      intent.requirements.effort &&
+      this.resolveEffectiveEffort(provider, model, intent.requirements.effort) === null
+    ) {
+      missing.push('effort');
+    }
+    if (intent.requirements.nativeFileInspection && provider.supportsNativeFileInspection?.() !== true) {
+      missing.push('native file inspection');
+    }
+    if (intent.requirements.structuredOutput && provider.supportsStructuredOutput?.() !== true) {
+      missing.push('structured output');
+    }
+    if (intent.requirements.customTools && provider.supportsCustomTools?.() !== true) {
+      missing.push('custom tools');
+    }
+    if (intent.requirements.mcpServers && provider.supportsMcpServers?.() !== true) {
+      missing.push('MCP servers');
+    }
+    if (missing.length === 0) return null;
+    return {
+      kind: 'capability_mismatch',
+      provider: provider.name as ConcreteProviderName,
+      model,
+      message: `Provider '${provider.name}' cannot satisfy required capabilities: ${missing.join(', ')}`,
+      retryableSameProvider: false,
+      fallbackEligible: false,
+    };
   }
 
   private classify(
@@ -483,5 +660,39 @@ export class ProviderCallRunner {
         fallbackEligible: defaults.fallbackEligible,
       };
     }
+  }
+
+  private resolveEffectiveEffort(
+    provider: ModelProvider,
+    model: string,
+    requested: EffortLevel | undefined,
+  ): EffortLevel | null | undefined {
+    if (!requested) return undefined;
+    try {
+      if (provider.effectiveEffort) return provider.effectiveEffort(model, requested);
+      return provider.supportsEffort() ? requested : null;
+    } catch {
+      // A capability reporter must not escape routing or leave the call
+      // unledgered. Treat a broken reporter as unsupported.
+      return null;
+    }
+  }
+
+  private async waitBeforeRetry(
+    failure: ProviderFailure,
+    attemptsOnCurrentProvider: number,
+    config: ReturnType<ModelRouter['getConfig']>,
+  ): Promise<void> {
+    const base = Number.isSafeInteger(config.retryBaseDelayMs) && config.retryBaseDelayMs! >= 0
+      ? config.retryBaseDelayMs!
+      : 5_000;
+    const maximum = Number.isSafeInteger(config.retryMaxDelayMs) && config.retryMaxDelayMs! >= 0
+      ? config.retryMaxDelayMs!
+      : 60_000;
+    const exponential = base * 2 ** Math.max(0, attemptsOnCurrentProvider - 1);
+    const requested = failure.retryAfterMs ?? exponential;
+    const delayMs = Math.max(0, Math.min(maximum, requested));
+    if (delayMs === 0) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
   }
 }

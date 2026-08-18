@@ -241,6 +241,11 @@ describe('verification gates', () => {
         reason: 'unit test fixture',
         source: 'existing-tests',
         executable: true,
+        artifactKind: 'executable-test',
+        binding: {
+          targetIds: [], targetFiles: [], claimIds: [], findingIds: [],
+          expectedTests: [], assertionIds: [], polarity: 'diagnostic-only',
+        },
       },
       tool: 'forge',
       command: ['forge', 'test'],
@@ -248,6 +253,10 @@ describe('verification gates', () => {
       durationMs: 1,
       stdout: '',
       stderr: '',
+      verification: {
+        proofCapable: false, identityVerified: false, observedTests: [], observedAssertions: [],
+        verdict: 'diagnostic', reason: 'existing tests are diagnostic by default',
+      },
     });
 
     const relevant = selectRelevantInvariantProbeResults(
@@ -277,6 +286,11 @@ describe('verification gates', () => {
         reason: 'existing invariant-like test',
         source: 'existing-tests',
         executable: true,
+        artifactKind: 'executable-test',
+        binding: {
+          targetIds: [], targetFiles: [], claimIds: [], findingIds: [],
+          expectedTests: [], assertionIds: [], polarity: 'diagnostic-only',
+        },
       },
       tool: 'forge',
       command: ['forge', 'test'],
@@ -284,6 +298,10 @@ describe('verification gates', () => {
       durationMs: 1,
       stdout: '',
       stderr: 'Error: Compiler run failed: cannot find module',
+      verification: {
+        proofCapable: false, identityVerified: false, observedTests: [], observedAssertions: [],
+        verdict: 'diagnostic', reason: 'compile failure',
+      },
     };
 
     expect(isProofBackedInvariantFailure(probe)).toBe(false);
@@ -293,6 +311,14 @@ describe('verification gates', () => {
       name: 'probe-assertion',
       failureKind: 'proof-failure',
       stderr: 'Invariant violation: total assets must cover liabilities\nCounterexample found',
+      verification: {
+        proofCapable: true,
+        identityVerified: true,
+        observedTests: ['test_asset_conservation'],
+        observedAssertions: ['ARGUS_ASSERT_SOLVENCY'],
+        verdict: 'claim-supported',
+        reason: 'explicit test/assertion binding matched',
+      },
     })).toBe(true);
     expect(classifyProbeFailure({
       status: 'failed',

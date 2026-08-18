@@ -8,8 +8,9 @@
  *
  * Architecture:
  *   - Responses API by default for model + tools + structured output.
- *   - Chat Completions fallback only when ARGUS_OPENAI_API_MODE=chat or an
- *     older SDK/runtime lacks `client.responses.create`.
+ *   - Chat Completions is selected only with ARGUS_OPENAI_API_MODE=chat.
+ *     Transport changes are never retried inside one adapter invocation,
+ *     because doing so would hide a physical request from the attempt ledger.
  *   - Tool schemas are JSON Schema (from ToolDefinition.inputSchema).
  *     No Zod at the provider boundary — eliminates the v3/v4 conflict.
  *
@@ -83,7 +84,8 @@ interface OpenAIToolDef {
 
 // ─── Retry Configuration ───────────────────────────────────────────────────
 
-const MAX_RETRIES = 3;
+// Physical retries are owned by ProviderCallRunner so each request is ledgered.
+const MAX_RETRIES = 0;
 const INITIAL_BACKOFF_MS = 5_000;
 const PER_CALL_TIMEOUT_MS = 300_000; // 5 min
 
@@ -108,6 +110,13 @@ function isRetryable(err: unknown): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function markToolEffectsCommitted<T>(error: T): T {
+  if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
+    (error as { toolEffectsCommitted?: boolean }).toolEffectsCommitted = true;
+  }
+  return error;
 }
 
 async function withAbortableTimeout<T>(
@@ -196,6 +205,19 @@ export class OpenAIProvider implements ModelProvider {
     return false;
   }
 
+  defaultModelForRole(role: import('./types.js').ProviderRole): string {
+    return role === 'recon' ? 'gpt-5-mini' : 'gpt-5';
+  }
+
+  supportsStructuredOutput(): boolean { return true; }
+  supportsCustomTools(): boolean { return true; }
+  supportsMcpServers(): boolean { return false; }
+  supportsNativeFileInspection(): boolean { return false; }
+  isAvailable(): boolean { return Boolean(process.env.OPENAI_API_KEY); }
+  effectiveEffort(_model: string, requested: EffortLevel): EffortLevel | null {
+    return mapEffort(requested);
+  }
+
   async call(
     options: ModelCallOptions,
     tracer?: Tracer,
@@ -215,6 +237,10 @@ export class OpenAIProvider implements ModelProvider {
           model: options.model,
           provider: 'openai',
           effort: options.effort,
+          requested_effort: options.effort,
+          effective_effort: options.effort
+            ? this.effectiveEffort(options.model, options.effort)
+            : null,
           token_usage: result.usage,
           cost_usd: result.costUsd,
           stop_reason: result.stopReason,
@@ -260,20 +286,15 @@ export class OpenAIProvider implements ModelProvider {
       return await this.callResponsesWithRetry(options);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const canFallback =
-        message.includes('client.responses.create is unavailable') ||
-        message.includes('Unknown parameter') ||
-        message.includes('unsupported_parameter') ||
-        message.includes('invalid_request_error') ||
-        message.includes('invalid_json_schema');
-      if (!canFallback || process.env.ARGUS_OPENAI_DISABLE_CHAT_FALLBACK === 'true') {
-        throw err;
-      }
       if (options.outputSchema && /schema|response_format|text\.format|json_schema/i.test(message)) {
-        throw new Error(`[OpenAI] structured-output schema failed for ${options.callName}; refusing schema-less retry: ${message}`);
+        const schemaError = new Error(`[OpenAI] structured-output schema failed for ${options.callName}; refusing schema-less retry: ${message}`);
+        if (err !== null && typeof err === 'object' &&
+            (err as { toolEffectsCommitted?: unknown }).toolEffectsCommitted === true) {
+          markToolEffectsCommitted(schemaError);
+        }
+        throw schemaError;
       }
-      console.error(`[OpenAI] Responses API failed for ${options.callName}; falling back to Chat Completions: ${message}`);
-      return this.callChatCompletionsWithRetry(options);
+      throw err;
     }
   }
 
@@ -369,7 +390,7 @@ export class OpenAIProvider implements ModelProvider {
           break;
         } catch (err) {
           if (!isRetryable(err) || attempt === MAX_RETRIES) {
-            throw err;
+            throw allToolCalls.length > 0 ? markToolEffectsCommitted(err) : err;
           }
           console.error(
             `[OpenAI RETRY] ${err instanceof Error ? err.message : String(err)}`,
@@ -414,7 +435,15 @@ export class OpenAIProvider implements ModelProvider {
         if (!parsedArgs) {
           output = `Error: malformed JSON arguments for tool '${call.name}'`;
         } else if (handler) {
-          const result = await handler(parsedArgs);
+          let result: ToolResult;
+          try {
+            result = await handler(parsedArgs);
+          } catch (error) {
+            // The handler may have committed an effect before rejecting. The
+            // runner and Responses→Chat compatibility fallback must not replay
+            // the bounded task after this point.
+            throw markToolEffectsCommitted(error);
+          }
           output = result.content.map((c) => c.text).join('\n');
           allToolCalls.push({
             toolName: call.name,
@@ -530,7 +559,7 @@ export class OpenAIProvider implements ModelProvider {
           break;
         } catch (err) {
           if (!isRetryable(err) || attempt === MAX_RETRIES) {
-            throw err;
+            throw allToolCalls.length > 0 ? markToolEffectsCommitted(err) : err;
           }
           console.error(
             `[OpenAI RETRY] ${err instanceof Error ? err.message : String(err)}`,
@@ -590,7 +619,12 @@ export class OpenAIProvider implements ModelProvider {
           if (!parsedArgs) {
             toolResultText = `Error: malformed JSON arguments for tool '${toolName}'`;
           } else {
-            const result: ToolResult = await handler(parsedArgs);
+            let result: ToolResult;
+            try {
+              result = await handler(parsedArgs);
+            } catch (error) {
+              throw markToolEffectsCommitted(error);
+            }
             toolResultText = result.content.map((c) => c.text).join('\n');
 
             // Record for Argus's findings collection
@@ -640,7 +674,9 @@ export class OpenAIProvider implements ModelProvider {
     if (!this.clientPromise) {
       this.clientPromise = import('openai').then((mod) => {
         const OpenAI = mod.default;
-        return new OpenAI(); // reads OPENAI_API_KEY from env
+        // Runner-level retries own the physical-attempt budget and ledger.
+        // The SDK defaults to two invisible retries unless explicitly disabled.
+        return new OpenAI({ maxRetries: 0 }); // reads OPENAI_API_KEY from env
       });
     }
     return this.clientPromise;

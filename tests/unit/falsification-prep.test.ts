@@ -5,16 +5,6 @@ import { buildFalsificationContext } from '../../src/phases/falsification-prep.j
 import type { MemoryStore } from '../../src/memory/store.js';
 import type { MemoryQuery, MemoryRetrieval } from '../../src/memory/store.js';
 
-const emptyRetrieval: MemoryRetrieval = {
-  lessons: [],
-  findings: [],
-  hunterStats: [],
-  auditBankCases: {
-    exploitPatterns: [],
-    falsePositiveFilters: [],
-  },
-};
-
 function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
     id: 'F-1',
@@ -40,12 +30,12 @@ function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
 }
 
 describe('falsification preparation phase', () => {
-  it('builds file maps and retrieves generic plus per-finding validation memory', async () => {
+  it('builds file maps without reading historical validation memory', async () => {
     const queries: MemoryQuery[] = [];
     const memoryStore = {
       retrieveForFalsification: async (query: MemoryQuery): Promise<MemoryRetrieval> => {
         queries.push(query);
-        return emptyRetrieval;
+        throw new Error('historical memory must not be queried');
       },
     } as Pick<MemoryStore, 'retrieveForFalsification'> as MemoryStore;
 
@@ -82,14 +72,9 @@ describe('falsification preparation phase', () => {
     });
 
     expect(result.context.fileContentMap.get('contracts/Vault.sol')).toContain('withdraw');
-    expect(result.context.memoryContextByFindingId).toBeInstanceOf(Map);
+    expect(result.context.memoryContextByFindingId).toBeUndefined();
     expect(result.context.materializedProbeSet?.manifestPath).toBe('/tmp/generated-probes/manifest.json');
-    expect(queries).toHaveLength(2);
-    expect(queries[0].surfaceFamilies).toEqual(['accounting']);
-    expect(queries[1]).toMatchObject({
-      findingType: 'accounting',
-      filePath: 'contracts/Vault.sol',
-      functionName: 'withdraw',
-    });
+    expect(queries).toHaveLength(0);
+    expect(result).toMatchObject({ genericLessons: 0, genericFindings: 0, perFindingContexts: 0 });
   });
 });

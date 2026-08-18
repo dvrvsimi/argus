@@ -1,6 +1,6 @@
 import { mkdirSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { delimiter, isAbsolute, join } from 'path';
 
 const BASE_PROCESS_ENV = [
   // Executable and platform discovery.
@@ -13,27 +13,27 @@ const BASE_PROCESS_ENV = [
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
 ] as const;
 
-const TARGET_TOOL_ENV = [
-  // Native compiler/linker selection and flags.
-  'CC', 'CXX', 'CPP', 'AR', 'AS', 'LD', 'NM', 'RANLIB', 'STRIP',
-  'OBJCOPY', 'OBJDUMP', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS',
-  'PKG_CONFIG', 'PKG_CONFIG_PATH',
-  // Solidity/Foundry. SOLC_PATH and FOUNDRY_DIR are deliberately NOT
-  // inherited: SOLC_PATH is honored by crytic-compile as the compiler binary
-  // (host- or target-controlled path), and FOUNDRY_DIR roots ~/.foundry,
-  // which includes keystores (wallets). The execution context redirects
-  // FOUNDRY_DIR per-audit; solc resolves via PATH.
-  'SOLC', 'SOLC_VERSION', 'FOUNDRY_PROFILE',
-  'DAPP_REMAPPINGS',
-  // Rust/Cargo.
-  'RUSTC', 'RUSTDOC', 'RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTUP_HOME',
-  'RUSTUP_TOOLCHAIN', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET',
-  'CARGO_ENCODED_RUSTFLAGS',
-  // Node package-manager/toolchain discovery.
-  'NVM_DIR', 'COREPACK_HOME', 'PNPM_HOME', 'YARN_CACHE_FOLDER',
-  // Other compiler toolchains supported by repository test commands.
-  'JAVA_HOME', 'GOROOT', 'GOPATH', 'GOCACHE', 'GOMODCACHE',
-] as const;
+export type TargetEnvironmentProfile =
+  | 'generic'
+  | 'foundry'
+  | 'slither'
+  | 'cargo'
+  | 'npm'
+  | 'anchor';
+
+// These lists are intentionally small and runner-specific. In particular,
+// compiler/linker executable selectors and flag channels (CC, LD, SOLC,
+// RUSTC, RUSTFLAGS, and friends) are never ambient inputs: several toolchains
+// execute the selected binary or linker while processing target-controlled
+// projects. Explicit, validated options are added by TargetExecutionContext.
+const RUNNER_PROCESS_ENV: Record<TargetEnvironmentProfile, readonly string[]> = {
+  generic: [],
+  foundry: [],
+  slither: [],
+  cargo: ['RUSTUP_HOME', 'RUSTUP_TOOLCHAIN'],
+  npm: [],
+  anchor: ['RUSTUP_HOME', 'RUSTUP_TOOLCHAIN'],
+};
 
 const CODEX_PROCESS_ENV = [
   ...BASE_PROCESS_ENV,
@@ -45,6 +45,22 @@ const CODEX_PROCESS_ENV = [
   'CODEX_HOME', 'XDG_CONFIG_HOME',
 ] as const;
 
+/**
+ * Remove empty/relative PATH entries before a child enters a target checkout.
+ * The top-level command is resolved absolutely, but its descendants still use
+ * PATH and must not find target-controlled helpers through `.` or `bin`.
+ */
+export function sanitizedExecutablePath(pathValue: string): string {
+  const seen = new Set<string>();
+  const safe: string[] = [];
+  for (const entry of pathValue.split(delimiter)) {
+    if (!entry || !isAbsolute(entry) || seen.has(entry)) continue;
+    seen.add(entry);
+    safe.push(entry);
+  }
+  return safe.join(delimiter);
+}
+
 function pickEnvironment(
   names: readonly string[],
   source: NodeJS.ProcessEnv,
@@ -52,7 +68,9 @@ function pickEnvironment(
   const result: NodeJS.ProcessEnv = {};
   for (const name of names) {
     const value = source[name];
-    if (value !== undefined) result[name] = value;
+    if (value !== undefined) {
+      result[name] = name === 'PATH' ? sanitizedExecutablePath(value) : value;
+    }
   }
   return result;
 }
@@ -94,6 +112,9 @@ const FORBIDDEN_OVERRIDE_EXACT = new Set([
   // state) substitute a target-controlled executable. SOLC_PATH is honored
   // by crytic-compile as the compiler binary; solc must resolve via PATH.
   'SOLC_PATH',
+  'CC', 'CXX', 'CPP', 'AR', 'AS', 'LD', 'NM', 'RANLIB', 'STRIP',
+  'OBJCOPY', 'OBJDUMP', 'PKG_CONFIG', 'SOLC', 'RUSTC', 'RUSTDOC',
+  'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'RUSTDOCFLAGS',
   // Rust flag channels: `-C linker=` (and friends) are arbitrary code
   // execution during target builds.
   'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS',
@@ -155,8 +176,9 @@ export function sanitizedTargetEnv(
   overrides: NodeJS.ProcessEnv = {},
   source: NodeJS.ProcessEnv = process.env,
   homeDir?: string,
+  profile: TargetEnvironmentProfile = 'generic',
 ): NodeJS.ProcessEnv {
-  const result = pickEnvironment([...BASE_PROCESS_ENV, ...TARGET_TOOL_ENV], source);
+  const result = pickEnvironment([...BASE_PROCESS_ENV, ...RUNNER_PROCESS_ENV[profile]], source);
   const isolatedHome = homeDir ?? isolatedTargetHome();
   result.HOME = isolatedHome;
   result.USERPROFILE = isolatedHome;
@@ -167,6 +189,16 @@ export function sanitizedTargetEnv(
     result[name] = value;
   }
   return result;
+}
+
+/** Build the minimum ambient environment needed by one known target runner. */
+export function sanitizedTargetEnvFor(
+  profile: Exclude<TargetEnvironmentProfile, 'generic'>,
+  overrides: NodeJS.ProcessEnv = {},
+  source: NodeJS.ProcessEnv = process.env,
+  homeDir?: string,
+): NodeJS.ProcessEnv {
+  return sanitizedTargetEnv(overrides, source, homeDir, profile);
 }
 
 /** Environment for the native Codex CLI without ambient provider credentials. */

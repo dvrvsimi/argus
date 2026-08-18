@@ -36,37 +36,33 @@ import type { AnthropicLike } from '../providers/types.js';
 import { isPolicyRefusalReason } from '../providers/refusal.js';
 import { extractProviderFailure } from '../providers/outcomes.js';
 import { selectTemplate, FORK_RPC_ALIAS, type TemplateParams, type ContractRef, type TokenRef } from './templates.js';
-import { sanitizeSoliditySource } from './sanitizer.js';
-import { sanitizedTargetEnv } from '../utils/child-env.js';
-import { existingFoundryConfigError } from '../utils/foundry-config-guard.js';
+import { sanitizeSolidityEditableSection } from './sanitizer.js';
+import {
+  extractEditableSections,
+  harnessIdentityHash,
+  hasUniqueWrapperCompletion,
+  injectEditableSections,
+  observationSpecsForFinding,
+  parseRuntimeObservations,
+  validateObservationSpecs,
+  type ObservationSpec,
+  type ParsedRuntimeObservation,
+} from './observation-harness.js';
+import {
+  createHttpJsonRpcClient,
+  performForkPreflight,
+  type ForkIdentity,
+  type ForkJsonRpcClient,
+} from './fork-identity.js';
+import { functionSelector } from '../utils/keccak.js';
+import { sanitizedTargetEnvFor } from '../utils/child-env.js';
+import { existingFoundryConfigError, foundryInvocationConfigError } from '../utils/foundry-config-guard.js';
 import { resolveExecutable, runTargetProcess } from '../utils/subprocess.js';
 import { SecretValue } from '../utils/secrets.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
 
-// ─── Rate Limit Retry ───────────────────────────────────────────────────────
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-const MAX_RETRIES = 5;
-const INITIAL_BACKOFF_MS = 30000;
-
-async function withRetry<T>(fn: () => Promise<T>, context: string): Promise<T> {
-  let lastError: Error | null = null;
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    try {
-      return await fn();
-    } catch (e: any) {
-      const is429 = e?.status === 429 || e?.message?.includes('429') || e?.error?.type === 'rate_limit_error';
-      if (!is429) throw e;
-      lastError = e;
-      const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt);
-      console.error(`[${context}] Rate limited (${attempt + 1}/${MAX_RETRIES}), waiting ${backoffMs / 1000}s...`);
-      await new Promise(r => setTimeout(r, backoffMs));
-    }
-  }
-  throw lastError || new Error(`${context}: Max retries exceeded`);
 }
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -86,6 +82,17 @@ export interface PoCConfig {
   maxIterations?: number;
   /** Timeout per forge execution in ms (default: 120000) */
   forgeTimeout?: number;
+  /**
+   * Roadmap §6.2 preflight seam. Defaults to an HTTP JSON-RPC client over
+   * rpcUrl; tests inject fakes — no live RPC in tests.
+   */
+  rpcClient?: ForkJsonRpcClient;
+  /**
+   * Optional expected deployed-code hashes (keccak256 of bytecode), keyed by
+   * lowercase address. A mismatch makes the preflight inconclusive (§6.2
+   * 'unexpected codeHash').
+   */
+  expectedCodeHashes?: Record<string, string>;
 }
 
 /** Minimal finding shape consumed by PoC generator — avoids importing HunterFinding */
@@ -143,7 +150,52 @@ export interface ExecutionResult {
     after: string;
     delta: string;
   }>;
+  /**
+   * Full captured forge output (secret-redacted at capture time, NOT
+   * truncated). Roadmap §6.3: the trace is parsed and hashed BEFORE the
+   * truncated copy flows into results/reports. Internal to the generator —
+   * stripped from PoCResult after proof extraction.
+   */
   trace?: string;
+  /** sha256 over the full captured forge output (pre-truncation). */
+  traceHash?: string;
+  /** True when the capture bound dropped trace bytes — an incomplete trace can never ground a proof. */
+  traceTruncated?: boolean;
+  /** Test names recovered from anchored Foundry `[PASS] name()` result lines. */
+  executedTestNames?: string[];
+}
+
+export type PoCTriageReason =
+  | 'human-review-required'
+  | 'abi-signature-unresolved'
+  | 'state-forging'
+  | 'reentrancy-signal-only'
+  | 'harness-integrity';
+
+export type PoCArtifactQuality =
+  | 'diagnostic'
+  | 'source'
+  | 'compiled'
+  | 'executed'
+  | 'fork-observed';
+
+export type PoCHarnessIntegrityFlag =
+  | 'reserved-observation-marker'
+  | 'terminating-assembly'
+  | 'selfdestruct';
+
+export interface PoCTriageDisposition {
+  reasons: PoCTriageReason[];
+  summary: string;
+  /** Every generated PoC is an operator-review artifact, never a verdict. */
+  reviewRequired?: true;
+  /** Furthest lifecycle stage reached, retained for prioritizing review. */
+  quality?: PoCArtifactQuality;
+  /** Integrity signals detected in model-owned editable sections. */
+  integrityFlags?: PoCHarnessIntegrityFlag[];
+  /** Hashes bind the review record to the retained source/harness. */
+  sourceHash?: string;
+  harnessHash?: string;
 }
 
 export interface PoCResult {
@@ -156,12 +208,25 @@ export interface PoCResult {
   failureReason?: string;
   /** ReX failure taxonomy for analytics. 'provider-refusal' (roadmap §2.4):
    *  the model provider refused the PoC-generation request — the finding is
-   *  inconclusive, NEVER a reasoning failure of the exploit hypothesis. */
-  failureCategory?: 'syntactic' | 'harness' | 'invariant' | 'reasoning' | 'timeout' | 'foundry-missing' | 'provider-refusal';
+   *  inconclusive, NEVER a reasoning failure of the exploit hypothesis.
+   *  'fork-preflight' (roadmap §6.2): the configured fork failed chain/block/
+   *  code identity verification — inconclusive, never a proof. */
+  failureCategory?: 'syntactic' | 'harness' | 'invariant' | 'reasoning' | 'timeout' | 'foundry-missing' | 'provider-refusal' | 'fork-preflight';
   /** Executed assertion bound to the finding's claimed call and observed state. */
   observationProof?: PoCObservationProof;
   /** Fork trace evidence that the configured deployed target executed the claimed method. */
   executionProof?: PoCExecutionProof;
+  /** §6.2 fork identity established by preflight (present whenever preflight passed). */
+  forkIdentity?: ForkIdentity;
+  /**
+   * §6.5 negative evidence: present ONLY when the failed execution reached
+   * the claimed entry point on the preflight-verified fork and captured an
+   * identified blocker. A merely-failing test carries none and stays
+   * inconclusive. Binding is assigned by the evidence ledger.
+   */
+  counterexample?: PoCCounterexampleEvidence;
+  /** Retained diagnostic artifact that is never eligible to change a verdict. */
+  triageOnly?: PoCTriageDisposition;
 }
 
 export interface PoCObservationProof {
@@ -172,11 +237,56 @@ export interface PoCObservationProof {
   assertion: string;
 }
 
+/** Runtime observation recovered from the harness's structured argusobs_* events. */
+export type RuntimeObservation = ParsedRuntimeObservation;
+
+/** §6.5 counterexample substance, minus the ledger-assigned ClaimBinding. */
+export interface PoCCounterexampleEvidence {
+  kind: 'necessary-premise-blocked' | 'bounded-domain-exhausted';
+  fork?: ForkIdentity;
+  reachedEntryPoint: boolean;
+  blocker: {
+    targetAddress?: string;
+    selector?: string;
+    revertSelector?: string;
+    sourceLocation?: string;
+    guardId?: string;
+  };
+  invalidatedPremise: string;
+  coverage: {
+    mode: 'necessary-premise' | 'exhaustive';
+    alternativesChecked: string[];
+    residualPaths: string[];
+  };
+}
+
+/**
+ * Roadmap §6.3 execution proof: binds the fork identity (§6.2 preflight),
+ * the claim/harness hashes, the executed test, the traced target calls, the
+ * runtime observations, and the full-trace hash. Populated by the generator
+ * on success; REQUIRED by the ledger before a fork/executable-level verdict
+ * can stand.
+ */
 export interface PoCExecutionProof {
-  chainId: number;
-  blockNumber: number;
-  targetAddress: string;
-  method: string;
+  fork: ForkIdentity;
+  findingId: string;
+  /** Generation-time claim digest (canonical ledger binding lives on the record). */
+  claimHash: string;
+  /** sha256 of the exact test source executed. */
+  sourceHash: string;
+  /** sha256 of the immutable harness wrapper (editable sections blanked). */
+  harnessHash: string;
+  executedTest: string;
+  executedTestCount: number;
+  targetCalls: Array<{
+    address: string;
+    selector: string;
+    method?: string;
+    traceOffset: number;
+    /** Structural call-tree depth recovered from the Foundry trace. */
+    traceDepth?: number;
+  }>;
+  observations: RuntimeObservation[];
   traceHash: string;
 }
 
@@ -244,6 +354,35 @@ function uniqueSolidityIdentifier(value: string, used: Set<string>, prefix: stri
   return unique;
 }
 
+/**
+ * Render only signatures whose parameters are unambiguous Solidity value
+ * types. Dynamic/reference types need data locations and tuple reconstruction
+ * from a verified ABI, so they remain address-typed instead of risking a
+ * fabricated interface.
+ */
+export function canonicalPoCFunctionSignature(value: string): string | null {
+  const callable = value.match(/\b([A-Za-z_]\w*)\s*\(([^)]*)\)/);
+  // A bare method name does not establish arity. Never fabricate name().
+  if (!callable) return null;
+  const args = callable[2].trim();
+  if (!args) return `${callable[1]}()`;
+  const params: string[] = [];
+  for (const raw of args.split(',')) {
+    const parameter = raw.trim().replace(/\b(?:memory|calldata|storage|indexed)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    const match = parameter.match(/^(address(?:\s+payable)?|bool|u?int(?:8|16|32|64|128|256)?|bytes(?:[1-9]|[12]\d|3[0-2]))(?:\s+[A-Za-z_]\w*)?$/);
+    if (!match) return null;
+    let type = match[1].replace(/\s+payable$/, '');
+    if (type === 'uint') type = 'uint256';
+    if (type === 'int') type = 'int256';
+    params.push(type);
+  }
+  return `${callable[1]}(${params.join(',')})`;
+}
+
+function interfaceNameFor(identifier: string): string {
+  return `I${identifier[0]?.toUpperCase() ?? 'Target'}${identifier.slice(1)}`;
+}
+
 // ─── Foundry Detection ──────────────────────────────────────────────────────
 
 /**
@@ -260,7 +399,7 @@ export async function detectFoundry(): Promise<string | null> {
   const probe = await runTargetProcess({
     command: forgePath,
     args: ['--version'],
-    env: sanitizedTargetEnv(),
+    env: sanitizedTargetEnvFor('foundry'),
     timeoutMs: 10_000,
   });
   return probe.status === 'ok' ? probe.stdout.trim() : null;
@@ -325,6 +464,10 @@ ${FORK_RPC_ALIAS} = "\${RPC_URL}"
 
   // Install forge-std
   try {
+    const invocationConfigError = foundryInvocationConfigError(workDir, [
+      'install', 'foundry-rs/forge-std', '--no-git', '--no-commit',
+    ]);
+    if (invocationConfigError) return invocationConfigError;
     const install = await runTargetProcess({
       command: forgePath,
       args: ['install', 'foundry-rs/forge-std', '--no-git', '--no-commit'],
@@ -381,11 +524,25 @@ function buildTemplateParams(
   config: PoCConfig,
 ): TemplateParams {
   const usedContractNames = new Set<string>();
+  const signatures = [...new Set([
+    finding.exploit_path.entry_point,
+    ...finding.exploit_path.data_flow.map((step) => step.function_signature),
+  ].map(canonicalPoCFunctionSignature).filter((signature): signature is string => signature !== null))];
+  const addressEntries = Object.entries(config.addresses);
+  const primaryContractIndex = Math.max(0, addressEntries.findIndex(([name]) =>
+    !/token|erc20|usdc|usdt|dai|weth|wbtc/i.test(name),
+  ));
   // Extract contract references from addresses config
-  const contracts: ContractRef[] = Object.entries(config.addresses).map(([name, address]) => ({
-    name: uniqueSolidityIdentifier(name, usedContractNames, 'target'),
-    address,
-  }));
+  const contracts: ContractRef[] = addressEntries.map(([name, address], index) => {
+    const identifier = uniqueSolidityIdentifier(name, usedContractNames, 'target');
+    return {
+      name: identifier,
+      address,
+      ...(signatures.length > 0 && index === primaryContractIndex
+        ? { interfaceName: interfaceNameFor(identifier), functionSignatures: signatures }
+        : {}),
+    };
+  });
 
   // Extract tokens from addresses — keys containing 'token' or known ERC20 patterns
   const usedTokenSymbols = new Set<string>();
@@ -422,15 +579,16 @@ function buildPoCSystemPrompt(): string {
 ROLE: Fill in exploit logic inside a provided Foundry test template.
 
 CONSTRAINTS:
-- ONLY write Solidity code. No explanations, no markdown.
-- Do NOT modify setUp() or balance tracking.
-- Replace the assertion placeholder with at least one explicit forge-std assertion that proves the claimed broken invariant.
-- Record the same claim-relevant target state before and after the exploit call, and assert over those observations (or a delta derived from them).
-- Bind the observed state to the claimed sink/affected asset; unrelated local variables do not prove the finding.
+- Return the COMPLETE Solidity file, preserving every "// ==== ARGUS EDITABLE SECTION <n> BEGIN/END ====" marker pair exactly.
+- Edit ONLY inside ARGUS EDITABLE SECTION markers — fork setup, observation capture, assertions, and structured events outside the markers are immutable Argus harness code. Anything you change outside them is discarded.
+- Do NOT write assertions or pre/post balance tracking — the harness observes claim-relevant state and asserts it. Your job is the target-specific setup + action sequence that makes those observations move.
+- Your action sequence MUST call the claimed entry point on the configured target; unrelated local calls cannot prove the finding.
 - Do NOT add new imports (the template has everything needed).
+- NEVER call vm.createFork/vm.selectFork, and never call vm.createSelectFork with anything but the existing "mainnet" alias — the harness owns the single configured fork.
+- NEVER use deal/vm.deal/hoax/startHoax/vm.etch/vm.store/vm.mockCall — forged state cannot prove a live-target finding.
 - Write the MINIMAL code needed to demonstrate the exploit.
 - Use concrete values, not placeholders. Compute actual amounts.
-- If flash loans are needed, use deal() to simulate borrowed capital.
+- If capital is needed, acquire it through real on-fork actions visible in the trace.
 - Use vm.prank(address) for caller impersonation.
 - Use vm.roll(block) for block number manipulation.
 - Use vm.warp(timestamp) for timestamp manipulation.
@@ -483,6 +641,7 @@ function buildCompilerFeedbackPrompt(
   errors: string[],
 ): string {
   return `The previous Solidity code failed to compile. Fix the errors and return the COMPLETE corrected file.
+Preserve every ARGUS EDITABLE SECTION marker pair and change only the editable content — the immutable harness sections are regenerated around your edits, so edits outside the markers are discarded.
 
 ERRORS:
 ${errors.join('\n')}
@@ -521,10 +680,15 @@ Common issues:
 Return ONLY the complete corrected Solidity file. No explanations.`;
 }
 
-function testBodies(source: string): string[] {
+interface SolidityFunctionBody {
+  name: string;
+  body: string;
+}
+
+function solidityFunctionBodies(source: string): SolidityFunctionBody[] {
   const code = maskSolidityCommentsAndStrings(source);
-  const signature = /\bfunction\s+test[A-Za-z0-9_]*\s*\([^)]*\)[^{;]*\{/g;
-  const bodies: string[] = [];
+  const signature = /\bfunction\s+([A-Za-z_]\w*)\s*\([^)]*\)[^{;]*\{/g;
+  const bodies: SolidityFunctionBody[] = [];
   let match: RegExpExecArray | null;
   while ((match = signature.exec(code))) {
     const open = code.indexOf('{', match.index);
@@ -533,12 +697,18 @@ function testBodies(source: string): string[] {
       if (code[index] === '{') depth++;
       else if (code[index] === '}') depth--;
       if (depth !== 0) continue;
-      bodies.push(code.slice(open + 1, index));
+      bodies.push({ name: match[1], body: code.slice(open + 1, index) });
       signature.lastIndex = index + 1;
       break;
     }
   }
   return bodies;
+}
+
+function testBodies(source: string): string[] {
+  return solidityFunctionBodies(source)
+    .filter(({ name }) => name.startsWith('test'))
+    .map(({ body }) => body);
 }
 
 function isObviouslyVacuousAssertion(name: string, rawArgs: string): boolean {
@@ -568,7 +738,12 @@ export function hasExplicitPoCAssertion(source: string): boolean {
 
 /** Require the test to call something other than Foundry/console helpers and template balance reads. */
 export function hasPoCTargetInteraction(source: string): boolean {
-  for (const body of testBodies(source)) {
+  const editable = extractEditableSections(source);
+  const bodies = [
+    ...testBodies(source),
+    ...(editable ? [...editable.values()].map((section) => maskSolidityCommentsAndStrings(section)) : []),
+  ];
+  for (const body of bodies) {
     const memberCall = /(?:(\b[A-Za-z_]\w*)|\))\s*\.\s*([A-Za-z_]\w*)\s*\(/g;
     let match: RegExpExecArray | null;
     while ((match = memberCall.exec(body))) {
@@ -595,22 +770,6 @@ function identifiers(value: string): Set<string> {
   return new Set(value.match(/\b[A-Za-z_]\w*\b/g) ?? []);
 }
 
-function claimMethods(finding: PoCFinding): Set<string> {
-  const methods = new Set<string>();
-  const addSignature = (value: string): void => {
-    const callable = value.match(/\b([A-Za-z_]\w*)\s*\(/);
-    if (callable) {
-      methods.add(callable[1].toLowerCase());
-      return;
-    }
-    const dotted = value.match(/(?:^|\.)([A-Za-z_]\w*)\s*$/);
-    if (dotted) methods.add(dotted[1].toLowerCase());
-  };
-  addSignature(finding.exploit_path.entry_point);
-  for (const step of finding.exploit_path.data_flow) addSignature(step.function_signature);
-  return methods;
-}
-
 export function sourceBindsConfiguredFork(source: string, config: PoCConfig): boolean {
   const code = maskSolidityCommentsAndStrings(source);
   const forkAtBlock = new RegExp(
@@ -622,37 +781,185 @@ export function sourceBindsConfiguredFork(source: string, config: PoCConfig): bo
   // State-forging cheatcodes can make a configured address behave like a
   // local mock. Such harnesses may be useful diagnostically but cannot grant
   // automatic live-target proof.
-  const mutatesForkState = /\bvm\s*\.\s*(?:etch|mockCall|mockCallRevert|store)\s*\(/.test(code);
+  const mutatesForkState = hasStateForgingPoCAction(source);
   return forkAtBlock && chainCheck && !mutatesForkState;
 }
 
-export function findExecutedClaimInteraction(
-  execution: ExecutionResult | undefined,
+/**
+ * Verdict-grade PoCs may impersonate callers, but may not manufacture the
+ * observed state transition. This covers both forge-std helpers (`deal`,
+ * `hoax`) and direct VM state mutation.
+ */
+export function hasStateForgingPoCAction(source: string): boolean {
+  const code = maskSolidityCommentsAndStrings(source);
+  const codeWithStrings = maskSolidityCommentsAndStrings(source, false);
+  const methods = '(?:deal|hoax|startHoax|etch|mockCall|mockCallRevert|store)';
+  if (new RegExp(`\\b(?:deal|hoax|startHoax)\\s*\\(`).test(code)) return true;
+  if (new RegExp(`\\bvm\\s*\\.\\s*${methods}\\s*\\(`).test(code)) return true;
+
+  // Aliased Vm handles and explicit casts are semantically identical to
+  // vm.store/vm.etch. Track conservative, local alias declarations.
+  const vmAliases = new Set<string>(['vm']);
+  for (const match of code.matchAll(/\bVm\s+([A-Za-z_]\w*)\s*=\s*(?:vm|Vm\s*\(\s*address\s*\(\s*vm\s*\)\s*\))\s*;/g)) {
+    vmAliases.add(match[1]);
+  }
+  for (const alias of vmAliases) {
+    if (new RegExp(`\\b${escapeRegExp(alias)}\\s*\\.\\s*${methods}\\s*\\(`).test(code)) return true;
+  }
+  if (new RegExp(`\\bVm\\s*\\(\\s*address\\s*\\(\\s*vm\\s*\\)\\s*\\)\\s*\\.\\s*${methods}\\s*\\(`).test(code)) {
+    return true;
+  }
+
+  // Low-level calls to the canonical HEVM address can hide the same methods
+  // behind abi.encodeWithSignature/Selector. Keep string contents visible.
+  const hevmReceiver = '(?:address\\s*\\(\\s*vm\\s*\\)|0x7109709ecfa91a80626ff3989d68f67f5b1dd12d)';
+  const lowLevelVmCall = new RegExp(`${hevmReceiver}[\\s\\S]{0,400}?\\.\\s*(?:call|delegatecall)\\s*\\([\\s\\S]{0,400}?(?:encodeWithSignature\\s*\\(\\s*["']${methods}\\s*\\(|\\.selector)`, 'i');
+  return lowLevelVmCall.test(codeWithStrings);
+}
+
+/**
+ * Inspect only model-owned editable fragments for constructs that can bypass
+ * or counterfeit the immutable observation wrapper. These artifacts are
+ * retained for human triage, but Argus will not compile or execute them.
+ */
+export function editableHarnessIntegrityFlags(source: string): PoCHarnessIntegrityFlag[] {
+  const sections = extractEditableSections(source);
+  if (!sections) return [];
+  const flags = new Set<PoCHarnessIntegrityFlag>();
+
+  for (const section of sections.values()) {
+    const code = maskSolidityCommentsAndStrings(section);
+    const codeWithStrings = maskSolidityCommentsAndStrings(section, false);
+    if (/\bargusobs_[A-Za-z0-9_]*\b|\bargus_wrapper_complete\b/i.test(codeWithStrings)) {
+      flags.add('reserved-observation-marker');
+    }
+    if (/\bassembly\b\s*(?:\([^)]*\)\s*)?\{[\s\S]*?\b(?:return|stop|selfdestruct)\s*\(/i.test(code)) {
+      flags.add('terminating-assembly');
+    }
+    if (/\bselfdestruct\s*\(/i.test(code)) flags.add('selfdestruct');
+  }
+
+  return [...flags];
+}
+
+/**
+ * Claim-bound call identities: bare method names for trace matching plus the
+ * canonical signatures needed to derive real 4-byte selectors.
+ */
+function claimMethods(finding: PoCFinding): Set<string> {
+  return new Set(claimSignatures(finding).keys());
+}
+
+function claimSignatures(finding: PoCFinding): Map<string, string> {
+  const signatures = new Map<string, string>();
+  const addSignature = (value: string): void => {
+    const canonical = canonicalPoCFunctionSignature(value);
+    if (!canonical) return;
+    const method = canonical.slice(0, canonical.indexOf('('));
+    signatures.set(method.toLowerCase(), canonical);
+  };
+  addSignature(finding.exploit_path.entry_point);
+  for (const step of finding.exploit_path.data_flow) addSignature(step.function_signature);
+  return signatures;
+}
+
+/**
+ * §6.3: extract the configured-target calls the executed trace proves
+ * happened. A call counts when a trace line names a configured address AND a
+ * claim-relevant method. The selector is keccak-derived from the canonical
+ * signature in the finding's exploit path; calldata observed in the trace
+ * AFTER the method text wins when present.
+ */
+export function findExecutedTargetCalls(
+  trace: string,
   finding: PoCFinding,
   config: PoCConfig,
-): PoCExecutionProof | null {
-  if (!execution?.passed) return null;
-  const trace = execution.trace ?? execution.output;
-  if (!trace.trim()) return null;
-  const methods = claimMethods(finding);
-  if (methods.size === 0) return null;
+): PoCExecutionProof['targetCalls'] {
+  if (!trace.trim()) return [];
+  const signatures = claimSignatures(finding);
+  if (signatures.size === 0) return [];
   const configuredAddresses = Object.values(config.addresses).map((address) => address.toLowerCase());
-  for (const line of trace.split(/\r?\n/)) {
-    const lower = line.toLowerCase();
-    const targetAddress = configuredAddresses.find((address) => lower.includes(address));
-    if (!targetAddress) continue;
-    const method = [...methods].find((candidate) =>
-      new RegExp(`(?:\\.|::)${escapeRegExp(candidate)}\\s*\\(`, 'i').test(line),
-    );
-    if (!method) continue;
-    return {
-      chainId: config.chainId,
-      blockNumber: config.blockNumber,
-      targetAddress,
-      method,
-      traceHash: createHash('sha256').update(trace).digest('hex'),
-    };
+  const calls: PoCExecutionProof['targetCalls'] = [];
+  const lines = trace.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    // Accept only a structural Foundry call-tree line: optional tree glyphs,
+    // gas bracket, then address::method(. An address/method mentioned in a
+    // console string or revert message is not an executed call.
+    const structural = line.match(/^\s*(?:(?:\||│)\s*)*(?:(?:\|-|`-|├─|└─)\s*)?\[(\d+)\]\s+(0x[0-9a-fA-F]{40})(?:::|\.)([A-Za-z_]\w*)\s*\(/);
+    if (!structural) continue;
+    const targetAddress = structural[2].toLowerCase();
+    if (!configuredAddresses.includes(targetAddress)) continue;
+    const method = structural[3].toLowerCase();
+    if (!signatures.has(method)) continue;
+    const methodAt = line.indexOf(structural[3], structural.index ?? 0);
+    // Decoded trace arguments may themselves be long hex values; they are
+    // not raw calldata. Derive the selector only from the canonical typed ABI
+    // signature rather than misreading an address/bytes argument as calldata.
+    const selector = functionSelector(signatures.get(method)!);
+    const callMarker = line.search(/\[\d+\]/);
+    const tracePrefix = callMarker >= 0 ? line.slice(0, callMarker) : line.slice(0, methodAt);
+    // Foundry uses both ASCII (`|   |-`) and Unicode (`│   └─`) trees.
+    // Column groups are stable for both, including a last-child branch whose
+    // prefix contains spaces but no vertical bar.
+    const traceDepth = Math.floor(tracePrefix.replace(/\t/g, '    ').length / 4);
+    calls.push({ address: targetAddress, selector, method, traceOffset: index, traceDepth });
   }
+  return calls;
+}
+
+/** A reentrancy verdict needs a configured-target call nested below another. */
+export function hasNestedReentrantTargetCall(proof: Pick<PoCExecutionProof, 'targetCalls'>): boolean {
+  if (proof.targetCalls.length < 2) return false;
+  return proof.targetCalls.some((outer, outerIndex) =>
+    proof.targetCalls.some((inner, innerIndex) =>
+      innerIndex > outerIndex &&
+      inner.traceOffset > outer.traceOffset &&
+      inner.address === outer.address &&
+      inner.traceDepth !== undefined &&
+      outer.traceDepth !== undefined &&
+      inner.traceDepth > outer.traceDepth,
+    ),
+  );
+}
+
+/** Generation-time claim digest over the PoCFinding's claim content (§6.3). */
+export function pocClaimHash(finding: PoCFinding): string {
+  return createHash('sha256').update(JSON.stringify({
+    id: finding.id,
+    type: finding.type,
+    file: finding.location.file,
+    function: finding.location.function ?? null,
+    entryPoint: finding.exploit_path.entry_point,
+    sink: finding.exploit_path.sink_operation,
+    dataFlow: finding.exploit_path.data_flow.map((step) => step.function_signature),
+  })).digest('hex');
+}
+
+/**
+ * §6.5: a failed execution is a counterexample ONLY when it invalidates a
+ * necessary claim premise — the trace must show the claimed entry-point call
+ * reached the configured (preflight-verified) target and reverted with an
+ * identified blocker. Anything less (never reached the entry point,
+ * unparseable revert, no fork identity) is inconclusive, never `refuted`.
+ */
+export function derivePoCCounterexample(
+  execution: ExecutionResult,
+  finding: PoCFinding,
+  config: PoCConfig,
+  fork: ForkIdentity | undefined,
+): PoCCounterexampleEvidence | null {
+  // A single model-generated execution cannot establish that one caller,
+  // parameter choice, or observed revert exhausts an existential exploit
+  // claim. In particular, a harness assertion may fail after the target call,
+  // and for DoS findings the target revert is positive evidence. Qualified
+  // counterexamples remain supported by the evidence ledger, but must come
+  // from deterministic guard-dominance or bounded-domain analysis carrying
+  // explicit coverage; forge execution failure alone is inconclusive.
+  void execution;
+  void config;
+  void fork;
+  void finding;
   return null;
 }
 
@@ -707,21 +1014,51 @@ export function findClaimBoundPoCObservation(
     ...finding.exploit_path.data_flow.map((step) => step.state_change),
   ].join(' ').toLowerCase();
   const allowsEconomicObservation = /balance|asset|token|fund|value|profit|loss|transfer|mint|burn|withdraw|deposit|share|collateral|debt|fee/.test(claimText);
+  const editable = extractEditableSections(source);
+  const editableClaimCall = editable
+    ? [...editable.values()].map((section) => maskSolidityCommentsAndStrings(section)).flatMap((section) => {
+        const interactions: Array<{ method: string; text: string }> = [];
+        const pattern = /(?:(\b[A-Za-z_]\w*)|(\)))\s*\.\s*([A-Za-z_]\w*)\s*\([^;]*?\)/g;
+        let match: RegExpExecArray | null;
+        while ((match = pattern.exec(section))) {
+          const method = match[3].toLowerCase();
+          if (methods.has(method)) interactions.push({ method, text: match[0] });
+        }
+        return interactions;
+      })[0]
+    : undefined;
 
   for (const body of testBodies(source)) {
     const assignments = sourceAssignments(body);
     const allCalls: Array<{ method: string; text: string; offset: number }> = [];
-    const callPattern = /\b([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\([^;]*?\)/g;
+    // Receivers may be plain identifiers (vault.withdraw) or cast/parenthesized
+    // expressions (IVault(vault).withdraw, IERC20(0x…).balanceOf).
+    const callPattern = /(?:(\b[A-Za-z_]\w*)|(\)))\s*\.\s*([A-Za-z_]\w*)\s*\([^;]*?\)/g;
     let call: RegExpExecArray | null;
     while ((call = callPattern.exec(body))) {
-      const receiver = call[1].toLowerCase();
-      const method = call[2].toLowerCase();
+      const receiver = (call[1] ?? call[2] ?? '').toLowerCase();
+      const method = call[3].toLowerCase();
       if (['vm', 'console', 'console2', 'abi', 'this'].includes(receiver)) continue;
       allCalls.push({ method, text: call[0], offset: call.index });
+    }
+    // Generic templates execute model code through this internal helper so a
+    // model `return` cannot bypass immutable assertions. For ordering, the
+    // wrapper's helper invocation is the claim interaction point; the actual
+    // configured-target expression remains sourced from the editable helper.
+    if (editableClaimCall) {
+      const helperOffset = body.search(/\b_argusExecuteAction\s*\(\s*\)\s*;/);
+      if (helperOffset >= 0) {
+        allCalls.push({ ...editableClaimCall, offset: helperOffset });
+      }
     }
     const calls = allCalls.filter(({ method }) =>
       methods.has(method) || (/reentran/.test(claimText) && ['attack', 'trigger'].includes(method)),
     );
+
+    // Observation reads are member CALLS (balanceOf(attacker)) or member
+    // ACCESSES (address(this).balance) — both are legitimate §6.4 shapes.
+    const observationRead = (expression: string) =>
+      expression.match(/(?:(\b[A-Za-z_]\w*)|(\)))\s*\.\s*([A-Za-z_]\w*)\s*(\([^)]*\))?/);
 
     const assertionPattern = /\b(assert(?:Eq|NotEq|Gt|Ge|Lt|Le|True|False|ApproxEqAbs|ApproxEqRel)?)\s*\(([^;\n]*)\)/g;
     let assertion: RegExpExecArray | null;
@@ -732,15 +1069,17 @@ export function findClaimBoundPoCObservation(
         const before = assignments.filter((item) => item.offset < interaction.offset && dependencies.has(item.name));
         const after = assignments.filter((item) => item.offset > interaction.offset && item.offset < assertion!.index && dependencies.has(item.name));
         for (const finalObservation of after) {
-          const observationCall = finalObservation.expression.match(/\b([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(([^)]*)\)/);
+          const observationCall = observationRead(finalObservation.expression);
           if (!observationCall) continue;
-          const observationMethod = observationCall[2].toLowerCase();
+          const observationReceiver = (observationCall[1] ?? observationCall[2] ?? '').toLowerCase();
+          const observationMethod = observationCall[3].toLowerCase();
+          const observationArgs = (observationCall[4] ?? '').replace(/\s+/g, '');
           const matchingBefore = before.find((initial) => {
-            const initialCall = initial.expression.match(/\b([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(([^)]*)\)/);
+            const initialCall = observationRead(initial.expression);
             return initialCall !== null &&
-              initialCall[1].toLowerCase() === observationCall[1].toLowerCase() &&
-              initialCall[2].toLowerCase() === observationMethod &&
-              initialCall[3].replace(/\s+/g, '') === observationCall[3].replace(/\s+/g, '');
+              (initialCall[1] ?? initialCall[2] ?? '').toLowerCase() === observationReceiver &&
+              initialCall[3].toLowerCase() === observationMethod &&
+              (initialCall[4] ?? '').replace(/\s+/g, '') === observationArgs;
           });
           if (!matchingBefore) continue;
           if (allCalls.some((candidate) =>
@@ -750,8 +1089,16 @@ export function findClaimBoundPoCObservation(
           const beforeName = matchingBefore.name;
           const afterName = finalObservation.name;
           const assertionName = assertion[1];
+          // §6.4: only STRICT-change forms count. Approximate equality
+          // (assertApproxEqAbs/Rel) was removed from this list — it tolerates
+          // drift and cannot evidence a strict state change — and a plain
+          // assertEq(after, before) is a zero-delta equality form, rejected
+          // here by construction (no arithmetic delta, no inequality).
           const provesStrictChange =
-            /(?:NotEq|Gt|Lt|ApproxEqAbs|ApproxEqRel)$/.test(assertionName) ||
+            /(?:NotEq|Gt|Lt)$/.test(assertionName) ||
+            (assertionName === 'assertGe' && assertionArgs.some((arg) =>
+              /[+\-*/]/.test(arg) && arg.includes(beforeName)
+            )) ||
             (assertionName === 'assertEq' && assertionArgs.some((arg) =>
               arg.includes(beforeName) && arg !== beforeName && /[+\-*/]/.test(arg)
             )) ||
@@ -760,6 +1107,12 @@ export function findClaimBoundPoCObservation(
           if (!provesStrictChange) continue;
           const claimBoundObserver = methods.has(observationMethod) ||
             (OBSERVATION_HELPERS.has(observationMethod) && allowsEconomicObservation) ||
+            // §6.4 non-balance proof shapes: native balance, authorization
+            // getters, replay nonces — bound by claim keywords, never blindly.
+            (observationMethod === 'balance' && allowsEconomicObservation) ||
+            (['owner', 'getowner', 'paused', 'hasrole', 'authorized', 'isauthorized', 'canwithdraw', 'whitelisted'].includes(observationMethod) &&
+              /authorization|access.control|owner|pause|permission|whitelist/.test(claimText)) ||
+            (observationMethod === 'nonces' && /replay|nonce/.test(claimText)) ||
             (observationMethod === 'reentrycount' && /reentran/.test(claimText)) ||
             claimText.includes(observationMethod);
           if (!claimBoundObserver) continue;
@@ -777,7 +1130,7 @@ export function findClaimBoundPoCObservation(
   return null;
 }
 
-function maskSolidityCommentsAndStrings(source: string): string {
+function maskSolidityCommentsAndStrings(source: string, maskStrings = true): string {
   let out = '';
   let mode: 'code' | 'line-comment' | 'block-comment' | 'string' = 'code';
   let quote = '';
@@ -795,7 +1148,7 @@ function maskSolidityCommentsAndStrings(source: string): string {
       continue;
     }
     if (mode === 'string') {
-      out += ch === '\n' ? '\n' : ' ';
+      out += !maskStrings ? ch : ch === '\n' ? '\n' : ' ';
       if (escaped) escaped = false;
       else if (ch === '\\') escaped = true;
       else if (ch === quote) mode = 'code';
@@ -803,7 +1156,7 @@ function maskSolidityCommentsAndStrings(source: string): string {
     }
     if (ch === '/' && next === '/') { out += '  '; index++; mode = 'line-comment'; continue; }
     if (ch === '/' && next === '*') { out += '  '; index++; mode = 'block-comment'; continue; }
-    if (ch === '"' || ch === "'") { out += ' '; mode = 'string'; quote = ch; continue; }
+    if (ch === '"' || ch === "'") { out += maskStrings ? ' ' : ch; mode = 'string'; quote = ch; continue; }
     out += ch;
   }
   return out;
@@ -820,15 +1173,15 @@ async function callLLM(
   systemPrompt: string,
   userPrompt: string,
 ): Promise<string> {
-  const response = await withRetry(
-    () => client.messages.create({
-      model: POC_MODEL,
-      max_tokens: 8192,
-      system: systemPrompt,
-      messages: [{ role: 'user', content: userPrompt }],
-    }),
-    'POC-GEN'
-  );
+  // Retry/fallback is owned by the provider runner used by the production
+  // adapter. Keeping this layer single-attempt prevents an outer loop from
+  // silently multiplying the configured physical-attempt budget.
+  const response = await client.messages.create({
+    model: POC_MODEL,
+    max_tokens: 8192,
+    system: systemPrompt,
+    messages: [{ role: 'user', content: userPrompt }],
+  });
 
   // Extract text from response
   const textBlock = response.content.find(b => b.type === 'text');
@@ -857,6 +1210,10 @@ const GENERATED_SOURCE_URL_PATTERN = /\b(?:https?|wss?):\/\/[^\s"']+/i;
  * Assertion run before ANY generated source is persisted or executed: the raw
  * RPC URL (or any URL-shaped string) must never appear in the file. Returns a
  * failure reason, or null when the source is safe to write.
+ *
+ * Roadmap §6.1: generated code must also never create/select a SECOND fork —
+ * the only permitted fork cheatcode is `vm.createSelectFork("mainnet", …)`,
+ * which resolves the configured endpoint through the foundry.toml env alias.
  */
 export function generatedSourceSafetyError(source: string, rpcUrl: SecretValue): string | null {
   if (source.includes(rpcUrl.expose())) {
@@ -865,6 +1222,17 @@ export function generatedSourceSafetyError(source: string, rpcUrl: SecretValue):
   const urlLike = GENERATED_SOURCE_URL_PATTERN.exec(source);
   if (urlLike) {
     return `Generated PoC source contains a URL-shaped string (${urlLike[0].slice(0, 32)}…); refusing to persist a potential credential leak`;
+  }
+  // Fork-call detection masks comments but keeps string contents so the
+  // sanctioned `"mainnet"` alias literal stays visible.
+  const code = maskSolidityCommentsAndStrings(source, false);
+  const forkCalls = code.matchAll(
+    /\bvm\s*\.\s*(createFork|createSelectFork|selectFork)\s*\(([^)]*)\)/g,
+  );
+  for (const call of forkCalls) {
+    const firstArg = call[2].split(',')[0]?.trim() ?? '';
+    if (call[1] === 'createSelectFork' && firstArg === `"${FORK_RPC_ALIAS}"`) continue;
+    return `Generated PoC source creates/selects a fork outside the configured "${FORK_RPC_ALIAS}" env alias (vm.${call[1]}); refusing to persist it (roadmap §6.1 — one fork mechanism only)`;
   }
   return null;
 }
@@ -894,6 +1262,34 @@ export function forgeTestArgs(workDir: string, testFile: string, blockNumber: nu
   return ['test', '--root', workDir, '--match-path', testFile, '-vvvv', '--fork-block-number', String(blockNumber)];
 }
 
+export interface ForgeTestOutcome {
+  passedTestNames: string[];
+  failedTestNames: string[];
+  skippedTestNames: string[];
+  isSingleStructuredPass: boolean;
+}
+
+/** Parse only anchored Foundry result lines; arbitrary `[PASS]` text is ignored. */
+export function parseForgeTestOutcome(output: string): ForgeTestOutcome {
+  const passedTestNames: string[] = [];
+  const failedTestNames: string[] = [];
+  const skippedTestNames: string[] = [];
+  const resultLine = /^\s*\[(PASS|FAIL|SKIP)(?:[^\]]*)\]\s+([A-Za-z_]\w*)\s*\([^\n]*$/gm;
+  let match: RegExpExecArray | null;
+  while ((match = resultLine.exec(output))) {
+    if (match[1] === 'PASS') passedTestNames.push(match[2]);
+    else if (match[1] === 'FAIL') failedTestNames.push(match[2]);
+    else skippedTestNames.push(match[2]);
+  }
+  return {
+    passedTestNames,
+    failedTestNames,
+    skippedTestNames,
+    isSingleStructuredPass:
+      passedTestNames.length === 1 && failedTestNames.length === 0 && skippedTestNames.length === 0,
+  };
+}
+
 /**
  * Attempt to compile a Solidity test file using forge build.
  * Returns structured errors if compilation fails.
@@ -912,9 +1308,12 @@ export async function compileTest(
   env: NodeJS.ProcessEnv,
   secrets: SecretValue[] = [],
 ): Promise<{ success: boolean; errors: string[] }> {
+  const args = forgeBuildArgs(workDir);
+  const configError = foundryInvocationConfigError(workDir, args);
+  if (configError) return { success: false, errors: [configError] };
   const first = await runTargetProcess({
     command: forgePath,
-    args: forgeBuildArgs(workDir),
+    args,
     cwd: workDir,
     env,
     timeoutMs: timeout,
@@ -925,9 +1324,12 @@ export async function compileTest(
   const output = `${first.stderr}\n${first.stdout}`;
 
   if (first.status === 'failed' && isStackTooDeepCompileFailure(output)) {
+    const retryArgs = forgeBuildArgs(workDir, true);
+    const retryConfigError = foundryInvocationConfigError(workDir, retryArgs);
+    if (retryConfigError) return { success: false, errors: [retryConfigError] };
     const retry = await runTargetProcess({
       command: forgePath,
-      args: forgeBuildArgs(workDir, true),
+      args: retryArgs,
       cwd: workDir,
       env,
       timeoutMs: timeout,
@@ -979,6 +1381,12 @@ export async function compileTest(
  * via the foundry.toml `mainnet` alias) — never argv, never generated source
  * — and every captured diagnostic is redacted before it can flow into
  * results or reports.
+ *
+ * Roadmap §6.3: the FULL trace is captured (`capture: 'full'`), hashed, and
+ * returned on `trace` for BOTH outcomes — proof extraction parses it before
+ * any truncation. `traceHash` covers the complete captured output; when the
+ * capture bound truncates the trace, `traceTruncated` is set and no proof may
+ * be built from it.
  */
 export async function executeTest(
   workDir: string,
@@ -989,27 +1397,55 @@ export async function executeTest(
   forgePath: string,
   env: NodeJS.ProcessEnv,
 ): Promise<ExecutionResult> {
+  const args = forgeTestArgs(workDir, _testFile, blockNumber);
+  const configError = foundryInvocationConfigError(workDir, args);
+  if (configError) {
+    return {
+      passed: false,
+      output: configError,
+      revertReason: configError,
+      balanceDeltas: [],
+      trace: configError,
+      traceHash: createHash('sha256').update(configError).digest('hex'),
+      traceTruncated: false,
+    };
+  }
+
   const result = await runTargetProcess({
     command: forgePath,
-    args: forgeTestArgs(workDir, _testFile, blockNumber),
+    args,
     cwd: workDir,
     env,
     timeoutMs: timeout,
     secrets: [rpcUrl],
+    capture: 'full',
+    maxCaptureBytes: POC_TRACE_MAX_CAPTURE_BYTES,
   });
+
+  const fullOutput = result.status === 'ok'
+    ? result.stdout
+    : [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
+  const traceHash = createHash('sha256').update(fullOutput).digest('hex');
+  const traceTruncated = result.stdoutTruncated || result.stderrTruncated;
 
   if (result.status === 'ok') {
     // Parse balance deltas from log output (emit log_named_int)
     const balanceDeltas = parseBalanceDeltas(result.stdout);
+    const outcome = parseForgeTestOutcome(fullOutput);
 
     return {
-      passed: true,
+      passed: outcome.isSingleStructuredPass,
       output: result.stdout.slice(0, 5000),
+      ...(!outcome.isSingleStructuredPass
+        ? { revertReason: 'Forge exited successfully without exactly one anchored passing test result' }
+        : {}),
       balanceDeltas,
+      trace: fullOutput,
+      traceHash,
+      traceTruncated,
+      executedTestNames: outcome.passedTestNames,
     };
   }
-
-  const fullOutput = [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
 
   // Extract revert reason
   const revertMatch = fullOutput.match(/revert(?:ed)?(?:\s+with)?\s*[:\s]*(.*)/i);
@@ -1025,9 +1461,15 @@ export async function executeTest(
     revertReason,
     gasUsed,
     balanceDeltas: parseBalanceDeltas(fullOutput),
-    trace: fullOutput.slice(0, 8000),
+    trace: fullOutput,
+    traceHash,
+    traceTruncated,
+    executedTestNames: parseForgeTestOutcome(fullOutput).passedTestNames,
   };
 }
+
+/** Full-trace capture ceiling for proof extraction (roadmap §6.3). */
+const POC_TRACE_MAX_CAPTURE_BYTES = 16 * 1024 * 1024;
 
 /**
  * Parse token balance delta logs from forge test output.
@@ -1051,6 +1493,41 @@ function parseBalanceDeltas(output: string): ExecutionResult['balanceDeltas'] {
   return deltas;
 }
 
+function pocArtifactQuality(result: PoCResult): PoCArtifactQuality {
+  if (result.executionProof) return 'fork-observed';
+  if (result.execution) return 'executed';
+  if (result.compilerRounds.some((round) => round.success)) return 'compiled';
+  if (result.testSource) return 'source';
+  return 'diagnostic';
+}
+
+/** Apply the product-level rule that PoC output is triage material only. */
+export function markPoCForReview(result: PoCResult): PoCResult {
+  const reasons = new Set<PoCTriageReason>([
+    'human-review-required',
+    ...(result.triageOnly?.reasons ?? []),
+  ]);
+  const sourceHash = result.testSource
+    ? createHash('sha256').update(result.testSource).digest('hex')
+    : undefined;
+  return {
+    ...result,
+    triageOnly: {
+      reasons: [...reasons],
+      summary: result.triageOnly?.summary
+        ?? 'PoC candidate retained for operator review; automated execution never changes the finding verdict',
+      reviewRequired: true,
+      quality: pocArtifactQuality(result),
+      ...(result.triageOnly?.integrityFlags
+        ? { integrityFlags: result.triageOnly.integrityFlags }
+        : {}),
+      ...(sourceHash
+        ? { sourceHash, harnessHash: harnessIdentityHash(result.testSource!) }
+        : {}),
+    },
+  };
+}
+
 // ─── Main Pipeline ──────────────────────────────────────────────────────────
 
 /**
@@ -1064,7 +1541,7 @@ function parseBalanceDeltas(output: string): ExecutionResult['balanceDeltas'] {
  *   5. Execute and verify
  *   6. If execution fails, one Quimera-style trace feedback round
  */
-export async function generatePoC(
+async function generatePoCCandidate(
   finding: PoCFinding,
   config: PoCConfig,
   client: AnthropicLike,
@@ -1085,6 +1562,20 @@ export async function generatePoC(
     };
   }
 
+  if (claimSignatures(finding).size === 0) {
+    return {
+      findingId: finding.id,
+      success: false,
+      compilerRounds,
+      failureReason: 'Claim entry point has no canonical typed ABI signature; Argus will not fabricate a zero-argument call from a bare function name',
+      failureCategory: 'harness',
+      triageOnly: {
+        reasons: ['abi-signature-unresolved'],
+        summary: 'Retained for triage until a canonical ABI signature is available',
+      },
+    };
+  }
+
   // Roadmap §3.3: forge is resolved to an absolute path once per PoC and all
   // invocations go through the hardened runner. Roadmap §3.1/§3.2: with an
   // audit execution context, forge runs with the per-audit home and the RPC
@@ -1101,10 +1592,10 @@ export async function generatePoC(
     };
   }
   const forkRpcUrl = new SecretValue(config.rpcUrl);
-  const forgeEnv = executionContext?.envFor('foundry') ?? sanitizedTargetEnv();
+  const forgeEnv = executionContext?.envFor('foundry') ?? sanitizedTargetEnvFor('foundry');
   const forkEnv = executionContext
     ? executionContext.envFor('foundry', { rpcUrl: forkRpcUrl })
-    : sanitizedTargetEnv({ RPC_URL: config.rpcUrl });
+    : sanitizedTargetEnvFor('foundry', { RPC_URL: config.rpcUrl });
 
   // Roadmap §3.2: every diagnostic string that can flow into LLM prompts,
   // PoCResult, or the JSON report passes through the context redactor (all
@@ -1120,10 +1611,79 @@ export async function generatePoC(
 
   log(`[PoC] Generating for finding ${finding.id} (${finding.type})`);
 
-  // ─── Step 1: Select template and populate ──────────────────
+  // ─── Step 1: Observation plan + immutable harness wrapper ─
+  // Roadmap §6.4: Argus owns fork setup, pre/post observations, assertion
+  // IDs, and structured events; the model fills ONLY the delimited editable
+  // sections. The wrapper hash identifies the harness on the execution proof.
+  const observations: ObservationSpec[] = observationSpecsForFinding(finding, config);
+  if (observations.length === 0) {
+    return {
+      findingId: finding.id,
+      success: false,
+      compilerRounds,
+      failureReason: 'No sound immutable observation is available for this claim shape; action-bound revert/event/authorization/storage proof requires a dedicated harness and remains inconclusive',
+      failureCategory: 'harness',
+    };
+  }
+  const specError = validateObservationSpecs(observations);
+  if (specError) {
+    return {
+      findingId: finding.id,
+      success: false,
+      compilerRounds,
+      failureReason: `Observation plan is not renderable: ${specError}`,
+      failureCategory: 'harness',
+    };
+  }
   const templateFn = selectTemplate(finding.type);
-  const templateParams = buildTemplateParams(finding, config);
+  const templateParams: TemplateParams = { ...buildTemplateParams(finding, config), observations };
   const populatedTemplate = templateFn(templateParams);
+  // Subject expressions must mirror the template's render context so parsed
+  // runtime observations carry the same subject identity the harness used.
+  const attackerSubject = finding.type.toLowerCase().includes('reentrancy')
+    ? 'address(attacker)'
+    : 'address(this)';
+
+  // §6.4 repair integrity: rebuild the harness from the PRISTINE wrapper
+  // around the model's editable sections — a generation or repair response
+  // structurally cannot alter fork setup, observations, or assertions.
+  const rebuildHarness = (modelOutput: string): string | null => {
+    const sections = extractEditableSections(modelOutput);
+    if (!sections) return null;
+    const sanitizedSections = new Map<number, string>();
+    for (const [index, section] of sections) {
+      const sanitized = sanitizeSolidityEditableSection(section);
+      if (sanitized.fixes.length > 0) {
+        log(`[PoC] Editable section ${index} sanitizer: ${sanitized.fixes.join(', ')}`);
+      }
+      sanitizedSections.set(index, sanitized.sanitized);
+    }
+    return injectEditableSections(populatedTemplate, sanitizedSections);
+  };
+  const integrityFailure = (
+    candidateSource: string,
+    stage: string,
+    testPath?: string,
+    execution?: ExecutionResult,
+  ): PoCResult | null => {
+    const integrityFlags = editableHarnessIntegrityFlags(candidateSource);
+    if (integrityFlags.length === 0) return null;
+    return {
+      findingId: finding.id,
+      success: false,
+      testSource: candidateSource,
+      ...(testPath ? { testPath } : {}),
+      compilerRounds,
+      ...(execution ? { execution } : {}),
+      failureReason: `${stage} contains editable code that can bypass or counterfeit the immutable observation wrapper: ${integrityFlags.join(', ')}`,
+      failureCategory: 'harness',
+      triageOnly: {
+        reasons: ['harness-integrity'],
+        summary: 'Harness-integrity signal detected; source retained without execution',
+        integrityFlags,
+      },
+    };
+  };
 
   // ─── Step 2: LLM generates exploit logic ───────────────────
   log(`[PoC] Requesting exploit logic from LLM...`);
@@ -1162,12 +1722,50 @@ export async function generatePoC(
     };
   }
 
-  // ─── Step 3: Sanitizer pre-pass ────────────────────────────
-  const { sanitized, fixes } = sanitizeSoliditySource(source);
-  if (fixes.length > 0) {
-    log(`[PoC] Sanitizer applied ${fixes.length} fix(es): ${fixes.join(', ')}`);
+  const rebuilt = rebuildHarness(source);
+  if (!rebuilt) {
+    return {
+      findingId: finding.id,
+      success: false,
+      compilerRounds,
+      failureReason: 'Model output dropped or mangled the ARGUS EDITABLE SECTION markers; the immutable harness sections are not negotiable (roadmap §6.4)',
+      failureCategory: 'reasoning',
+    };
   }
-  source = sanitized;
+  source = rebuilt;
+
+  const initialSafetyFailure = generatedSourceSafetyError(source, forkRpcUrl);
+  if (initialSafetyFailure) {
+    return {
+      findingId: finding.id,
+      success: false,
+      compilerRounds,
+      failureReason: initialSafetyFailure,
+      failureCategory: 'harness',
+    };
+  }
+
+  const initialIntegrityFailure = integrityFailure(source, 'Generated PoC');
+  if (initialIntegrityFailure) return initialIntegrityFailure;
+
+  // ─── Step 3: Editable-fragment sanitizer pre-pass ──────────
+  // rebuildHarness already sanitized only the model-owned fragments and
+  // reinserted them into the pristine immutable wrapper.
+
+  if (hasStateForgingPoCAction(source)) {
+    return {
+      findingId: finding.id,
+      success: false,
+      testSource: source,
+      compilerRounds,
+      failureReason: 'Generated PoC uses a state-forging VM action; retaining the harness for diagnostic triage but excluding it from verdict evidence',
+      failureCategory: 'harness',
+      triageOnly: {
+        reasons: ['state-forging'],
+        summary: 'State-forging alias/cast/HEVM action detected; diagnostic artifact retained',
+      },
+    };
+  }
 
   if (!hasExecutablePoCProofStructure(source)) {
     return {
@@ -1243,13 +1841,58 @@ export async function generatePoC(
     // Feed errors to LLM for correction
     log(`[PoC] Feeding ${compilation.errors.length} errors to LLM for correction...`);
     try {
-      source = await callLLM(
+      const correction = await callLLM(
         client,
         buildPoCSystemPrompt(),
         buildCompilerFeedbackPrompt(source, compilation.errors),
       );
-      const reSanitized = sanitizeSoliditySource(source);
-      source = reSanitized.sanitized;
+      // §6.4: the repair round keeps ONLY the model's editable sections;
+      // the immutable wrapper is regenerated from the pristine template.
+      const repairedHarness = rebuildHarness(correction);
+      if (!repairedHarness) {
+        return {
+          findingId: finding.id,
+          success: false,
+          testSource: source,
+          testPath: testFullPath,
+          compilerRounds,
+          failureReason: 'Compiler repair dropped or mangled the ARGUS EDITABLE SECTION markers; repair rounds must not alter the immutable harness (roadmap §6.4)',
+          failureCategory: 'syntactic',
+        };
+      }
+      source = repairedHarness;
+      const compilerRepairSafetyFailure = generatedSourceSafetyError(source, forkRpcUrl);
+      if (compilerRepairSafetyFailure) {
+        return {
+          findingId: finding.id,
+          success: false,
+          testPath: testFullPath,
+          compilerRounds,
+          failureReason: compilerRepairSafetyFailure,
+          failureCategory: 'harness',
+        };
+      }
+      const compilerRepairIntegrityFailure = integrityFailure(
+        source,
+        'Compiler repair',
+        testFullPath,
+      );
+      if (compilerRepairIntegrityFailure) return compilerRepairIntegrityFailure;
+      if (hasStateForgingPoCAction(source)) {
+        return {
+          findingId: finding.id,
+          success: false,
+          testSource: source,
+          testPath: testFullPath,
+          compilerRounds,
+          failureReason: 'Compiler repair introduced a state-forging VM action; retaining the repaired harness for diagnostic triage only',
+          failureCategory: 'harness',
+          triageOnly: {
+            reasons: ['state-forging'],
+            summary: 'State-forging action detected after compiler repair',
+          },
+        };
+      }
       if (!hasExecutablePoCProofStructure(source)) {
         return {
           findingId: finding.id,
@@ -1281,6 +1924,70 @@ export async function generatePoC(
     }
   }
 
+  // ─── §6.2 Preflight: bind chain/block/code identity BEFORE execution ────
+  // Wrong chain/block, missing or unexpected deployed code, an unresolved
+  // proxy, or a configured address unrelated to the finding is inconclusive
+  // (stage 'fork-preflight') — never a proof, never a counterexample.
+  log('[PoC] Verifying fork identity (chain/block/code preflight)...');
+  const rpcClient = config.rpcClient ?? createHttpJsonRpcClient(forkRpcUrl);
+  const preflight = await performForkPreflight(config, finding, rpcClient, forkRpcUrl);
+  if (!preflight.ok) {
+    log(`[PoC] Fork preflight failed: ${preflight.reason}`);
+    return {
+      findingId: finding.id,
+      success: false,
+      testSource: source,
+      testPath: testFullPath,
+      compilerRounds,
+      failureReason: preflight.reason,
+      failureCategory: 'fork-preflight',
+    };
+  }
+  const forkIdentity = preflight.identity;
+
+  // §6.3: parse the FULL trace before truncation — verify the configured
+  // target call appears, recover runtime observations, and bind the trace
+  // hash + fork identity into a PoCExecutionProof. A passing run without a
+  // populated execution proof is NOT a proof.
+  const buildExecutionProof = (exec: ExecutionResult, src: string): PoCExecutionProof | null => {
+    if (!exec.passed || !exec.trace || !exec.traceHash || exec.traceTruncated) return null;
+    const expectedTestName = finding.type.toLowerCase().includes('reentrancy')
+      ? 'test_reentrancy_exploit'
+      : 'test_exploit';
+    if (exec.executedTestNames?.length !== 1 || exec.executedTestNames[0] !== expectedTestName) return null;
+    if (!hasUniqueWrapperCompletion(exec.trace)) return null;
+    const targetCalls = findExecutedTargetCalls(exec.trace, finding, config);
+    if (targetCalls.length === 0) return null;
+    const runtimeObservations = parseRuntimeObservations(exec.trace, observations, {
+      subjects: { attacker: attackerSubject },
+    });
+    if (runtimeObservations.length !== observations.length) return null;
+    if (finding.type.toLowerCase().includes('reentrancy')) {
+      // A callback counter alone only proves that a callback happened. Require
+      // at least two configured-target calls in the trace before granting a
+      // reentrancy verdict; one ordinary callback cannot confirm the claim.
+      if (!hasNestedReentrantTargetCall({ targetCalls })) return null;
+    }
+    return {
+      fork: forkIdentity,
+      findingId: finding.id,
+      claimHash: pocClaimHash(finding),
+      sourceHash: createHash('sha256').update(src).digest('hex'),
+      harnessHash: harnessIdentityHash(src),
+      executedTest: testPath,
+      executedTestCount: exec.executedTestNames.length,
+      targetCalls,
+      observations: runtimeObservations,
+      traceHash: exec.traceHash,
+    };
+  };
+
+  // The full trace stays internal: PoCResult carries a bounded tail only.
+  const stripFullTrace = (exec: ExecutionResult): ExecutionResult => ({
+    ...exec,
+    trace: exec.trace === undefined ? undefined : exec.trace.slice(0, 8000),
+  });
+
   // ─── Step 6: Execute test ──────────────────────────────────
   log(`[PoC] Executing test...`);
   let execution = redactExecution(
@@ -1288,16 +1995,26 @@ export async function generatePoC(
   );
 
   let observationProof = findClaimBoundPoCObservation(source, finding);
-  if (execution.passed && observationProof) {
+  let executionProof = buildExecutionProof(execution, source);
+  if (execution.passed && observationProof && executionProof) {
     log(`[PoC] SUCCESS — test passed for finding ${finding.id}`);
+    const reentrancySignalOnly = finding.type.toLowerCase().includes('reentrancy');
     return {
       findingId: finding.id,
       success: true,
       testSource: source,
       testPath: testFullPath,
       compilerRounds,
-      execution,
+      execution: stripFullTrace(execution),
       observationProof,
+      executionProof,
+      forkIdentity,
+      ...(reentrancySignalOnly ? {
+        triageOnly: {
+          reasons: ['reentrancy-signal-only'] as PoCTriageReason[],
+          summary: 'Nested-call/reentry activity is retained as a review signal; impact assessment remains operator-owned',
+        },
+      } : {}),
     };
   }
   if (execution.passed) {
@@ -1307,8 +2024,8 @@ export async function generatePoC(
       testSource: source,
       testPath: testFullPath,
       compilerRounds,
-      execution,
-      failureReason: 'Passing PoC lacks an asserted before/after observation bound to the claimed target interaction',
+      execution: stripFullTrace(execution),
+      failureReason: 'Passing PoC lacks an asserted claim-bound observation or a populated execution proof (traced configured-target call on the preflight fork) — refusing unproven success (roadmap §6.3)',
       failureCategory: 'reasoning',
     };
   }
@@ -1317,13 +2034,64 @@ export async function generatePoC(
   if (execution.trace && execution.revertReason) {
     log(`[PoC] Execution failed (${execution.revertReason}), attempting trace feedback...`);
     try {
-      source = await callLLM(
+      const traceCorrection = await callLLM(
         client,
         buildPoCSystemPrompt(),
         buildTraceFeedbackPrompt(source, execution.revertReason, execution.trace),
       );
-      const reSanitized = sanitizeSoliditySource(source);
-      source = reSanitized.sanitized;
+      // Same §6.4 discipline as compiler repair: editable sections only.
+      const traceRepairedHarness = rebuildHarness(traceCorrection);
+      if (!traceRepairedHarness) {
+        return {
+          findingId: finding.id,
+          success: false,
+          testSource: source,
+          testPath: testFullPath,
+          compilerRounds,
+          execution: stripFullTrace(execution),
+          failureReason: 'Trace repair dropped or mangled the ARGUS EDITABLE SECTION markers; repair rounds must not alter the immutable harness (roadmap §6.4)',
+          failureCategory: 'reasoning',
+        };
+      }
+      source = traceRepairedHarness;
+
+      const traceRepairSafetyFailure = generatedSourceSafetyError(source, forkRpcUrl);
+      if (traceRepairSafetyFailure) {
+        return {
+          findingId: finding.id,
+          success: false,
+          testPath: testFullPath,
+          compilerRounds,
+          execution: stripFullTrace(execution),
+          failureReason: traceRepairSafetyFailure,
+          failureCategory: 'harness',
+        };
+      }
+
+      const traceRepairIntegrityFailure = integrityFailure(
+        source,
+        'Trace repair',
+        testFullPath,
+        stripFullTrace(execution),
+      );
+      if (traceRepairIntegrityFailure) return traceRepairIntegrityFailure;
+
+      if (hasStateForgingPoCAction(source)) {
+        return {
+          findingId: finding.id,
+          success: false,
+          testSource: source,
+          testPath: testFullPath,
+          compilerRounds,
+          execution: stripFullTrace(execution),
+          failureReason: 'Trace repair introduced a state-forging VM action; retaining the repaired harness for diagnostic triage only',
+          failureCategory: 'harness',
+          triageOnly: {
+            reasons: ['state-forging'],
+            summary: 'State-forging action detected after trace repair',
+          },
+        };
+      }
 
       if (!hasExecutablePoCProofStructure(source)) {
         return {
@@ -1332,24 +2100,9 @@ export async function generatePoC(
           testSource: source,
           testPath: testFullPath,
           compilerRounds,
-          execution,
+          execution: stripFullTrace(execution),
           failureReason: 'Trace repair removed the assertion or target interaction required for executable proof',
           failureCategory: 'reasoning',
-        };
-      }
-
-      // Same §3.2 assertion before persisting the repaired source.
-      const unsafeRepaired = generatedSourceSafetyError(source, forkRpcUrl);
-      if (unsafeRepaired) {
-        return {
-          findingId: finding.id,
-          success: false,
-          testSource: source,
-          testPath: testFullPath,
-          compilerRounds,
-          execution,
-          failureReason: unsafeRepaired,
-          failureCategory: 'harness',
         };
       }
 
@@ -1363,16 +2116,26 @@ export async function generatePoC(
           await executeTest(config.workDir, testPath, forkRpcUrl, config.blockNumber, forgeTimeout, forgePath, forkEnv),
         );
         observationProof = findClaimBoundPoCObservation(source, finding);
-        if (execution.passed && observationProof) {
+        executionProof = buildExecutionProof(execution, source);
+        if (execution.passed && observationProof && executionProof) {
           log(`[PoC] SUCCESS after trace feedback — test passed for finding ${finding.id}`);
+          const reentrancySignalOnly = finding.type.toLowerCase().includes('reentrancy');
           return {
             findingId: finding.id,
             success: true,
             testSource: source,
             testPath: testFullPath,
             compilerRounds,
-            execution,
+            execution: stripFullTrace(execution),
             observationProof,
+            executionProof,
+            forkIdentity,
+            ...(reentrancySignalOnly ? {
+              triageOnly: {
+                reasons: ['reentrancy-signal-only'] as PoCTriageReason[],
+                summary: 'Nested-call/reentry activity is retained as a review signal; impact assessment remains operator-owned',
+              },
+            } : {}),
           };
         }
         if (execution.passed) {
@@ -1382,8 +2145,8 @@ export async function generatePoC(
             testSource: source,
             testPath: testFullPath,
             compilerRounds,
-            execution,
-            failureReason: 'Passing repaired PoC lacks an asserted before/after observation bound to the claimed target interaction',
+            execution: stripFullTrace(execution),
+            failureReason: 'Passing repaired PoC lacks an asserted claim-bound observation or a populated execution proof (roadmap §6.3)',
             failureCategory: 'reasoning',
           };
         }
@@ -1401,22 +2164,49 @@ export async function generatePoC(
 
   log(`[PoC] FAILED for finding ${finding.id}: ${execution.revertReason || 'unknown'}`);
 
+  // §6.5: a failed test may carry a structured candidate counterexample when
+  // it reached the preflight-verified target and identified a blocker. It is
+  // retained to improve human triage, never to refute the finding directly.
+  const counterexample = derivePoCCounterexample(execution, finding, config, forkIdentity);
+
   return {
     findingId: finding.id,
     success: false,
     testSource: source,
     testPath: testFullPath,
     compilerRounds,
-    execution,
-    failureReason: `Execution failed: ${execution.revertReason || 'unknown error'}`,
+    execution: stripFullTrace(execution),
+    forkIdentity,
+    ...(counterexample ? { counterexample } : {}),
+    failureReason: counterexample
+      ? `Candidate execution counterexample (§6.5; review required): ${counterexample.invalidatedPremise}`
+      : `Execution failed: ${execution.revertReason || 'unknown error'}`,
     failureCategory: category,
   };
+}
+
+/**
+ * Generate and retain a PoC candidate without granting it verdict authority.
+ * Compilation, fork identity, observations, and counterexamples remain useful
+ * quality signals for the operator's queue, but every return path is marked
+ * for explicit review here at the single public boundary.
+ */
+export async function generatePoC(
+  finding: PoCFinding,
+  config: PoCConfig,
+  client: AnthropicLike,
+  executionContext?: TargetExecutionContext,
+): Promise<PoCResult> {
+  return markPoCForReview(
+    await generatePoCCandidate(finding, config, client, executionContext),
+  );
 }
 
 // ─── Batch Entry Point ──────────────────────────────────────────────────────
 
 /**
- * Generate PoCs for all confirmed findings with complete exploit paths.
+ * Generate triage-only PoC artifacts for eligible findings with complete
+ * exploit paths.
  * Runs sequentially — Foundry fork execution is single-threaded.
  * Skips findings without sink_reached=true.
  */
@@ -1430,7 +2220,7 @@ export async function generateAllPoCs(
 
   const configError = validatePoCConfig(config);
   if (configError) {
-    return findings.map((finding) => ({
+    return findings.map((finding) => markPoCForReview({
       findingId: finding.id,
       success: false,
       compilerRounds: [],
@@ -1443,7 +2233,7 @@ export async function generateAllPoCs(
   const forgeVersion = await detectFoundry();
   if (!forgeVersion) {
     log('[PoC] ERROR: Foundry (forge) not found. Install via: curl -L https://foundry.paradigm.xyz | bash && foundryup');
-    return findings.map(f => ({
+    return findings.map(f => markPoCForReview({
       findingId: f.id,
       success: false,
       compilerRounds: [],
@@ -1469,13 +2259,13 @@ export async function generateAllPoCs(
   // Add skip results for ineligible findings
   for (const finding of findings) {
     if (!eligible.includes(finding)) {
-      results.push({
+      results.push(markPoCForReview({
         findingId: finding.id,
         success: false,
         compilerRounds: [],
         failureReason: 'Skipped: exploit path incomplete (sink_reached !== true)',
         failureCategory: 'reasoning',
-      });
+      }));
     }
   }
 

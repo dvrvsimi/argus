@@ -26,14 +26,21 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  isRuntimeArtifactPath,
   normalizeContainedRepoPath,
+  readContainedTextFile,
   resolveScopeDeclaration,
   ScopeResolutionError,
   type ScopeDeclaration,
 } from '../../src/context/scope-resolver.js';
-import { detectScope } from '../../src/context/scope-detector.js';
+import { detectScope, findKnownIssuesInRepo } from '../../src/context/scope-detector.js';
 import { resolveManifestScope } from '../../src/acquisition/acquisition-manifest.js';
-import { resolveExplicitScopeFile } from '../../src/orchestrator-v2.js';
+import {
+  buildScopeReportMetadata,
+  resolveExplicitScopeFile,
+  selectReconVisibleFiles,
+} from '../../src/orchestrator-v2.js';
+import { buildRepositoryAccessPolicy } from '../../src/context/repository-access-policy.js';
 
 let repo: string;
 
@@ -172,6 +179,22 @@ describe('resolveScopeDeclaration', () => {
 // ─── detectScope: auto text/markdown/contest.json adapters ──────────────────
 
 describe('detectScope fail-closed adapters', () => {
+  it('rejects a contained symlink used as an authoritative scope file', async () => {
+    const root = await freshRepo('scope-contained-symlink');
+    await write(join(root, 'src', 'A.sol'), 'contract A {}');
+    await write(join(root, 'scope-target.txt'), 'src/A.sol\n');
+    await symlink('scope-target.txt', join(root, 'scope.txt'));
+
+    await expect(detectScope(root)).rejects.toThrow(/do not permit symlink/);
+  });
+
+  it('rejects an authoritative scope file above the byte cap', async () => {
+    const root = await freshRepo('scope-size-cap');
+    await write(join(root, 'scope.txt'), 'x'.repeat(1024 * 1024 + 1));
+
+    await expect(detectScope(root)).rejects.toThrow(/limit is 1048576/);
+  });
+
   it('expands and subtracts contest.json outOfScope like any other exclusion', async () => {
     const root = await freshRepo('contest-json');
     await write(join(root, 'src', 'A.sol'), 'contract A {}');
@@ -241,11 +264,57 @@ describe('detectScope fail-closed adapters', () => {
       (d) => d.pattern === '../escape.sol' && d.status === 'unsafe',
     )).toBe(true);
   });
+
+  it('does not rewrite absolute auto-scope entries into repository-relative paths', async () => {
+    const root = await freshRepo('auto-absolute');
+    await write(join(root, 'src', 'A.sol'), 'contract A {}');
+    await write(join(root, 'scope.txt'), `${join(root, 'src', 'A.sol')}\n`);
+
+    await expect(detectScope(root)).rejects.toThrow(ScopeResolutionError);
+    await expect(detectScope(root)).rejects.toThrow(/no safe repository-relative paths/);
+  });
 });
 
 // ─── Markdown section provenance ────────────────────────────────────────────
 
 describe('parseScopeMd section provenance (via detectScope)', () => {
+  it('keeps deeper descriptive headings inside an active scope section', async () => {
+    const root = await freshRepo('md-nested-heading');
+    await write(join(root, 'src', 'Vault.sol'), 'contract Vault {}');
+    await write(join(root, 'src', 'Helper.sol'), 'contract Helper {}');
+    await write(join(root, 'SCOPE.md'), [
+      '# Audit',
+      '## In Scope',
+      '### Smart Contracts',
+      '| File |',
+      '| --- |',
+      '| src/Vault.sol |',
+      '### Libraries',
+      '| File |',
+      '| --- |',
+      '| src/Helper.sol |',
+      '## Notes',
+    ].join('\n'));
+
+    expect((await detectScope(root))?.inScope).toEqual(['src/Helper.sol', 'src/Vault.sol']);
+  });
+
+  it('treats an unqualified Scope heading as an affirmative in-scope section', async () => {
+    const root = await freshRepo('md-scope-heading');
+    await write(join(root, 'src', 'Vault.sol'), 'contract Vault {}');
+    await write(join(root, 'SCOPE.md'), [
+      '# Scope',
+      '',
+      '| File |',
+      '| --- |',
+      '| src/Vault.sol |',
+    ].join('\n'));
+
+    const scope = await detectScope(root);
+    expect(scope?.inScope).toEqual(['src/Vault.sol']);
+    expect(scope?.resolved?.evidenceFiles).toEqual([]);
+  });
+
   it('out-of-scope code blocks are exclusions, not includes', async () => {
     const root = await freshRepo('md-sections');
     await write(join(root, 'src', 'Vault.sol'), 'contract Vault {}');
@@ -272,11 +341,20 @@ describe('parseScopeMd section provenance (via detectScope)', () => {
     expect(scope?.outOfScope).toEqual(['src/VaultHelper.sol']);
   });
 
-  it('code blocks outside any scope section are includes flagged ambiguous', async () => {
+  it('code blocks outside any scope section are evidence-only and flagged ambiguous', async () => {
     const root = await freshRepo('md-ambiguous');
+    await write(join(root, 'src', 'Vault.sol'), 'contract Vault {}');
     await write(join(root, 'src', 'Extra.sol'), 'contract Extra {}');
     await write(join(root, 'SCOPE.md'), [
       '# Audit',
+      '',
+      '## In Scope',
+      '',
+      '| File |',
+      '| --- |',
+      '| src/Vault.sol |',
+      '',
+      '## Notes',
       '',
       '```',
       'src/Extra.sol',
@@ -284,17 +362,67 @@ describe('parseScopeMd section provenance (via detectScope)', () => {
     ].join('\n'));
 
     const scope = await detectScope(root);
-    // Legacy include behavior is preserved, but provenance is recorded.
-    expect(scope?.inScope).toEqual(['src/Extra.sol']);
+    expect(scope?.inScope).toEqual(['src/Vault.sol']);
+    expect(scope?.resolved?.evidenceFiles).toEqual(['src/Extra.sol']);
     expect(scope?.resolved?.diagnostics.some(
       (d) => d.pattern === 'src/Extra.sol' && d.status === 'ambiguous',
     )).toBe(true);
   });
 });
 
+describe('repo known-issues containment and bounds', () => {
+  it('does not walk above the supplied audit root', async () => {
+    const root = await freshRepo('known-issues-ancestor');
+    const auditRoot = join(root, 'contracts');
+    await mkdir(auditRoot, { recursive: true });
+    await write(join(root, 'SECURITY.md'), 'A'.repeat(100));
+
+    expect(await findKnownIssuesInRepo(auditRoot)).toEqual([]);
+  });
+
+  it('rejects a known-issues symlink whose target escapes the audit root', async () => {
+    const root = await freshRepo('known-issues-symlink');
+    const outsideDir = await mkdtemp(join(tmpdir(), 'argus-known-issues-outside-'));
+    try {
+      const outside = join(outsideDir, 'outside.md');
+      await writeFile(outside, 'sensitive host-side content '.repeat(10), 'utf-8');
+      await symlink(outside, join(root, 'SECURITY.md'));
+
+      expect(await findKnownIssuesInRepo(root)).toEqual([]);
+    } finally {
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips known-issues files above the configured byte cap', async () => {
+    const root = await freshRepo('known-issues-cap');
+    await write(join(root, 'SECURITY.md'), 'x'.repeat(1025));
+
+    expect(await findKnownIssuesInRepo(root, 1024)).toEqual([]);
+  });
+});
+
 // ─── Acquisition manifest adapter ───────────────────────────────────────────
 
 describe('acquisition manifest fail-closed parsing', () => {
+  it('rejects a contained symlink used as the authoritative manifest', async () => {
+    const root = await freshRepo('manifest-contained-symlink');
+    await write(join(root, 'src', 'A.sol'), 'contract A {}');
+    await write(join(root, 'manifest-target.json'), JSON.stringify([
+      { contract: 'A', address: '0x1', entry: 'src/A.sol' },
+    ]));
+    await symlink('manifest-target.json', join(root, 'argus-acquisition.json'));
+
+    await expect(resolveManifestScope(root)).rejects.toThrow(/do not permit symlink/);
+  });
+
+  it('rejects an authoritative manifest above the byte cap', async () => {
+    const root = await freshRepo('manifest-size-cap');
+    await write(join(root, 'argus-acquisition.json'), ' '.repeat(1024 * 1024 + 1));
+
+    await expect(resolveManifestScope(root)).rejects.toThrow(/limit is 1048576/);
+  });
+
   it('throws on a found-but-malformed manifest (invalid JSON)', async () => {
     const root = await freshRepo('manifest-bad-json');
     await write(join(root, 'src', 'A.sol'), 'contract A {}');
@@ -317,6 +445,40 @@ describe('acquisition manifest fail-closed parsing', () => {
     await write(join(root, 'argus-acquisition.json'), JSON.stringify([{ contract: 'A' }]));
 
     await expect(resolveManifestScope(root)).rejects.toThrow(/no entry has a usable/);
+  });
+
+  it('throws when every manifest entry is stale', async () => {
+    const root = await freshRepo('manifest-stale');
+    await write(join(root, 'src', 'Unrelated.sol'), 'contract U {}');
+    await write(join(root, 'argus-acquisition.json'), JSON.stringify([
+      { contract: 'A', address: '0x1', entry: 'src/Missing.sol' },
+    ]));
+
+    await expect(resolveManifestScope(root)).rejects.toThrow(ScopeResolutionError);
+    await expect(resolveManifestScope(root)).rejects.toThrow(/zero primary files/);
+  });
+
+  it('throws when caller exclusions remove every manifest primary', async () => {
+    const root = await freshRepo('manifest-excluded');
+    await write(join(root, 'src', 'A.sol'), 'contract A {}');
+    await write(join(root, 'argus-acquisition.json'), JSON.stringify([
+      { contract: 'A', address: '0x1', entry: 'src/A.sol' },
+    ]));
+
+    await expect(resolveManifestScope(root, new Set(['src/A.sol'])))
+      .rejects.toThrow(ScopeResolutionError);
+  });
+
+  it('returns a unified acquisition-manifest resolution', async () => {
+    const root = await freshRepo('manifest-resolved');
+    await write(join(root, 'src', 'A.sol'), 'contract A {}');
+    await write(join(root, 'argus-acquisition.json'), JSON.stringify([
+      { contract: 'A', address: '0x1', entry: 'src/A.sol' },
+    ]));
+
+    const scope = await resolveManifestScope(root);
+    expect(scope.resolved?.declaration.kind).toBe('acquisition-manifest');
+    expect(scope.resolved?.primaryFiles).toEqual(['src/A.sol']);
   });
 });
 
@@ -467,15 +629,68 @@ describe('explicit lib/ include override (build-artifact ignores)', () => {
     await write(join(root, 'lib', 'vendor', 'Lib.sol'), 'library L {}');
     await write(join(root, 'src', 'A.sol'), 'contract A {}');
 
-    // Exact paths are matched directly (no glob ignore applies) — but an
-    // auto-detected declaration must not override the artifact ignore list
-    // for GLOBS; exact-path matching is unchanged legacy behavior. The
-    // override only governs glob ignores, verified above.
     const resolved = await resolveScopeDeclaration(root, declaration({
       kind: 'auto-text',
-      includes: ['lib/vendor/*.sol', 'src/A.sol'],
+      includes: ['lib/vendor/Lib.sol', 'src/A.sol'],
     }));
     expect(resolved.primaryFiles).toEqual(['src/A.sol']);
+    expect(resolved.evidenceFiles).toContain('lib/vendor/Lib.sol');
+  });
+});
+
+describe('canonical runtime-artifact denial and bounded reads', () => {
+  it('recognizes runtime/output trees at any repository depth', () => {
+    for (const path of [
+      '.argus-runtime/cache/x.json',
+      'tree/manual-run/run.md',
+      'nested/reports/finding.md',
+      'tree/data/memory/facts.json',
+    ]) expect(isRuntimeArtifactPath(path), path).toBe(true);
+    expect(isRuntimeArtifactPath('src/reporting/Report.sol')).toBe(false);
+  });
+
+  it('never permits an explicit declaration to opt a runtime artifact in', async () => {
+    const root = await freshRepo('runtime-deny');
+    await write(join(root, 'src', 'A.sol'), 'contract A {}');
+    await write(join(root, 'manual-run', 'Injected.sol'), 'contract Injected {}');
+
+    const resolved = await resolveScopeDeclaration(root, declaration({
+      kind: 'caller-file',
+      authoritative: true,
+      includes: ['src/A.sol', 'manual-run/Injected.sol'],
+    }));
+    expect(resolved.primaryFiles).toEqual(['src/A.sol']);
+    expect(resolved.diagnostics).toContainEqual(expect.objectContaining({
+      pattern: 'manual-run/Injected.sol',
+      status: 'unsafe',
+    }));
+  });
+
+  it('rejects symlink components by default but can read a contained derived symlink', async () => {
+    const root = await freshRepo('bounded-contained-symlink');
+    await write(join(root, 'src', 'Real.sol'), 'contract Real {}');
+    await symlink('Real.sol', join(root, 'src', 'Linked.sol'));
+
+    const authoritative = await readContainedTextFile(root, 'src/Linked.sol', { maxBytes: 1024 });
+    expect(authoritative).toEqual(expect.objectContaining({ ok: false, reason: 'unsafe' }));
+
+    const derived = await readContainedTextFile(root, 'src/Linked.sol', {
+      maxBytes: 1024,
+      allowContainedSymlinks: true,
+    });
+    expect(derived).toEqual(expect.objectContaining({
+      ok: true,
+      content: 'contract Real {}',
+      bytes: 16,
+      sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+    }));
+  });
+
+  it('rejects files above the configured byte cap without materializing them', async () => {
+    const root = await freshRepo('bounded-size-cap');
+    await write(join(root, 'scope.txt'), 'x'.repeat(65));
+    const result = await readContainedTextFile(root, 'scope.txt', { maxBytes: 64 });
+    expect(result).toEqual(expect.objectContaining({ ok: false, reason: 'too-large', size: 65 }));
   });
 });
 
@@ -501,5 +716,50 @@ describe('resolveExplicitScopeFile threads resolver output', () => {
     expect(resolved.resolved.diagnostics.some(
       (d) => d.pattern === 'docs/spec.md' && d.status === 'non-primary',
     )).toBe(true);
+  });
+});
+
+describe('recon and reporting consume the final resolved scope', () => {
+  it('does not enumerate excluded or undeclared paths into scoped recon', async () => {
+    const root = await freshRepo('recon-boundary');
+    await write(join(root, 'src', 'A.sol'), 'contract A {}');
+    await write(join(root, 'docs', 'spec.md'), '# spec');
+    await write(join(root, 'src', 'Secret.sol'), 'contract Secret {}');
+    await write(join(root, 'package.json'), '{}');
+
+    const resolved = await resolveScopeDeclaration(root, declaration({
+      kind: 'caller-file',
+      authoritative: true,
+      includes: ['src/A.sol', 'docs/spec.md'],
+      excludes: ['src/Secret.sol'],
+    }));
+    const policy = buildRepositoryAccessPolicy(root, resolved, new Set());
+
+    expect(selectReconVisibleFiles([
+      'src/A.sol', 'docs/spec.md', 'src/Secret.sol', 'package.json',
+    ], policy)).toEqual(['src/A.sol', 'docs/spec.md']);
+  });
+
+  it('reports the supplied final resolution rather than stale detected paths', () => {
+    const initial = {
+      platform: 'unknown' as const,
+      source: 'scope.txt',
+      inScope: ['src/A.sol', 'src/B.sol'],
+      outOfScope: [],
+      explicit: true,
+    };
+    const final = {
+      primaryFiles: ['src/A.sol'],
+      evidenceFiles: ['src/B.sol'],
+      excludedFiles: ['src/C.sol'],
+      declaration: declaration({ source: 'scope.txt', authoritative: true }),
+      diagnostics: [],
+    };
+
+    expect(buildScopeReportMetadata(initial, [], final)).toMatchObject({
+      in_scope: ['src/A.sol'],
+      evidence_files: ['src/B.sol'],
+      out_of_scope: ['src/C.sol'],
+    });
   });
 });

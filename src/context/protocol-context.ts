@@ -147,6 +147,22 @@ export interface ExecutableProbeEntry {
   surfaces?: string[];
   invariantKeywords?: string[];
   timeoutMs?: number;
+  /** Exact test identifiers expected to appear in runner output. */
+  expectedTests?: string[];
+  /** Stable assertion labels/messages expected on the proof-producing path. */
+  assertionIds?: string[];
+  /**
+   * Explicit proof semantics. Omitted entries remain diagnostic-only: an
+   * arbitrary red test must never become finding evidence by inference.
+   */
+  proofPolarity?: 'failure-proves-violation' | 'diagnostic-only';
+  /** Optional direct bindings supplied by a curated profile. */
+  targetIds?: string[];
+  claimIds?: string[];
+  findingIds?: string[];
+  /** Legacy profile fields retained as binding hints. */
+  invariantToAssert?: string;
+  targetFiles?: string[];
 }
 
 export interface ProtocolEntry {
@@ -754,7 +770,7 @@ export async function matchProtocol(
  */
 export async function augmentMatchWithPublicSources(
   match: ProtocolMatch,
-  opts: { immunefiUrl?: string; repoRoot?: string },
+  opts: { immunefiUrl?: string; repoRoot?: string; repoAllowedPaths?: ReadonlySet<string> },
 ): Promise<ProtocolMatch> {
   const added: string[] = [];
 
@@ -769,7 +785,7 @@ export async function augmentMatchWithPublicSources(
 
   if (opts.repoRoot) {
     try {
-      const files = await findKnownIssuesInRepo(opts.repoRoot);
+      const files = await findKnownIssuesInRepo(opts.repoRoot, undefined, opts.repoAllowedPaths);
       added.push(...repoKnownIssuesToNotABug(files));
     } catch (err) {
       console.warn(`[protocol-context] Repo known-issues scan failed (continuing): ${(err as Error).message}`);

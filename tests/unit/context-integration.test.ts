@@ -97,7 +97,7 @@ function protocolMatch(): ProtocolMatch {
   };
 }
 
-describe('protocol memory integration', () => {
+describe('protocol context integration', () => {
   const tempRoots: string[] = [];
 
   afterEach(async () => {
@@ -142,8 +142,10 @@ describe('protocol memory integration', () => {
     expect(payload.prompt.match(/<fix_regression_checks>/g)?.length ?? 0).toBe(1);
     expect(payload.prompt.match(/<critical_bug_patterns>/g)?.length ?? 0).toBe(1);
     expect(payload.prompt).not.toContain('<research_references>');
-    expect(payload.prompt).toContain('<attack_playbook>');
-    expect(payload.prompt).toContain('<hunter_assignments>');
+    // Storage-derived/post-mortem memory is not re-injected. Curated protocol
+    // context above remains part of the explicit profile itself.
+    expect(payload.prompt).not.toContain('<attack_playbook>');
+    expect(payload.prompt).not.toContain('<hunter_assignments>');
   });
 
   it('exposes the same compact protocol memory to validator context', () => {

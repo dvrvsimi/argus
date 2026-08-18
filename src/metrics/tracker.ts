@@ -1,8 +1,9 @@
 /**
  * Per-audit metrics collection.
  *
- * Pulls data from the tracer (Phase 1), verdict store (Phase 2),
- * and circuit breaker (Phase 6) to produce a unified metrics view.
+ * Pulls data from the tracer and verdict store to produce a unified metrics
+ * view. Legacy circuit-breaker fields remain output-compatible, but active
+ * audits do not load breaker state into their decision path.
  */
 
 import type { Tracer, TraceSummary } from '../trace/tracer.js';
@@ -12,6 +13,7 @@ import type { CircuitBreaker } from '../breaker/rules.js';
 import type { HunterRunResult } from '../agents/coordinator.js';
 import type { ProviderExecutionSummary } from '../providers/attempt-ledger.js';
 import type { DiscoveryRecallSummaryV2 } from '../phases/discovery-recall.js';
+import type { AuditCoverageSummary } from '../report/schema-v3.js';
 
 // ─── Audit Metrics ───────────────────────────────────────────────────────────
 
@@ -37,7 +39,7 @@ export interface AuditMetrics {
     survived_but_excluded: number;
     by_severity: Record<string, number>;
     by_type: Record<string, number>;
-    demoted: number; // flagged by circuit breaker
+    demoted: number; // artifact exclusions plus legacy breaker exclusions
     demoted_artifact: number;
     demoted_breaker: number;
   };
@@ -48,10 +50,13 @@ export interface AuditMetrics {
   /** Emitted-artifact vs canonical-claim recall split (roadmap §Phase 4). */
   discovery_recall_v2?: DiscoveryRecallSummaryV2;
 
+  /** Same explicit coverage state emitted in report v3. */
+  coverage?: AuditCoverageSummary;
+
   /** Cumulative verdict stats (across all audits). */
   verdicts?: VerdictStats;
 
-  /** Circuit breaker state. */
+  /** Legacy circuit-breaker state (empty for active clean-room audits). */
   breaker_demoted: string[];
 }
 
@@ -76,6 +81,7 @@ export async function buildAuditMetrics(
   breaker?: CircuitBreaker,
   providerExecution?: ProviderExecutionSummary,
   discoveryRecallV2?: DiscoveryRecallSummaryV2,
+  coverage?: AuditCoverageSummary,
 ): Promise<AuditMetrics> {
   const verdicts = verdictStore ? await verdictStore.getStats() : undefined;
   const traceSummary = tracer.getSummary();
@@ -103,6 +109,7 @@ export async function buildAuditMetrics(
     verdicts,
     provider_execution: providerExecution,
     discovery_recall_v2: discoveryRecallV2,
+    coverage,
     breaker_demoted: breaker?.getDemotedTypes() ?? [],
   };
 }

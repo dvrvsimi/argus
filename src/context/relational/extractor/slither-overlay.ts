@@ -10,7 +10,7 @@ import {
   isFrameworkRoot,
   reanchorScopeFile,
 } from '../../../static-analysis/slot-graph-loader.js';
-import { sanitizedTargetEnv } from '../../../utils/child-env.js';
+import { sanitizedTargetEnvFor } from '../../../utils/child-env.js';
 import { runTargetProcess } from '../../../utils/subprocess.js';
 
 export async function extractRepoCallGraph(
@@ -279,7 +279,7 @@ async function runProcess(
     command: cmd,
     args,
     cwd,
-    env: executionContext?.envFor('slither') ?? sanitizedTargetEnv(),
+    env: executionContext?.envFor('slither') ?? sanitizedTargetEnvFor('slither'),
     timeoutMs,
   });
   if (result.status === 'timeout' || result.status === 'startup-timeout') {

@@ -7,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   isValidArtifact,
   loadSlotGraph,
+  staticProbeTimeoutMs,
 } from '../../src/static-analysis/slot-graph-loader.js';
+import { createTargetExecutionContext } from '../../src/utils/execution-context.js';
 
 const TMP_ROOT = resolve(tmpdir(), 'argus-slot-graph-tests');
 
@@ -17,6 +19,25 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await rm(TMP_ROOT, { recursive: true, force: true });
+});
+
+describe('static probe timeout configuration', () => {
+  it('defaults to ten seconds and accepts a positive millisecond override', () => {
+    const previous = process.env.ARGUS_STATIC_PROBE_TIMEOUT_MS;
+    try {
+      delete process.env.ARGUS_STATIC_PROBE_TIMEOUT_MS;
+      expect(staticProbeTimeoutMs()).toBe(10_000);
+
+      process.env.ARGUS_STATIC_PROBE_TIMEOUT_MS = '2750';
+      expect(staticProbeTimeoutMs()).toBe(2_750);
+
+      process.env.ARGUS_STATIC_PROBE_TIMEOUT_MS = '0';
+      expect(staticProbeTimeoutMs()).toBe(10_000);
+    } finally {
+      if (previous === undefined) delete process.env.ARGUS_STATIC_PROBE_TIMEOUT_MS;
+      else process.env.ARGUS_STATIC_PROBE_TIMEOUT_MS = previous;
+    }
+  });
 });
 
 // ─── isValidArtifact: schema gate ──────────────────────────────────────────
@@ -170,6 +191,99 @@ describe('loadSlotGraph — failure surfaces', () => {
     }
   });
 
+  it('invalidates the cache when an imported library source changes', async () => {
+    const repoPath = resolve(TMP_ROOT, 'dependency-cache-repo');
+    const cacheDir = resolve(TMP_ROOT, 'dependency-cache');
+    await mkdir(resolve(repoPath, 'src'), { recursive: true });
+    await mkdir(resolve(repoPath, 'lib/pkg/src'), { recursive: true });
+    await writeFile(
+      resolve(repoPath, 'src/Main.sol'),
+      'import "pkg/Dependency.sol"; contract Main {}',
+    );
+    await writeFile(resolve(repoPath, 'remappings.txt'), 'pkg/=lib/pkg/src/\n');
+    const dependency = resolve(repoPath, 'lib/pkg/src/Dependency.sol');
+    await writeFile(dependency, 'contract Dependency { uint256 value; }');
+    const fakePython = await createFakeExtractor();
+
+    const first = await loadSlotGraph({ skipApiProbe: true, repoPath, pythonBin: fakePython, cacheDir });
+    expect(first.ok && first.result.cacheHit).toBe(false);
+
+    const second = await loadSlotGraph({ skipApiProbe: true, repoPath, pythonBin: fakePython, cacheDir });
+    expect(second.ok && second.result.cacheHit).toBe(true);
+
+    await writeFile(dependency, 'contract Dependency { uint256 changedValue; }');
+    const third = await loadSlotGraph({ skipApiProbe: true, repoPath, pythonBin: fakePython, cacheDir });
+    expect(third.ok && third.result.cacheHit).toBe(false);
+  });
+
+  it('invalidates a subtree cache when a remapped sibling dependency changes', async () => {
+    const parent = resolve(TMP_ROOT, 'sibling-parent');
+    const repoPath = resolve(parent, 'tree-a');
+    const dependency = resolve(parent, 'shared/Shared.sol');
+    const cacheDir = resolve(TMP_ROOT, 'sibling-cache');
+    await mkdir(resolve(repoPath, 'src'), { recursive: true });
+    await mkdir(resolve(parent, 'shared'), { recursive: true });
+    await writeFile(resolve(repoPath, 'src/Main.sol'), 'import "shared/Shared.sol"; contract Main {}');
+    await writeFile(resolve(repoPath, 'remappings.txt'), 'shared/=../shared/\n');
+    await writeFile(dependency, 'library Shared { uint256 value; }');
+    const fakePython = await createFakeExtractor();
+    const options = {
+      skipApiProbe: true,
+      repoPath,
+      dependencyBoundary: parent,
+      scopeFiles: ['src/Main.sol'],
+      pythonBin: fakePython,
+      cacheDir,
+    } as const;
+
+    const first = await loadSlotGraph(options);
+    expect(first.ok && first.result.cacheHit).toBe(false);
+    const cached = await loadSlotGraph(options);
+    expect(cached.ok && cached.result.cacheHit).toBe(true);
+
+    await writeFile(dependency, 'library Shared { uint256 changedValue; }');
+    const changed = await loadSlotGraph(options);
+    expect(changed.ok && changed.result.cacheHit).toBe(false);
+  });
+
+  it('invalidates for a contained symlink dependency but ignores runtime outputs', async () => {
+    const parent = resolve(TMP_ROOT, 'symlink-parent');
+    const repoPath = resolve(parent, 'tree-a');
+    const dependency = resolve(parent, 'shared/Dependency.sol');
+    const linkedDependency = resolve(repoPath, 'node_modules/pkg/Dependency.sol');
+    const cacheDir = resolve(TMP_ROOT, 'symlink-cache');
+    await mkdir(resolve(repoPath, 'src'), { recursive: true });
+    await mkdir(resolve(linkedDependency, '..'), { recursive: true });
+    await mkdir(resolve(parent, 'shared'), { recursive: true });
+    await mkdir(resolve(repoPath, 'manual-run'), { recursive: true });
+    await writeFile(resolve(repoPath, 'src/Main.sol'), 'import "pkg/Dependency.sol"; contract Main {}');
+    await writeFile(dependency, 'library Dependency { uint256 value; }');
+    await symlink(dependency, linkedDependency);
+    await writeFile(resolve(repoPath, 'manual-run/output.sol'), 'contract RuntimeOne {}');
+    const fakePython = await createFakeExtractor();
+    const options = {
+      skipApiProbe: true,
+      repoPath,
+      dependencyBoundary: parent,
+      scopeFiles: ['src/Main.sol'],
+      pythonBin: fakePython,
+      cacheDir,
+    } as const;
+
+    const first = await loadSlotGraph(options);
+    expect(first.ok && first.result.cacheHit).toBe(false);
+    const cached = await loadSlotGraph(options);
+    expect(cached.ok && cached.result.cacheHit).toBe(true);
+
+    await writeFile(resolve(repoPath, 'manual-run/output.sol'), 'contract RuntimeTwo {}');
+    const runtimeOnly = await loadSlotGraph(options);
+    expect(runtimeOnly.ok && runtimeOnly.result.cacheHit).toBe(true);
+
+    await writeFile(dependency, 'library Dependency { uint256 changedValue; }');
+    const changed = await loadSlotGraph(options);
+    expect(changed.ok && changed.result.cacheHit).toBe(false);
+  });
+
   it('surfaces slither-not-installed when extractor emits the typed error', async () => {
     const repoPath = resolve(TMP_ROOT, 'slither-missing-repo');
     await mkdir(repoPath, { recursive: true });
@@ -317,7 +431,7 @@ describe('loadSlotGraph scopeFiles wiring', () => {
     if (!outcome.ok) expect(outcome.failure.reason).toBe('invalid-scope');
   });
 
-  it('writes scope-files.json to the cache dir when scopeFiles is set', async () => {
+  it('passes a scope sidecar to the extractor and removes it afterward', async () => {
     const repoPath = resolve(TMP_ROOT, 'scope-files-repo');
     await mkdir(repoPath, { recursive: true });
     const cacheDir = resolve(TMP_ROOT, 'scope-files-cache');
@@ -325,22 +439,23 @@ describe('loadSlotGraph scopeFiles wiring', () => {
     // it writes whatever args it received to stderr. We assert that
     // --scope-file appears with the sidecar path.
     const inspector = await createArgsInspectorExtractor();
-
-    const outcome = await loadSlotGraph({ skipApiProbe: true,
-      repoPath,
-      pythonBin: inspector,
-      cacheDir,
-      scopeFiles: ['src/Foo.sol', 'src/lib/Bar.sol'],
-    });
-    // Inspector exits non-zero (it doesn't produce a real artifact),
-    // but we only care that the args sidecar was written.
-    expect(outcome.ok).toBe(false);
-
-    const sidecarName = (await readdir(cacheDir)).find((name) => /^scope-files-[a-f0-9]+\.json$/.test(name));
-    expect(sidecarName).toBeDefined();
-    const sidecar = resolve(cacheDir, sidecarName!);
-    const parsed = JSON.parse(await readFile(sidecar, 'utf-8'));
-    expect(parsed).toEqual(['src/Foo.sol', 'src/lib/Bar.sol']);
+    const executionContext = await createTargetExecutionContext();
+    try {
+      const outcome = await loadSlotGraph({ skipApiProbe: true,
+        repoPath,
+        pythonBin: inspector,
+        cacheDir,
+        scopeFiles: ['src/Foo.sol', 'src/lib/Bar.sol'],
+        executionContext,
+      });
+      // Inspector exits non-zero (it doesn't produce a real artifact), but
+      // the per-invocation sidecar directory must be cleaned on this path.
+      expect(outcome.ok).toBe(false);
+      expect((await readdir(executionContext.tempDir)).filter((name) => name.startsWith('argus-slot-scope-')))
+        .toEqual([]);
+    } finally {
+      await executionContext.dispose();
+    }
   });
 
   it('cache key changes when scopeFiles set changes (no false-positive cache hits)', async () => {

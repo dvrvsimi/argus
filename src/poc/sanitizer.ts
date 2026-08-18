@@ -12,9 +12,45 @@
  * This is purely regex/string-based — no AST parsing needed.
  */
 
-interface SanitizeResult {
+export interface SanitizeResult {
   sanitized: string;
   fixes: string[];
+}
+
+/**
+ * Sanitize one model-editable function-body fragment. This deliberately does
+ * not add pragmas/imports, deduplicate functions, or otherwise inspect the
+ * immutable harness. The caller reinserts the fragment into a pristine
+ * wrapper after this limited pass.
+ */
+export function sanitizeSolidityEditableSection(source: string): SanitizeResult {
+  const fixes: string[] = [];
+  const lines = source.split('\n');
+  const fixedLines: string[] = [];
+  let semicolonFixes = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trimEnd();
+    if (!trimmed || trimmed.trimStart().startsWith('//') || trimmed.trimStart().startsWith('*') ||
+        trimmed.endsWith('{') || trimmed.endsWith('}') || trimmed.endsWith(',') || trimmed.endsWith('*/') ||
+        /^\s*(if|else|for|while|do|try|catch)\b/.test(trimmed)) {
+      fixedLines.push(line);
+      continue;
+    }
+    if (/\)\s*$/.test(trimmed) && !trimmed.includes('{')) {
+      const nextTrimmed = lines[i + 1]?.trim() ?? '';
+      if (!nextTrimmed || (!nextTrimmed.startsWith('.') && !nextTrimmed.startsWith(')'))) {
+        fixedLines.push(`${line};`);
+        semicolonFixes++;
+        continue;
+      }
+    }
+    fixedLines.push(line);
+  }
+
+  if (semicolonFixes > 0) fixes.push(`Added ${semicolonFixes} missing semicolon(s)`);
+  return { sanitized: fixedLines.join('\n').replace(/\n{4,}/g, '\n\n\n'), fixes };
 }
 
 /**

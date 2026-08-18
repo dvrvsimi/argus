@@ -228,6 +228,13 @@ describe('targeted discovery task builder', () => {
     expect(arithmetic.some((task) => task.attackQuestion.includes('native /= denominator'))).toBe(true);
     expect(arithmetic.some((task) => task.attackQuestion.includes('library mulDiv denominator'))).toBe(true);
     expect(arithmetic.some((task) => task.attackQuestion.includes('(limits.capacity - reserved)'))).toBe(true);
+    expect(arithmetic.flatMap((task) => task.analysisFacts ?? []).map((fact) => fact.operation)).toEqual(
+      expect.arrayContaining([
+        'division-denominator',
+        'division-assignment-denominator',
+        'muldiv-denominator',
+      ]),
+    );
   });
 
   it('does not create an arithmetic-boundary task when native division is zero-guarded', () => {

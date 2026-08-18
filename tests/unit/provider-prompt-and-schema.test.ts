@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { ClaudeDirectProvider } from '../../src/providers/claude-direct.js';
 import { OpenAIProvider } from '../../src/providers/openai.js';
 import {
   normalizeSchemaForCodex,
@@ -8,9 +9,72 @@ import {
   shouldTerminateCodexForIdle,
 } from '../../src/providers/codex.js';
 import { joinCacheableUserPrompt } from '../../src/providers/prompt-utils.js';
+import { extractProviderFailure } from '../../src/providers/outcomes.js';
 import { normalizeJsonSchemaForOpenAI } from '../../src/providers/transport-helpers.js';
 
 describe('provider prompt contracts', () => {
+  it('disables hidden OpenAI SDK retries so the runner owns every physical attempt', async () => {
+    const previousKey = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = 'test-key';
+    try {
+      const provider = new OpenAIProvider() as any;
+      const client = await provider.getClient();
+      expect(client.maxRetries).toBe(0);
+    } finally {
+      if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = previousKey;
+    }
+  });
+
+  it('marks a rejecting Claude Direct tool handler as possibly committed', async () => {
+    const previousKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'test-key';
+    try {
+      const provider = new ClaudeDirectProvider() as any;
+      provider.client = {
+        messages: {
+          create: async () => ({
+            content: [{
+              type: 'tool_use',
+              id: 'tool-1',
+              name: 'commit',
+              input: {},
+            }],
+            stop_reason: 'tool_use',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        },
+      };
+
+      const error = await provider.call({
+        prompt: 'x',
+        systemPrompt: 'system',
+        model: 'claude-sonnet-4-6',
+        callName: 'direct_tool_effect_unit',
+        maxTurns: 1,
+        tools: [{
+          name: 'commit',
+          description: 'commit state',
+          inputSchema: { type: 'object' },
+          effect: 'non-idempotent',
+          handler: async () => {
+            throw new Error('handler rejected after commit');
+          },
+        }],
+      }).then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as { toolEffectsCommitted?: boolean }).toolEffectsCommitted).toBe(true);
+      expect(extractProviderFailure(error)?.kind).toBe('provider_internal');
+    } finally {
+      if (previousKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = previousKey;
+    }
+  });
+
   it('joins cacheable prefix and prompt tail consistently', () => {
     expect(joinCacheableUserPrompt({
       cacheableUserPrefix: 'stable prefix',
@@ -170,6 +234,70 @@ describe('strict provider schema normalization', () => {
       },
     })).rejects.toThrow(/refusing schema-less retry/);
     expect(calls).toBe(1);
+  });
+
+  it('never replays a Responses tool turn through Chat Completions', async () => {
+    const previousMode = process.env.ARGUS_OPENAI_API_MODE;
+    delete process.env.ARGUS_OPENAI_API_MODE;
+    try {
+      const provider = new OpenAIProvider() as any;
+      let responseCalls = 0;
+      let chatCalls = 0;
+      provider.getClient = async () => ({
+        responses: {
+          create: async () => {
+            responseCalls++;
+            if (responseCalls === 1) {
+              return {
+                id: 'resp-tool',
+                output: [{
+                  type: 'function_call',
+                  call_id: 'call-1',
+                  name: 'remember',
+                  arguments: '{}',
+                }],
+                usage: { input_tokens: 1, output_tokens: 1 },
+                status: 'completed',
+              };
+            }
+            throw new Error('unsupported_parameter');
+          },
+        },
+        chat: {
+          completions: {
+            create: async () => {
+              chatCalls++;
+              throw new Error('chat must not execute');
+            },
+          },
+        },
+      });
+
+      const error = await provider.call({
+        prompt: 'x',
+        systemPrompt: 'system',
+        model: 'gpt-5',
+        callName: 'tool_replay_unit',
+        maxTurns: 2,
+        tools: [{
+          name: 'remember',
+          description: 'record one value',
+          inputSchema: { type: 'object' },
+          handler: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+        }],
+      }).then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain('unsupported_parameter');
+      expect((error as { toolEffectsCommitted?: boolean }).toolEffectsCommitted).toBe(true);
+      expect(responseCalls).toBe(2);
+      expect(chatCalls).toBe(0);
+    } finally {
+      if (previousMode === undefined) delete process.env.ARGUS_OPENAI_API_MODE;
+      else process.env.ARGUS_OPENAI_API_MODE = previousMode;
+    }
   });
 });
 

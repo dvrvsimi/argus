@@ -862,7 +862,10 @@ export function formatValidationMemoryContext(bundle: MemoryRetrieval): string {
 export class MemoryStore {
   private dir = memoryDir();
 
-  constructor(private readonly enabled = true) {}
+  constructor(
+    private readonly enabled = true,
+    private readonly includeBundledContext = true,
+  ) {}
 
   private emptySnapshot(): MemorySnapshot {
     return { findings: [], lessons: [], hunterStats: [], contextStats: [] };
@@ -879,7 +882,9 @@ export class MemoryStore {
       // The bundled public casebook is static product knowledge, not
       // target-specific history. Preserve it in clean-room mode while
       // excluding prior reports, verdicts, and learned routing.
-      auditBankCases: retrieveAuditBankCases(query, limits),
+      auditBankCases: this.includeBundledContext
+        ? retrieveAuditBankCases(query, limits)
+        : { exploitPatterns: [], falsePositiveFilters: [] },
     };
   }
 

@@ -91,16 +91,17 @@ export function mergeSlotGraphs(
   const falsePositive = new Set(profile?.falsePositiveSlots ?? []);
 
   // Merge every site, tagging which artifact it came from.
-  const allWrites: SiteDescriptor[] = [];
-  const allReads: SiteDescriptor[] = [];
+  type TaggedSite = { site: SiteDescriptor; artifactIndex: number };
+  const allWrites: TaggedSite[] = [];
+  const allReads: TaggedSite[] = [];
   const contracts = new Set<string>();
-  for (const art of artifacts) {
+  for (const [artifactIndex, art] of artifacts.entries()) {
     for (const w of art.writes) {
-      allWrites.push(w);
+      allWrites.push({ site: w, artifactIndex });
       contracts.add(w.contract);
     }
     for (const r of art.reads) {
-      allReads.push(r);
+      allReads.push({ site: r, artifactIndex });
       contracts.add(r.contract);
     }
   }
@@ -114,16 +115,25 @@ export function mergeSlotGraphs(
   const crossContractSlots = new Set<string>();
 
   // ── 1. MECHANICAL: same-slot, different-contract W→R across trees ──────
-  const writesBySlot = new Map<string, SiteDescriptor[]>();
-  const readsBySlot = new Map<string, SiteDescriptor[]>();
-  for (const w of allWrites) (writesBySlot.get(w.slotId) ?? writesBySlot.set(w.slotId, []).get(w.slotId)!).push(w);
-  for (const r of allReads) (readsBySlot.get(r.slotId) ?? readsBySlot.set(r.slotId, []).get(r.slotId)!).push(r);
+  const writesBySlot = new Map<string, TaggedSite[]>();
+  const readsBySlot = new Map<string, TaggedSite[]>();
+  for (const tagged of allWrites) {
+    const slotId = tagged.site.slotId;
+    (writesBySlot.get(slotId) ?? writesBySlot.set(slotId, []).get(slotId)!).push(tagged);
+  }
+  for (const tagged of allReads) {
+    const slotId = tagged.site.slotId;
+    (readsBySlot.get(slotId) ?? readsBySlot.set(slotId, []).get(slotId)!).push(tagged);
+  }
 
   for (const [slotId, writes] of writesBySlot) {
     if (falsePositive.has(slotId)) continue;
     const reads = readsBySlot.get(slotId) ?? [];
-    for (const write of writes) {
-      for (const read of reads) {
+    for (const taggedWrite of writes) {
+      for (const taggedRead of reads) {
+        if (taggedWrite.artifactIndex === taggedRead.artifactIndex) continue;
+        const write = taggedWrite.site;
+        const read = taggedRead.site;
         if (write.contract === read.contract) continue; // intra-contract = the per-tree graph already has it
         crossContractSlots.add(slotId);
         const reentrant = siteIsLever(write) || siteIsLever(read);
@@ -160,14 +170,17 @@ export function mergeSlotGraphs(
 
     // Seed writes: writes whose Contract::function is a dispatcher or lever.
     const seeds = allWrites.filter(
-      (w) => dispatchers.has(qualified(w)) || levers.has(qualified(w)),
+      ({ site }) => dispatchers.has(qualified(site)) || levers.has(qualified(site)),
     );
     // Cross sites: any read/write on a template slot, in a contract OTHER than the seed's.
-    const touches = [...allWrites, ...allReads].filter((s) => wantSlots.has(s.slotId));
+    const touches = [...allWrites, ...allReads].filter(({ site }) => wantSlots.has(site.slotId));
     if (seeds.length === 0 || touches.length === 0) continue;
 
-    for (const seed of seeds) {
-      const crossSites = touches.filter((t) => t.contract !== seed.contract);
+    for (const taggedSeed of seeds) {
+      const seed = taggedSeed.site;
+      const crossSites = touches
+        .filter((touch) => touch.artifactIndex !== taggedSeed.artifactIndex && touch.site.contract !== seed.contract)
+        .map((touch) => touch.site);
       if (crossSites.length === 0) continue;
       const reentrant = levers.has(qualified(seed)) || siteIsLever(seed) || crossSites.some(siteIsLever);
       const tmplEdges: CrossContractEdge[] = crossSites.map((c) => {

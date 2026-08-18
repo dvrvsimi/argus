@@ -1,4 +1,4 @@
-import { mkdtemp } from 'fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { describe, expect, it } from 'vitest';
@@ -7,6 +7,9 @@ import { runInvariantExecutionProbes, selectExecutableInvariantProbePlans } from
 import type { ProtocolMatch } from '../../src/context/protocol-context.js';
 import type { InvariantProbePlan } from '../../src/invariants/probe-planner.js';
 import type { InvariantTarget } from '../../src/invariants/targets.js';
+import { createTargetExecutionContext } from '../../src/utils/execution-context.js';
+import { planInvariantProbes } from '../../src/invariants/probe-planner.js';
+import { buildRepositoryAccessPolicy } from '../../src/context/repository-access-policy.js';
 
 const target: InvariantTarget = {
   id: 'protocol-reward-conservation-1',
@@ -51,6 +54,44 @@ function match(command: string[]): ProtocolMatch {
 }
 
 describe('invariant execution probes', () => {
+  it('keeps broad scoped profile commands non-executable and binds exact test paths', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-scoped-'));
+    await mkdir(join(repo, 'test'), { recursive: true });
+    await writeFile(join(repo, 'test', 'RewardVault.t.sol'), 'contract RewardVaultTest {}\n');
+    const policy = buildRepositoryAccessPolicy(repo, {
+      primaryFiles: ['contracts/RewardVault.sol'],
+      evidenceFiles: ['test/RewardVault.t.sol'],
+      excludedFiles: [],
+      declaration: {
+        source: 'test', kind: 'caller-globs', platform: 'unknown',
+        includes: [], excludes: [], authoritative: true,
+      },
+      diagnostics: [],
+    }, new Set());
+
+    const broad = planInvariantProbes({
+      repoPath: repo, chain: 'evm', targets: [target], accessPolicy: policy,
+      protocolMatch: match(['forge', 'test', '--no-match-test', '^invariant']),
+    }).find((plan) => plan.kind === 'profile-provided');
+    expect(broad?.executable).toBe(false);
+    expect(broad?.artifactKind).toBe('non-executable-blueprint');
+    expect(broad?.scopeStatus).toBe('needs-context');
+    const broadPlans = planInvariantProbes({
+      repoPath: repo, chain: 'evm', targets: [target], accessPolicy: policy,
+      protocolMatch: match(['forge', 'test', '--no-match-test', '^invariant']),
+    });
+    expect(broadPlans.some((plan) => plan.source === 'generic-recipe' && plan.targetIds.includes(target.id))).toBe(true);
+
+    const bounded = planInvariantProbes({
+      repoPath: repo, chain: 'evm', targets: [target], accessPolicy: policy,
+      protocolMatch: match(['forge', 'test', '--match-path', 'test/RewardVault.t.sol']),
+    }).find((plan) => plan.kind === 'profile-provided');
+    expect(bounded?.executable).toBe(true);
+    expect(bounded?.artifactKind).toBe('executable-test');
+    expect(bounded?.scopeStatus).toBe('bounded');
+    expect(bounded?.authorizedPaths).toEqual(['test/RewardVault.t.sol']);
+  });
+
   it('does not execute target-provided commands unless explicitly authorized', async () => {
     const repo = await mkdtemp(join(tmpdir(), 'argus-probe-disabled-'));
     const run = await runInvariantExecutionProbes(
@@ -84,6 +125,29 @@ describe('invariant execution probes', () => {
     }
   });
 
+  it('uses the audit-scoped scratch directory for unknown profile commands', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-scratch-'));
+    const executionContext = await createTargetExecutionContext();
+    try {
+      const run = await runInvariantExecutionProbes(
+        repo,
+        'evm',
+        [target],
+        match([
+          process.execPath,
+          '-e',
+          'console.log([process.env.TMPDIR, process.env.TMP, process.env.TEMP].join("|"))',
+        ]),
+        { allowTargetExecution: true, executionContext },
+      );
+      expect(run.results[0]?.stdout.trim()).toBe(
+        [executionContext.tempDir, executionContext.tempDir, executionContext.tempDir].join('|'),
+      );
+    } finally {
+      await executionContext.dispose();
+    }
+  });
+
   it('prioritizes high-risk executable probes over earlier smoke checks', () => {
     const plan = (
       id: string,
@@ -99,6 +163,11 @@ describe('invariant execution probes', () => {
       reason,
       source: 'profile',
       executable: command.length > 0,
+      artifactKind: 'executable-test',
+      binding: {
+        targetIds: [target.id], targetFiles: [], claimIds: [], findingIds: [],
+        expectedTests: [], assertionIds: [], polarity: 'diagnostic-only',
+      },
     });
 
     const selected = selectExecutableInvariantProbePlans([
@@ -140,5 +209,58 @@ describe('invariant execution probes', () => {
 
     expect(results).toHaveLength(1);
     expect(results[0].status).toBe('failed');
+    expect(results[0].verification.verdict).toBe('diagnostic');
+  });
+
+  it('requires an explicit test/assertion/binding contract before a red test becomes proof', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-proof-'));
+    const proofMatch = match([
+      process.execPath,
+      '-e',
+      'console.log("test_reward_conservation ARGUS_ASSERT_SOLVENCY assertion failed"); process.exit(1)',
+    ]);
+    proofMatch.entry.executableProbes![0] = {
+      ...proofMatch.entry.executableProbes![0],
+      expectedTests: ['test_reward_conservation'],
+      assertionIds: ['ARGUS_ASSERT_SOLVENCY'],
+      proofPolarity: 'failure-proves-violation',
+      targetIds: [target.id],
+    };
+
+    const run = await runInvariantExecutionProbes(repo, 'evm', [target], proofMatch, {
+      allowTargetExecution: true,
+    });
+
+    expect(run.results[0].failureKind).toBe('proof-failure');
+    expect(run.results[0].verification).toMatchObject({
+      proofCapable: true,
+      identityVerified: true,
+      verdict: 'claim-supported',
+    });
+  });
+
+  it('does not accept larger lookalike tokens as exact test/assertion identities', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-identity-'));
+    const proofMatch = match([
+      process.execPath,
+      '-e',
+      'console.log("test_reward_conservation_extra NOT_ARGUS_ASSERT_SOLVENCY assertion failed"); process.exit(1)',
+    ]);
+    proofMatch.entry.executableProbes![0] = {
+      ...proofMatch.entry.executableProbes![0],
+      expectedTests: ['test_reward_conservation'],
+      assertionIds: ['ARGUS_ASSERT_SOLVENCY'],
+      proofPolarity: 'failure-proves-violation',
+      targetIds: [target.id],
+    };
+
+    const run = await runInvariantExecutionProbes(repo, 'evm', [target], proofMatch, {
+      allowTargetExecution: true,
+    });
+    expect(run.results[0].verification).toMatchObject({
+      proofCapable: true,
+      identityVerified: false,
+      verdict: 'identity-mismatch',
+    });
   });
 });

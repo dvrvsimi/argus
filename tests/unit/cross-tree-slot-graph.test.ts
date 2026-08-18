@@ -54,6 +54,17 @@ describe('cross-tree slot-graph merger', () => {
     expect(chains.filter((c) => c.templateId === 'discovered:same-slot-cross-contract')).toHaveLength(0);
   });
 
+  it('does NOT label different contracts in one artifact as a cross-tree seam', () => {
+    const tree = artifact(
+      'one',
+      [site({ slotId: 'Shared::s', contract: 'Writer', function: 'set' })],
+      [site({ slotId: 'Shared::s', contract: 'Reader', function: 'get' })],
+    );
+    const { chains, stats } = mergeSlotGraphs([tree], {});
+    expect(chains).toEqual([]);
+    expect(stats.crossContractSlots).toBe(0);
+  });
+
   it('binds a compositeChains template (dispatcher × lever × cross-contract slot) to real sites', () => {
     // Migration mixin (tree A) seeds at the public migrate dispatcher.
     const treeA = artifact('migration', [site({ slotId: 'Mig::pending', contract: 'BaseMigrationMixin', function: 'migratePositions', functionVisibility: 'public' })], []);

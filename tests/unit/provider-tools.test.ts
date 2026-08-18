@@ -1,7 +1,43 @@
 import { describe, expect, it } from 'vitest';
-import { createArgusToolDefinitions, createFindingsCollector } from '../../src/engine/tools.js';
+import {
+  createArgusToolDefinitions,
+  createArgusToolServer,
+  createFindingsCollector,
+} from '../../src/engine/tools.js';
 
 describe('provider-agnostic Argus tool definitions', () => {
+  it('marks every reporting handler as non-idempotent', () => {
+    const tools = createArgusToolDefinitions(createFindingsCollector());
+    expect(tools.map((tool) => [tool.name, tool.effect])).toEqual([
+      ['report_finding', 'non-idempotent'],
+      ['report_candidate', 'non-idempotent'],
+      ['reject_hypothesis', 'non-idempotent'],
+    ]);
+  });
+
+  it('advertises every collector-mutating MCP tool as non-read-only and non-idempotent', () => {
+    const server = createArgusToolServer(createFindingsCollector()) as unknown as {
+      instance: {
+        _registeredTools: Record<string, {
+          annotations?: {
+            readOnlyHint?: boolean;
+            destructiveHint?: boolean;
+            idempotentHint?: boolean;
+          };
+        }>;
+      };
+    };
+    const registered = server.instance._registeredTools;
+
+    for (const name of ['report_finding', 'report_candidate', 'reject_hypothesis']) {
+      expect(registered[name]?.annotations).toEqual({
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+      });
+    }
+  });
+
   it('records enriched candidate ledger entries through direct tool handlers', async () => {
     const collector = createFindingsCollector();
     const tools = createArgusToolDefinitions(collector);

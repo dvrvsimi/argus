@@ -60,4 +60,18 @@ describe('cli audit options', () => {
       allowTargetExecution: true,
     });
   });
+
+  it('normalizes explicit provider fallback and physical-attempt controls', () => {
+    expect(buildAuditOptions({
+      refusalFallback: true,
+      providerFallback: true,
+      providerAttempts: '3',
+    }).providerRouting).toEqual({
+      refusalFallback: true,
+      providerFallback: true,
+      maxAttemptsPerProvider: 3,
+    });
+    expect(() => buildAuditOptions({ providerAttempts: '0' }))
+      .toThrow('--provider-attempts');
+  });
 });

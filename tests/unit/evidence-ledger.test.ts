@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { InvariantExecutionProbeResult } from '../../src/verify/execution.js';
-import type { PoCResult } from '../../src/poc/poc-generator.js';
+import type { PoCExecutionProof, PoCResult } from '../../src/poc/poc-generator.js';
 import type { FalsificationResult, FindingV2, ProofLevel } from '../../src/types/index.js';
 import {
   appendProofAttempt,
@@ -80,6 +80,49 @@ function pocResult(overrides: Partial<PoCResult> = {}): PoCResult {
   };
 }
 
+/**
+ * §6.3 execution-proof fixture. `sourceHash` must match the harness binding
+ * (observationProof.sourceHash) — pocAttemptRecord cross-checks them so a
+ * proof recorded against one harness cannot validate another.
+ */
+function executionProofFixture(findingId: string, sourceHash: string): PoCExecutionProof {
+  return {
+    fork: {
+      chainId: 1,
+      blockNumber: 19_000_000,
+      blockHash: `0x${'ab'.repeat(32)}`,
+      rpcFingerprint: 'f'.repeat(64),
+      targets: [{
+        role: 'primary-target',
+        address: '0x1111111111111111111111111111111111111111',
+        codeHash: `0x${'cd'.repeat(32)}`,
+      }],
+    },
+    findingId,
+    claimHash: 'c'.repeat(64),
+    sourceHash,
+    harnessHash: 'h'.repeat(64),
+    executedTest: 'test/Exploit.t.sol',
+    executedTestCount: 1,
+    targetCalls: [{
+      address: '0x1111111111111111111111111111111111111111',
+      selector: '0xa9059cbb',
+      method: 'withdraw',
+      traceOffset: 3,
+    }],
+    observations: [{
+      id: 'attacker-gain',
+      metric: 'erc20-balance',
+      subject: 'attacker',
+      before: '1',
+      after: '2',
+      delta: '1',
+      claimComponent: 'affected-asset',
+    }],
+    traceHash: 'e'.repeat(64),
+  };
+}
+
 function probe(overrides: Partial<InvariantExecutionProbeResult> = {}): InvariantExecutionProbeResult {
   return {
     tool: 'forge',
@@ -101,6 +144,20 @@ function probe(overrides: Partial<InvariantExecutionProbeResult> = {}): Invarian
       reason: 'profile invariant probe for solvency',
       source: 'profile',
       executable: true,
+      artifactKind: 'executable-test',
+      binding: {
+        targetIds: [], targetFiles: [], claimIds: [], findingIds: ['F-ledger'],
+        expectedTests: ['testInvariant'], assertionIds: ['ARGUS_ASSERT_SOLVENCY'],
+        polarity: 'failure-proves-violation',
+      },
+    },
+    verification: {
+      proofCapable: true,
+      identityVerified: true,
+      observedTests: ['testInvariant'],
+      observedAssertions: ['ARGUS_ASSERT_SOLVENCY'],
+      verdict: 'claim-supported',
+      reason: 'explicit fixture binding',
     },
     ...overrides,
   };
@@ -166,6 +223,8 @@ function provedRecord(
         summary: 'test proof',
         observation: 'token.balanceOf(attacker)',
         assertion: 'assertGt(gained, 0)',
+        // §6.3: poc-execution substance requires a populated executionProof.
+        executionProof: executionProofFixture(f.id, 'h'),
         ...artifact,
       },
     },
@@ -197,8 +256,8 @@ describe('evidence ledger: attempt recording per producer', () => {
       expect(record.result.artifact.basis).toBe('validator-judgment');
       expect(record.result.artifact.binding.claimHash).toBe(claimHashForFinding(f));
     }
-    // Proof level capped at the recorded level, never inflated.
-    expect(record.proofLevel).toBe('invariant');
+    // A judgment is capped at static; the separate probe record carries proof.
+    expect(record.proofLevel).toBe('static');
   });
 
   it('defaults a falsifier confirmation without a recorded proof level to the WEAKEST level, never the strongest (H1)', () => {
@@ -345,11 +404,12 @@ describe('evidence ledger: attempt recording per producer', () => {
     }
   });
 
-  it('records a passing claim-bound PoC as proved executable evidence', () => {
+  it('retains a passing claim-bound PoC as triage-only candidate evidence', () => {
     const f = finding({ proofLevel: 'static', falsification: falsification() });
     const record = pocAttemptRecord(f, pocResult({
       success: true,
       testSource: 'contract T { function testExploit() public { vault.withdraw(1); assertGt(stolen, 0); } }',
+      execution: { passed: true, output: '1 passed', balanceDeltas: [] },
       observationProof: {
         findingId: f.id,
         sourceHash: 'abc123',
@@ -357,36 +417,71 @@ describe('evidence ledger: attempt recording per producer', () => {
         observation: 'token.balanceOf(attacker)',
         assertion: 'assertGt(stolen, 0)',
       },
+      // §6.3: proved requires the populated execution proof, bound to the
+      // same harness source as the observation proof.
+      executionProof: executionProofFixture(f.id, 'abc123'),
     }), true);
 
-    expect(record.result.disposition).toBe('proved');
-    expect(record.proofLevel).toBe('executable');
-    if (record.result.disposition === 'proved') {
-      expect(record.result.artifact.kind).toBe('poc-execution');
-      expect(record.result.artifact.observation).toBe('token.balanceOf(attacker)');
-      expect(record.result.binding.harnessHash).toBe('abc123');
+    expect(record.result.disposition).toBe('triage-only');
+    expect(record.proofLevel).toBe('static');
+    expect('binding' in record.result).toBe(false);
+    if (record.result.disposition === 'triage-only') {
+      expect(record.result.candidateEvidence?.outcome).toBe('passed');
+      expect(record.result.candidateEvidence?.observationProof?.observation).toBe('token.balanceOf(attacker)');
+      expect(record.result.candidateEvidence?.executionProof?.targetCalls).toHaveLength(1);
     }
   });
 
-  it('maps every PoC failure category to inconclusive with the right stage/code', () => {
-    const cases: Array<[NonNullable<PoCResult['failureCategory']>, string, string]> = [
-      ['provider-refusal', 'generation', 'provider-refusal'],
-      ['reasoning', 'generation', 'generation-failed'],
-      ['syntactic', 'compile', 'compile-error'],
-      ['harness', 'structure', 'setup-failure'],
-      ['foundry-missing', 'compile', 'tool-missing'],
-      ['timeout', 'execution', 'timeout'],
-      ['invariant', 'execution', 'assertion-failed'],
+  it('retains passing PoCs with and without execution proof for review (§6.3)', () => {
+    const f = finding();
+    const record = pocAttemptRecord(f, pocResult({
+      success: true,
+      testSource: 'contract T {}',
+      observationProof: {
+        findingId: f.id, sourceHash: 'h', targetInteraction: 'vault.withdraw(1)',
+        observation: 'token.balanceOf(attacker)', assertion: 'assertGt(gained, 0)',
+      },
+      // No executionProof — executable proof cannot stand on a bare pass.
+    }), true);
+    expect(record.result.disposition).toBe('triage-only');
+    if (record.result.disposition === 'triage-only') {
+      expect(record.result.candidateEvidence?.outcome).toBe('inconclusive');
+      expect(record.result.candidateEvidence?.executionProof).toBeUndefined();
+    }
+
+    // A proof bound to a DIFFERENT harness source is equally unusable (M2+§6.3).
+    const mismatched = pocAttemptRecord(f, pocResult({
+      success: true,
+      testSource: 'contract T {}',
+      observationProof: {
+        findingId: f.id, sourceHash: 'h', targetInteraction: 'vault.withdraw(1)',
+        observation: 'token.balanceOf(attacker)', assertion: 'assertGt(gained, 0)',
+      },
+      executionProof: executionProofFixture(f.id, 'other-harness'),
+    }), true);
+    expect(mismatched.result.disposition).toBe('triage-only');
+  });
+
+  it('maps every PoC failure category to verdict-free triage diagnostics', () => {
+    const cases: Array<NonNullable<PoCResult['failureCategory']>> = [
+      'provider-refusal',
+      'reasoning',
+      'syntactic',
+      'harness',
+      'foundry-missing',
+      'timeout',
+      'invariant',
     ];
-    for (const [failureCategory, stage, code] of cases) {
+    for (const failureCategory of cases) {
       const record = pocAttemptRecord(finding(), pocResult({
         failureCategory,
         failureReason: `failed: ${failureCategory}`,
       }), false);
-      expect(record.result.disposition).toBe('inconclusive');
-      if (record.result.disposition === 'inconclusive') {
-        expect(record.result.stage).toBe(stage);
-        expect(record.result.code).toBe(code);
+      expect(record.result.disposition).toBe('triage-only');
+      if (record.result.disposition === 'triage-only') {
+        expect(record.result.diagnostics).toContainEqual(expect.objectContaining({
+          kind: `poc-${failureCategory}`,
+        }));
       }
     }
 
@@ -395,18 +490,11 @@ describe('evidence ledger: attempt recording per producer', () => {
       testSource: 'contract T {}',
       execution: { passed: true, output: '1 passed', balanceDeltas: [] },
     }), false);
-    expect(integrityFailure.result.disposition).toBe('inconclusive');
-    if (integrityFailure.result.disposition === 'inconclusive') {
-      expect(integrityFailure.result.stage).toBe('observation-validation');
-      expect(integrityFailure.result.code).toBe('proof-integrity-failed');
-    }
+    expect(integrityFailure.result.disposition).toBe('triage-only');
   });
 
   it('records finding-specific proof-backed probe failures as proved invariant evidence', () => {
-    const record = invariantProbeAttemptRecord(finding(), probe(), {
-      proofBacked: true,
-      findingSpecific: true,
-    });
+    const record = invariantProbeAttemptRecord(finding(), probe());
     expect(record.result.disposition).toBe('proved');
     expect(record.proofLevel).toBe('invariant');
     if (record.result.disposition === 'proved') {
@@ -415,45 +503,53 @@ describe('evidence ledger: attempt recording per producer', () => {
   });
 
   it('records unbound or environment probe failures as inconclusive, never refuted', () => {
-    const unbound = invariantProbeAttemptRecord(finding(), probe(), {
-      proofBacked: true,
-      findingSpecific: false,
-    });
+    const boundProbe = probe();
+    boundProbe.plan.binding.findingIds = [];
+    const unbound = invariantProbeAttemptRecord(finding(), boundProbe);
     expect(unbound.result.disposition).toBe('inconclusive');
-    expect(unbound.proofLevel).toBe('invariant');
+    expect(unbound.proofLevel).toBe('none');
     if (unbound.result.disposition === 'inconclusive') {
       expect(unbound.result.code).toBe('unbound-evidence');
     }
 
-    const compileFailure = invariantProbeAttemptRecord(finding(), probe({ failureKind: 'compile-error' }), {
-      proofBacked: false,
-      findingSpecific: false,
-    });
+    const compileFailure = invariantProbeAttemptRecord(finding(), probe({
+      failureKind: 'compile-error',
+      verification: {
+        proofCapable: true, identityVerified: false, observedTests: [], observedAssertions: [],
+        verdict: 'diagnostic', reason: 'compile failure',
+      },
+    }));
     expect(compileFailure.result.disposition).toBe('inconclusive');
     if (compileFailure.result.disposition === 'inconclusive') {
       expect(compileFailure.result.stage).toBe('compile');
       expect(compileFailure.result.code).toBe('compile-error');
     }
 
-    const timeout = invariantProbeAttemptRecord(finding(), probe({ status: 'timeout', failureKind: 'timeout' }), {
-      proofBacked: false,
-      findingSpecific: false,
-    });
+    const timeout = invariantProbeAttemptRecord(finding(), probe({
+      status: 'timeout', failureKind: 'timeout',
+      verification: {
+        proofCapable: true, identityVerified: false, observedTests: [], observedAssertions: [],
+        verdict: 'diagnostic', reason: 'timeout',
+      },
+    }));
     expect(timeout.result.disposition).toBe('inconclusive');
     if (timeout.result.disposition === 'inconclusive') {
       expect(timeout.result.code).toBe('timeout');
     }
 
-    const passed = invariantProbeAttemptRecord(finding(), probe({ status: 'passed', failureKind: 'none' }), {
-      proofBacked: false,
-      findingSpecific: true,
-    });
+    const passed = invariantProbeAttemptRecord(finding(), probe({
+      status: 'passed', failureKind: 'none',
+      verification: {
+        proofCapable: true, identityVerified: true, observedTests: ['testInvariant'], observedAssertions: ['ARGUS_ASSERT_SOLVENCY'],
+        verdict: 'diagnostic', reason: 'passing tests are not counterexamples',
+      },
+    }));
     expect(passed.result.disposition).toBe('inconclusive');
   });
 });
 
 describe('evidence ledger: reducer outcomes', () => {
-  it('confirms with fresh positive evidence only', () => {
+  it('does not confirm from an unreviewed PoC candidate', () => {
     const f = finding({ falsification: falsification() });
     const attempts = appendProofAttempt(
       seedEvidenceFromFalsification(f),
@@ -463,15 +559,16 @@ describe('evidence ledger: reducer outcomes', () => {
           findingId: f.id, sourceHash: 'h', targetInteraction: 'vault.withdraw(1)',
           observation: 'token.balanceOf(attacker)', assertion: 'assertGt(gained, 0)',
         },
+        executionProof: executionProofFixture(f.id, 'h'),
       }), true),
     );
     const derived = reduceFindingEvidence(f, attempts);
-    expect(derived.technical).toBe('confirmed');
-    expect(derived.status).toBe('confirmed');
-    expect(derived.proofLevel).toBe('executable');
-    expect(derived.reportability).toBe('reportable');
+    expect(derived.technical).toBe('candidate');
+    expect(derived.status).toBe('needs-poc');
+    expect(derived.proofLevel).toBe('static');
+    expect(derived.reportability).toBe('needs-context');
     expect(derived.survived).toBe(true);
-    expect(derived.reportabilityBlocker).toBeUndefined();
+    expect(derived.reportabilityBlocker).toContain('Executable proof');
   });
 
   it('disproves with fresh negative adjudication and marks the verdict basis honestly (C1)', () => {
@@ -575,7 +672,7 @@ describe('evidence ledger: reducer outcomes', () => {
     expect(derived.survived).toBe(false);
   });
 
-  it('keeps a needs-context finding pending even with positive proof (no silent promotion)', () => {
+  it('keeps a needs-context finding pending with an unreviewed positive PoC candidate', () => {
     const f = finding({ falsification: falsification({ status: 'needs-context' }) });
     const attempts = appendProofAttempt(
       seedEvidenceFromFalsification(f),
@@ -585,11 +682,28 @@ describe('evidence ledger: reducer outcomes', () => {
           findingId: f.id, sourceHash: 'h', targetInteraction: 'vault.withdraw(1)',
           observation: 'o', assertion: 'a',
         },
+        executionProof: executionProofFixture(f.id, 'h'),
       }), true),
     );
     const derived = reduceFindingEvidence(f, attempts);
-    expect(derived.technical).toBe('confirmed');
+    expect(derived.technical).toBe('candidate');
     expect(derived.status).toBe('needs-context');
+  });
+
+  it('keeps reportability context unresolved while verified evidence confirms technical truth', () => {
+    const f = finding();
+    const context = falsifierAttemptRecord(f, falsification({
+      status: 'needs-context',
+      survived: true,
+      reportabilityBlocker: 'Deployment identity is unresolved',
+    }));
+    const proof = invariantProbeAttemptRecord(f, probe());
+    const derived = reduceFindingEvidence(f, [proof, context]);
+    expect(derived.technical).toBe('confirmed');
+    expect(derived.verdictBasis).toBe('execution-artifact');
+    expect(derived.status).toBe('needs-context');
+    expect(derived.reportability).toBe('needs-context');
+    expect(derived.reportabilityBlocker).toBe('Deployment identity is unresolved');
   });
 });
 
@@ -638,7 +752,45 @@ describe('evidence ledger: stale bindings', () => {
     expect(isBindingFresh(harnessless, f, 'harness-B')).toBe(true);
   });
 
-  it('a PoC re-run under a different harness stales the prior verdict in the reducer (M2)', () => {
+  it('production finalization stales prior invariant proof when the current probe harness changes', () => {
+    const f = finding();
+    const oldRecord = invariantProbeAttemptRecord(f, probe());
+    expect(oldRecord.result.disposition).toBe('proved');
+
+    const changedProbe = probe({
+      command: ['forge', 'test', '--match-test', 'testInvariantV2'],
+      verification: {
+        proofCapable: true,
+        identityVerified: true,
+        observedTests: ['testInvariantV2'],
+        observedAssertions: ['ARGUS_ASSERT_SOLVENCY_V2'],
+        verdict: 'diagnostic',
+        reason: 'current harness passed and remains diagnostic',
+      },
+    });
+    changedProbe.plan = {
+      ...changedProbe.plan,
+      id: 'probe-2',
+      command: changedProbe.command,
+      binding: {
+        ...changedProbe.plan.binding,
+        expectedTests: ['testInvariantV2'],
+        assertionIds: ['ARGUS_ASSERT_SOLVENCY_V2'],
+      },
+    };
+    const currentRecord = invariantProbeAttemptRecord(f, changedProbe);
+    const out = finalizeFalsificationOutcome(
+      { ...f, proofAttempts: [oldRecord] },
+      falsification({ status: 'needs-poc', proofLevel: 'static', survived: true }),
+      [currentRecord],
+    );
+
+    expect(out.derived?.staleAttemptIds).toContain(oldRecord.id);
+    expect(out.derived?.positive).toBeUndefined();
+    expect(out.proofStatus).toBe('needs-poc');
+  });
+
+  it('a PoC candidate has no verdict binding to stale under a different harness (M2)', () => {
     const f = finding({ falsification: falsification() });
     const oldProof = pocAttemptRecord(f, pocResult({
       success: true,
@@ -646,11 +798,13 @@ describe('evidence ledger: stale bindings', () => {
         findingId: f.id, sourceHash: 'harness-old', targetInteraction: 'vault.withdraw(1)',
         observation: 'o', assertion: 'a',
       },
+      executionProof: executionProofFixture(f.id, 'harness-old'),
     }), true);
     const attempts = appendProofAttempt(seedEvidenceFromFalsification(f), oldProof);
     const derived = reduceFindingEvidence(f, attempts, { harnessHash: 'harness-new' });
     expect(derived.positive).toBeUndefined();
-    expect(derived.staleAttemptIds).toContain(oldProof.id);
+    expect(oldProof.result.disposition).toBe('triage-only');
+    expect(derived.staleAttemptIds).not.toContain(oldProof.id);
     expect(derived.technical).toBe('candidate');
   });
 
@@ -663,6 +817,62 @@ describe('evidence ledger: stale bindings', () => {
 });
 
 describe('evidence ledger: monotonic proof strength (§5.4)', () => {
+  it('retains PoC diagnostics without staling or changing stronger adjudicated evidence', () => {
+    const f = finding({
+      proofLevel: 'fork',
+      falsification: falsification({ status: 'confirmed', proofLevel: 'fork', reportabilityBlocker: undefined }),
+    });
+    const proved = pocAttemptRecord(f, pocResult({
+      success: true,
+      observationProof: {
+        findingId: f.id, sourceHash: 'proved-source', targetInteraction: 'vault.withdraw(1)',
+        observation: 'o', assertion: 'a',
+      },
+      executionProof: executionProofFixture(f.id, 'proved-source'),
+    }), true);
+    const triage = pocAttemptRecord(f, pocResult({
+      testSource: 'contract Diagnostic { function x() public { Vm(address(vm)).store(a,b,c); } }',
+      triageOnly: {
+        reasons: ['state-forging'],
+        summary: 'diagnostic only',
+      },
+    }), false);
+    expect(triage.result.disposition).toBe('triage-only');
+    expect('binding' in triage.result).toBe(false);
+
+    const attempts = [...seedEvidenceFromFalsification(f), proved, triage];
+    const derived = reduceFindingEvidence(f, attempts, {
+      harnessHash: executionProofFixture(f.id, 'proved-source').harnessHash,
+    });
+    expect(derived.status).toBe('triage');
+    expect(derived.proofLevel).toBe('static');
+    expect(derived.positive).toBeUndefined();
+    expect(derived.adjudicated).toBeDefined();
+    expect(derived.staleAttemptIds).not.toContain(triage.id);
+  });
+
+  it('does not bind a failed rerun to its editable source hash', () => {
+    const f = finding({ falsification: falsification({ status: 'confirmed', proofLevel: 'executable' }) });
+    const proved = pocAttemptRecord(f, pocResult({
+      success: true,
+      observationProof: {
+        findingId: f.id, sourceHash: 'proved-source', targetInteraction: 'vault.withdraw(1)',
+        observation: 'o', assertion: 'a',
+      },
+      executionProof: executionProofFixture(f.id, 'proved-source'),
+    }), true);
+    const failed = pocAttemptRecord(f, pocResult({
+      testSource: 'different editable source',
+      failureCategory: 'syntactic',
+      failureReason: 'compile failed',
+    }), false);
+    expect(failed.result.disposition).toBe('triage-only');
+    const derived = reduceFindingEvidence(f, [...seedEvidenceFromFalsification(f), proved, failed]);
+    expect(derived.status).toBe('triage');
+    expect(derived.positive).toBeUndefined();
+    expect(derived.adjudicated).toBeDefined();
+  });
+
   it('ranks proof levels per the roadmap', () => {
     expect(PROOF_RANK.none).toBe(0);
     expect(PROOF_RANK['path-hint']).toBe(1);
@@ -673,27 +883,25 @@ describe('evidence ledger: monotonic proof strength (§5.4)', () => {
     expect(PROOF_RANK.deterministic).toBe(6);
   });
 
-  it('a new executable artifact cannot downgrade an existing fork proof', () => {
-    const f = finding({ proofLevel: 'fork', falsification: falsification({ status: 'confirmed', proofLevel: 'fork' }) });
+  it('a triage-only PoC cannot downgrade an existing verified fork proof', () => {
+    const f = finding();
     const attempts = appendProofAttempt(
-      seedEvidenceFromFalsification(f),
+      [provedRecord(f, { kind: 'fork-execution', executionProof: executionProofFixture(f.id, 'h') }, 'fork')],
       pocAttemptRecord(f, pocResult({
         success: true,
         observationProof: {
           findingId: f.id, sourceHash: 'h', targetInteraction: 'vault.withdraw(1)',
           observation: 'o', assertion: 'a',
         },
+        executionProof: executionProofFixture(f.id, 'h'),
       }), true),
     );
     const derived = reduceFindingEvidence(f, attempts);
     expect(derived.proofLevel).toBe('fork');
-    // Deliberate change (H1): the legacy confirmed seed is adjudicated, not
-    // proved — the only VERIFIED positive is the executable PoC record. The
-    // monotonic guarantee lives on derived.proofLevel above.
-    expect(strongestVerifiedPositive(attempts, f)?.proofLevel).toBe('executable');
+    expect(strongestVerifiedPositive(attempts, f)).toBeDefined();
   });
 
-  it('a stronger later artifact raises the proof level', () => {
+  it('a later invariant artifact raises proof level while the PoC stays triage-only', () => {
     const f = finding();
     const executableRecord = pocAttemptRecord(f, pocResult({
       success: true,
@@ -701,14 +909,12 @@ describe('evidence ledger: monotonic proof strength (§5.4)', () => {
         findingId: f.id, sourceHash: 'h', targetInteraction: 'vault.withdraw(1)',
         observation: 'o', assertion: 'a',
       },
+      executionProof: executionProofFixture(f.id, 'h'),
     }), true);
     const first = reduceFindingEvidence(f, [executableRecord]);
-    expect(first.proofLevel).toBe('executable');
+    expect(first.proofLevel).toBe('none');
 
-    const invariantRecord = invariantProbeAttemptRecord(f, probe(), {
-      proofBacked: true,
-      findingSpecific: true,
-    });
+    const invariantRecord = invariantProbeAttemptRecord(f, probe());
     const second = reduceFindingEvidence(f, appendProofAttempt([executableRecord], invariantRecord));
     expect(second.proofLevel).toBe('invariant');
     expect(strongestProofLevel('executable', 'invariant')).toBe('invariant');
@@ -742,12 +948,12 @@ describe('evidence ledger: compatibility adapter', () => {
     }));
 
     expect(out.proofAttempts?.length).toBe(1);
-    expect(out.falsification?.status).toBe('confirmed');
+    expect(out.falsification?.status).toBe('triage');
     expect(out.falsification?.survived).toBe(true);
-    expect(out.falsification?.proofLevel).toBe('invariant');
-    expect(out.proofStatus).toBe('confirmed');
-    expect(out.proofLevel).toBe('invariant');
-    expect(out.reportabilityBlocker).toBeUndefined();
+    expect(out.falsification?.proofLevel).toBe('static');
+    expect(out.proofStatus).toBe('triage');
+    expect(out.proofLevel).toBe('static');
+    expect(out.reportabilityBlocker).toContain('verified proof artifact');
   });
 
   it('populates pending fields from the reducer, preserving the falsifier bucket', () => {
@@ -831,6 +1037,20 @@ describe('evidence ledger: artifact substance validation (C2)', () => {
     expect(strongestVerifiedNegative([noBlocker, noPremise, noCoverage], f)).toBeUndefined();
   });
 
+  it('rejects a runtime revert that lacks deterministic necessary-premise evidence', () => {
+    const f = finding();
+    const runtimeOnly = counterexampleRecord(f, {
+      blocker: {
+        targetAddress: '0x1111111111111111111111111111111111111111',
+        selector: '0x2e1a7d4d',
+        revertSelector: '0x08c379a0',
+      },
+    });
+    const derived = reduceFindingEvidence(f, [runtimeOnly]);
+    expect(derived.negative).toBeUndefined();
+    expect(derived.invalidArtifacts[0]?.reason).toContain('deterministic guard/source location');
+  });
+
   it('rejects an exhausted-domain counterexample that still lists residual paths', () => {
     const f = finding();
     const binding = bindingForFinding(f);
@@ -905,7 +1125,7 @@ describe('evidence ledger: pending branch never resurrects verdict statuses (M3/
       falsification: falsification({ status: 'confirmed', proofLevel: 'deterministic', survived: true }),
     });
     const record = pocAttemptRecord(f, pocResult({ failureCategory: 'timeout', failureReason: 'x' }), false);
-    expect(record.result.disposition).toBe('inconclusive');
+    expect(record.result.disposition).toBe('triage-only');
     expect(VERDICT_FREE.has(record.outcomeStatus)).toBe(true);
   });
 
@@ -928,7 +1148,7 @@ const VERDICT_FREE: ReadonlySet<string> = new Set([
 ]);
 
 describe('evidence ledger: legacy confirmed seeding (H1)', () => {
-  it('a legacy confirmed finding seeds an adjudicated-positive record capped at the recorded level', () => {
+  it('a legacy confirmed finding seeds only static adjudicated-positive context', () => {
     const f = finding({
       falsification: falsification({ status: 'confirmed', proofLevel: 'deterministic', survived: true }),
       proofLevel: 'deterministic',
@@ -938,14 +1158,13 @@ describe('evidence ledger: legacy confirmed seeding (H1)', () => {
     if (seed.result.disposition === 'adjudicated') {
       expect(seed.result.artifact.polarity).toBe('positive');
     }
-    expect(seed.proofLevel).toBe('deterministic');
+    expect(seed.proofLevel).toBe('static');
 
-    // The legacy bucket is preserved for report compatibility, but the
-    // derived state honestly marks it judgment-backed, not execution-backed.
+    // Legacy/model confirmation cannot produce technical confirmation.
     const derived = reduceFindingEvidence(f, [seed]);
-    expect(derived.status).toBe('confirmed');
-    expect(derived.technical).toBe('confirmed');
-    expect(derived.verdictBasis).toBe('adjudicated-judgment');
+    expect(derived.status).toBe('triage');
+    expect(derived.technical).toBe('candidate');
+    expect(derived.verdictBasis).toBeUndefined();
     expect(derived.positive).toBeUndefined();
   });
 });

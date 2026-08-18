@@ -1,6 +1,13 @@
+import { delimiter } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
-import { sanitizedCodexEnv, sanitizedTargetEnv } from '../../src/utils/child-env.js';
+import {
+  sanitizedCodexEnv,
+  sanitizedExecutablePath,
+  sanitizedTargetEnv,
+  sanitizedTargetEnvFor,
+} from '../../src/utils/child-env.js';
 
 describe('child process environment isolation', () => {
   const ambient: NodeJS.ProcessEnv = {
@@ -9,6 +16,11 @@ describe('child process environment isolation', () => {
     LANG: 'C.UTF-8',
     TMPDIR: '/tmp/argus',
     SOLC_VERSION: '0.8.24',
+    SOLC: '/host/bin/solc',
+    CC: '/host/bin/cc',
+    LD: '/host/bin/ld',
+    RUSTC: '/host/bin/rustc',
+    RUSTFLAGS: '-C linker=/host/bin/linker',
     SOLC_PATH: '/users/auditor/.solc-select/artifacts/solc',
     FOUNDRY_DIR: '/users/auditor/.foundry',
     CARGO_HOME: '/users/auditor/.cargo',
@@ -24,15 +36,13 @@ describe('child process environment isolation', () => {
     SSH_AUTH_SOCK: '/tmp/agent.sock',
   };
 
-  it('passes compiler necessities but denies ambient credentials by default', () => {
+  it('keeps only generic process necessities and denies ambient compiler/auth state', () => {
     const env = sanitizedTargetEnv({}, ambient);
 
     expect(env).toMatchObject({
       PATH: '/tools/bin',
       LANG: 'C.UTF-8',
       TMPDIR: '/tmp/argus',
-      SOLC_VERSION: '0.8.24',
-      CARGO_HOME: '/users/auditor/.cargo',
     });
     expect(env.HOME).toBeTruthy();
     expect(env.HOME).not.toBe('/users/auditor');
@@ -52,6 +62,44 @@ describe('child process environment isolation', () => {
     // including keystores) are never host-inherited (review M2/M3).
     expect(env).not.toHaveProperty('SOLC_PATH');
     expect(env).not.toHaveProperty('FOUNDRY_DIR');
+    for (const compilerChannel of ['SOLC', 'SOLC_VERSION', 'CC', 'LD', 'RUSTC', 'RUSTFLAGS', 'CARGO_HOME']) {
+      expect(env).not.toHaveProperty(compilerChannel);
+    }
+  });
+
+  it('removes relative, empty, and duplicate executable-search entries', () => {
+    const unsafePath = [
+      '/safe/bin',
+      '',
+      '.',
+      'target-controlled/bin',
+      '/other/bin',
+      '/safe/bin',
+    ].join(delimiter);
+
+    expect(sanitizedExecutablePath(unsafePath)).toBe(
+      ['/safe/bin', '/other/bin'].join(delimiter),
+    );
+    expect(sanitizedTargetEnv({}, { PATH: unsafePath }).PATH).toBe(
+      ['/safe/bin', '/other/bin'].join(delimiter),
+    );
+    expect(sanitizedCodexEnv({ PATH: unsafePath }).PATH).toBe(
+      ['/safe/bin', '/other/bin'].join(delimiter),
+    );
+  });
+
+  it('uses runner-specific ambient allowlists', () => {
+    const cargo = sanitizedTargetEnvFor('cargo', {}, { ...ambient, RUSTUP_HOME: '/toolchains/rustup' });
+    const foundry = sanitizedTargetEnvFor('foundry', {}, { ...ambient, RUSTUP_HOME: '/toolchains/rustup' });
+    expect(cargo.RUSTUP_HOME).toBe('/toolchains/rustup');
+    expect(foundry).not.toHaveProperty('RUSTUP_HOME');
+    for (const env of [cargo, foundry]) {
+      expect(env).not.toHaveProperty('CC');
+      expect(env).not.toHaveProperty('LD');
+      expect(env).not.toHaveProperty('SOLC');
+      expect(env).not.toHaveProperty('RUSTC');
+      expect(env).not.toHaveProperty('RUSTFLAGS');
+    }
   });
 
   it('accepts only deliberately supplied non-ambient overrides', () => {

@@ -1,14 +1,15 @@
 import { existsSync, readdirSync, statSync } from 'fs';
-import { join, relative } from 'path';
+import { basename, join, relative } from 'path';
 import type { ChainType, FileContent, Framework } from '../types/index.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import { planInvariantProbes, type InvariantProbePlan } from '../invariants/probe-planner.js';
 import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
-import { sanitizedTargetEnv } from '../utils/child-env.js';
-import { existingFoundryConfigError } from '../utils/foundry-config-guard.js';
+import { sanitizedTargetEnv, sanitizedTargetEnvFor } from '../utils/child-env.js';
+import { foundryInvocationConfigError } from '../utils/foundry-config-guard.js';
 import { runTargetProcess } from '../utils/subprocess.js';
 import type { TargetExecutionContext, TargetRunner } from '../utils/execution-context.js';
+import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 
 export interface ExecutionProbeResult {
   tool: 'forge' | 'cargo' | 'anchor' | 'npm' | 'npx' | 'command' | 'none';
@@ -36,6 +37,16 @@ export interface InvariantExecutionProbeResult extends ExecutionProbeResult {
   reason: string;
   targetIds: string[];
   plan: InvariantProbePlan;
+  verification: InvariantProbeVerification;
+}
+
+export interface InvariantProbeVerification {
+  proofCapable: boolean;
+  identityVerified: boolean;
+  observedTests: string[];
+  observedAssertions: string[];
+  verdict: 'claim-supported' | 'diagnostic' | 'identity-mismatch';
+  reason: string;
 }
 
 export interface RunInvariantExecutionProbeOptions {
@@ -46,6 +57,7 @@ export interface RunInvariantExecutionProbeOptions {
   allowTargetExecution?: boolean;
   /** Audit-scoped execution context (roadmap §3.1); probes run with per-audit home/scratch. */
   executionContext?: TargetExecutionContext;
+  accessPolicy?: RepositoryAccessPolicy | null;
 }
 
 export interface InvariantExecutionProbeRun {
@@ -105,7 +117,11 @@ function probeText(plan: InvariantProbePlan): string {
 }
 
 function isForgeBuildCommand(command: string, args: string[]): boolean {
-  return command === 'forge' && args[0] === 'build';
+  return basename(command).toLowerCase().replace(/\.exe$/, '') === 'forge' && args[0] === 'build';
+}
+
+function isForgeCommand(command: string): boolean {
+  return basename(command).toLowerCase().replace(/\.exe$/, '') === 'forge';
 }
 
 function findNestedHarnessRoots(
@@ -208,7 +224,11 @@ export function selectExecutableInvariantProbePlans(
   if (maxProbes <= 0) return [];
   return plans
     .map((plan, index) => ({ plan, index, score: scoreInvariantProbePlan(plan) }))
-    .filter((item) => item.plan.executable && item.plan.command.length > 0)
+    .filter((item) =>
+      item.plan.executable &&
+      item.plan.artifactKind === 'executable-test' &&
+      item.plan.command.length > 0,
+    )
     .sort((a, b) =>
       b.score - a.score ||
       b.plan.confidence - a.plan.confidence ||
@@ -236,13 +256,18 @@ function targetEnvForCommand(
   command: string,
   executionContext?: TargetExecutionContext,
 ): NodeJS.ProcessEnv {
-  if (!executionContext) return sanitizedTargetEnv();
   const runner = runnerForCommand(command);
+  if (!executionContext) {
+    return runner ? sanitizedTargetEnvFor(runner) : sanitizedTargetEnv();
+  }
   // Unknown executables (profile-provided probe commands) still get the
   // per-audit home and scratch dirs, just no runner-specific redirections.
-  return runner
-    ? executionContext.envFor(runner)
-    : sanitizedTargetEnv({}, process.env, executionContext.homeDir);
+  if (runner) return executionContext.envFor(runner);
+  const env = sanitizedTargetEnv({}, process.env, executionContext.homeDir);
+  env.TMPDIR = executionContext.tempDir;
+  env.TMP = executionContext.tempDir;
+  env.TEMP = executionContext.tempDir;
+  return env;
 }
 
 /**
@@ -263,8 +288,8 @@ async function runCommand(
   // enable ffi, grant fs_permissions, or select a path-based (target-shipped)
   // solc binary. Refuse before executing. Covers the repo root, nested
   // harness roots, and profile-provided invariant probe commands alike.
-  if (isForgeBuildCommand(command, args)) {
-    const configError = existingFoundryConfigError(cwd);
+  if (isForgeCommand(command)) {
+    const configError = foundryInvocationConfigError(cwd, args);
     if (configError) {
       return {
         tool: 'forge',
@@ -354,6 +379,94 @@ export function classifyProbeFailure(result: Pick<ExecutionProbeResult, 'status'
   return 'unknown-failure';
 }
 
+function outputContainsIdentity(output: string, identity: string): boolean {
+  const normalizedIdentity = identity.trim().replace(/\s+/gu, ' ');
+  if (!normalizedIdentity) return false;
+  const normalizedOutput = output.replace(/\s+/gu, ' ');
+  let offset = normalizedOutput.indexOf(normalizedIdentity);
+  while (offset >= 0) {
+    const before = offset > 0 ? normalizedOutput[offset - 1] : '';
+    const afterIndex = offset + normalizedIdentity.length;
+    const after = afterIndex < normalizedOutput.length ? normalizedOutput[afterIndex] : '';
+    const needsLeadingBoundary = /^[A-Za-z0-9_]/u.test(normalizedIdentity);
+    const needsTrailingBoundary = /[A-Za-z0-9_]$/u.test(normalizedIdentity);
+    if (
+      (!needsLeadingBoundary || !/[A-Za-z0-9_]/u.test(before)) &&
+      (!needsTrailingBoundary || !/[A-Za-z0-9_]/u.test(after))
+    ) return true;
+    offset = normalizedOutput.indexOf(normalizedIdentity, offset + 1);
+  }
+  return false;
+}
+
+/**
+ * Convert process output into a proof signal only when the plan declared a
+ * verdict-capable contract and the runner output identifies both the expected
+ * test and assertion. Exit status and generic failure prose are diagnostics,
+ * never sufficient proof on their own.
+ */
+export function verifyInvariantProbeExecution(
+  plan: InvariantProbePlan,
+  result: ExecutionProbeResult,
+): InvariantProbeVerification {
+  const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
+  const observedTests = plan.binding.expectedTests.filter((identity) => outputContainsIdentity(output, identity));
+  const observedAssertions = plan.binding.assertionIds.filter((identity) => outputContainsIdentity(output, identity));
+  const proofCapable =
+    plan.executable &&
+    plan.artifactKind === 'executable-test' &&
+    plan.binding.polarity === 'failure-proves-violation' &&
+    plan.binding.expectedTests.length > 0 &&
+    plan.binding.assertionIds.length > 0 &&
+    (plan.binding.targetIds.length > 0 || plan.binding.targetFiles.length > 0 || plan.binding.claimIds.length > 0 || plan.binding.findingIds.length > 0);
+
+  if (!proofCapable) {
+    return {
+      proofCapable: false,
+      identityVerified: false,
+      observedTests,
+      observedAssertions,
+      verdict: 'diagnostic',
+      reason: 'probe plan is diagnostic-only or lacks an explicit target/test/assertion proof contract',
+    };
+  }
+
+  const identityVerified = observedTests.length > 0 && observedAssertions.length > 0;
+  if (!identityVerified) {
+    return {
+      proofCapable: true,
+      identityVerified: false,
+      observedTests,
+      observedAssertions,
+      verdict: result.status === 'failed' ? 'identity-mismatch' : 'diagnostic',
+      reason: 'runner output did not identify both an expected test and its assertion',
+    };
+  }
+
+  const failureKind = result.failureKind ?? classifyProbeFailure(result);
+  if (result.status === 'failed' && failureKind === 'proof-failure') {
+    return {
+      proofCapable: true,
+      identityVerified: true,
+      observedTests,
+      observedAssertions,
+      verdict: 'claim-supported',
+      reason: 'explicitly bound test failed at an explicitly identified invariant assertion',
+    };
+  }
+
+  return {
+    proofCapable: true,
+    identityVerified: true,
+    observedTests,
+    observedAssertions,
+    verdict: 'diagnostic',
+    reason: result.status === 'passed'
+      ? 'bound test passed; a passing regression is not an exhaustive counterexample'
+      : `bound probe produced non-proof failure kind ${failureKind}`,
+  };
+}
+
 export async function runInvariantExecutionProbes(
   repoPath: string,
   chain: ChainType,
@@ -371,6 +484,7 @@ export async function runInvariantExecutionProbes(
     targets,
     protocolMatch,
     maxPlans: Math.max(maxProbes, 8),
+    accessPolicy: options.accessPolicy,
   });
 
   if (!targetExecutionAllowed(options.allowTargetExecution)) {
@@ -398,6 +512,7 @@ export async function runInvariantExecutionProbes(
       reason: plan.reason,
       targetIds: plan.targetIds,
       plan,
+      verification: verifyInvariantProbeExecution(plan, result),
     });
   }
 
@@ -520,6 +635,9 @@ export function formatInvariantProbeEvidence(results: InvariantExecutionProbeRes
       `probe=${result.name}`,
       `reason=${result.reason}`,
       targetText,
+      `verification=${result.verification?.verdict ?? 'diagnostic'}`,
+      `identity_verified=${result.verification?.identityVerified ?? false}`,
+      `verification_reason=${result.verification?.reason ?? 'legacy probe result without explicit verification contract'}`,
       formatExecutionProbeEvidence(result),
     ].join('; ');
   }).join('\n\n');

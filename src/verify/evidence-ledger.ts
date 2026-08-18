@@ -49,6 +49,7 @@
 import { createHash } from 'crypto';
 
 import { claimFingerprintForFinding } from '../phases/canonical-claims.js';
+import type { ForkIdentity } from '../poc/fork-identity.js';
 import type { PoCExecutionProof, PoCResult } from '../poc/poc-generator.js';
 import type {
   DeploymentStatus,
@@ -59,9 +60,30 @@ import type {
 } from '../types/index.js';
 import { classifyProbeFailure, type InvariantExecutionProbeResult } from './execution.js';
 
+/**
+ * Read normalized finding state without keeping a second decision path alive.
+ * Historical reports may not carry `derived`, so consumers fall back to the
+ * compatibility fields only when reducer output is absent.
+ */
+export function effectiveFindingStatus(finding: FindingV2): FalsificationStatus | undefined {
+  return finding.derived?.status ?? finding.falsification?.status ?? finding.proofStatus;
+}
+
+export function effectiveFindingExcluded(finding: FindingV2): boolean {
+  return finding.derived?.excluded ?? finding.excluded === true;
+}
+
+export function effectiveFindingDeploymentStatus(finding: FindingV2): DeploymentStatus | undefined {
+  return finding.derived?.deploymentStatus ?? finding.deploymentStatus ?? finding.falsification?.deploymentStatus;
+}
+
+export function effectiveFindingExclusionReason(finding: FindingV2): string | undefined {
+  return finding.derived?.exclusionReason ?? finding.exclusionReason;
+}
+
 // ─── §5.1 Discriminated proof attempts ──────────────────────────────────────
 
-export type AttemptDisposition = 'proved' | 'refuted' | 'adjudicated' | 'inconclusive';
+export type AttemptDisposition = 'proved' | 'refuted' | 'adjudicated' | 'reportability' | 'inconclusive' | 'triage-only';
 
 export type AttemptStage =
   | 'eligibility'
@@ -94,6 +116,8 @@ export type InconclusiveCode =
   | 'unparseable-trace'
   /** Eligibility/static-gate rejection (file not loaded, no exploit path, …). */
   | 'eligibility-failed'
+  /** §6.2: the configured fork failed chain/block/code identity preflight. */
+  | 'fork-preflight-failed'
   /** Genuine pending buckets: proof work remains (triage / needs-poc). */
   | 'proof-pending'
   | 'needs-context'
@@ -116,10 +140,10 @@ export interface ArtifactRef {
 }
 
 /**
- * Minimal-but-extensible positive artifact. Phase 6 (§6.3/§6.4) will enrich
- * this with the full fork identity, target calls, and structured runtime
- * observations; `executionProof` is the slot the existing PoCExecutionProof
- * plugs into.
+ * Minimal-but-extensible positive artifact. `executionProof` is the §6.3
+ * slot: a populated, binding-fresh PoCExecutionProof (fork identity, traced
+ * configured-target calls, runtime observations, trace hash) is REQUIRED for
+ * poc-execution and fork-execution kinds to count as verdicts.
  */
 export interface PositiveProofArtifact {
   kind: 'poc-execution' | 'fork-execution' | 'invariant-violation' | 'deterministic';
@@ -134,13 +158,15 @@ export interface PositiveProofArtifact {
 }
 
 /**
- * Negative artifact (§6.5 shape). A failed test is NOT one of these: a
+ * Negative artifact (§6.5). A failed test is NOT one of these: a
  * counterexample must invalidate a necessary claim premise or exhaustively
- * cover the stated domain. `fork` identity arrives with Phase 6.
+ * cover the stated domain. `fork` carries the §6.2 preflight identity when
+ * the counterexample was produced by fork execution.
  */
 export interface CounterexampleArtifact {
   kind: 'necessary-premise-blocked' | 'bounded-domain-exhausted';
   binding: ClaimBinding;
+  fork?: ForkIdentity;
   reachedEntryPoint: boolean;
   blocker: {
     targetAddress?: string;
@@ -170,8 +196,9 @@ export interface CounterexampleArtifact {
  *     the derived state marks verdictBasis 'adjudicated-judgment' and the
  *     record's proofLevel is capped at 'static';
  *   - polarity 'positive' (validator/legacy 'confirmed' without a verified
- *     artifact) never seeds a `proved` verdict; it preserves the legacy
- *     lifecycle bucket but is distinguishable via verdictBasis;
+ *     artifact) never seeds a `proved` verdict or a confirmed lifecycle
+ *     bucket; it remains a triage candidate until a separate proved record
+ *     exists;
  *   - judgment-vs-judgment disagreement is NOT `contested` — the most recent
  *     adjudication supersedes. Only execution-grade evidence (proved /
  *     refuted) in conflict, or execution-grade evidence against an opposing
@@ -183,6 +210,13 @@ export interface AdjudicatedArtifact {
   binding: ClaimBinding;
   /** Human-readable basis for the judgment (verdict text, rule id, gate). */
   rationale: string;
+  evidenceRefs?: ArtifactRef[];
+}
+
+export interface ReportabilityArtifact {
+  status: 'artifact-only';
+  binding: ClaimBinding;
+  reason: string;
   evidenceRefs?: ArtifactRef[];
 }
 
@@ -202,6 +236,22 @@ export type ProofAttemptResult =
   | { disposition: 'proved'; binding: ClaimBinding; artifact: PositiveProofArtifact }
   | { disposition: 'refuted'; binding: ClaimBinding; artifact: CounterexampleArtifact }
   | { disposition: 'adjudicated'; binding: ClaimBinding; artifact: AdjudicatedArtifact }
+  | { disposition: 'reportability'; binding: ClaimBinding; artifact: ReportabilityArtifact }
+  | {
+      /** Diagnostic material retained without a claim/harness binding. */
+      disposition: 'triage-only';
+      reason: string;
+      diagnostics?: ArtifactRef[];
+      /** Structured candidate evidence retained for explicit later review. */
+      candidateEvidence?: {
+        outcome: 'passed' | 'counterexample' | 'inconclusive';
+        observationProof?: PoCResult['observationProof'];
+        executionProof?: PoCExecutionProof;
+        counterexample?: PoCResult['counterexample'];
+        forkIdentity?: ForkIdentity;
+        triage?: PoCResult['triageOnly'];
+      };
+    }
   | {
       disposition: 'inconclusive';
       stage: AttemptStage;
@@ -309,15 +359,22 @@ export function bindingForFinding(finding: FindingV2, harnessHash?: string): Cla
  * match — a proof recorded against one harness cannot validate the claim
  * under a different harness.
  */
-export function isBindingFresh(binding: ClaimBinding, finding: FindingV2, harnessHash?: string): boolean {
+export function isBindingFresh(
+  binding: ClaimBinding,
+  finding: FindingV2,
+  harnessHash?: string | readonly string[],
+): boolean {
   if (binding.findingId !== finding.id) return false;
   if (binding.claimHash !== claimHashForFinding(finding)) return false;
   if (binding.sourceHash !== sourceHashForFinding(finding)) return false;
+  const currentHarnessHashes = harnessHash === undefined
+    ? []
+    : (Array.isArray(harnessHash) ? harnessHash : [harnessHash]);
+  const comparableHarnessHashes = currentHarnessHashes.filter((hash) => hash !== NO_HARNESS_HASH);
   const harnessComparable =
-    harnessHash !== undefined &&
-    harnessHash !== NO_HARNESS_HASH &&
+    comparableHarnessHashes.length > 0 &&
     binding.harnessHash !== NO_HARNESS_HASH;
-  if (harnessComparable && binding.harnessHash !== harnessHash) return false;
+  if (harnessComparable && !comparableHarnessHashes.includes(binding.harnessHash)) return false;
   return true;
 }
 
@@ -343,7 +400,7 @@ export function strongestProofLevel(...levels: Array<ProofLevel | undefined>): P
 
 // ─── ProofAttemptRecord: the append-only ledger ─────────────────────────────
 
-export type AttemptProducer = 'falsifier' | 'poc' | 'invariant-probe';
+export type AttemptProducer = 'falsifier' | 'poc' | 'invariant-probe' | 'policy';
 
 /**
  * One immutable entry in a finding's evidence ledger. Records are appended,
@@ -482,7 +539,11 @@ export function falsifierAttemptRecord(finding: FindingV2, result: Falsification
       ...base,
       // Capped at the recorded level — never inflated beyond what the
       // producer attached (review fix H1).
-      proofLevel: result.proofLevel ?? 'static',
+      // A validator judgment is not a proof artifact. Preserve at most
+      // static strength; a separate proved record must carry stronger proof.
+      proofLevel: PROOF_RANK[result.proofLevel ?? 'none'] > PROOF_RANK.static
+        ? 'static'
+        : (result.proofLevel ?? 'static'),
       result: {
         disposition: 'adjudicated',
         binding,
@@ -542,104 +603,97 @@ export function falsifierAttemptRecord(finding: FindingV2, result: Falsification
   };
 }
 
-const POC_FAILURE_STAGE_CODE: Record<string, { stage: AttemptStage; code: InconclusiveCode }> = {
-  'provider-refusal': { stage: 'generation', code: 'provider-refusal' },
-  reasoning: { stage: 'generation', code: 'generation-failed' },
-  syntactic: { stage: 'compile', code: 'compile-error' },
-  harness: { stage: 'structure', code: 'setup-failure' },
-  'foundry-missing': { stage: 'compile', code: 'tool-missing' },
-  timeout: { stage: 'execution', code: 'timeout' },
-  // A failing forge assertion is NOT a counterexample (§6.5).
-  invariant: { stage: 'execution', code: 'assertion-failed' },
-};
-
 /**
- * Record a PoC attempt. Only a run that passed with a claim-bound observation
- * (the caller's executable-proof check) is `proved`. Every failure category —
- * refusal, compile, timeout, setup, missing tool, failing assertion — is
- * inconclusive with the right stage/code; none can refute the finding.
+ * Record a PoC attempt as triage-first evidence. Even a passing, fully
+ * structured fork run or a candidate counterexample requires an explicit
+ * later review action before it may affect claim status. The complete
+ * structured payload is retained, but the record intentionally has no
+ * ClaimBinding and is excluded from reducer verdict/staleness processing.
  */
 export function pocAttemptRecord(
   finding: FindingV2,
   result: PoCResult,
   executableProof: boolean,
 ): ProofAttemptRecord {
-  const harnessHash = result.observationProof?.sourceHash
-    ?? (typeof result.testSource === 'string' ? sha256(result.testSource) : undefined);
-  const binding = bindingForFinding(finding, harnessHash);
+  void executableProof;
   const priorLevel = finding.proofLevel ?? finding.falsification?.proofLevel ?? 'none';
-
-  if (executableProof) {
-    return {
-      id: nextRecordId(finding.id, 'poc'),
-      producer: 'poc',
-      recordedAt: new Date().toISOString(),
-      outcomeStatus: 'confirmed',
-      proofLevel: 'executable',
-      result: {
-        disposition: 'proved',
-        binding,
-        artifact: {
-          kind: 'poc-execution',
-          proofLevel: 'executable',
-          summary: 'Generated executable PoC passed with a claim-bound state observation',
-          observation: result.observationProof?.observation,
-          assertion: result.observationProof?.assertion,
-          harnessHash: binding.harnessHash,
-          ...(result.executionProof ? { executionProof: result.executionProof } : {}),
-        },
-      },
-    };
-  }
-
-  const stageCode = result.success
-    ? { stage: 'observation-validation' as const, code: 'proof-integrity-failed' as const }
-    : POC_FAILURE_STAGE_CODE[result.failureCategory ?? ''] ?? { stage: 'execution' as const, code: 'unknown' as const };
-
+  const outcome = result.counterexample
+    ? 'counterexample'
+    : result.success && result.execution?.passed === true
+      ? 'passed'
+      : 'inconclusive';
+  const reason = result.triageOnly
+    ? `${result.triageOnly.summary} (${result.triageOnly.reasons.join(', ')})`
+    : result.counterexample
+      ? `Candidate PoC counterexample requires explicit review: ${result.counterexample.invalidatedPremise}`
+      : result.success
+        ? 'Passing PoC candidate requires explicit review before any finding verdict changes'
+        : `PoC attempt retained for review: ${result.failureReason ?? 'no verdict-grade result'}`;
   return {
     id: nextRecordId(finding.id, 'poc'),
     producer: 'poc',
     recordedAt: new Date().toISOString(),
-    // M4: an inconclusive record never carries a verdict status it could
-    // re-derive through the pending fallback.
-    outcomeStatus: nonVerdictOutcome(finding.falsification?.status, 'needs-poc'),
+    outcomeStatus: nonVerdictOutcome(effectiveFindingStatus(finding), 'triage'),
     proofLevel: priorLevel,
     result: {
-      disposition: 'inconclusive',
-      stage: stageCode.stage,
-      code: stageCode.code,
-      reason: result.failureReason
-        ?? (result.success
-          ? 'PoC runner reported success but proof-integrity checks failed'
-          : 'PoC attempt did not produce claim-bound executable proof'),
-      binding,
-      diagnostics: result.execution?.output
-        ? [{ kind: 'execution-output', note: result.execution.output.slice(0, 1_000) }]
-        : undefined,
+      disposition: 'triage-only',
+      reason,
+      candidateEvidence: {
+        outcome,
+        ...(result.observationProof ? { observationProof: result.observationProof } : {}),
+        ...(result.executionProof ? { executionProof: result.executionProof } : {}),
+        ...(result.counterexample ? { counterexample: result.counterexample } : {}),
+        ...(result.forkIdentity ? { forkIdentity: result.forkIdentity } : {}),
+        ...(result.triageOnly ? { triage: result.triageOnly } : {}),
+      },
+      diagnostics: [
+        ...(typeof result.testSource === 'string'
+          ? [{ kind: 'triage-poc-source', hash: sha256(result.testSource) }]
+          : []),
+        ...(result.execution?.output
+          ? [{ kind: 'execution-output', note: result.execution.output.slice(0, 1_000) }]
+          : []),
+        ...(result.failureCategory
+          ? [{ kind: `poc-${result.failureCategory}`, note: result.failureReason }]
+          : []),
+      ],
     },
   };
 }
 
 /**
- * Record an invariant-probe result as evidence (Phase 7 will add explicit
- * polarity/binding; today a probe only PROVES a finding when its failure is
- * proof-backed AND finding-specific — the same gate as the falsifier's
- * resurrection rule). A merely-relevant failing probe is `unbound-evidence`:
- * it can raise contextual proof strength but never confirms by itself.
+ * Record an invariant-probe result as evidence. A probe only PROVES a finding
+ * when its typed verification result is proof-backed AND its declared
+ * binding identifies this finding/claim/target. A merely relevant failure is
+ * retained as diagnostic evidence but cannot affect proof strength or status.
  */
 export function invariantProbeAttemptRecord(
   finding: FindingV2,
   probe: InvariantExecutionProbeResult,
-  opts: { proofBacked: boolean; findingSpecific: boolean },
 ): ProofAttemptRecord {
-  const binding = bindingForFinding(finding, sha256(`invariant-probe:${probe.plan.id}`));
+  const planBinding = probe.plan.binding ?? {
+    targetIds: [], targetFiles: [], claimIds: [], findingIds: [], expectedTests: [], assertionIds: [], polarity: 'diagnostic-only' as const,
+  };
+  const findingSpecific =
+    planBinding.findingIds.includes(finding.id) ||
+    Boolean(finding.claimId && planBinding.claimIds.includes(finding.claimId)) ||
+    planBinding.targetFiles.includes(finding.file) ||
+    Boolean(finding.invariantTargetId && planBinding.targetIds.includes(finding.invariantTargetId));
+  const proofBacked = probe.verification?.verdict === 'claim-supported';
+  const harnessIdentity = sha256(JSON.stringify({
+    planId: probe.plan.id,
+    command: probe.command,
+    expectedTests: planBinding.expectedTests,
+    assertionIds: planBinding.assertionIds,
+  }));
+  const binding = bindingForFinding(finding, harnessIdentity);
   const base = {
     id: nextRecordId(finding.id, 'invariant-probe'),
     producer: 'invariant-probe' as const,
     recordedAt: new Date().toISOString(),
   };
 
-  if (opts.proofBacked && opts.findingSpecific) {
+  if (proofBacked && findingSpecific) {
     const probeOutput = [probe.stdout, probe.stderr].filter(Boolean).join('\n').slice(0, 1_000);
     return {
       ...base,
@@ -655,8 +709,15 @@ export function invariantProbeAttemptRecord(
           // Substance (C2): the observed failing output and the asserted
           // invariant identity — without these the artifact is not a verdict.
           observation: probeOutput || `probe ${probe.name} exited ${probe.status}`,
-          assertion: `invariant target(s) ${probe.targetIds.join(', ') || probe.plan.targetIds.join(', ')} violated (${probe.name})`,
-          evidenceRefs: [{ kind: 'probe-output', note: probeOutput }],
+          assertion: probe.verification?.observedAssertions.join(', ') ?? '',
+          harnessHash: harnessIdentity,
+          evidenceRefs: [
+            { kind: 'probe-output', note: probeOutput },
+            {
+              kind: 'probe-identity',
+              note: `tests=${probe.verification?.observedTests.join(', ') ?? ''}; assertions=${probe.verification?.observedAssertions.join(', ') ?? ''}`,
+            },
+          ],
         },
       },
     };
@@ -666,7 +727,7 @@ export function invariantProbeAttemptRecord(
   const stageCode: { stage: AttemptStage; code: InconclusiveCode } =
     probe.status === 'passed'
       ? { stage: 'execution', code: 'proof-pending' }
-      : opts.proofBacked
+      : proofBacked
         ? { stage: 'execution', code: 'unbound-evidence' }
         : failureKind === 'compile-error'
           ? { stage: 'compile', code: 'compile-error' }
@@ -680,10 +741,9 @@ export function invariantProbeAttemptRecord(
 
   return {
     ...base,
-    outcomeStatus: nonVerdictOutcome(finding.falsification?.status, 'triage'),
-    // An unbound proof-backed failure still carries invariant-class strength
-    // (mirrors strongestProofLevel in the falsifier); it just cannot confirm.
-    proofLevel: opts.proofBacked ? 'invariant' : 'none',
+    outcomeStatus: nonVerdictOutcome(effectiveFindingStatus(finding), 'triage'),
+    // Unbound red tests are diagnostics, not invariant proof strength.
+    proofLevel: 'none',
     result: {
       disposition: 'inconclusive',
       stage: stageCode.stage,
@@ -696,6 +756,31 @@ export function invariantProbeAttemptRecord(
   };
 }
 
+/** Record a reportability-only policy decision without rewriting technical truth. */
+export function operationalArtifactAttemptRecord(
+  finding: FindingV2,
+  reason: string,
+): ProofAttemptRecord {
+  const binding = bindingForFinding(finding);
+  return {
+    id: nextRecordId(finding.id, 'policy'),
+    producer: 'policy',
+    recordedAt: new Date().toISOString(),
+    outcomeStatus: nonVerdictOutcome(effectiveFindingStatus(finding), 'triage'),
+    proofLevel: 'none',
+    reportabilityBlocker: reason,
+    result: {
+      disposition: 'reportability',
+      binding,
+      artifact: {
+        status: 'artifact-only',
+        binding,
+        reason,
+      },
+    },
+  };
+}
+
 // ─── §5.3 The reducer ───────────────────────────────────────────────────────
 
 export type TechnicalStatus = 'candidate' | 'confirmed' | 'disproved' | 'contested' | 'unassessed';
@@ -704,6 +789,7 @@ export type ReportabilityStatus =
   | 'reportable'
   | 'known/public'
   | 'out-of-scope'
+  | 'artifact-only'
   | 'pre-deployment'
   | 'needs-context'
   | 'provider-degraded';
@@ -722,19 +808,22 @@ export interface DerivedFindingState {
   /**
    * What a derived verdict status rests on: a substance-validated execution
    * artifact ('execution-artifact') or a validator/rule judgment
-   * ('adjudicated-judgment'). Set whenever a verdict bucket (confirmed /
-   * disproved / excluded_notabug / failed-validation) is derived; unset for
-   * contested/pending states. This is how consumers distinguish an
+   * ('adjudicated-judgment'). Execution basis is also retained when technical
+   * confirmation still has a non-technical reportability blocker. This is
+   * how consumers distinguish an
    * execution-refuted finding from an adjudicated-negative one (C1).
    */
   verdictBasis?: 'execution-artifact' | 'adjudicated-judgment';
   positive?: ProofAttemptRecord;
   negative?: ProofAttemptRecord;
-  /** The adjudicated record behind a judgment-derived verdict, if any. */
+  /** The adjudicated record behind a judgment-derived verdict/candidate. */
   adjudicated?: ProofAttemptRecord;
   staleAttemptIds: string[];
   /** Verdict artifacts rejected by substance validation (C2). */
   invalidArtifacts: InvalidArtifactDiagnostic[];
+  /** Reportability projection owned by this reducer, not a post-hoc mutation. */
+  excluded: boolean;
+  exclusionReason?: string;
 }
 
 export interface InvalidArtifactDiagnostic {
@@ -770,14 +859,27 @@ const PROMOTABLE_PRIORS: ReadonlySet<FalsificationStatus> = new Set([
 
 function positiveArtifactSubstanceError(artifact: PositiveProofArtifact): string | undefined {
   switch (artifact.kind) {
-    case 'poc-execution':
-      // The executable substance today is the claim-bound observation +
-      // assertion; fork trace identity (executionProof) arrives with Phase 6.
-      return artifact.observation && artifact.assertion
-        ? undefined
-        : 'poc-execution artifact lacks the claim-bound observation/assertion';
+    case 'poc-execution': {
+      // §6.3: the executable substance is the claim-bound observation +
+      // assertion AND a populated execution proof (fork identity, traced
+      // configured-target calls, trace hash) — one without the other is not
+      // a verdict.
+      if (!artifact.observation || !artifact.assertion) {
+        return 'poc-execution artifact lacks the claim-bound observation/assertion';
+      }
+      if (!artifact.executionProof || artifact.executionProof.targetCalls.length === 0) {
+        return 'poc-execution artifact lacks a populated executionProof (fork identity/traced target calls)';
+      }
+      if (artifact.executionProof.observations.length === 0) {
+        return 'poc-execution artifact lacks runtime observations recovered from the executed harness';
+      }
+      if (artifact.harnessHash && artifact.harnessHash !== artifact.executionProof.harnessHash) {
+        return 'poc-execution artifact harness hash does not match its execution proof';
+      }
+      return undefined;
+    }
     case 'fork-execution':
-      return artifact.executionProof
+      return artifact.executionProof && artifact.executionProof.targetCalls.length > 0
         ? undefined
         : 'fork-execution artifact has no executionProof (fork identity/trace)';
     case 'invariant-violation':
@@ -799,11 +901,19 @@ function counterexampleSubstanceError(artifact: CounterexampleArtifact): string 
   );
   if (!hasBlockerIdentity) return 'counterexample has no blocker identity (§6.5)';
   if (!artifact.invalidatedPremise.trim()) return 'counterexample names no invalidated premise (§6.5)';
+  if (!artifact.reachedEntryPoint) return 'counterexample did not reach the claimed entry point (§6.5)';
   if (artifact.coverage.alternativesChecked.length === 0) {
     return 'counterexample coverage lists no checked alternatives (§6.5)';
   }
   if (artifact.kind === 'bounded-domain-exhausted' && artifact.coverage.residualPaths.length > 0) {
     return 'bounded-domain-exhausted artifact still lists residual paths';
+  }
+  if (
+    artifact.kind === 'necessary-premise-blocked' &&
+    !artifact.blocker.guardId &&
+    !artifact.blocker.sourceLocation
+  ) {
+    return 'necessary-premise counterexample lacks a deterministic guard/source location; a runtime revert alone does not prove premise dominance';
   }
   return undefined;
 }
@@ -831,7 +941,7 @@ interface PartitionedAttempts {
 function partitionAttempts(
   attempts: readonly ProofAttemptRecord[],
   finding: FindingV2,
-  harnessHash?: string,
+  harnessHash?: string | readonly string[],
 ): PartitionedAttempts {
   const fresh: ProofAttemptRecord[] = [];
   const verdicts: ProofAttemptRecord[] = [];
@@ -840,12 +950,27 @@ function partitionAttempts(
 
   for (const attempt of attempts) {
     const result = attempt.result;
+    if (result.disposition === 'triage-only') {
+      // Deliberately unbound: diagnostics can be retained across reruns, but
+      // can neither become stale verdict context nor influence a finding.
+      // The record remains in the append-only ledger, outside reduction.
+      continue;
+    }
     if (result.disposition === 'inconclusive') {
       if (result.binding && !isBindingFresh(result.binding, finding, harnessHash)) {
         staleAttemptIds.push(attempt.id);
         continue;
       }
       // Inconclusive records carry no verdict; they contextualize, never prove.
+      fresh.push(attempt);
+      continue;
+    }
+
+    if (result.disposition === 'reportability') {
+      if (!isBindingFresh(result.binding, finding, harnessHash)) {
+        staleAttemptIds.push(attempt.id);
+        continue;
+      }
       fresh.push(attempt);
       continue;
     }
@@ -879,7 +1004,7 @@ function partitionAttempts(
 export function strongestVerifiedPositive(
   attempts: readonly ProofAttemptRecord[],
   finding: FindingV2,
-  harnessHash?: string,
+  harnessHash?: string | readonly string[],
 ): ProofAttemptRecord | undefined {
   const { verdicts } = partitionAttempts(attempts, finding, harnessHash);
   let best: ProofAttemptRecord | undefined;
@@ -894,7 +1019,7 @@ export function strongestVerifiedPositive(
 export function strongestVerifiedNegative(
   attempts: readonly ProofAttemptRecord[],
   finding: FindingV2,
-  harnessHash?: string,
+  harnessHash?: string | readonly string[],
 ): ProofAttemptRecord | undefined {
   const { verdicts } = partitionAttempts(attempts, finding, harnessHash);
   let best: ProofAttemptRecord | undefined;
@@ -928,6 +1053,8 @@ export interface ReduceOptions {
   /** Harness identity of the current run; verdicts bound to a different real
    *  harness are stale (M2). */
   harnessHash?: string;
+  /** All finding-relevant harness identities observed in the current run. */
+  harnessHashes?: readonly string[];
 }
 
 /**
@@ -952,15 +1079,31 @@ function reportabilityForNegative(record: ProofAttemptRecord): ReportabilityStat
       : 'needs-context';
 }
 
+function reportabilityForPositive(
+  status: FalsificationStatus,
+  deploymentStatus: DeploymentStatus,
+): ReportabilityStatus {
+  if (status === 'pre-deployment-regression' || deploymentStatus === 'local-only') return 'pre-deployment';
+  if (status === 'needs-context') return 'needs-context';
+  if (
+    status === 'unassessed' ||
+    status === 'validator-error' ||
+    status === 'validator-parse-error' ||
+    status === 'validator-inconclusive'
+  ) return 'provider-degraded';
+  return status === 'confirmed' ? 'reportable' : 'needs-context';
+}
+
 export function reduceFindingEvidence(
   finding: FindingV2,
   attempts: readonly ProofAttemptRecord[],
   opts?: ReduceOptions,
 ): DerivedFindingState {
+  const currentHarnessIdentity = opts?.harnessHashes ?? opts?.harnessHash;
   const { fresh, verdicts, staleAttemptIds, invalidArtifacts } =
-    partitionAttempts(attempts, finding, opts?.harnessHash);
-  const positive = strongestVerifiedPositive(attempts, finding, opts?.harnessHash);
-  const negative = strongestVerifiedNegative(attempts, finding, opts?.harnessHash);
+    partitionAttempts(attempts, finding, currentHarnessIdentity);
+  const positive = strongestVerifiedPositive(attempts, finding, currentHarnessIdentity);
+  const negative = strongestVerifiedNegative(attempts, finding, currentHarnessIdentity);
   // Adjudicated records (validator/rule judgments) are weaker than
   // execution-grade evidence. Latest supersedes among same-polarity
   // judgments — the newest falsifier run owns the judgment.
@@ -973,17 +1116,41 @@ export function reduceFindingEvidence(
   // Stale records cannot determine the pending bucket either — a falsifier
   // outcome bound to a mutated claim says nothing about the current claim.
   const lastFalsifier = lastFalsifierRecord(fresh);
+  const reportabilityAttempt = fresh.filter((attempt) => attempt.result.disposition === 'reportability').at(-1);
+  const finish = (state: Omit<DerivedFindingState, 'excluded' | 'exclusionReason'>): DerivedFindingState => {
+    if (reportabilityAttempt?.result.disposition === 'reportability') {
+      return {
+        ...state,
+        reportability: reportabilityAttempt.result.artifact.status,
+        reportabilityBlocker: reportabilityAttempt.result.artifact.reason,
+        excluded: true,
+        exclusionReason: reportabilityAttempt.result.artifact.reason,
+      };
+    }
+    return {
+      ...state,
+      excluded: effectiveFindingExcluded(finding),
+      ...(effectiveFindingExclusionReason(finding)
+        ? { exclusionReason: effectiveFindingExclusionReason(finding) }
+        : {}),
+    };
+  };
   const deploymentStatus: DeploymentStatus =
     finding.deploymentStatus ??
     opts?.deploymentStatus ??
     finding.falsification?.deploymentStatus ??
     'unknown';
 
-  // §5.4 monotonicity: the derived proof level never drops below what the
-  // finding already carries, and only fresh attempts can raise it.
+  // §5.4 monotonicity is ledger-based: fresh, substance-checked attempts
+  // carry prior proof forward. Legacy fields may seed at most static strength
+  // when no ledger exists; they cannot manufacture an execution-grade label.
+  const legacyLevel = attempts.length === 0
+    ? (PROOF_RANK[finding.proofLevel ?? finding.falsification?.proofLevel ?? 'none'] > PROOF_RANK.static
+        ? 'static'
+        : (finding.proofLevel ?? finding.falsification?.proofLevel ?? 'none'))
+    : 'none';
   const proofLevel = strongestProofLevel(
-    finding.proofLevel,
-    finding.falsification?.proofLevel,
+    legacyLevel,
     ...fresh.map((attempt) => attempt.proofLevel),
   );
 
@@ -998,7 +1165,7 @@ export function reduceFindingEvidence(
       : positive
         ? `valid positive proof (${positive!.id}) and adjudicated negative judgment (${adjudicatedNegative!.id})`
         : `valid counterexample (${negative!.id}) and adjudicated positive judgment (${adjudicatedPositive!.id})`;
-    return {
+    return finish({
       technical: 'contested',
       proofLevel,
       deploymentStatus,
@@ -1012,29 +1179,31 @@ export function reduceFindingEvidence(
       adjudicated: positive ? adjudicatedNegative : adjudicatedPositive,
       staleAttemptIds,
       invalidArtifacts,
-    };
+    });
   }
 
   if (positive) {
-    const prior = lastFalsifier?.outcomeStatus ?? finding.proofStatus ?? finding.falsification?.status;
+    const prior = lastFalsifier?.outcomeStatus ?? effectiveFindingStatus(finding);
     const status: FalsificationStatus = !prior || PROMOTABLE_PRIORS.has(prior) ? 'confirmed' : prior;
-    return {
+    return finish({
       technical: 'confirmed',
       proofLevel,
       deploymentStatus,
-      reportability: deploymentStatus === 'local-only' ? 'pre-deployment' : 'reportable',
+      reportability: reportabilityForPositive(status, deploymentStatus),
       status,
       survived: true,
-      reportabilityBlocker: status === 'confirmed' ? undefined : positive.reportabilityBlocker,
-      verdictBasis: status === 'confirmed' ? 'execution-artifact' : undefined,
+      reportabilityBlocker: status === 'confirmed'
+        ? undefined
+        : lastFalsifier?.reportabilityBlocker ?? positive.reportabilityBlocker,
+      verdictBasis: 'execution-artifact',
       positive,
       staleAttemptIds,
       invalidArtifacts,
-    };
+    });
   }
 
   if (negative) {
-    return {
+    return finish({
       technical: 'disproved',
       proofLevel,
       deploymentStatus,
@@ -1046,7 +1215,7 @@ export function reduceFindingEvidence(
       negative,
       staleAttemptIds,
       invalidArtifacts,
-    };
+    });
   }
 
   if (adjudicatedPositive && adjudicatedNegative) {
@@ -1055,17 +1224,17 @@ export function reduceFindingEvidence(
     const newer = verdicts.lastIndexOf(adjudicatedPositive) > verdicts.lastIndexOf(adjudicatedNegative)
       ? adjudicatedPositive
       : adjudicatedNegative;
-    return newer.result.disposition === 'adjudicated' && newer.result.artifact.polarity === 'positive'
+    return finish(newer.result.disposition === 'adjudicated' && newer.result.artifact.polarity === 'positive'
       ? adjudicatedPositiveState(newer, proofLevel, deploymentStatus, staleAttemptIds, invalidArtifacts)
-      : adjudicatedNegativeState(newer, proofLevel, deploymentStatus, staleAttemptIds, invalidArtifacts);
+      : adjudicatedNegativeState(newer, proofLevel, deploymentStatus, staleAttemptIds, invalidArtifacts));
   }
 
   if (adjudicatedPositive) {
-    return adjudicatedPositiveState(adjudicatedPositive, proofLevel, deploymentStatus, staleAttemptIds, invalidArtifacts);
+    return finish(adjudicatedPositiveState(adjudicatedPositive, proofLevel, deploymentStatus, staleAttemptIds, invalidArtifacts));
   }
 
   if (adjudicatedNegative) {
-    return adjudicatedNegativeState(adjudicatedNegative, proofLevel, deploymentStatus, staleAttemptIds, invalidArtifacts);
+    return finish(adjudicatedNegativeState(adjudicatedNegative, proofLevel, deploymentStatus, staleAttemptIds, invalidArtifacts));
   }
 
   // Pending: no verdict-bearing fresh evidence. The fine-grained legacy
@@ -1073,14 +1242,14 @@ export function reduceFindingEvidence(
   // owns pending taxonomy), falling back to the latest fresh attempt.
   const pendingRecord = lastFalsifier ?? fresh.at(-1);
   const pendingStatus: FalsificationStatus = clampPendingStatus(
-    pendingRecord?.outcomeStatus ?? finding.falsification?.status ?? 'triage',
+    pendingRecord?.outcomeStatus ?? effectiveFindingStatus(finding) ?? 'triage',
   );
   const blocker =
     pendingRecord?.reportabilityBlocker ??
     finding.falsification?.reportabilityBlocker ??
     finding.reportabilityBlocker;
 
-  return {
+  return finish({
     technical: pendingStatus === 'unassessed' ? 'unassessed' : 'candidate',
     proofLevel,
     deploymentStatus,
@@ -1099,14 +1268,13 @@ export function reduceFindingEvidence(
     reportabilityBlocker: blocker,
     staleAttemptIds,
     invalidArtifacts,
-  };
+  });
 }
 
 /**
- * Judgment-backed confirmation (C1/H1): a validator/legacy 'confirmed'
- * WITHOUT a verified execution artifact keeps its legacy bucket for report
- * compatibility, but the verdict is honestly marked adjudicated-judgment —
- * it is not execution-confirmed, and downstream consumers can tell.
+ * Judgment-backed positive assessment: validator agreement without a
+ * verified artifact remains triage. This prevents a legacy/model status from
+ * creating either technical confirmation or a strong proof label.
  */
 function adjudicatedPositiveState(
   record: ProofAttemptRecord,
@@ -1114,17 +1282,22 @@ function adjudicatedPositiveState(
   deploymentStatus: DeploymentStatus,
   staleAttemptIds: string[],
   invalidArtifacts: InvalidArtifactDiagnostic[],
-): DerivedFindingState {
-  const status: FalsificationStatus = record.outcomeStatus === 'confirmed' ? 'confirmed' : clampPendingStatus(record.outcomeStatus);
+): Omit<DerivedFindingState, 'excluded' | 'exclusionReason'> {
+  // A validator/model judgment can prioritize a candidate but cannot create
+  // technical confirmation. A separate, substance-validated proved record
+  // is required for the reducer's confirmed branch above.
+  const status: FalsificationStatus = record.outcomeStatus === 'confirmed'
+    ? 'triage'
+    : clampPendingStatus(record.outcomeStatus);
   return {
-    technical: status === 'confirmed' ? 'confirmed' : 'candidate',
+    technical: 'candidate',
     proofLevel,
     deploymentStatus,
-    reportability: deploymentStatus === 'local-only' ? 'pre-deployment' : 'reportable',
+    reportability: deploymentStatus === 'local-only' ? 'pre-deployment' : 'needs-context',
     status,
     survived: SURVIVING_STATUSES.has(status),
-    reportabilityBlocker: status === 'confirmed' ? undefined : record.reportabilityBlocker,
-    verdictBasis: status === 'confirmed' ? 'adjudicated-judgment' : undefined,
+    reportabilityBlocker: record.reportabilityBlocker ??
+      'Validator agreement is not a verified proof artifact; retain for human triage.',
     adjudicated: record,
     staleAttemptIds,
     invalidArtifacts,
@@ -1143,7 +1316,7 @@ function adjudicatedNegativeState(
   deploymentStatus: DeploymentStatus,
   staleAttemptIds: string[],
   invalidArtifacts: InvalidArtifactDiagnostic[],
-): DerivedFindingState {
+): Omit<DerivedFindingState, 'excluded' | 'exclusionReason'> {
   return {
     technical: 'disproved',
     proofLevel,
@@ -1181,6 +1354,8 @@ export function applyDerivedState(
     ...finding,
     ...deploymentFields,
     proofAttempts: [...attempts],
+    excluded: derived.excluded,
+    exclusionReason: derived.exclusionReason,
     // H3a: the full derived state rides on the finding so technical/reporta-
     // bility/contested/verdictBasis are readable everywhere the finding goes
     // (including the JSON report), not just the four legacy fields.
@@ -1230,6 +1405,30 @@ export function finalizeFalsificationOutcome(
   );
   const derived = reduceFindingEvidence(finding, attempts, {
     deploymentStatus: result.deploymentStatus,
+    harnessHashes: extraAttempts.flatMap((attempt) => {
+      if (attempt.producer !== 'invariant-probe') return [];
+      if (attempt.result.disposition === 'triage-only') return [];
+      const binding = attempt.result.binding;
+      if (!binding) return [];
+      return binding.harnessHash === NO_HARNESS_HASH
+        ? []
+        : [binding.harnessHash];
+    }),
   });
   return applyDerivedState(finding, attempts, derived, result);
+}
+
+/** Centralized reportability attachment; technical status remains reducer-owned. */
+export function finalizeOperationalArtifactExclusion(
+  finding: FindingV2,
+  reason: string,
+): FindingV2 {
+  const attempts = appendProofAttempt(
+    finding.proofAttempts ?? seedEvidenceFromFalsification(finding),
+    operationalArtifactAttemptRecord(finding, reason),
+  );
+  const derived = reduceFindingEvidence(finding, attempts, {
+    deploymentStatus: finding.deploymentStatus,
+  });
+  return applyDerivedState(finding, attempts, derived, finding.falsification);
 }

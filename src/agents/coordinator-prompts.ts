@@ -3,7 +3,6 @@ import {
   type PriorCandidate,
 } from './hunters.js';
 import type { AuditContext } from '../types/index.js';
-import { coerceStringArray } from '../utils/coerce.js';
 
 export interface HunterPayload {
   prompt: string;
@@ -476,7 +475,6 @@ export function buildHunterPayload(
   const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
   const evidenceCorpus = formatEvidenceCorpus(context, hunterType, codeContent);
   const invariantTargets = formatInvariantTargets(context);
-  const postMortemAttackMemory = formatPostMortemAttackMemory(context, hunterType);
 
   const cacheableParts: string[] = [
     `<audit_context>
@@ -538,13 +536,6 @@ ${codeContent}
 
   const tailParts: string[] = [];
   if (priorContext) tailParts.push(priorContext);
-  if (context.huntMemoryContext) {
-    tailParts.push(`<argus_memory>
-${context.huntMemoryContext}
-</argus_memory>`);
-  }
-  if (context.attackMemoryContext) tailParts.push(context.attackMemoryContext);
-  if (postMortemAttackMemory) tailParts.push(postMortemAttackMemory);
 
   const cacheablePrefix = cacheableParts.join('\n\n');
   const variableTail = tailParts.join('\n\n');
@@ -683,92 +674,6 @@ function formatInvariantTargets(context: AuditContext): string {
   }
   lines.push(`</invariant_targets>`);
   return lines.filter(Boolean).join('\n');
-}
-
-function formatPostMortemAttackMemory(context: AuditContext, hunterType: HunterType): string {
-  const entry = context.protocolMatch?.entry;
-  if (!entry) return '';
-
-  const playbook = entry.postMortemAttackPlaybook ?? [];
-  const assignments = entry.hunterAssignments ?? [];
-  const hints = entry.memoryInjectionHints ?? [];
-
-  if (playbook.length === 0 && assignments.length === 0 && hints.length === 0) {
-    return '';
-  }
-
-  const normalizedHunter = hunterType.toLowerCase();
-  const matchingAssignments = assignments.filter(assignment => {
-    const hunter = assignment.hunter.toLowerCase();
-    return hunter === normalizedHunter || hunter.includes(normalizedHunter);
-  });
-  const renderedAssignments = (matchingAssignments.length > 0 ? matchingAssignments : assignments)
-    .map(assignment => {
-      const lines = [
-        `    <assignment hunter="${escapeXml(assignment.hunter)}">`,
-        `      <goal>${escapeXml(assignment.goal)}</goal>`,
-      ];
-      const playbookInputs = coerceStringArray(assignment.playbookInputs);
-      const passes = coerceStringArray(assignment.passes);
-      if (playbookInputs.length > 0) {
-        lines.push(`      <inputs>${playbookInputs.map(escapeXml).join(' | ')}</inputs>`);
-      }
-      if (passes.length > 0) {
-        lines.push(`      <passes>${passes.map(escapeXml).join(' | ')}</passes>`);
-      }
-      lines.push('    </assignment>');
-      return lines.join('\n');
-    })
-    .join('\n');
-
-  const renderedPlaybook = playbook
-    .map(item => {
-      const waysToBreak = [...coerceStringArray(item.waysToBreak), ...coerceStringArray(item.waysToBreakSSV)];
-      const entryPoints = [...coerceStringArray(item.entryPoints), ...coerceStringArray(item.ssvEntryPoints)];
-      const lines = [
-        `    <incident name="${escapeXml(item.incident)}">`,
-        item.source ? `      <source>${escapeXml(item.source)}</source>` : '',
-        `      <attack_lesson>${escapeXml(item.attackLesson)}</attack_lesson>`,
-      ].filter(Boolean);
-      if (waysToBreak.length > 0) {
-        lines.push(`      <ways_to_break>${waysToBreak.map(escapeXml).join(' | ')}</ways_to_break>`);
-      }
-      if (entryPoints.length > 0) {
-        lines.push(`      <entry_points>${entryPoints.map(escapeXml).join(' | ')}</entry_points>`);
-      }
-      if (item.validImpactShape) {
-        lines.push(`      <valid_impact_shape>${escapeXml(item.validImpactShape)}</valid_impact_shape>`);
-      }
-      lines.push('    </incident>');
-      return lines.join('\n');
-    })
-    .join('\n');
-
-  return `<post_mortem_attack_memory priority="critical">
-  <instruction>Use these post-mortem-derived lessons as attack-generation memory for this hunter pass. They are higher priority than generic audit heuristics and must not be treated as background audit history or false-positive filters unless current-code evidence falsifies the path.</instruction>
-  <hunter>${escapeXml(hunterType)}</hunter>
-  ${
-    renderedAssignments
-      ? `<hunter_assignments>
-${renderedAssignments}
-  </hunter_assignments>`
-      : ''
-  }
-  ${
-    renderedPlaybook
-      ? `<attack_playbook>
-${renderedPlaybook}
-  </attack_playbook>`
-      : ''
-  }
-  ${
-    hints.length > 0
-      ? `<memory_injection_hints>
-    ${hints.map(escapeXml).join('\n    ')}
-  </memory_injection_hints>`
-      : ''
-  }
-</post_mortem_attack_memory>`;
 }
 
 function escapeXml(text: unknown): string {

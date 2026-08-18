@@ -7,6 +7,7 @@ import type { FindingV2 } from '../types/index.js';
 import { reportsDir, runtimePath } from '../runtime/paths.js';
 import type { Tracer } from '../trace/tracer.js';
 import { writeFileAtomically } from '../utils/atomic-file.js';
+import { effectiveFindingExcluded, effectiveFindingStatus } from '../verify/evidence-ledger.js';
 
 export interface AuditOutputPaths {
   markdownPath: string;
@@ -189,8 +190,14 @@ export async function writeAuditOutputs(input: WriteAuditOutputInput): Promise<A
   await writeFileAtomically(jsonPath, JSON.stringify(input.jsonReport, null, 2));
   const traceTempPath = `${tracePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await input.tracer.flush(traceTempPath);
+    // Retain the in-memory trace until publication commits. If rename fails,
+    // the orchestrator's crash path can still flush the original spans.
+    await input.tracer.flush(traceTempPath, false);
     await rename(traceTempPath, tracePath);
+    // Some embedders provide a minimal tracer-compatible test/adapter object;
+    // the concrete Tracer exposes clear(), while the optional call preserves
+    // compatibility with those existing structural implementations.
+    input.tracer.clear?.();
   } catch (error) {
     await unlink(traceTempPath).catch(() => {});
     throw error;
@@ -258,7 +265,7 @@ export async function getPersistedAuditReport(auditId: string): Promise<Persiste
       const confirmedFindings = parsed.findings.filter((finding) =>
         confirmedIds.size > 0
           ? confirmedIds.has(finding.id)
-          : finding.falsification?.status === 'confirmed' && !finding.excluded,
+          : effectiveFindingStatus(finding) === 'confirmed' && !effectiveFindingExcluded(finding),
       );
       const reportPath = markdownPathByJsonPath.get(jsonPath) ?? jsonPath.replace(/\.json$/i, '.md');
       const reportMarkdown = existsSync(reportPath) ? await readFile(reportPath, 'utf-8') : undefined;

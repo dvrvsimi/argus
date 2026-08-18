@@ -19,9 +19,11 @@
  *   - SmartState (ISSTA 2023): fine-grained state dependency graphs
  */
 
-import type { CallGraph, StateAccess, FileContent } from './deterministic.js';
+import { extractCallGraph, type CallGraph, type StateAccess, type FileContent } from './deterministic.js';
 import type { ChainType } from '../types/index.js';
-import { join, dirname, basename } from 'path';
+import { dirname, basename, join } from 'path';
+import { isRuntimeArtifactPath, readContainedTextFile } from './scope-resolver.js';
+import { extractSolidityImportSpecifiers } from './source-imports.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -69,6 +71,9 @@ export interface ExpandedContext {
     reason: string;
     ring: 1 | 2 | 3;
     relevantFunctions: string[];
+    /** Bytes materialized under the repository access boundary. */
+    content: string;
+    chars: number;
   }>;
   /** State dependency edges discovered (for hunter context injection) */
   stateDependencies: StateDependency[];
@@ -89,13 +94,10 @@ function extractImports(content: string, chain: ChainType): string[] {
 
   if (chain === 'evm') {
     // Solidity: import "./Foo.sol"; import {Bar} from "./Baz.sol";
-    const solImportRe = /import\s+(?:{[^}]+}\s+from\s+)?["']([^"']+)["']/g;
-    let m;
-    while ((m = solImportRe.exec(content)) !== null) {
-      imports.push(m[1]);
-    }
+    imports.push(...extractSolidityImportSpecifiers(content));
     // Solidity inheritance: contract Foo is Bar, Baz {
     const inheritRe = /contract\s+\w+\s+is\s+([^{]+)\s*\{/g;
+    let m;
     while ((m = inheritRe.exec(content)) !== null) {
       const bases = m[1].split(',').map(s => s.trim().split('(')[0].trim());
       imports.push(...bases);
@@ -127,11 +129,12 @@ function resolveDirectDependencies(
   chain: ChainType,
 ): ContextRing {
   const selectedPaths = new Set(selectedFiles.map(f => f.path));
+  const visiblePaths = new Set(allRepoFiles.filter((path) => !isRuntimeArtifactPath(path)));
   const additionalFiles = new Map<string, { reasons: Set<string>; functions: Set<string> }>();
 
   // Helper to add a file with reason
   function addFile(path: string, reason: string, func?: string) {
-    if (selectedPaths.has(path)) return; // already in scope
+    if (selectedPaths.has(path) || !visiblePaths.has(path)) return; // already in scope or outside policy-visible set
     if (!additionalFiles.has(path)) {
       additionalFiles.set(path, { reasons: new Set(), functions: new Set() });
     }
@@ -255,10 +258,12 @@ function resolveStateDependencies(
   selectedFiles: FileContent[],
   callGraph: CallGraph,
   allRepoFiles: string[],
-  _maxDepth: number = 2,
+  maxDepth: number = 2,
 ): { ring: ContextRing; dependencies: StateDependency[]; unresolved: UnresolvedDependency[] } {
   const selectedPaths = new Set(selectedFiles.map(f => f.path));
+  const visiblePaths = new Set(allRepoFiles.filter((path) => !isRuntimeArtifactPath(path)));
   const dependencies: StateDependency[] = [];
+  const dependencyKeys = new Set<string>();
   const additionalFiles = new Map<string, { reasons: Set<string>; functions: Set<string> }>();
   const unresolved: UnresolvedDependency[] = [];
 
@@ -283,75 +288,71 @@ function resolveStateDependencies(
     return scope ? scope.visibility === 'public' : true; // conservative: unknown = public
   }
 
-  function addFile(path: string, reason: string, func?: string) {
-    if (selectedPaths.has(path)) return;
+  function addFile(path: string, reason: string, func?: string): boolean {
+    if (selectedPaths.has(path) || !visiblePaths.has(path)) return false;
+    const isNew = !additionalFiles.has(path);
     if (!additionalFiles.has(path)) {
       additionalFiles.set(path, { reasons: new Set(), functions: new Set() });
     }
     const entry = additionalFiles.get(path)!;
     entry.reasons.add(reason);
     if (func) entry.functions.add(func);
+    return isNew;
   }
 
-  // Collect state variables read/written by functions in selected files
-  const scopedAccesses = callGraph.stateAccesses.filter(sa => selectedPaths.has(sa.file));
+  const recordDependency = (writer: StateAccess, reader: StateAccess, variable: string): void => {
+    const key = `${writer.file}\0${writer.function}\0${reader.file}\0${reader.function}\0${variable.toLowerCase()}`;
+    if (dependencyKeys.has(key)) return;
+    dependencyKeys.add(key);
+    dependencies.push({
+      writer: { file: writer.file, function: writer.function },
+      variable,
+      reader: { file: reader.file, function: reader.function },
+      writerIsExternal: isExternal(writer.function),
+    });
+  };
 
-  // BACKWARD: For each state variable READ in scoped functions → find writers
-  const scopedReads = scopedAccesses.filter(sa => sa.accessType === 'read');
-  for (const read of scopedReads) {
-    const varName = read.state.toLowerCase();
-    const writers = writersByVar.get(varName) || [];
+  // Expand state-connected files breadth-first. Depth 1 is the prior direct
+  // behavior; larger values follow state dependencies discovered in the
+  // preceding ring without allowing an unbounded repository walk.
+  const exploredPaths = new Set<string>();
+  let frontier = new Set(selectedPaths);
+  const boundedDepth = Math.max(0, Math.floor(maxDepth));
+  for (let depth = 0; depth < boundedDepth && frontier.size > 0; depth++) {
+    const nextFrontier = new Set<string>();
+    const frontierAccesses = callGraph.stateAccesses.filter((sa) => frontier.has(sa.file));
 
-    for (const writer of writers) {
-      // Skip self-references (same function writing what it reads)
-      if (writer.file === read.file && writer.function === read.function) continue;
-
-      dependencies.push({
-        writer: { file: writer.file, function: writer.function },
-        variable: read.state,
-        reader: { file: read.file, function: read.function },
-        writerIsExternal: isExternal(writer.function),
-      });
-
-      if (!selectedPaths.has(writer.file)) {
-        addFile(writer.file, `writes ${read.state} (read by ${read.function})`, writer.function);
+    for (const read of frontierAccesses.filter((sa) => sa.accessType === 'read')) {
+      for (const writer of writersByVar.get(read.state.toLowerCase()) ?? []) {
+        if (writer.file === read.file && writer.function === read.function) continue;
+        if (!visiblePaths.has(writer.file)) continue;
+        recordDependency(writer, read, read.state);
+        if (addFile(writer.file, `writes ${read.state} (read by ${read.function})`, writer.function)) {
+          nextFrontier.add(writer.file);
+        }
       }
     }
-  }
 
-  // FORWARD: For each state variable WRITTEN in scoped functions → find readers
-  const scopedWrites = scopedAccesses.filter(sa => sa.accessType === 'write');
-  for (const write of scopedWrites) {
-    const varName = write.state.toLowerCase();
-    const readers = readersByVar.get(varName) || [];
-
-    for (const reader of readers) {
-      if (reader.file === write.file && reader.function === write.function) continue;
-
-      // Avoid duplicates (backward pass may have already found this)
-      const exists = dependencies.some(d =>
-        d.writer.file === write.file && d.writer.function === write.function &&
-        d.reader.file === reader.file && d.reader.function === reader.function &&
-        d.variable.toLowerCase() === varName
-      );
-      if (!exists) {
-        dependencies.push({
-          writer: { file: write.file, function: write.function },
-          variable: write.state,
-          reader: { file: reader.file, function: reader.function },
-          writerIsExternal: isExternal(write.function),
-        });
-      }
-
-      if (!selectedPaths.has(reader.file)) {
-        addFile(reader.file, `reads ${write.state} (written by ${write.function})`, reader.function);
+    for (const write of frontierAccesses.filter((sa) => sa.accessType === 'write')) {
+      for (const reader of readersByVar.get(write.state.toLowerCase()) ?? []) {
+        if (reader.file === write.file && reader.function === write.function) continue;
+        if (!visiblePaths.has(reader.file)) continue;
+        recordDependency(write, reader, write.state);
+        if (addFile(reader.file, `reads ${write.state} (written by ${write.function})`, reader.function)) {
+          nextFrontier.add(reader.file);
+        }
       }
     }
+
+    for (const path of frontier) exploredPaths.add(path);
+    frontier = new Set([...nextFrontier].filter((path) => !exploredPaths.has(path)));
   }
+
+  const reachedPaths = new Set([...selectedPaths, ...additionalFiles.keys()]);
 
   // Detect unresolved cross-contract dependencies from external call edges
   for (const edge of callGraph.edges) {
-    if (!selectedPaths.has(edge.caller.file)) continue;
+    if (!reachedPaths.has(edge.caller.file)) continue;
     if (edge.type !== 'cross_contract' && edge.type !== 'external') continue;
 
     // Check if the callee resolves to a known file
@@ -396,11 +397,13 @@ function resolveStateDependencies(
 export async function expandContext(
   selectedFiles: FileContent[],
   allRepoFiles: string[],
-  _repoPath: string,
+  repoPath: string,
   callGraph: CallGraph,
   chain: ChainType,
   options?: {
     maxAdditionalChars?: number;
+    /** Per-file bound applied before bytes are materialized. Default 2 MiB. */
+    maxAdditionalFileBytes?: number;
     maxRing3Depth?: number;
   },
 ): Promise<ExpandedContext> {
@@ -421,43 +424,79 @@ export async function expandContext(
   // Ring 2: Direct call dependencies
   const ring2 = resolveDirectDependencies(selectedFiles, callGraph, allRepoFiles, chain);
 
-  // Ring 3: State dependencies (backward/forward)
-  const { ring: ring3, dependencies, unresolved } = resolveStateDependencies(
-    selectedFiles,
-    callGraph,
-    allRepoFiles,
-    maxRing3Depth,
-  );
-
   // Merge and deduplicate additional files across rings (Ring 2 has priority)
   const seen = new Set(selectedFiles.map(f => f.path));
   const additionalFiles: ExpandedContext['additionalFiles'] = [];
+  const configuredCap = options?.maxAdditionalChars;
+  const maxAdditionalChars = configuredCap === undefined
+    ? Number.POSITIVE_INFINITY
+    : Math.max(0, Math.floor(configuredCap));
+  const configuredFileCap = options?.maxAdditionalFileBytes ?? 2 * 1024 * 1024;
+  const maxAdditionalFileBytes = Math.max(0, Math.floor(configuredFileCap));
+  if (!Number.isFinite(maxAdditionalChars) && maxAdditionalChars !== Number.POSITIVE_INFINITY) {
+    throw new RangeError(`maxAdditionalChars must be non-negative, got ${configuredCap}`);
+  }
+  if (!Number.isFinite(maxAdditionalFileBytes)) {
+    throw new RangeError(`maxAdditionalFileBytes must be finite and non-negative, got ${configuredFileCap}`);
+  }
   let totalChars = 0;
   let truncated = false;
 
-  // Ring 2 files first (higher priority)
-  for (const f of ring2.files) {
-    if (seen.has(f.path)) continue;
-    seen.add(f.path);
-    additionalFiles.push({
-      path: f.path,
-      reason: f.reason,
-      ring: 2,
-      relevantFunctions: f.functions,
-    });
-  }
+  const appendRingFiles = async (
+    files: ContextRing['files'],
+    ring: 2 | 3,
+  ): Promise<FileContent[]> => {
+    const materialized: FileContent[] = [];
+    for (const file of files) {
+      if (seen.has(file.path)) continue;
+      seen.add(file.path);
+      if (isRuntimeArtifactPath(file.path)) continue;
+      const remainingChars = Number.isFinite(maxAdditionalChars)
+        ? Math.max(0, maxAdditionalChars - totalChars)
+        : maxAdditionalFileBytes;
+      const readLimit = Math.min(maxAdditionalFileBytes, remainingChars);
+      const sourceRead = await readContainedTextFile(repoPath, file.path, {
+        maxBytes: readLimit,
+        allowContainedSymlinks: true,
+      });
+      if (!sourceRead.ok) {
+        if (sourceRead.reason === 'too-large') truncated = true;
+        continue;
+      }
+      const content = sourceRead.content;
+      if (totalChars + content.length > maxAdditionalChars) {
+        truncated = true;
+        continue;
+      }
+      totalChars += content.length;
+      additionalFiles.push({
+        path: file.path,
+        reason: file.reason,
+        ring,
+        relevantFunctions: file.functions,
+        content,
+        chars: content.length,
+      });
+      materialized.push({ path: file.path, content, chars: content.length });
+    }
+    return materialized;
+  };
 
-  // Ring 3 files
-  for (const f of ring3.files) {
-    if (seen.has(f.path)) continue;
-    seen.add(f.path);
-    additionalFiles.push({
-      path: f.path,
-      reason: f.reason,
-      ring: 3,
-      relevantFunctions: f.functions,
-    });
-  }
+  const materializedRing2 = await appendRingFiles(ring2.files, 2);
+
+  // Ring 2 can introduce functions/state accesses that were not present when
+  // the caller built its primary-only deterministic graph. Recompute those
+  // bytes locally and merge them with any wider caller-supplied graph before
+  // following Ring-3 state dependencies.
+  const ring2Graph = extractCallGraph([...selectedFiles, ...materializedRing2]);
+  const expandedGraph = mergeCallGraphs(callGraph, ring2Graph);
+  const { ring: ring3, dependencies, unresolved } = resolveStateDependencies(
+    selectedFiles,
+    expandedGraph,
+    allRepoFiles,
+    maxRing3Depth,
+  );
+  await appendRingFiles(ring3.files, 3);
 
   return {
     originalFiles: selectedFiles.map(f => f.path),
@@ -467,5 +506,35 @@ export async function expandContext(
     unresolvedDependencies: unresolved,
     totalChars,
     truncated,
+  };
+}
+
+function mergeCallGraphs(left: CallGraph, right: CallGraph): CallGraph {
+  const unique = <T>(values: T[], key: (value: T) => string): T[] => {
+    const seen = new Set<string>();
+    return values.filter((value) => {
+      const id = key(value);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  };
+  return {
+    edges: unique(
+      [...left.edges, ...right.edges],
+      (edge) => `${edge.caller.file}\0${edge.caller.function}\0${edge.callee}\0${edge.type}`,
+    ),
+    stateAccesses: unique(
+      [...left.stateAccesses, ...right.stateAccesses],
+      (access) => `${access.file}\0${access.function}\0${access.line}\0${access.state}\0${access.accessType}`,
+    ),
+    functions: unique(
+      [...left.functions, ...right.functions],
+      (fn) => `${fn.file}\0${fn.name}\0${fn.startLine}\0${fn.endLine}`,
+    ),
+    guards: unique(
+      [...left.guards, ...right.guards],
+      (guard) => `${guard.file}\0${guard.function}\0${guard.line}\0${guard.condition}`,
+    ),
   };
 }

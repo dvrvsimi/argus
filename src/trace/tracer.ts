@@ -254,7 +254,7 @@ export class Tracer {
    *
    * Clears internal state after write — Tracer is single-use per audit.
    */
-  async flush(outputPath: string): Promise<void> {
+  async flush(outputPath: string, clearAfterWrite = true): Promise<void> {
     const orphans = this.findOrphans();
 
     const trace: Record<string, unknown> = {
@@ -275,7 +275,15 @@ export class Tracer {
 
     await writeFile(outputPath, JSON.stringify(trace, null, 2), 'utf-8');
 
-    // Clear state — tracer is single-use per audit
+    if (clearAfterWrite) this.clear();
+  }
+
+  /**
+   * Discard the in-memory trace after its durable destination has committed.
+   * Artifact publication writes to a temporary path first, so clearing must
+   * happen only after the atomic rename succeeds.
+   */
+  clear(): void {
     this.spans.clear();
     this.rootId = null;
     this.traceId = null;

@@ -2,7 +2,7 @@ import { mkdir, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { generatedProbesDir } from '../runtime/paths.js';
 import type { InvariantTarget } from './targets.js';
-import type { InvariantProbePlan, ProbeRunner } from './probe-planner.js';
+import type { InvariantProbePlan, ProbeArtifactKind, ProbeRunner } from './probe-planner.js';
 import type { FileContent } from '../types/index.js';
 
 export interface MaterializedProbeArtifact {
@@ -12,6 +12,7 @@ export interface MaterializedProbeArtifact {
   runner: ProbeRunner;
   files: string[];
   executable: boolean;
+  artifactKind: ProbeArtifactKind;
   reason: string;
 }
 
@@ -148,6 +149,7 @@ function markdownForPlan(plan: InvariantProbePlan, targets: InvariantTarget[], s
     `Kind: ${plan.kind}`,
     `Runner: ${plan.runner}`,
     `Executable now: ${plan.executable ? 'yes' : 'no'}`,
+    'Artifact kind: non-executable-blueprint',
     '',
     `Reason: ${plan.reason}`,
     plan.nonExecutableReason ? `Non-executable reason: ${plan.nonExecutableReason}` : '',
@@ -300,12 +302,12 @@ function rustSkeleton(plan: InvariantProbePlan, targets: InvariantTarget[], setu
 function skeletonForPlan(plan: InvariantProbePlan, targets: InvariantTarget[], setupHints: ProbeSetupHints): { filename: string; content: string } {
   const base = slugify(plan.id);
   if (plan.runner === 'foundry') {
-    return { filename: `${base}.t.sol`, content: solSkeleton(plan, targets, setupHints) };
+    return { filename: `${base}.blueprint.sol`, content: solSkeleton(plan, targets, setupHints) };
   }
   if (plan.runner === 'cargo' || plan.runner === 'anchor') {
-    return { filename: `${base}.rs`, content: rustSkeleton(plan, targets, setupHints) };
+    return { filename: `${base}.blueprint.rs`, content: rustSkeleton(plan, targets, setupHints) };
   }
-  return { filename: `${base}.test.ts`, content: tsSkeleton(plan, targets, setupHints) };
+  return { filename: `${base}.blueprint.ts`, content: tsSkeleton(plan, targets, setupHints) };
 }
 
 export async function materializeInvariantProbePlans(
@@ -335,6 +337,7 @@ export async function materializeInvariantProbePlans(
       runner: plan.runner,
       files: [mdPath, skeletonPath],
       executable: false,
+      artifactKind: 'non-executable-blueprint',
       reason: `${plan.reason} [NON-EXECUTABLE BLUEPRINT: target-specific setup and assertions are required]`,
     });
   }

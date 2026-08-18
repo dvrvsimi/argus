@@ -30,6 +30,7 @@ export {
   attachProviderFailure,
   classifyErrorKind,
   classifyProviderError,
+  contentFilterFailureFromResult,
   errorFromFailure,
   extractProviderFailure,
   providerFailureKindDefaults,
@@ -52,6 +53,23 @@ export { AnthropicProvider } from './anthropic.js';
 export { OpenAIProvider } from './openai.js';
 export { CodexProvider } from './codex.js';
 export { ClaudeDirectProvider } from './claude-direct.js';
+export { KimiProvider } from './kimi.js';
+export {
+  KimiContentFilterError,
+  KimiProviderError,
+  classifyKimiError,
+  isKimiRetryable,
+} from './kimi-errors.js';
+export {
+  defaultKimiModel,
+  inferKimiSurface,
+  kimiLane,
+  kimiRoleCeiling,
+  loadKimiConfig,
+  supportedKimiModels,
+  type KimiProviderConfig,
+  type KimiSurface,
+} from './kimi-config.js';
 export {
   isPolicyRefusalReason,
   isPolicyRefusalStopReason,
@@ -62,6 +80,7 @@ export {
 // Router
 export {
   ModelRouter,
+  getGlobalRouterSnapshot,
   getRouter,
   resetRouter,
   loadConfigFromEnv,
