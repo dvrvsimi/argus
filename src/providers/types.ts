@@ -228,7 +228,7 @@ export interface ModelProvider {
 
 // ─── Provider Role ──────────────────────────────────────────────────────────
 
-export type ProviderRole = 'recon' | 'hunter' | 'falsifier' | 'validator';
+export type ProviderRole = 'recon' | 'hunter' | 'meta_hunter' | 'falsifier' | 'validator';
 
 // ─── Router Configuration ───────────────────────────────────────────────────
 

@@ -2,7 +2,7 @@
  * Model Router
  *
  * Routes agent calls to the appropriate provider based on:
- * - Role (recon, hunter, falsifier, validator)
+ * - Role (recon, hunter, meta-hunter, falsifier, validator)
  * - Model name (claude-*, gpt-*, o3-*, etc.)
  * - Configuration overrides
  */

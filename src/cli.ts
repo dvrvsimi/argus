@@ -16,15 +16,17 @@
  */
 
 import 'dotenv/config';
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { resolve } from 'path';
-import { existsSync } from 'fs';
+import { stat } from 'fs/promises';
 import chalk from 'chalk';
-import { getRouter, loadConfigFromEnv } from './providers/index.js';
-import type { ProviderName } from './providers/index.js';
-import { buildAuditOptions } from './cli-options.js';
+import { AUDIT_EFFORTS, buildAuditOptions, PROVIDER_NAMES } from './cli-options.js';
 
 const program = new Command();
+
+function providerOption(flags: string, description: string): Option {
+  return new Option(flags, description).choices([...PROVIDER_NAMES]);
+}
 
 program
   .name('argus')
@@ -41,14 +43,22 @@ program
   .option('--include <glob...>', 'Include only files matching glob(s) relative to the target repo')
   .option('--exclude <glob...>', 'Exclude files matching glob(s) relative to the target repo')
   .option('-i, --immunefi <url>', 'Immunefi bounty URL (fetches scope automatically)')
-  .option('-p, --provider <name>', 'Model provider (auto, anthropic, claude-direct, openai, codex, kimi)', 'auto')
-  .option('-e, --effort <level>', 'Audit effort (fast, balanced, thorough)', 'balanced')
+  .addOption(providerOption('-p, --provider <name>', 'Default model provider for this audit').default('auto'))
+  .addOption(new Option('-e, --effort <level>', 'Audit depth profile')
+    .choices([...AUDIT_EFFORTS])
+    .default('balanced'))
   .option('-m, --model <name>', 'Override the default model for all phases')
   .option('--recon-model <name>', 'Override the recon model')
   .option('--hunter-model <name>', 'Override the standard hunter model')
   .option('--hunter-adversarial-model <name>', 'Override the adversarial hunter model')
+  .option('--meta-hunter-model <name>', 'Override the chain/path meta-hunter model')
   .option('--falsifier-model <name>', 'Override the falsifier model')
   .option('--validator-model <name>', 'Override the validator model')
+  .addOption(providerOption('--recon-provider <name>', 'Override the provider for recon'))
+  .addOption(providerOption('--hunter-provider <name>', 'Override the provider for standard hunters'))
+  .addOption(providerOption('--meta-hunter-provider <name>', 'Override the provider for all meta-hunters'))
+  .addOption(providerOption('--falsifier-provider <name>', 'Override the provider for falsification'))
+  .addOption(providerOption('--validator-provider <name>', 'Override the provider for validation'))
   .option('--refusal-fallback', 'Allow one cross-provider retry after a policy refusal')
   .option('--provider-fallback', 'Allow fallback from an explicitly selected provider')
   .option('--provider-attempts <number>', 'Maximum physical attempts per provider for retryable failures')
@@ -64,34 +74,11 @@ program
   .action(async (path: string, options) => {
     const absolutePath = resolve(path);
 
-    if (!existsSync(absolutePath)) {
-      console.error(chalk.red(`Error: Path does not exist: ${absolutePath}`));
+    const targetStat = await stat(absolutePath).catch(() => null);
+    if (!targetStat?.isDirectory()) {
+      console.error(chalk.red(`Error: Path does not exist or is not a directory: ${absolutePath}`));
       process.exit(1);
     }
-
-    // Configure provider if specified. Commander always supplies the default,
-    // so make every explicit/default provider value override stale env state.
-    if (options.provider) {
-      const provider = String(options.provider) as ProviderName;
-      const envConfig = loadConfigFromEnv();
-      getRouter({
-        ...envConfig,
-        defaultProvider: provider,
-      });
-      if (provider === 'auto') {
-        process.env.ARGUS_PROVIDER = 'auto';
-      } else {
-        process.env.ARGUS_PROVIDER = provider;
-      }
-      process.env.ARGUS_USE_ROUTER = 'true';
-    }
-
-    if (typeof options.model === 'string') process.env.ARGUS_MODEL = options.model;
-    if (typeof options.reconModel === 'string') process.env.ARGUS_RECON_MODEL = options.reconModel;
-    if (typeof options.hunterModel === 'string') process.env.ARGUS_HUNTER_MODEL = options.hunterModel;
-    if (typeof options.hunterAdversarialModel === 'string') process.env.ARGUS_HUNTER_ADVERSARIAL_MODEL = options.hunterAdversarialModel;
-    if (typeof options.falsifierModel === 'string') process.env.ARGUS_FALSIFIER_MODEL = options.falsifierModel;
-    if (typeof options.validatorModel === 'string') process.env.ARGUS_VALIDATOR_MODEL = options.validatorModel;
     if (typeof options.verdictStore === 'string') process.env.ARGUS_VERDICT_STORE = resolve(options.verdictStore);
 
     // Dynamic import to avoid loading heavy dependencies until needed

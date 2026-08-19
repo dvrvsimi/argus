@@ -1,10 +1,14 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { writeAuditOutputs } from '../../src/report/output.js';
+import {
+  planAuditCrashTracePath,
+  planAuditOutputPaths,
+  writeAuditOutputs,
+} from '../../src/report/output.js';
 import { listKnownReportJsonPaths, listRegisteredAuditArtifacts } from '../../src/report/registry.js';
 import type { Tracer } from '../../src/trace/tracer.js';
 import {
@@ -63,6 +67,74 @@ describe('report output registry', () => {
 
     expect(await readFile(outputs.markdownPath, 'utf-8')).toContain('# Audit report');
     expect((await listKnownReportJsonPaths()).sort()).toContain(outputPath);
+  });
+
+  it('derives a distinct crash trace for extensionless and known-suffix outputs', () => {
+    const extensionless = join(runtimeRoot, 'custom', 'audit-output');
+    expect(planAuditCrashTracePath('audit-crash', extensionless))
+      .toBe(`${extensionless}.crash-trace.json`);
+    expect(planAuditCrashTracePath('audit-crash', `${extensionless}.markdown`))
+      .toBe(`${extensionless}.crash-trace.json`);
+    expect(planAuditCrashTracePath('audit-crash', `${extensionless}.trace.json`))
+      .toBe(`${extensionless}.crash-trace.json`);
+    expect(planAuditCrashTracePath('audit-crash', extensionless)).not.toBe(extensionless);
+  });
+
+  it('publishes no output files when staging the trace fails', async () => {
+    const outputPath = join(runtimeRoot, 'staging-failure', 'audit-output');
+    const planned = planAuditOutputPaths('audit-stage-failure', outputPath);
+    const tracer = {
+      flush: vi.fn(async () => { throw new Error('synthetic trace failure'); }),
+      clear: vi.fn(),
+    } as unknown as Tracer;
+
+    await expect(writeAuditOutputs({
+      auditId: 'audit-stage-failure',
+      outputPath,
+      markdown: '# should not publish',
+      jsonReport: { audit_id: 'audit-stage-failure' },
+      metrics: { ok: false },
+      tracer,
+    })).rejects.toThrow('synthetic trace failure');
+
+    for (const path of Object.values(planned)) {
+      await expect(stat(path)).rejects.toThrow();
+    }
+    expect(tracer.clear).not.toHaveBeenCalled();
+  });
+
+  it('restores an existing artifact set when registry commit fails', async () => {
+    const outputPath = join(runtimeRoot, 'rollback', 'audit-output');
+    const planned = planAuditOutputPaths('audit-rollback', outputPath);
+    await mkdir(join(runtimeRoot, 'rollback'), { recursive: true });
+    const prior = new Map<string, string>();
+    for (const [name, path] of Object.entries(planned)) {
+      const content = `prior-${name}`;
+      prior.set(path, content);
+      await writeFile(path, content, 'utf-8');
+    }
+
+    const blockedRuntimeRoot = join(runtimeRoot, 'not-a-directory');
+    await writeFile(blockedRuntimeRoot, 'block registry mkdir', 'utf-8');
+    process.env.ARGUS_RUNTIME_ROOT = blockedRuntimeRoot;
+    const tracer = {
+      flush: async (tracePath: string) => { await writeFile(tracePath, '{"new":true}', 'utf-8'); },
+      clear: vi.fn(),
+    } as unknown as Tracer;
+
+    await expect(writeAuditOutputs({
+      auditId: 'audit-rollback',
+      outputPath,
+      markdown: '# replacement',
+      jsonReport: { audit_id: 'audit-rollback' },
+      metrics: { ok: true },
+      tracer,
+    })).rejects.toThrow();
+
+    for (const path of Object.values(planned)) {
+      expect(await readFile(path, 'utf-8')).toBe(prior.get(path));
+    }
+    expect(tracer.clear).not.toHaveBeenCalled();
   });
 
   it('makes non-default report paths discoverable to MCP persisted-audit lookup', async () => {

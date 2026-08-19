@@ -24,15 +24,15 @@ import { randomUUID } from 'crypto';
 import chalk from 'chalk';
 
 // Engine
-import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, setRepositoryAccessPolicy, clearRepositoryAccessPolicy, type EffortLevel } from './engine/sdk-client.js';
+import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, setRepositoryAccessPolicy, clearRepositoryAccessPolicy, type EffortLevel, type ModelRole } from './engine/sdk-client.js';
 import { AttemptLedger, clearAttemptLedger, getAttemptLedger, setAttemptLedger, summarizeAttemptLedger, type ProviderExecutionSummary } from './providers/attempt-ledger.js';
 import { errorFromFailure, extractProviderFailure, refusalFailureFromResult } from './providers/outcomes.js';
 import { isPolicyRefusalReason, isPolicyRefusalStopReason } from './providers/refusal.js';
-import { getGlobalRouterSnapshot, getRouter, loadConfigFromEnv, type ProviderName } from './providers/index.js';
+import { getGlobalRouterSnapshot, getRouter, loadConfigFromEnv, type ProviderName, type ProviderRole } from './providers/index.js';
 
 // Tracing (Phase 1)
 import { Tracer } from './trace/tracer.js';
-import { ensureRuntimeScaffold, reportsDir, runtimePath } from './runtime/paths.js';
+import { ensureRuntimeScaffold, runtimePath } from './runtime/paths.js';
 import { getAuditRuntimeState, runWithAuditRuntimeState } from './runtime/audit-runtime-state.js';
 
 // Feedback (Phase 2)
@@ -52,7 +52,8 @@ import { CircuitBreaker } from './breaker/rules.js';
 import { buildAuditMetrics } from './metrics/tracker.js';
 import { MemoryStore } from './memory/store.js';
 import { AttackMemoryStore } from './memory/attack-memory.js';
-import { writeAuditOutputs } from './report/output.js';
+import { runPostRunMemoryIndexing } from './memory/post-run-indexing.js';
+import { planAuditCrashTracePath, writeAuditOutputs } from './report/output.js';
 import {
   buildAuditReportV3,
   deriveAuditCoverage,
@@ -1836,7 +1837,10 @@ export interface AuditOptions {
     refusalFallback?: boolean;
     providerFallback?: boolean;
     maxAttemptsPerProvider?: number;
+    providerOverrides?: Partial<Record<ProviderRole, ProviderName>>;
   };
+  /** Per-task model choices scoped to this audit invocation. */
+  modelOverrides?: Partial<Record<ModelRole, string>>;
   /** PoC generation options. */
   poc?: {
     rpcUrl: string;
@@ -2167,6 +2171,8 @@ export interface AuditResult {
   chain: ChainType;
   /** Files analyzed count. */
   filesAnalyzed: number;
+  /** Non-terminal failures from optional post-run indexing or maintenance. */
+  postRunWarnings: string[];
 }
 
 export async function audit(
@@ -2189,6 +2195,7 @@ export async function audit(
     accessPolicy: null,
     attemptLedger: null,
     providerState: new Map(),
+    modelOverrides: options?.modelOverrides,
   }, () => runAudit(repoPath, outputPath, options, auditId));
 }
 
@@ -4186,16 +4193,17 @@ async function runAudit(
     const jsonPath = outputArtifacts.jsonPath;
     const tracePath = outputArtifacts.tracePath;
 
-    const blackboard = await attackMemoryStore.updateBlackboardFromAudit({
+    const postRunMemory = await runPostRunMemoryIndexing({
+      enabled: memoryStorageEnabled,
       auditId,
       target: repoPath,
       candidates: coordResult.candidates,
       findings: enrichedFindings,
+      attackMemoryStore,
+      storageMemoryStore,
+      verdictStore,
+      log,
     });
-    if (memoryStorageEnabled) {
-      log(`[MEMORY] Blackboard updated: ${blackboard.still_smells.length} smells, ${blackboard.runtime_dependencies.length} runtime dependencies`);
-      await storageMemoryStore.syncFromReports(verdictStore);
-    }
 
     log(`\n${chalk.bold('═'.repeat(60))}`);
     log(chalk.bold(`AUDIT COMPLETE`));
@@ -4292,6 +4300,7 @@ async function runAudit(
       durationMs: Date.now() - startTime,
       chain: profile.chain,
       filesAnalyzed: loadedFiles.length,
+      postRunWarnings: postRunMemory.warnings,
     };
 
   } catch (err) {
@@ -4322,9 +4331,7 @@ async function runAudit(
       : '';
     const hasSpans = tracer.getSpanCount() > 0;
     if (hasSpans) {
-      const crashTracePath = outputPath
-        ? outputPath.replace(/\.\w+$/, '.crash-trace.json')
-        : join(reportsDir(), `${auditId}-crash-trace.json`);
+      const crashTracePath = planAuditCrashTracePath(auditId, outputPath);
       const crashTraceDir = resolve(dirname(crashTracePath));
       try {
         if (!existsSync(crashTraceDir)) {

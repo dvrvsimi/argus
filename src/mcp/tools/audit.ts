@@ -61,6 +61,18 @@ export async function getAuditFromCacheOrDisk(auditId: string): Promise<AuditCac
 
 export function mapMcpAuditArgsToOptions(args: {
   provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+  recon_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+  hunter_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+  meta_hunter_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+  falsifier_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+  validator_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+  model?: string;
+  recon_model?: string;
+  hunter_model?: string;
+  hunter_adversarial_model?: string;
+  meta_hunter_model?: string;
+  falsifier_model?: string;
+  validator_model?: string;
   chain?: 'evm' | 'solana' | 'stellar';
   scope?: string[];
   exclude?: string[];
@@ -77,6 +89,23 @@ export function mapMcpAuditArgsToOptions(args: {
   poc_work_dir?: string;
   poc_addresses?: Record<string, string>;
 }): AuditOptions {
+  const providerOverrides = {
+    ...(args.recon_provider ? { recon: args.recon_provider } : {}),
+    ...(args.hunter_provider ? { hunter: args.hunter_provider } : {}),
+    ...(args.meta_hunter_provider ? { meta_hunter: args.meta_hunter_provider } : {}),
+    ...(args.falsifier_provider ? { falsifier: args.falsifier_provider } : {}),
+    ...(args.validator_provider ? { validator: args.validator_provider } : {}),
+  };
+  const modelOverrides = {
+    ...((args.recon_model ?? args.model) ? { recon: args.recon_model ?? args.model! } : {}),
+    ...((args.hunter_model ?? args.model) ? { hunter: args.hunter_model ?? args.model! } : {}),
+    ...((args.hunter_adversarial_model ?? args.model)
+      ? { hunter_adversarial: args.hunter_adversarial_model ?? args.model! }
+      : {}),
+    ...((args.meta_hunter_model ?? args.model) ? { meta_hunter: args.meta_hunter_model ?? args.model! } : {}),
+    ...((args.falsifier_model ?? args.model) ? { falsifier: args.falsifier_model ?? args.model! } : {}),
+    ...((args.validator_model ?? args.model) ? { validator: args.validator_model ?? args.model! } : {}),
+  };
   const hasPocOption = args.rpc_url !== undefined
     || args.fork_block !== undefined
     || args.chain_id !== undefined
@@ -94,6 +123,8 @@ export function mapMcpAuditArgsToOptions(args: {
 
   return {
     provider: args.provider,
+    providerRouting: Object.keys(providerOverrides).length > 0 ? { providerOverrides } : undefined,
+    modelOverrides: Object.keys(modelOverrides).length > 0 ? modelOverrides : undefined,
     preferredChain: args.chain,
     scope: args.scope,
     exclude: args.exclude,
@@ -118,6 +149,14 @@ export function mapMcpAuditArgsToOptions(args: {
 
 // ─── Schema ─────────────────────────────────────────────────────────────────
 
+function providerOverrideSchema(role: string) {
+  return {
+    type: 'string' as const,
+    enum: ['auto', 'anthropic', 'claude-direct', 'openai', 'codex', 'kimi'],
+    description: `Provider override for ${role}; scoped to this audit.`,
+  };
+}
+
 const auditCodebaseSchema = {
   type: 'object' as const,
   properties: {
@@ -131,6 +170,18 @@ const auditCodebaseSchema = {
       default: 'auto',
       description: 'Model provider; auto uses credential-aware routing.',
     },
+    recon_provider: providerOverrideSchema('recon'),
+    hunter_provider: providerOverrideSchema('standard hunters'),
+    meta_hunter_provider: providerOverrideSchema('meta-hunters'),
+    falsifier_provider: providerOverrideSchema('falsification'),
+    validator_provider: providerOverrideSchema('validation'),
+    model: { type: 'string', description: 'Model override for every task role.' },
+    recon_model: { type: 'string', description: 'Model override for recon.' },
+    hunter_model: { type: 'string', description: 'Model override for standard hunters.' },
+    hunter_adversarial_model: { type: 'string', description: 'Model override for the adversarial hunter.' },
+    meta_hunter_model: { type: 'string', description: 'Model override for chain/path meta-hunters.' },
+    falsifier_model: { type: 'string', description: 'Model override for falsification.' },
+    validator_model: { type: 'string', description: 'Model override for validation.' },
     chain: {
       type: 'string',
       enum: ['evm', 'solana', 'stellar'],
@@ -199,6 +250,18 @@ Progress phases:
   async handler(args: {
     path: string;
     provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+    recon_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+    hunter_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+    meta_hunter_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+    falsifier_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+    validator_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+    model?: string;
+    recon_model?: string;
+    hunter_model?: string;
+    hunter_adversarial_model?: string;
+    meta_hunter_model?: string;
+    falsifier_model?: string;
+    validator_model?: string;
     chain?: 'evm' | 'solana' | 'stellar';
     scope?: string[];
     exclude?: string[];
@@ -263,6 +326,7 @@ Progress phases:
         chain: result.chain,
         files_analyzed: result.filesAnalyzed,
         cost_usd: result.totalCostUsd,
+        post_run_warnings: result.postRunWarnings,
         findings_summary: {
           total: result.findings.length,
           confirmed: confirmed.length,

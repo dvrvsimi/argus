@@ -33,6 +33,7 @@ export {
   contentFilterFailureFromResult,
   errorFromFailure,
   extractProviderFailure,
+  interruptedFailureFromResult,
   providerFailureKindDefaults,
   redactDiagnostics,
   refusalFailureFromResult,
@@ -55,6 +56,8 @@ export { CodexProvider } from './codex.js';
 export { ClaudeDirectProvider } from './claude-direct.js';
 export { KimiProvider } from './kimi.js';
 export {
+  KimiCircuitOpenError,
+  KimiConfigError,
   KimiContentFilterError,
   KimiProviderError,
   classifyKimiError,

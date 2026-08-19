@@ -1450,14 +1450,23 @@ export async function falsifyFinding(
       spanId,
     );
 
+    // A multi-turn provider may return completed prior work while the runner
+    // records the logical call as a typed coverage failure (for example, a
+    // later platform filter or transport interruption). Falsification must not
+    // parse that partial payload into a verdict.
+    const runnerRecord =
+      getAttemptLedger()?.getAll().filter((r) => r.callName === `falsify_${finding.id}`).at(-1);
+    if (runnerRecord?.outcome.kind === 'failed') {
+      throw errorFromFailure(runnerRecord.outcome.failure);
+    }
+
     if (isPolicyRefusalStopReason(result.stopReason)) {
       // Roadmap §2.4: throw a TYPED policy-refusal failure so the catch below
       // buckets the finding as unassessed/provider-refusal via the attached
       // ProviderFailure instead of message matching. Provider identity comes
       // from the attempt ledger record the runner wrote for this call.
       const falsifierProvider =
-        getAttemptLedger()?.getAll().filter((r) => r.callName === `falsify_${finding.id}`).at(-1)
-          ?.outcome.attempts.at(-1)?.provider ?? 'anthropic';
+        runnerRecord?.outcome.attempts.at(-1)?.provider ?? 'anthropic';
       const falsifierModel = resolveModelForRole('falsifier');
       const refusalFailure = refusalFailureFromResult(falsifierProvider, falsifierModel, result) ?? {
         kind: 'policy_refusal' as const,

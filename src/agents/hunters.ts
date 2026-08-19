@@ -447,7 +447,11 @@ export function buildConfig(hunterType: HunterType, chain: ChainType): HunterCon
   return {
     type: hunterType,
     promptPath: resolvePromptPath(hunterType, chain),
-    model: isAdversarial ? resolveModelForRole('hunter_adversarial') : resolveModelForRole('hunter'),
+    model: isAdversarial
+      ? resolveModelForRole('hunter_adversarial')
+      : isMeta
+        ? resolveModelForRole('meta_hunter')
+        : resolveModelForRole('hunter'),
     effort,
     isMeta,
   };

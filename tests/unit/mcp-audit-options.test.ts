@@ -39,4 +39,23 @@ describe('MCP audit option mapping', () => {
     expect(() => mapMcpAuditArgsToOptions({ rpc_url: 'https://rpc.example', fork_block: 1, chain_id: 0 }))
       .toThrow('positive safe integer');
   });
+
+  it('maps per-task provider and model choices into audit-scoped options', () => {
+    expect(mapMcpAuditArgsToOptions({
+      provider: 'kimi',
+      meta_hunter_provider: 'codex',
+      falsifier_provider: 'codex',
+      meta_hunter_model: 'gpt-5.6-sol',
+      falsifier_model: 'gpt-5.6-sol',
+    })).toMatchObject({
+      provider: 'kimi',
+      providerRouting: {
+        providerOverrides: { meta_hunter: 'codex', falsifier: 'codex' },
+      },
+      modelOverrides: {
+        meta_hunter: 'gpt-5.6-sol',
+        falsifier: 'gpt-5.6-sol',
+      },
+    });
+  });
 });

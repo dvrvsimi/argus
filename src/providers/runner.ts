@@ -51,6 +51,7 @@ import {
   classifyProviderError,
   contentFilterFailureFromResult,
   errorFromFailure,
+  interruptedFailureFromResult,
   providerFailureKindDefaults,
   refusalFailureFromResult,
 } from './outcomes.js';
@@ -349,10 +350,15 @@ export class ProviderCallRunner {
         };
 
         // A salvaged partial result can still carry completed tool-assisted
-        // work. Record the lane as a typed platform-filter failure while
-        // returning the partial payload to legacy callers for triage. Do not
-        // replay the whole call here; turn-level continuation is not safely
-        // portable across providers.
+        // work. Record the lane as a typed failure while returning the partial
+        // payload to legacy callers for triage. Do not replay the whole call;
+        // turn-level continuation is not safely portable across providers.
+        const interruption = interruptedFailureFromResult(providerName, attemptModel, result);
+        if (interruption) {
+          attempts.push({ ...attemptBase, outcome: 'failed', failure: interruption });
+          return finish({ kind: 'failed', failure: interruption, attempts }, result);
+        }
+
         const contentFilter = contentFilterFailureFromResult(providerName, attemptModel, result);
         if (contentFilter) {
           attempts.push({ ...attemptBase, outcome: 'failed', failure: contentFilter });

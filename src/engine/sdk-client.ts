@@ -140,6 +140,7 @@ const MODEL_ROLES = {
   // below). Per platform docs, xhigh is the best setting for agentic and
   // coding-heavy work and is what Claude Code uses internally.
   hunter_adversarial: 'claude-opus-4-7',
+  meta_hunter: 'claude-opus-4-7',
   validator: 'claude-sonnet-4-6',
   falsifier: 'claude-sonnet-4-6',
 } as const;
@@ -151,6 +152,7 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
     recon: 'claude-haiku-4-5-20251001',
     hunter: 'claude-sonnet-4-6',
     hunter_adversarial: 'claude-opus-4-7',
+    meta_hunter: 'claude-opus-4-7',
     validator: 'claude-sonnet-4-6',
     falsifier: 'claude-sonnet-4-6',
   },
@@ -158,6 +160,7 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
     recon: 'gpt-5-mini',
     hunter: 'gpt-5',
     hunter_adversarial: 'gpt-5',
+    meta_hunter: 'gpt-5',
     validator: 'gpt-5',
     falsifier: 'gpt-5',
   },
@@ -165,20 +168,23 @@ const PROVIDER_DEFAULT_MODELS: Record<Exclude<ProviderName, 'auto'>, Record<Mode
     recon: 'kimi-k3',
     hunter: 'kimi-k3',
     hunter_adversarial: 'kimi-k3',
+    meta_hunter: 'kimi-k3',
     validator: 'kimi-k3',
     falsifier: 'kimi-k3',
   },
   codex: {
     recon: 'gpt-5.4-mini',
     hunter: 'gpt-5.5',
-    hunter_adversarial: 'gpt-5.5',
+    hunter_adversarial: 'gpt-5.6-sol',
+    meta_hunter: 'gpt-5.6-sol',
     validator: 'gpt-5.5',
-    falsifier: 'gpt-5.5',
+    falsifier: 'gpt-5.6-sol',
   },
   'claude-direct': {
     recon: 'claude-haiku-4-5-20251001',
     hunter: 'claude-sonnet-4-6',
     hunter_adversarial: 'claude-opus-4-7',
+    meta_hunter: 'claude-opus-4-7',
     validator: 'claude-sonnet-4-6',
     falsifier: 'claude-sonnet-4-6',
   },
@@ -194,6 +200,7 @@ export const DEFAULT_EFFORT: Record<ModelRole, EffortLevel> = {
   recon: 'low',            // fast structural analysis, no deep reasoning needed
   hunter: 'high',          // SDK default — balanced
   hunter_adversarial: 'high',  // 'xhigh' truncated outputs on Opus 4.7 (Polygon run 0faba77d burned $4.20 producing 0 candidates from this hunter); 'high' is the SDK default and produces usable output. Restore xhigh only after confirming the response-token ceiling has been raised.
+  meta_hunter: 'high',     // composition starts at high; selected graph-heavy calls may raise this to max
   validator: 'high',       // SDK default
   falsifier: 'max',        // thoroughness is critical — must exhaust all checks
 } as const;
@@ -235,9 +242,10 @@ function pickSupportedCodexModel(role: ModelRole): string {
   const preferredByRole: Record<ModelRole, string[]> = {
     recon: ['gpt-5.4-mini', 'gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
     hunter: ['gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
-    hunter_adversarial: ['gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
+    hunter_adversarial: ['gpt-5.6-sol'],
+    meta_hunter: ['gpt-5.6-sol'],
     validator: ['gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
-    falsifier: ['gpt-5.5', 'gpt-5.4', 'gpt-5.3-codex-spark'],
+    falsifier: ['gpt-5.6-sol'],
   };
 
   for (const candidate of preferredByRole[role]) {
@@ -256,18 +264,26 @@ function modelRoleToProviderRole(role: ModelRole): ProviderRole {
     case 'validator':
       return 'validator';
     case 'hunter':
-    case 'hunter_adversarial':
       return 'hunter';
+    case 'hunter_adversarial':
+    case 'meta_hunter':
+      return 'meta_hunter';
   }
 }
 
-function getEnvModelOverride(role: ModelRole): string | undefined {
+function getModelOverride(role: ModelRole): string | undefined {
+  const auditOverride = getAuditRuntimeState()?.modelOverrides?.[role]?.trim();
+  if (auditOverride) return auditOverride;
   const specificKey = `ARGUS_${role.toUpperCase()}_MODEL`;
   return process.env[specificKey] ?? process.env.ARGUS_MODEL;
 }
 
 function kimiDefaultModelForRole(role: ModelRole): string {
-  const lane = role === 'hunter_adversarial' ? 'ADVERSARIAL' : role.toUpperCase();
+  const lane = role === 'hunter_adversarial'
+    ? 'ADVERSARIAL'
+    : role === 'meta_hunter'
+      ? 'COMPOSITION'
+      : role.toUpperCase();
   return process.env[`ARGUS_KIMI_MODEL_${lane}`]?.trim() || defaultKimiModel();
 }
 
@@ -275,14 +291,14 @@ function kimiDefaultModelForRole(role: ModelRole): string {
  * Resolve the concrete model name for a role.
  *
  * Precedence:
- * 1. Explicit role-specific env override (e.g. ARGUS_RECON_MODEL)
- * 2. Global env override (ARGUS_MODEL)
+ * 1. Audit-scoped role override supplied by CLI/MCP/API
+ * 2. Legacy role/global environment override
  * 3. Provider-aware default based on the active router configuration
- * 4. Anthropic default when routering is disabled
+ * 4. Anthropic default when routing is disabled
  */
 export function resolveModelForRole(role: ModelRole): string {
-  const envOverride = getEnvModelOverride(role);
-  if (envOverride) return envOverride;
+  const override = getModelOverride(role);
+  if (override) return override;
 
   if (!isRouterEnabled()) {
     return PROVIDER_DEFAULT_MODELS.anthropic[role];
@@ -563,6 +579,7 @@ export function isDirectModeEnabled(): boolean {
 function inferRole(callName: string): ProviderRole {
   const lower = callName.toLowerCase();
   if (lower.includes('recon') || lower.includes('synthesis')) return 'recon';
+  if (lower.includes('hunter') && lower.includes('meta')) return 'meta_hunter';
   if (lower.includes('hunter')) return 'hunter';
   if (lower.includes('falsif')) return 'falsifier';
   if (lower.includes('valid')) return 'validator';
@@ -613,12 +630,13 @@ function buildCallIntent(
 ): CallIntent {
   const role = providerRoleForCall(options);
   const lowerCallName = options.callName.toLowerCase();
-  const modelRole: ModelRole = role === 'hunter' && lowerCallName.includes('adversarial')
+  const modelRole: ModelRole =
+    (role === 'hunter' || role === 'meta_hunter') && lowerCallName.includes('adversarial')
     ? 'hunter_adversarial'
     : role;
   const explicitModel = lowerCallName.includes('poc')
-    ? process.env.ARGUS_POC_MODEL ?? getEnvModelOverride(modelRole)
-    : getEnvModelOverride(modelRole);
+    ? process.env.ARGUS_POC_MODEL ?? getModelOverride(modelRole)
+    : getModelOverride(modelRole);
   const modelSource = options.modelSource ?? (
     explicitModel !== undefined && explicitModel === options.model
       ? 'explicit'

@@ -28,6 +28,14 @@ describe('SDK client routing intent', () => {
     expect(providerRoleForCall({ callName: 'protocol-synthesis' })).toBe('recon');
   });
 
+  it('routes meta-hunter calls through their independent provider role', () => {
+    expect(providerRoleForCall({ callName: 'hunter_chain-hunter_meta_b0' })).toBe('meta_hunter');
+    expect(providerRoleForCall({
+      callName: 'hunter_adversarial_meta_b0',
+      providerRole: 'meta_hunter',
+    })).toBe('meta_hunter');
+  });
+
   it('treats missing custom-tool effect metadata as non-idempotent', () => {
     expect(sideEffectClassForCall({ customTools: [tool()] })).toBe('non-idempotent');
   });

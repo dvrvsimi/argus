@@ -178,6 +178,59 @@ describe('falsifier phase accounting (roadmap §2.4)', () => {
     expect(out.falsification?.unassessedReason).toBe('provider-error');
   });
 
+  it('does not parse a salvaged partial result when the runner recorded a failed call', async () => {
+    const ledger = new AttemptLedger();
+    setAttemptLedger(ledger);
+    try {
+      const failure: ProviderFailure = {
+        kind: 'transport',
+        provider: 'kimi',
+        model: 'kimi-k3',
+        message: 'provider interrupted after completed turns',
+        retryableSameProvider: false,
+        fallbackEligible: false,
+      };
+      const attempt: ProviderAttempt = {
+        attemptId: 'a-partial',
+        provider: 'kimi',
+        model: 'kimi-k3',
+        startedAt: new Date().toISOString(),
+        durationMs: 5,
+        outcome: 'failed',
+        routeReason: 'role-default',
+        failure,
+        toolEffectsCommitted: true,
+      };
+      ledger.record({
+        callId: 'call_partial',
+        callName: 'falsify_F-2b',
+        intent: {
+          role: 'falsifier',
+          providerMode: 'auto',
+          modelSource: 'role-default',
+          requirements: {},
+          sideEffectClass: 'non-idempotent',
+        },
+        startedAt: new Date().toISOString(),
+        durationMs: 5,
+        outcome: { kind: 'failed', failure, attempts: [attempt] },
+      });
+
+      agentCallBehavior = async () => baseAgentResult({
+        stopReason: 'transport_interrupted',
+        text: JSON.stringify({ verdict: 'confirmed', notes: 'partial answer must not become a verdict' }),
+      });
+
+      const tracer = new Tracer();
+      const out = await falsifyFinding(makeFinding(), falsificationCtx(), tracer, rootSpan(tracer));
+      expect(out.falsification?.status).toBe('unassessed');
+      expect(out.falsification?.unassessedReason).toBe('provider-error');
+      expect(out.falsification?.attempts[0]?.evidence).toContain('interrupted after completed turns');
+    } finally {
+      clearAttemptLedger();
+    }
+  });
+
   it('plain runtime error (no provider classification) stays validator-error', async () => {
     agentCallBehavior = async () => {
       throw new Error('unexpected local bug');
@@ -284,22 +337,22 @@ describe('falsifier phase accounting (roadmap §2.4)', () => {
     const ledger = new AttemptLedger();
     setAttemptLedger(ledger);
     try {
-      const failure: ProviderFailure = {
-        kind: 'rate_limit',
+      const failure: ProviderFailure & { kind: 'policy_refusal' } = {
+        kind: 'policy_refusal',
         provider: 'anthropic',
         model: 'claude-test',
-        message: '429',
-        retryableSameProvider: true,
-        fallbackEligible: true,
+        message: 'provider refused the request',
+        retryableSameProvider: false,
+        fallbackEligible: false,
       };
-      const failedAttempt = (id: string): ProviderAttempt => ({
+      const refusedAttempt = (id: string): ProviderAttempt => ({
         attemptId: id,
         provider: 'anthropic',
         model: 'claude-test',
         startedAt: new Date().toISOString(),
         durationMs: 5,
-        outcome: 'failed',
-        routeReason: 'retry-same-provider:rate_limit',
+        outcome: 'refused',
+        routeReason: 'refusal-fallback:test',
         failure,
         toolEffectsCommitted: false,
       });
@@ -315,7 +368,7 @@ describe('falsifier phase accounting (roadmap §2.4)', () => {
         },
         startedAt: new Date().toISOString(),
         durationMs: 10,
-        outcome: { kind: 'failed', failure, attempts: [failedAttempt('a1'), failedAttempt('a2')] },
+        outcome: { kind: 'refused', failure, attempts: [refusedAttempt('a1'), refusedAttempt('a2')] },
       });
 
       agentCallBehavior = async () => baseAgentResult({ stopReason: 'refusal', text: '' });
@@ -441,6 +494,21 @@ describe('hunter empty-output classification (roadmap §2.4)', () => {
       toolCalls: 0,
     });
     expect(parsed.outputStatus).toBe('truncated');
+  });
+
+  it('transport-interrupted partial output remains visible but degrades lane coverage', () => {
+    const parsed = parseDirectHunterFindings(
+      JSON.stringify({ findings: [], candidates: [] }),
+      'logic',
+      { stopReason: 'transport_interrupted', outputTokens: 20, toolCalls: 1 },
+    );
+    expect(parsed.outputStatus).toBe('provider-failure');
+    expect(parsed.normalizationWarnings.join(' ')).toContain('interrupted');
+
+    const empty = parseDirectHunterFindings('', 'logic', {
+      stopReason: 'transport_interrupted', outputTokens: 0, toolCalls: 1,
+    });
+    expect(empty.outputStatus).toBe('provider-failure');
   });
 
   it('empty text with stop_sequence or max_turns stop reasons → empty-suspicious', () => {

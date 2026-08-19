@@ -267,7 +267,9 @@ export class AnthropicProvider implements ModelProvider {
   }
 
   defaultModelForRole(role: import('./types.js').ProviderRole): string {
-    return role === 'recon' ? 'claude-haiku-4-5-20251001' : 'claude-sonnet-4-6';
+    if (role === 'recon') return 'claude-haiku-4-5-20251001';
+    if (role === 'meta_hunter') return 'claude-opus-4-7';
+    return 'claude-sonnet-4-6';
   }
 
   supportsStructuredOutput(): boolean { return true; }

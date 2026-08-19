@@ -61,7 +61,12 @@ import {
   analyzeArithmeticBoundaryFacts,
   type ArithmeticBoundaryFact,
 } from '../static-analysis/arithmetic-boundaries.js';
-import { agentCallAuto, type AgentCallResult, type EffortLevel } from '../engine/sdk-client.js';
+import {
+  agentCallAuto,
+  DEFAULT_EFFORT,
+  type AgentCallResult,
+  type EffortLevel,
+} from '../engine/sdk-client.js';
 import { isPolicyRefusalReason, isPolicyRefusalText } from '../providers/refusal.js';
 import { extractProviderFailure } from '../providers/outcomes.js';
 import { getAttemptLedger } from '../providers/attempt-ledger.js';
@@ -1008,6 +1013,8 @@ export function parseDirectHunterFindings(
   meta?: { stopReason?: string | null; outputTokens?: number; toolCalls?: number },
 ): ParsedHunterOutput {
   const contentFiltered = meta?.stopReason === 'content_filter' || meta?.stopReason === 'content-filter';
+  const providerInterrupted =
+    meta?.stopReason === 'transport_interrupted' || meta?.stopReason === 'transport-interrupted';
   if (meta?.stopReason === 'refusal' || isPolicyRefusalText(text)) {
     return {
       findings: [],
@@ -1026,6 +1033,17 @@ export function parseDirectHunterFindings(
         invalidCandidates: 0,
         normalizationWarnings: ['provider platform filtered this lane; no complete parseable output was available'],
         outputStatus: 'content-filter',
+      };
+    }
+    if (providerInterrupted) {
+      return {
+        findings: [],
+        candidates: [],
+        invalidCandidates: 0,
+        normalizationWarnings: [
+          'provider transport was interrupted after completed turns; no complete parseable terminal output was available',
+        ],
+        outputStatus: 'provider-failure',
       };
     }
     const likelyTruncated =
@@ -1063,6 +1081,11 @@ export function parseDirectHunterFindings(
   if (contentFiltered) {
     normalizationWarnings.push(
       'provider platform filtered a later turn; complete prior output was retained for triage and lane coverage remains degraded',
+    );
+  }
+  if (providerInterrupted) {
+    normalizationWarnings.push(
+      'provider transport was interrupted after completed turns; retained output requires triage and lane coverage remains degraded',
     );
   }
 
@@ -1106,7 +1129,9 @@ export function parseDirectHunterFindings(
       normalizationWarnings,
       outputStatus: contentFiltered
         ? 'content-filter'
-        : invalidCandidates > 0 ? 'partial-invalid' : 'ok',
+        : providerInterrupted
+          ? 'provider-failure'
+          : invalidCandidates > 0 ? 'partial-invalid' : 'ok',
     };
   } catch {
     const likelyTruncated =
@@ -1123,7 +1148,9 @@ export function parseDirectHunterFindings(
       ],
       outputStatus: contentFiltered
         ? 'content-filter'
-        : likelyTruncated ? 'truncated' : 'parse-failed',
+        : providerInterrupted
+          ? 'provider-failure'
+          : likelyTruncated ? 'truncated' : 'parse-failed',
     };
   }
 }
@@ -2430,34 +2457,27 @@ async function runMetaHunterCall(
   // because at `max` on Opus 4.7 the extended-thinking budget swallows
   // the output budget and the model exits before emitting structured JSON.
   //
-  //   - adversarial: 'high' — reasoning capacity is still substantial
-  //     (Opus 4.7) but the output budget is preserved. The hunter's job
-  //     is to compose adversarial attack chains, not exhaustive proof —
-  //     a smaller thinking budget is appropriate.
+  //   - adversarial: 'high' — reasoning capacity remains substantial on the
+  //     audit-selected provider while preserving output budget. The hunter's
+  //     job is composition, not exhaustive proof.
   //   - chain-hunter / path-hunter: 'max' kept — these genuinely benefit
   //     from deep synthesis of the relational graph and prior candidates;
   //     they tend to emit terse single-line citations so the output budget
   //     isn't strained the same way.
   //
-  // Override via ARGUS_META_HUNTER_EFFORT={low|medium|high|xhigh|max} as
-  // an escape hatch — applies to all meta types uniformly.
-  const envEffort = (process.env.ARGUS_META_HUNTER_EFFORT ?? '').toLowerCase();
-  const isValidEffort = (
-    e: string,
-  ): e is 'low' | 'medium' | 'high' | 'xhigh' | 'max' =>
-    e === 'low' || e === 'medium' || e === 'high' || e === 'xhigh' || e === 'max';
-  const effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' = isValidEffort(envEffort)
-    ? envEffort
-    : config.type === 'adversarial'
-      ? 'high'
-      : 'max';
+  // Configuration is audit-scoped rather than read from ambient environment.
+  // Graph-heavy chain/path composition retains max effort; adversarial and
+  // slot-graph composition use the high baseline so output remains available.
+  const effort = config.type === 'chain-hunter' || config.type === 'path-hunter'
+    ? 'max' as const
+    : DEFAULT_EFFORT.meta_hunter;
   let lastProgressLine = '';
   const onProgress = (phase: string, progress: number, message?: string) => {
     const normalized = Number.isFinite(progress) && progress > 0
       ? ` ${Math.round(progress * 100)}%`
       : '';
     const detail = message ? ` ${message}` : '';
-    const line = `[HUNTER ${config.type} meta b${batchIdx}][codex] ${phase}${normalized}${detail}`.trim();
+    const line = `[HUNTER ${config.type} meta b${batchIdx}] ${phase}${normalized}${detail}`.trim();
     if (line === lastProgressLine) return;
     lastProgressLine = line;
     console.log(line);
@@ -2548,6 +2568,7 @@ async function runMetaHunterCall(
         model: config.model,
         systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
         callName: `hunter_${config.type}_meta_b${batchIdx}`,
+        providerRole: 'meta_hunter',
         maxTurns: metaHunterMaxTurns(),
         effort,
         cwd: context.repoPath,

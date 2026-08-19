@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { AttemptLedger } from '../providers/attempt-ledger.js';
 import type { ModelRouter } from '../providers/router.js';
+import type { ModelRole } from '../engine/sdk-client.js';
 
 /**
  * Mutable state that belongs to exactly one audit. Keeping these bindings in
@@ -18,6 +19,8 @@ export interface AuditRuntimeState {
   attemptLedger?: AttemptLedger | null;
   /** Provider-private, audit-scoped state such as lane circuit breakers. */
   providerState?: Map<string, unknown>;
+  /** Per-task model choices supplied by this audit's caller, never ambient state. */
+  modelOverrides?: Partial<Record<ModelRole, string>>;
 }
 
 const auditRuntimeStorage = new AsyncLocalStorage<AuditRuntimeState>();

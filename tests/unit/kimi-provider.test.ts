@@ -9,12 +9,16 @@ import {
 import {
   classifyKimiError,
   isKimiRetryable,
+  KimiCircuitOpenError,
+  KimiConfigError,
   KimiContentFilterError,
   KimiProviderError,
 } from '../../src/providers/kimi-errors.js';
 import {
   applyKimiRepeatGuard,
+  boundKimiToolResult,
   buildKimiAssistantMessage,
+  detectKimiRefusal,
   estimateKimiCost,
   KimiLaneFilterCircuitBreaker,
   KimiProvider,
@@ -46,6 +50,8 @@ function config(overrides: Partial<KimiProviderConfig> = {}): KimiProviderConfig
     maxCompletionTokens: 16_384,
     idleTimeoutMs: 100,
     absoluteTimeoutMs: 5_000,
+    toolResultMaxBytes: 256 * 1024,
+    historyWarningBytes: 8 * 1024 * 1024,
     streaming: true,
     ...overrides,
   };
@@ -116,6 +122,15 @@ describe('Kimi configuration', () => {
     });
   });
 
+  it('needs only the membership secret for the default Kimi Code profile', () => {
+    expect(loadKimiConfig('falsifier', env({ KIMI_CODE_API_KEY: 'membership-key' }))).toMatchObject({
+      surface: 'kimi-code',
+      baseUrl: 'https://api.kimi.com/coding/v1',
+      model: 'k3',
+      maxCompletionTokens: 32_768,
+    });
+  });
+
   it('fails locally on missing credentials or cross-surface configuration', () => {
     expect(() => loadKimiConfig('hunter', env({}))).toThrow('MOONSHOT_API_KEY');
     expect(() => loadKimiConfig('hunter', env({
@@ -132,12 +147,17 @@ describe('Kimi configuration', () => {
   it('uses bounded lane ceilings and rejects invalid timeout ordering', () => {
     expect(kimiRoleCeiling('recon')).toBe(8_192);
     expect(kimiRoleCeiling('adversarial_hunter')).toBe(32_768);
+    expect(kimiRoleCeiling('meta_hunter')).toBe(32_768);
     expect(kimiRoleCeiling('poc_generation')).toBe(65_536);
     expect(() => loadKimiConfig('hunter', env({
       MOONSHOT_API_KEY: 'platform-key',
       ARGUS_KIMI_IDLE_TIMEOUT_MS: '1000',
       ARGUS_KIMI_ABSOLUTE_TIMEOUT_MS: '500',
     }))).toThrow('must be smaller');
+    expect(() => loadKimiConfig('hunter', env({
+      MOONSHOT_API_KEY: 'platform-key',
+      ARGUS_KIMI_TOOL_RESULT_MAX_BYTES: '128',
+    }))).toThrow('must be at least 1024');
   });
 
   it('reports availability only when the selected surface has its own credential', () => {
@@ -159,6 +179,21 @@ describe('Kimi configuration', () => {
       if (previousCodeKey === undefined) delete process.env.KIMI_CODE_API_KEY;
       else process.env.KIMI_CODE_API_KEY = previousCodeKey;
     }
+  });
+
+  it('classifies local configuration failures as fatal capability mismatches', () => {
+    let caught: unknown;
+    try {
+      loadKimiConfig('hunter', env({ ARGUS_KIMI_SURFACE: 'invalid' }));
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(KimiConfigError);
+    expect(new KimiProvider().classifyError?.(caught, 'kimi-k3')).toMatchObject({
+      kind: 'capability_mismatch',
+      retryableSameProvider: false,
+      fallbackEligible: false,
+    });
   });
 });
 
@@ -214,6 +249,46 @@ describe('Kimi error, effort, cost, and loop guards', () => {
     rate.record('recon', true);
     rate.record('recon', true);
     expect(rate.isOpen('recon')).toBe(true);
+  });
+
+  it('tracks circuit-blocked calls without changing provider filter samples', () => {
+    const circuit = new KimiLaneFilterCircuitBreaker();
+    circuit.record('hunter', true);
+    circuit.record('hunter', true);
+    const before = circuit.snapshot('hunter');
+    circuit.recordBlocked('hunter');
+    expect(circuit.snapshot('hunter')).toEqual({
+      ...before,
+      blockedByCircuit: before.blockedByCircuit + 1,
+    });
+    expect(circuit.snapshot('hunter')).toMatchObject({
+      filtered: 2,
+      total: 2,
+      consecutiveFiltered: 2,
+    });
+  });
+
+  it('bounds UTF-8 tool results with an explicit integrity marker', () => {
+    const bounded = boundKimiToolResult('αβγ'.repeat(200), 256);
+    expect(bounded.truncated).toBe(true);
+    expect(bounded.sentBytes).toBeLessThanOrEqual(256);
+    expect(bounded.originalBytes).toBeGreaterThan(bounded.sentBytes);
+    expect(bounded.text).toContain('Argus transport elided');
+    expect(bounded.text).toContain(bounded.sha256);
+  });
+
+  it('uses loose refusal text only when structured output is not active', () => {
+    const accumulator = {
+      reasoning: '',
+      content: '{"detail":"caller cannot repeat the operation"}',
+      refusal: null,
+      toolCalls: new Map(),
+      finishReason: 'stop',
+      usage: null,
+      completionId: 'completion-1',
+    };
+    expect(detectKimiRefusal(accumulator)).toBe('refusal');
+    expect(detectKimiRefusal(accumulator, { allowTextHeuristic: false })).toBeNull();
   });
 });
 
@@ -277,6 +352,134 @@ describe('Kimi provider transport', () => {
     expect(JSON.stringify(result.diagnostics)).not.toContain('exact thinking');
   });
 
+  it('always sends an explicit default effort', async () => {
+    const { client, bodies } = streamingClient([stream([
+      { id: 'completion-default-effort', choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] },
+    ])]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    await provider.call(options({ effort: undefined, maxTurns: 1 }));
+    expect(bodies[0]).toMatchObject({ reasoning_effort: 'high' });
+  });
+
+  it('does not misclassify schema-constrained JSON containing refusal-like prose', async () => {
+    const content = '{"detail":"the caller cannot repeat the operation"}';
+    const { client } = streamingClient([stream([
+      { id: 'completion-structured', choices: [{ delta: { content }, finish_reason: 'stop' }] },
+    ])]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const result = await provider.call(options({
+      maxTurns: 1,
+      outputSchema: { type: 'object', properties: { detail: { type: 'string' } }, required: ['detail'] },
+    }));
+    expect(result.text).toBe(content);
+    expect(result.stopReason).toBe('stop');
+  });
+
+  it('normalizes the Kimi length finish reason for coordinator truncation handling', async () => {
+    const { client } = streamingClient([stream([
+      { id: 'completion-length', choices: [{ delta: { content: '{"findings":[' }, finish_reason: 'length' }] },
+    ])]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const result = await provider.call(options({ maxTurns: 1 }));
+    expect(result.stopReason).toBe('max_tokens');
+    expect(result.diagnostics).toMatchObject({ completion_id: 'completion-length' });
+  });
+
+  it('fails closed when a tool-call finish contains no valid tool call', async () => {
+    const { client } = streamingClient([stream([
+      { id: 'completion-malformed-tool', choices: [{ delta: { tool_calls: [
+        { index: 0, id: 'call-without-name', function: { arguments: '{}' } },
+      ] }, finish_reason: 'tool_calls' }] },
+    ])]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    let caught: unknown;
+    try {
+      await provider.call(options());
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(KimiProviderError);
+    expect(extractProviderFailure(caught)).toMatchObject({
+      kind: 'schema_contract',
+      retryableSameProvider: false,
+      fallbackEligible: false,
+    });
+  });
+
+  it('fails closed on an empty terminal response', async () => {
+    const { client } = streamingClient([stream([
+      { id: 'completion-empty', choices: [{ delta: {}, finish_reason: 'stop' }] },
+    ])]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    let caught: unknown;
+    try {
+      await provider.call(options({ maxTurns: 1 }));
+    } catch (error) {
+      caught = error;
+    }
+    expect(extractProviderFailure(caught)).toMatchObject({ kind: 'schema_contract' });
+  });
+
+  it('surfaces only bounded diagnostics from an interrupted partial stream', async () => {
+    const partialThenFiltered = async function* (): AsyncIterable<unknown> {
+      yield {
+        id: 'completion-partial',
+        choices: [{ delta: {
+          reasoning_content: 'private reasoning',
+          content: 'partial',
+          tool_calls: [{ index: 0, id: 'call-1', function: { name: 'Inspect', arguments: '{"x":1}' } }],
+        } }],
+      };
+      throw { status: 400, error: { type: 'content_filter' }, message: 'filtered partial stream' };
+    };
+    const { client } = streamingClient([partialThenFiltered()]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    let caught: unknown;
+    try {
+      await provider.call(options({ maxTurns: 1 }));
+    } catch (error) {
+      caught = error;
+    }
+    const failure = extractProviderFailure(caught);
+    expect(failure?.diagnostics).toMatchObject({
+      partial_content_chars: 7,
+      partial_reasoning_chars: 17,
+      partial_tool_fragments: 1,
+      partial_tool_argument_chars: 7,
+      partial_completion_id: 'completion-partial',
+    });
+    expect(JSON.stringify(failure?.diagnostics)).not.toContain('private reasoning');
+    expect(JSON.stringify(failure?.diagnostics)).not.toContain('partial stream');
+  });
+
+  it('bounds tool results before the next request and reports transport sizes', async () => {
+    const tool: ToolDefinition = {
+      name: 'Inspect', description: 'inspect', inputSchema: { type: 'object' }, effect: 'read-only',
+      handler: async () => ({ content: [{ type: 'text', text: 'αβγ'.repeat(200) }] }),
+    };
+    const { client, bodies } = streamingClient([
+      stream([{ choices: [{ delta: { tool_calls: [
+        { index: 0, id: 'call-1', function: { name: 'Inspect', arguments: '{}' } },
+      ] }, finish_reason: 'tool_calls' }] }]),
+      stream([{ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }]),
+    ]);
+    const provider = new KimiProvider({
+      loadConfig: () => config({ toolResultMaxBytes: 256 }),
+      createClient: () => client,
+    });
+    const result = await provider.call(options({ tools: [tool] }));
+    const secondMessages = bodies[1].messages as Array<Record<string, unknown>>;
+    const transported = secondMessages.find((message) => message.role === 'tool')?.content;
+    expect(typeof transported === 'string' ? Buffer.byteLength(transported, 'utf8') : Infinity)
+      .toBeLessThanOrEqual(256);
+    expect(transported).toContain('Argus transport elided');
+    expect(result.diagnostics).toMatchObject({
+      tool_results_truncated: 1,
+      tool_result_sent_bytes: 256,
+      requests_dispatched: 2,
+    });
+  });
+
   it('salvages completed turns when a later stream is filtered', async () => {
     const tool: ToolDefinition = {
       name: 'Inspect', description: 'inspect', inputSchema: { type: 'object' }, effect: 'read-only',
@@ -297,7 +500,7 @@ describe('Kimi provider transport', () => {
     const result = await provider.call(options({ tools: [tool] }));
     expect(result.stopReason).toBe('content_filter');
     expect(result.toolCalls).toHaveLength(1);
-    expect(result.diagnostics).toMatchObject({ filtered_at_turn: 2, requests_made: 2 });
+    expect(result.diagnostics).toMatchObject({ filtered_at_turn: 2, requests_dispatched: 2 });
   });
 
   it('throws a typed failure when the first turn is filtered', async () => {
@@ -315,6 +518,43 @@ describe('Kimi provider transport', () => {
     expect(extractProviderFailure(caught)).toMatchObject({
       kind: 'content_filter', provider: 'kimi', retryableSameProvider: false,
     });
+  });
+
+  it('does not count local circuit rejection as another provider filter sample', async () => {
+    const filtered = () => (async function* (): AsyncIterable<unknown> {
+      throw { status: 400, error: { type: 'content_filter' }, message: 'filtered' };
+    })();
+    const { client } = streamingClient([filtered(), filtered()]);
+    const create = client.chat.completions.create as ReturnType<typeof vi.fn>;
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    await expect(provider.call(options())).rejects.toBeInstanceOf(KimiContentFilterError);
+    await expect(provider.call(options())).rejects.toBeInstanceOf(KimiContentFilterError);
+    let caught: unknown;
+    try {
+      await provider.call(options());
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(KimiCircuitOpenError);
+    expect(extractProviderFailure(caught)?.diagnostics).toMatchObject({ blocked_by_circuit: true });
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not dilute circuit samples with unrelated transport failures', async () => {
+    const filtered = () => (async function* (): AsyncIterable<unknown> {
+      throw { status: 400, error: { type: 'content_filter' }, message: 'filtered' };
+    })();
+    const networkFailure = (async function* (): AsyncIterable<unknown> {
+      throw new Error('fetch failed');
+    })();
+    const { client } = streamingClient([filtered(), networkFailure, filtered()]);
+    const create = client.chat.completions.create as ReturnType<typeof vi.fn>;
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    await expect(provider.call(options())).rejects.toBeInstanceOf(KimiContentFilterError);
+    await expect(provider.call(options())).rejects.toBeInstanceOf(KimiProviderError);
+    await expect(provider.call(options())).rejects.toBeInstanceOf(KimiContentFilterError);
+    await expect(provider.call(options())).rejects.toBeInstanceOf(KimiCircuitOpenError);
+    expect(create).toHaveBeenCalledTimes(3);
   });
 
   it('aborts a silent stream at the idle deadline', async () => {
@@ -378,6 +618,41 @@ describe('Kimi provider transport', () => {
     expect(run.result).toBe(partial);
   });
 
+  it('records a later transient interruption as degraded partial work without replay', async () => {
+    const tool: ToolDefinition = {
+      name: 'Inspect', description: 'inspect', inputSchema: { type: 'object' }, effect: 'read-only',
+      handler: async () => ({ content: [{ type: 'text', text: 'bounded evidence' }] }),
+    };
+    const interrupted = async function* (): AsyncIterable<unknown> {
+      throw { status: 503, message: 'temporarily unavailable' };
+    };
+    const { client } = streamingClient([
+      stream([{ choices: [{ delta: { tool_calls: [
+        { index: 0, id: 'call-1', function: { name: 'Inspect', arguments: '{}' } },
+      ] }, finish_reason: 'tool_calls' }] }]),
+      interrupted(),
+    ]);
+    const primary = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const router = new ModelRouter({ defaultProvider: 'kimi', maxAttemptsPerProvider: 4 });
+    router.register(primary);
+    const intent: CallIntent = {
+      role: 'hunter', providerMode: 'strict', requestedProvider: 'kimi',
+      requestedModel: 'kimi-k3', modelSource: 'explicit', requirements: {}, sideEffectClass: 'idempotent',
+    };
+    const run = await new ProviderCallRunner(router).runForResult(intent, options({ tools: [tool] }));
+    expect(run.outcome).toMatchObject({
+      kind: 'failed',
+      failure: { kind: 'provider_unavailable', retryableSameProvider: false, fallbackEligible: false },
+      attempts: [{ toolEffectsCommitted: true }],
+    });
+    expect(run.result).toMatchObject({
+      stopReason: 'transport_interrupted',
+      toolCalls: [{ toolName: 'Inspect' }],
+      diagnostics: { interrupted_at_turn: 2, interruption_kind: 'server' },
+    });
+    expect(client.chat.completions.create).toHaveBeenCalledTimes(2);
+  });
+
   it('fails over a first-turn filter once when provider fallback is explicitly enabled', async () => {
     const { client } = streamingClient([stream([
       { choices: [{ delta: {}, finish_reason: 'content_filter' }] },
@@ -426,7 +701,7 @@ describe('preserved-thinking message shape', () => {
   it('keeps byte-identical reasoning content in the assistant protocol message', () => {
     const message = buildKimiAssistantMessage({
       reasoning: '  exact\nbytes  ', content: '', refusal: null,
-      toolCalls: new Map(), finishReason: 'stop', usage: null, requestId: null,
+      toolCalls: new Map(), finishReason: 'stop', usage: null, completionId: null,
     });
     expect(message.reasoning_content).toBe('  exact\nbytes  ');
     expect(message.content).toBeNull();

@@ -465,3 +465,37 @@ export function contentFilterFailureFromResult(
     diagnostics: redactDiagnostics(result.diagnostics),
   };
 }
+
+/**
+ * Kimi can preserve completed tool-assisted turns when a later provider request
+ * is interrupted. The partial result remains available for human triage, but
+ * the logical call is a degraded coverage failure and must never be recorded as
+ * completed or replayed automatically.
+ */
+export function interruptedFailureFromResult(
+  provider: Exclude<ProviderName, 'auto'>,
+  model: string,
+  result: ModelCallResult,
+): ProviderFailure | null {
+  const normalizedStop = result.stopReason?.trim().toLowerCase().replace(/-/gu, '_');
+  if (normalizedStop !== 'transport_interrupted') return null;
+  const rawKind = result.diagnostics?.interruption_kind;
+  const kind: ProviderFailureKind = rawKind === 'rate_limit'
+    ? 'rate_limit'
+    : rawKind === 'server'
+      ? 'provider_unavailable'
+      : 'transport';
+  return {
+    kind,
+    provider,
+    model,
+    message: `Provider '${provider}' was interrupted after one or more completed turns`,
+    // Resuming requires a provider-aware continuation contract. Replaying the
+    // whole logical call here would repeat completed turns and tool effects.
+    retryableSameProvider: false,
+    fallbackEligible: false,
+    rawStopReason: result.stopReason,
+    rawProviderStatus: result.providerStatus ?? null,
+    diagnostics: redactDiagnostics(result.diagnostics),
+  };
+}

@@ -61,8 +61,9 @@ function registryEntriesDir(): string {
 }
 
 function stripKnownSuffix(path: string): string {
-  if (path.endsWith('.trace.json')) return path.slice(0, -'.trace.json'.length);
-  if (path.endsWith('.metrics.json')) return path.slice(0, -'.metrics.json'.length);
+  if (/\.crash-trace\.json$/iu.test(path)) return path.slice(0, -'.crash-trace.json'.length);
+  if (/\.trace\.json$/iu.test(path)) return path.slice(0, -'.trace.json'.length);
+  if (/\.metrics\.json$/iu.test(path)) return path.slice(0, -'.metrics.json'.length);
   return path.replace(/\.(md|markdown|json)$/i, '');
 }
 
@@ -178,6 +179,22 @@ export function planAuditOutputPaths(auditId: string, outputPath?: string): Audi
   return { markdownPath, jsonPath, tracePath, metricsPath };
 }
 
+/** Derive a crash-only trace sibling without ever reusing the caller's path. */
+export function planAuditCrashTracePath(auditId: string, outputPath?: string): string {
+  if (!outputPath) return join(reportsDir(), `${auditId}-crash-trace.json`);
+  return `${stripKnownSuffix(resolve(outputPath))}.crash-trace.json`;
+}
+
+interface StagedArtifact {
+  destination: string;
+  staged: string;
+  backup: string;
+}
+
+async function cleanPaths(paths: Iterable<string>): Promise<void> {
+  await Promise.all([...paths].map((path) => unlink(path).catch(() => {})));
+}
+
 export async function writeAuditOutputs(input: WriteAuditOutputInput): Promise<AuditOutputPaths> {
   const planned = planAuditOutputPaths(input.auditId, input.outputPath);
   const { markdownPath, jsonPath, tracePath, metricsPath } = planned;
@@ -186,30 +203,73 @@ export async function writeAuditOutputs(input: WriteAuditOutputInput): Promise<A
     await mkdir(outputDir, { recursive: true });
   }
 
-  await writeFileAtomically(markdownPath, input.markdown);
-  await writeFileAtomically(jsonPath, JSON.stringify(input.jsonReport, null, 2));
-  const traceTempPath = `${tracePath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    // Retain the in-memory trace until publication commits. If rename fails,
-    // the orchestrator's crash path can still flush the original spans.
-    await input.tracer.flush(traceTempPath, false);
-    await rename(traceTempPath, tracePath);
-    // Some embedders provide a minimal tracer-compatible test/adapter object;
-    // the concrete Tracer exposes clear(), while the optional call preserves
-    // compatibility with those existing structural implementations.
-    input.tracer.clear?.();
-  } catch (error) {
-    await unlink(traceTempPath).catch(() => {});
-    throw error;
-  }
-  await writeFileAtomically(metricsPath, JSON.stringify(input.metrics, null, 2));
-  await registerAuditArtifacts({
-    auditId: input.auditId,
+  const nonce = `${process.pid}.${randomUUID()}`;
+  const stagedArtifacts: StagedArtifact[] = [
     markdownPath,
     jsonPath,
     tracePath,
     metricsPath,
-  });
+  ].map((destination) => ({
+    destination,
+    staged: `${destination}.${nonce}.stage`,
+    backup: `${destination}.${nonce}.backup`,
+  }));
+  const [markdownArtifact, jsonArtifact, traceArtifact, metricsArtifact] = stagedArtifacts;
+
+  try {
+    // Prepare every artifact completely before publishing any destination.
+    await writeFileAtomically(markdownArtifact.staged, input.markdown);
+    await writeFileAtomically(jsonArtifact.staged, JSON.stringify(input.jsonReport, null, 2));
+    await input.tracer.flush(traceArtifact.staged, false);
+    await writeFileAtomically(metricsArtifact.staged, JSON.stringify(input.metrics, null, 2));
+  } catch (error) {
+    await cleanPaths(stagedArtifacts.map((artifact) => artifact.staged));
+    throw error;
+  }
+
+  const backedUp: StagedArtifact[] = [];
+  const published: StagedArtifact[] = [];
+  try {
+    // Preserve an existing output set so a failed commit can restore it.
+    for (const artifact of stagedArtifacts) {
+      if (!existsSync(artifact.destination)) continue;
+      await rename(artifact.destination, artifact.backup);
+      backedUp.push(artifact);
+    }
+    for (const artifact of stagedArtifacts) {
+      await rename(artifact.staged, artifact.destination);
+      published.push(artifact);
+    }
+
+    // Registry publication is the commit marker. Consumers never discover a
+    // partially published set because this happens only after all four files.
+    await registerAuditArtifacts({
+      auditId: input.auditId,
+      markdownPath,
+      jsonPath,
+      tracePath,
+      metricsPath,
+    });
+  } catch (error) {
+    const rollbackErrors: unknown[] = [];
+    for (const artifact of [...published].reverse()) {
+      await unlink(artifact.destination).catch((rollbackError) => rollbackErrors.push(rollbackError));
+    }
+    for (const artifact of [...backedUp].reverse()) {
+      await rename(artifact.backup, artifact.destination)
+        .catch((rollbackError) => rollbackErrors.push(rollbackError));
+    }
+    await cleanPaths(stagedArtifacts.map((artifact) => artifact.staged));
+    if (rollbackErrors.length > 0) {
+      throw new AggregateError([error, ...rollbackErrors], 'Audit artifact publication and rollback both failed');
+    }
+    throw error;
+  }
+
+  // Backups are no longer needed once the registry commit succeeds. Cleanup
+  // is best-effort because the authoritative destinations are now complete.
+  await cleanPaths(backedUp.map((artifact) => artifact.backup));
+  input.tracer.clear?.();
 
   return planned;
 }

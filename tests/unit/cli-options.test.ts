@@ -74,4 +74,38 @@ describe('cli audit options', () => {
     expect(() => buildAuditOptions({ providerAttempts: '0' }))
       .toThrow('--provider-attempts');
   });
+
+  it('rejects invalid provider and effort values instead of silently falling back', () => {
+    expect(() => buildAuditOptions({ provider: 'not-a-provider' })).toThrow('--provider must be one of');
+    expect(() => buildAuditOptions({ effort: 'extreme' })).toThrow('--effort must be one of');
+  });
+
+  it('keeps provider and model choices scoped to task roles', () => {
+    expect(buildAuditOptions({
+      provider: 'kimi',
+      effort: 'thorough',
+      metaHunterProvider: 'codex',
+      falsifierProvider: 'codex',
+      model: 'shared-model',
+      metaHunterModel: 'gpt-5.6-sol',
+      falsifierModel: 'gpt-5.6-sol',
+    })).toMatchObject({
+      provider: 'kimi',
+      effortProfile: 'thorough',
+      providerRouting: {
+        providerOverrides: {
+          meta_hunter: 'codex',
+          falsifier: 'codex',
+        },
+      },
+      modelOverrides: {
+        recon: 'shared-model',
+        hunter: 'shared-model',
+        hunter_adversarial: 'shared-model',
+        meta_hunter: 'gpt-5.6-sol',
+        falsifier: 'gpt-5.6-sol',
+        validator: 'shared-model',
+      },
+    });
+  });
 });

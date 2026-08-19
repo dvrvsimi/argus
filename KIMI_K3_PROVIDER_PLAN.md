@@ -66,14 +66,14 @@ The subscription route is attractive economically for personal coding use:
 
 Kimi Code quota refreshes weekly and also has a rolling five-hour limit. The published membership guidance describes roughly 300–1,200 requests per five-hour window depending on plan, with up to 30 concurrent streams. K3's `k3` 1M profile consumes approximately twice the membership quota of `k3-256k`.
 
-However, Kimi's current documentation creates a product-policy risk for a native Argus adapter:
+Kimi's documentation creates a product-policy consideration for distributing a native Argus adapter:
 
 - The Kimi Code benefit is described as personal-development access for terminal/IDE coding agents, not general product integration.
 - One official benefits page says use of Kimi Code keys in unlisted tools may be considered misuse.
 - The newer Kimi Code overview lists Kimi Code CLI, Claude Code, OpenCode, and Codex integrations, but does not name arbitrary custom clients.
 - Kimi requires third-party tools to retain their real client identity and says tampering with the User-Agent can suspend benefits.
 
-Therefore, technical compatibility is not sufficient authorization. Before enabling this route in a released Argus provider, obtain written confirmation from Kimi support that an Argus custom client may use the Kimi Code OpenAI-compatible endpoint with an honest Argus User-Agent. Do not impersonate Codex, Claude Code, Kimi Code, or another supported client.
+Argus is an operator-owned private tool and is not being distributed, so Kimi Code membership is the primary supported Kimi surface for local audits using the operator's own subscription key. A future decision to distribute Argus or offer third-party bring-your-own-key usage would reopen the product-policy question and should obtain written confirmation first. In every case, retain an honest Argus User-Agent and never impersonate Codex, Claude Code, Kimi Code, or another client.
 
 Official references:
 
@@ -217,6 +217,8 @@ if (sameSignature && sameResultHash) {
 ```
 
 This guard must not fire merely because the same tool is called again with changed arguments or because the second result contains new evidence.
+
+Oversized tool results are bounded in transport with prefix/suffix evidence, the original byte count, and a SHA-256 digest. The complete result is deliberately not persisted as a raw local artifact: callers should issue a narrower or paginated query. If recoverable spill storage is added later, expose it through an audit-scoped opaque handle with bounded reads and cleanup, never an unrestricted filesystem path.
 
 Do not enable Kimi's built-in web search in phase one. Kimi's documentation currently says it is being updated and is not recommended for near-term production use. Argus should retain its own evidence-aware acquisition paths.
 
@@ -384,32 +386,30 @@ If extracting the current provider creates too much regression risk, implement `
 
 ### 5.3 Provider configuration
 
-Recommended environment surface for the Open Platform profile:
+Environment files contain credentials only:
 
 ```bash
-ARGUS_PROVIDER=kimi
-MOONSHOT_API_KEY=...
-ARGUS_KIMI_BASE_URL=https://api.moonshot.ai/v1
-ARGUS_KIMI_MODEL=kimi-k3
-ARGUS_KIMI_MAX_COMPLETION_TOKENS=32768
+KIMI_CODE_API_KEY=...  # private membership surface
+# MOONSHOT_API_KEY=... # optional pay-per-token surface
 ```
 
 Rules:
 
-- `MOONSHOT_API_KEY` is the official Open Platform variable and should be the default credential source.
-- `ARGUS_KIMI_BASE_URL` defaults to the international endpoint. A mainland-China user must explicitly select `.cn`.
+- `KIMI_CODE_API_KEY` alone selects the membership endpoint and `k3` model namespace.
+- `MOONSHOT_API_KEY` is used only for deliberately selected Open Platform pay-per-token calls.
+- Provider, role, model, and effort choices are audit-scoped CLI/MCP/API options. Legacy non-secret environment overrides remain compatibility/debugging inputs, not normal `.env` configuration.
 - Validate the URL as HTTPS and allow only documented Kimi/Moonshot hosts by default. A separate explicit unsafe/custom-base flag would be required for proxies or self-hosted future weights.
 - Never fall back to `OPENAI_API_KEY`.
 - Never send `MOONSHOT_API_KEY` or any Kimi credential into target build/test subprocesses. Add it to the child-environment redaction tests.
 - Do not read Kimi Code OAuth tokens from `~/.kimi-code`.
 
-If the membership profile is later approved, keep its credentials and model namespace separate:
+Keep membership credentials and model selection separate. Environment files hold secrets only; provider/model selection belongs to the individual audit invocation:
 
 ```bash
-ARGUS_KIMI_PROFILE=code-membership
 KIMI_CODE_API_KEY=...
-ARGUS_KIMI_BASE_URL=https://api.kimi.com/coding/v1
-ARGUS_KIMI_MODEL=k3-256k
+
+# Example invocation; these values do not belong in .env:
+argus audit ./target --provider kimi --meta-hunter-provider codex --falsifier-provider codex
 ```
 
 Reject invalid profile/model combinations locally. For example, `kimi-k3` belongs to Open Platform while `k3` and `k3-256k` belong to Kimi Code.
@@ -420,14 +420,16 @@ Use the existing `openai` package with a Kimi-specific client instance:
 
 ```ts
 const client = new OpenAI({
-  apiKey: process.env.MOONSHOT_API_KEY,
+  apiKey: config.apiKey,
   baseURL: config.baseUrl,
   maxRetries: 0,
   defaultHeaders: {
-    'User-Agent': `argus-audit/${ARGUS_VERSION}`,
+    'User-Agent': 'argus-audit',
   },
 });
 ```
+
+The unversioned identity is deliberate until CLI, MCP, engine, and package metadata share one canonical build-version source. Once that source exists, use `argus-audit/<version>` everywhere rather than hardcoding another drifting version.
 
 Disable SDK retries because Argus already implements provider retries. Otherwise the OpenAI SDK's default retries can multiply each Argus attempt and unexpectedly exhaust Kimi RPM limits.
 
@@ -497,8 +499,11 @@ Normalize Kimi errors into stable categories:
 | `content_filter` | No automatic retry | explicit policy refusal/failure with request ID |
 | repeated identical tool loop | No after threshold | provider loop failure |
 | `finish_reason=length` | No silent continuation | incomplete output; controlled Partial Mode only if designed |
+| transient failure after completed tool turns | No whole-call replay | `transport_interrupted`; retain bounded partial work and mark coverage degraded |
 
 Use exponential backoff with jitter and cap attempts by elapsed time as well as count. Parse Kimi's rate-limit headers into diagnostics. Never retry a content filter by mutating or obfuscating the security-research prompt; record it as a provider policy failure so the coordinator can preserve pipeline integrity.
+
+`transport_interrupted` is an interim evidence-preservation contract: because returning the partial completes the adapter call, the runner intentionally does not retry or fall back. Revisit this path when runner-visible per-turn continuation exists; continuation must resume after the last committed turn without replaying tool effects.
 
 ### 5.8 Refusal and security-review behavior
 
@@ -704,16 +709,15 @@ Recommended rollout order:
 3. one hunter lane;
 4. adversarial hunter;
 5. falsifier only after preserved-thinking and refusal semantics are proven;
-6. opt-in full Kimi audit;
-7. reconsider default-provider status only after multiple real audits.
+6. explicit full Kimi audit selected per run;
+7. keep provider choice audit-scoped after multiple real audits rather than persisting it in `.env`.
 
-### Phase 6: optional membership or CLI profiles
+### Phase 6: private membership profile
 
-Proceed only after product-policy clarification.
-
-- Ask Kimi whether Argus is an allowed Kimi Code custom client.
-- If yes, document the approval boundary and use an honest Argus User-Agent.
-- Add distinct `code-membership` profile and `k3-256k`/`k3` model validation.
+- Use the operator's Kimi Code membership key for this private local tool.
+- Keep distribution or third-party key support out of scope unless separately decided.
+- Retain an honest Argus User-Agent.
+- Keep `k3-256k`/`k3` validation distinct from Open Platform's `kimi-k3`.
 - Treat weekly/five-hour quota errors separately from Open Platform balance errors.
 - Add a CLI-backed provider only if device OAuth is materially valuable and noninteractive output is stable.
 
@@ -747,9 +751,9 @@ No live API calls should run in the normal unit suite. Use an injected mock clie
 
 - `--provider kimi` selects Kimi.
 - Invalid provider names fail immediately.
-- `ARGUS_PROVIDER=kimi` loads correctly.
+- `--provider kimi` remains scoped to one audit and does not mutate ambient provider state.
 - role-specific overrides can mix Kimi with other providers.
-- `MOONSHOT_API_KEY` influences `auto` only at the documented priority.
+- Kimi credentials do not silently make Kimi the automatic provider for unrelated runs.
 - Kimi default models resolve for every role.
 
 ### 8.3 Stream contract tests
@@ -838,4 +842,3 @@ The Kimi integration is production-ready only when all of the following are true
 Implement K3 through the international Kimi Open Platform first, with `kimi-k3`, a dedicated `KimiProvider`, preserved-thinking Chat history, strict structured output, Argus-owned scoped tools, streaming, and provider-specific accounting. This route is technically straightforward, commercially intended for custom integrations, and compatible with Argus's current Node 20 runtime.
 
 Treat Kimi Code membership as a potentially cheaper personal-use option, not as the foundation of the provider. It is technically compatible and offers K3 from $19/month, with full 1M context from $39/month, but its supported-client language is too restrictive and inconsistent to assume a native Argus client is permitted. Resolve that question with Kimi before implementing the profile.
-

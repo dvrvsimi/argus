@@ -29,18 +29,14 @@ The CLI is only required if you want the interactive agent itself. For an Argus 
 2. Open the **Kimi Code Console → API Keys** page.
 3. Click **Create New API Key** (up to 5 keys per account).
 4. Copy it immediately — it is shown exactly once [^1][^2].
-5. Export it as an environment variable for Argus:
+5. Store it as the sole required Kimi entry in the ignored local `.env`:
 
 ```bash
 # Membership surface (your subscription)
-export KIMI_CODE_API_KEY="sk-..."
-export ARGUS_KIMI_BASE_URL="https://api.kimi.com/coding/v1"
-export ARGUS_KIMI_MODEL="k3"
+KIMI_CODE_API_KEY="sk-..."
 
 # Or: Open Platform surface (pay-as-you-go)
-export MOONSHOT_API_KEY="sk-..."
-export ARGUS_KIMI_BASE_URL="https://api.moonshot.ai/v1"
-export ARGUS_KIMI_MODEL="kimi-k3"
+# MOONSHOT_API_KEY="sk-..."
 ```
 
 Two membership details that matter for Argus:
@@ -48,12 +44,12 @@ Two membership details that matter for Argus:
 - **Your tier determines your context window.** `k3` is available to Moderato and above, but **Allegretto and above unlocks the full ~1M context window**; `k3-256k` (256K context) is available to Moderato and above with identical quality inside 256K [^4]. An "Allegro"-tier subscription maps to the Allegretto band — verify which model IDs your account actually exposes via `GET /coding/v1/models` before hardcoding.
 - **`k3` (1M) consumes roughly 2× the quota of `k3-256k`** per request [^4]. For a multi-agent pipeline running dozens of calls per audit, route context-light roles (validator, single-file hunters) to `k3-256k` and reserve `k3` for the composition/adversarial lanes that genuinely need cross-contract context.
 
-> **Policy risk for a released tool.** Kimi Code's custom-client policy is restrictive: the docs frame the membership API around listed tools and require retaining your real client identity. Prototyping Argus against your own key with an honest `User-Agent: argus-audit/<version>` is reasonable; shipping Argus with "bring your own Kimi Code key" as a documented feature should wait for written confirmation from Kimi support. The Open Platform surface has no such ambiguity — it exists for exactly this use case.
+> **Private-tool boundary.** This Argus installation is an operator-owned private tool, so the operator's Kimi Code membership is its primary Kimi surface for local testing. Distribution or third-party bring-your-own-key support is a separate future decision. Retain an honest Argus User-Agent in either case.
 
 ### 0.3 Recommended split
 
-- **Development / shadow runs:** Kimi Code membership (`k3-256k` first, `k3` for composition lanes) — flat-cost experimentation.
-- **Production / released Argus:** Open Platform (`kimi-k3`) — pay-as-you-go, no custom-client policy risk, no 5-hour quota window throttling a long audit.
+- **Private local runs:** Kimi Code membership (`k3-256k` for bounded tasks, `k3` where larger context is justified).
+- **Optional Open Platform:** `kimi-k3` only when the operator deliberately chooses pay-per-token usage.
 
 The provider below takes both as config; nothing else in the code differs.
 
@@ -61,21 +57,21 @@ The provider below takes both as config; nothing else in the code differs.
 
 ## Part 1 — Configuration and plumbing
 
-### 1.1 Environment variables
+### 1.1 Credentials and audit-scoped choices
 
 ```bash
-# Required (exactly one key, matching the base URL)
-MOONSHOT_API_KEY=...              # Open Platform
 KIMI_CODE_API_KEY=...             # Kimi Code membership
-
-# Optional overrides
-ARGUS_KIMI_BASE_URL=...           # default derived from which key is set
-ARGUS_KIMI_MODEL=...              # default: kimi-k3 (platform) or k3 (membership)
-ARGUS_KIMI_MAX_COMPLETION_TOKENS= # per-role override; see §2.3
-ARGUS_KIMI_IDLE_TIMEOUT_MS=120000
-ARGUS_KIMI_ABSOLUTE_TIMEOUT_MS=1800000   # 30 min; Kimi allows up to 2 h
-ARGUS_KIMI_STREAMING=true         # set false only for local debugging
+# MOONSHOT_API_KEY=...            # optional Open Platform pay-per-token key
 ```
+
+Provider and task choices are supplied per audit, for example:
+
+```bash
+argus audit ./target --provider kimi \
+  --meta-hunter-provider codex --falsifier-provider codex
+```
+
+Endpoint, streaming, timeout, output-ceiling, and history bounds have validated code defaults. Legacy non-secret environment overrides remain available for compatibility and isolated debugging, but they are not part of the normal `.env` surface.
 
 ### 1.2 Config loader with key/URL pairing assertion
 
@@ -773,9 +769,9 @@ for (const [role, route] of Object.entries(providerRoutes.roles)) {
 | 4 | Composition + slot-graph | Active | 1M-context value, cross-contract reasoning, `k3` quota burn rate |
 | 5 | Adversarial | Active, failover armed | The real content-filter measurement stage |
 | 6 | Falsifier | Active | Preserved Thinking under maximum-effort adversarial review |
-| 7 | Full audit | Opt-in flag only | End-to-end; compare against Claude-run baseline on the same corpus |
+| 7 | Full audit | Explicit per-run provider selection | End-to-end; compare against another provider on the same synthetic/authorized corpus |
 
-Promotion criteria per stage: filter rate per lane, scoped-vulnerability recall vs. baseline, false-positive rate after falsification, evidence-citation correctness, cost/quota per confirmed finding. Do not make Kimi the default provider at the end of this; "opt-in, measured, failover-armed" is the steady state.
+Promotion criteria per stage: filter rate per lane, scoped-vulnerability recall vs. baseline, false-positive rate after falsification, evidence-citation correctness, cost/quota per confirmed finding. Provider selection remains explicit and audit-scoped; `.env` contains credentials, not a permanent provider choice.
 
 ### 5.3 Test checklist
 

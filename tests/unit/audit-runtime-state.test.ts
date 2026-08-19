@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   clearRepositoryAccessPolicy,
   getRepositoryAccessPolicy,
+  resolveModelForRole,
   setRepositoryAccessPolicy,
 } from '../../src/engine/sdk-client.js';
 import {
@@ -54,5 +55,67 @@ describe('per-audit async runtime state', () => {
       run('audit-a', 'openai', '/tmp/argus-a'),
       run('audit-b', 'codex', '/tmp/argus-b'),
     ]);
+  });
+
+  it('isolates per-task model overrides across concurrent audits', async () => {
+    const run = (auditId: string, model: string) => runWithAuditRuntimeState({
+      auditId,
+      routerEnabled: true,
+      modelOverrides: { meta_hunter: model },
+    }, async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      expect(resolveModelForRole('meta_hunter')).toBe(model);
+    });
+
+    await Promise.all([
+      run('audit-model-a', 'gpt-5.6-sol'),
+      run('audit-model-b', 'k3-256k'),
+    ]);
+  });
+
+  it('uses GPT-5.6 for Codex meta-hunter and falsifier task defaults', async () => {
+    const previousMeta = process.env.ARGUS_META_HUNTER_MODEL;
+    const previousFalsifier = process.env.ARGUS_FALSIFIER_MODEL;
+    const previousGlobal = process.env.ARGUS_MODEL;
+    try {
+      delete process.env.ARGUS_META_HUNTER_MODEL;
+      delete process.env.ARGUS_FALSIFIER_MODEL;
+      delete process.env.ARGUS_MODEL;
+      await runWithAuditRuntimeState({ auditId: 'audit-codex-models', routerEnabled: true }, async () => {
+        getRouter({ defaultProvider: 'codex' });
+        expect(resolveModelForRole('meta_hunter')).toBe('gpt-5.6-sol');
+        expect(resolveModelForRole('falsifier')).toBe('gpt-5.6-sol');
+      });
+    } finally {
+      if (previousMeta === undefined) delete process.env.ARGUS_META_HUNTER_MODEL;
+      else process.env.ARGUS_META_HUNTER_MODEL = previousMeta;
+      if (previousFalsifier === undefined) delete process.env.ARGUS_FALSIFIER_MODEL;
+      else process.env.ARGUS_FALSIFIER_MODEL = previousFalsifier;
+      if (previousGlobal === undefined) delete process.env.ARGUS_MODEL;
+      else process.env.ARGUS_MODEL = previousGlobal;
+    }
+  });
+
+  it('resolves adversarial models from the meta-hunter provider override', async () => {
+    const previousAdversarial = process.env.ARGUS_HUNTER_ADVERSARIAL_MODEL;
+    const previousGlobal = process.env.ARGUS_MODEL;
+    try {
+      delete process.env.ARGUS_HUNTER_ADVERSARIAL_MODEL;
+      delete process.env.ARGUS_MODEL;
+      await runWithAuditRuntimeState({ auditId: 'audit-mixed-models', routerEnabled: true }, async () => {
+        getRouter({
+          defaultProvider: 'kimi',
+          providerOverrides: { meta_hunter: 'codex', falsifier: 'codex' },
+        });
+        expect(resolveModelForRole('hunter_adversarial')).toBe('gpt-5.6-sol');
+        expect(resolveModelForRole('meta_hunter')).toBe('gpt-5.6-sol');
+        expect(resolveModelForRole('falsifier')).toBe('gpt-5.6-sol');
+      });
+    } finally {
+      if (previousAdversarial === undefined) delete process.env.ARGUS_HUNTER_ADVERSARIAL_MODEL;
+      else process.env.ARGUS_HUNTER_ADVERSARIAL_MODEL = previousAdversarial;
+      if (previousGlobal === undefined) delete process.env.ARGUS_MODEL;
+      else process.env.ARGUS_MODEL = previousGlobal;
+    }
   });
 });

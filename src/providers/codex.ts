@@ -1214,7 +1214,9 @@ export class CodexProvider implements ModelProvider {
   }
 
   defaultModelForRole(role: import('./types.js').ProviderRole): string {
-    return role === 'recon' ? 'gpt-5.4-mini' : 'gpt-5.5';
+    if (role === 'recon') return 'gpt-5.4-mini';
+    if (role === 'meta_hunter' || role === 'falsifier') return 'gpt-5.6-sol';
+    return 'gpt-5.5';
   }
 
   supportsStructuredOutput(): boolean { return true; }
