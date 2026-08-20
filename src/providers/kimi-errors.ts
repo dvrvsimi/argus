@@ -2,6 +2,7 @@ export type KimiErrorKind =
   | 'content_filter'
   | 'config'
   | 'protocol'
+  | 'invalid_request'
   | 'context_length'
   | 'rate_limit'
   | 'quota_exhausted'
@@ -170,8 +171,17 @@ export function classifyKimiError(err: unknown): KimiProviderError {
   if (status !== undefined && status >= 500) {
     return preservePartial(new KimiProviderError('server', message, status, requestId), err);
   }
-  if (/ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|idle timeout/i.test(message)) {
+  if (
+    status === 408 ||
+    /ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|idle timeout|connection error|request timed out/i.test(message)
+  ) {
     return preservePartial(new KimiProviderError('network', message, status, requestId), err);
+  }
+  if (
+    status === 400 ||
+    /invalid[_ -]?request|bad request|unsupported (?:parameter|value)/i.test(combined)
+  ) {
+    return preservePartial(new KimiProviderError('invalid_request', message, status, requestId), err);
   }
   return preservePartial(new KimiProviderError('unknown', message, status, requestId), err);
 }

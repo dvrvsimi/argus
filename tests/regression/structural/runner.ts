@@ -14,6 +14,7 @@
  */
 
 import { readFile, readdir } from 'fs/promises';
+import type { Dirent } from 'node:fs';
 import { dirname, join, resolve, relative } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -123,7 +124,7 @@ async function loadFixtureFiles(fixtureDir: string): Promise<Map<string, string>
 }
 
 async function walk(dir: string, visit: (absPath: string) => Promise<void>): Promise<void> {
-  let entries: Awaited<ReturnType<typeof readdir>>;
+  let entries: Dirent<string>[];
   try {
     entries = await readdir(dir, { withFileTypes: true });
   } catch {

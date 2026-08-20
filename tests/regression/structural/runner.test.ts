@@ -16,7 +16,6 @@ describe('structural regression suite', () => {
 
     if (failures.length > 0) {
       // Emit a readable failure block before failing the test.
-      // eslint-disable-next-line no-console
       console.error('Regression assertions failed:\n' + failures.join('\n'));
     }
 

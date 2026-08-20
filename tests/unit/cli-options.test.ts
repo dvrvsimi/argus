@@ -54,10 +54,16 @@ describe('cli audit options', () => {
   });
 
   it('maps explicit recon and slot-graph controls', () => {
-    expect(buildAuditOptions({ reconNarrow: true, slotGraphRefresh: true, executeTarget: true })).toMatchObject({
+    expect(buildAuditOptions({
+      reconNarrow: true,
+      slotGraphRefresh: true,
+      executeTarget: true,
+      verdictStore: 'tmp/verdicts.json',
+    })).toMatchObject({
       reconNarrow: true,
       slotGraphRefresh: true,
       allowTargetExecution: true,
+      verdictStorePath: resolve('tmp/verdicts.json'),
     });
   });
 
@@ -78,6 +84,15 @@ describe('cli audit options', () => {
   it('rejects invalid provider and effort values instead of silently falling back', () => {
     expect(() => buildAuditOptions({ provider: 'not-a-provider' })).toThrow('--provider must be one of');
     expect(() => buildAuditOptions({ effort: 'extreme' })).toThrow('--effort must be one of');
+  });
+
+  it('preserves the CLI provider choice as audit-scoped configuration', () => {
+    // Commander supplies `auto` when the flag is omitted. The option builder
+    // must carry that explicit per-audit choice without consulting ambient env.
+    expect(buildAuditOptions({}).provider).toBeUndefined();
+    expect(buildAuditOptions({ effort: 'balanced', provider: 'auto' }).provider).toBe('auto');
+    expect(buildAuditOptions({ provider: 'auto' }).provider).toBe('auto');
+    expect(buildAuditOptions({ provider: 'kimi' }).provider).toBe('kimi');
   });
 
   it('keeps provider and model choices scoped to task roles', () => {

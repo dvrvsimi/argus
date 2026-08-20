@@ -228,19 +228,15 @@ describe('whole-repo policy: excluded paths pruned via ignore globs', () => {
     }
   });
 
-  it('glob prunes excluded files up front (never enumerated by rg)', async () => {
+  it('rejects whole-repository globbing without an explicit source directory', async () => {
     const root = await makeRepo();
     const policy = buildRepositoryAccessPolicy(root, null, new Set(['secret/Owner.sol']));
     const globTool = toolByName(createScopedFileTools(policy), 'Glob');
 
     const result = await globTool.handler({ pattern: '**/*.sol' });
 
-    expect(result.content[0].text).toContain('src/A.sol');
-    expect(result.content[0].text).not.toContain('secret/Owner.sol');
-    const searchCalls = ripGrepCalls.filter((c) => typeof c.target === 'string');
-    expect(searchCalls.length).toBeGreaterThan(0);
-    for (const call of searchCalls) {
-      expect(call.args).toContain('!secret/Owner.sol');
-    }
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('Repository-root globbing is disabled');
+    expect(ripGrepCalls.length).toBe(0);
   });
 });

@@ -1466,11 +1466,13 @@ export async function falsifyFinding(
       // ProviderFailure instead of message matching. Provider identity comes
       // from the attempt ledger record the runner wrote for this call.
       const falsifierProvider =
-        runnerRecord?.outcome.attempts.at(-1)?.provider ?? 'anthropic';
+        runnerRecord?.outcome.attempts.at(-1)?.provider;
       const falsifierModel = resolveModelForRole('falsifier');
-      const refusalFailure = refusalFailureFromResult(falsifierProvider, falsifierModel, result) ?? {
+      const refusalFailure = (falsifierProvider
+        ? refusalFailureFromResult(falsifierProvider, falsifierModel, result)
+        : null) ?? {
         kind: 'policy_refusal' as const,
-        provider: falsifierProvider,
+        provider: falsifierProvider ?? 'auto',
         model: falsifierModel,
         message: '',
         retryableSameProvider: false,

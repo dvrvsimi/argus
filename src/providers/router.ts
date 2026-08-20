@@ -9,10 +9,7 @@
 
 import type {
   ModelProvider,
-  ModelCallOptions,
-  ModelCallResult,
   ProviderRole,
-  ProviderName,
   RouterConfig,
 } from './types.js';
 import { AnthropicProvider } from './anthropic.js';
@@ -20,7 +17,6 @@ import { OpenAIProvider } from './openai.js';
 import { CodexProvider } from './codex.js';
 import { ClaudeDirectProvider } from './claude-direct.js';
 import { KimiProvider } from './kimi.js';
-import type { Tracer } from '../trace/tracer.js';
 import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
 
 // ─── Default Configuration ──────────────────────────────────────────────────
@@ -37,8 +33,6 @@ const DEFAULT_CONFIG: RouterConfig = {
     // falsifier: 'openai',
   },
 };
-
-const warnedCapabilities = new Set<string>();
 
 // ─── Model Router ───────────────────────────────────────────────────────────
 
@@ -93,6 +87,27 @@ export class ModelRouter {
   }
 
   /**
+   * Validate one configured role without touching a provider endpoint.
+   * This catches missing credentials, unavailable local binaries, model
+   * mismatches, and provider-specific surface mismatches before acquisition.
+   */
+  preflightRole(role: ProviderRole, model: string): ModelProvider {
+    const provider = this.getProviderForRole(role);
+    if (provider.isAvailable?.() === false) {
+      throw new Error(
+        `Provider preflight failed for role '${role}': '${provider.name}' is unavailable or missing credentials`,
+      );
+    }
+    if (!provider.supportsModel(model)) {
+      throw new Error(
+        `Provider preflight failed for role '${role}': '${provider.name}' does not support model '${model}'`,
+      );
+    }
+    provider.validateConfiguration?.(model, role);
+    return provider;
+  }
+
+  /**
    * Get provider that supports the given model.
    */
   getProviderForModel(model: string): ModelProvider {
@@ -102,68 +117,6 @@ export class ModelRouter {
       }
     }
     throw new Error(`No provider supports model '${model}'`);
-  }
-
-  /**
-   * Execute a model call through the appropriate provider.
-   * Provider is selected based on role configuration.
-   */
-  async call(
-    role: ProviderRole,
-    options: ModelCallOptions,
-    tracer?: Tracer,
-    parentSpanId?: string,
-  ): Promise<ModelCallResult> {
-    const provider = this.getProviderForRole(role);
-
-    // Validate provider supports requested features
-    if (options.effort && !provider.supportsEffort()) {
-      const key = `${provider.name}:effort`;
-      if (!warnedCapabilities.has(key) && provider.name !== 'codex') {
-        warnedCapabilities.add(key);
-        console.warn(
-          `[Router] Provider '${provider.name}' doesn't support effort levels, ignoring`,
-        );
-      }
-    }
-    if (options.cwd && !provider.supportsBuiltInTools()) {
-      const key = `${provider.name}:builtin-tools`;
-      if (!warnedCapabilities.has(key)) {
-        warnedCapabilities.add(key);
-        const detail =
-          provider.name === 'codex'
-            ? "doesn't expose Anthropic-style Read/Grep/Glob tools through this provider; using Argus-provided source context (Codex native repo inspection is opt-in)"
-            : "doesn't have built-in file tools, using custom implementations";
-        console.warn(
-          `[Router] Provider '${provider.name}' ${detail}`,
-        );
-      }
-    }
-
-    // Validate model is supported
-    if (!provider.supportsModel(options.model)) {
-      // Try to find a provider that supports this model
-      const altProvider = this.getProviderForModel(options.model);
-      console.warn(
-        `[Router] Configured provider '${provider.name}' doesn't support model '${options.model}', ` +
-          `using '${altProvider.name}' instead`,
-      );
-      return altProvider.call(options, tracer, parentSpanId);
-    }
-
-    return provider.call(options, tracer, parentSpanId);
-  }
-
-  /**
-   * Execute a model call, auto-selecting provider based on model name.
-   */
-  async callWithModel(
-    options: ModelCallOptions,
-    tracer?: Tracer,
-    parentSpanId?: string,
-  ): Promise<ModelCallResult> {
-    const provider = this.getProviderForModel(options.model);
-    return provider.call(options, tracer, parentSpanId);
   }
 
   /**
@@ -216,11 +169,6 @@ export class ModelRouter {
       // Codex credentials present but binary missing — fall through, don't crash.
     }
 
-    if (process.env.ARGUS_USE_DIRECT_CLAUDE === 'true' && process.env.ANTHROPIC_API_KEY) {
-      const direct = this.providers.get('claude-direct');
-      if (direct) return direct;
-    }
-
     // Claude Code sets CLAUDECODE=1 in its shell environment.
     if (process.env.CLAUDECODE === '1') {
       const anthropic = this.providers.get('anthropic');
@@ -253,8 +201,8 @@ export class ModelRouter {
 let routerInstance: ModelRouter | null = null;
 let routerConfigSignature: string | null = null;
 
-/** Return the process-level router without creating one. Audit contexts use
- * this to inherit an explicitly configured programmatic router by reference. */
+/** Return the process-level router without creating one. Standalone callers
+ * use this only to detect explicit programmatic router configuration. */
 export function getGlobalRouterSnapshot(): {
   router: ModelRouter;
   configSignature: string | undefined;
@@ -280,34 +228,6 @@ function configSignature(config: Partial<RouterConfig> | undefined): string {
   });
 }
 
-function envBoolean(name: string): boolean | undefined {
-  const raw = process.env[name]?.trim().toLowerCase();
-  if (raw === undefined || raw === '') return undefined;
-  if (raw === 'true' || raw === '1') return true;
-  if (raw === 'false' || raw === '0') return false;
-  throw new Error(`${name} must be true/false or 1/0`);
-}
-
-function envPositiveInteger(name: string): number | undefined {
-  const raw = process.env[name]?.trim();
-  if (raw === undefined || raw === '') return undefined;
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    throw new Error(`${name} must be a positive integer`);
-  }
-  return parsed;
-}
-
-function envNonNegativeInteger(name: string): number | undefined {
-  const raw = process.env[name]?.trim();
-  if (raw === undefined || raw === '') return undefined;
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new Error(`${name} must be a non-negative integer`);
-  }
-  return parsed;
-}
-
 /**
  * Get or create the global router instance.
  * Only creates a new instance if one doesn't exist OR if config is explicitly provided.
@@ -326,8 +246,8 @@ export function getRouter(config?: Partial<RouterConfig>): ModelRouter {
     }
     return auditState.router;
   }
-  // Repeated agent calls commonly re-read the same environment configuration.
-  // Preserve the singleton unless the effective configuration actually changes.
+  // Preserve the standalone singleton unless explicit programmatic
+  // configuration changes. Audit calls use async-local router state.
   if (!routerInstance || (config !== undefined && signature !== routerConfigSignature)) {
     routerInstance = new ModelRouter(config);
     routerConfigSignature = signature;
@@ -348,84 +268,4 @@ export function resetRouter(): void {
   }
   routerInstance = null;
   routerConfigSignature = null;
-}
-
-// ─── Environment Configuration ──────────────────────────────────────────────
-
-/**
- * Load router configuration from environment variables.
- * Returns undefined if no configuration is set (avoids recreating router).
- *
- * ARGUS_PROVIDER=anthropic|openai|codex|claude-direct|kimi|auto
- * ARGUS_RECON_PROVIDER=anthropic|openai|codex|claude-direct|kimi
- * ARGUS_HUNTER_PROVIDER=anthropic|openai|codex|claude-direct|kimi
- * ARGUS_FALSIFIER_PROVIDER=anthropic|openai|codex|claude-direct|kimi
- * ARGUS_VALIDATOR_PROVIDER=anthropic|openai|codex|claude-direct|kimi
- * ARGUS_PROVIDER_MAX_ATTEMPTS=<positive integer>
- * ARGUS_PROVIDER_RETRY_BASE_MS=<non-negative integer>
- * ARGUS_PROVIDER_RETRY_MAX_MS=<non-negative integer>
- */
-export function loadConfigFromEnv(): Partial<RouterConfig> | undefined {
-  const defaultProvider =
-    (process.env.ARGUS_PROVIDER as ProviderName | undefined) ??
-    (process.env.ARGUS_USE_DIRECT_CLAUDE === 'true' && process.env.ANTHROPIC_API_KEY
-      ? 'claude-direct'
-      : undefined);
-  const reconProvider = process.env.ARGUS_RECON_PROVIDER as ProviderName | undefined;
-  const hunterProvider = process.env.ARGUS_HUNTER_PROVIDER as ProviderName | undefined;
-  const falsifierProvider = process.env.ARGUS_FALSIFIER_PROVIDER as ProviderName | undefined;
-  const validatorProvider = process.env.ARGUS_VALIDATOR_PROVIDER as ProviderName | undefined;
-  const refusalFallback = envBoolean('ARGUS_REFUSAL_FALLBACK');
-  const providerFallback = envBoolean('ARGUS_PROVIDER_FALLBACK');
-  const maxAttemptsPerProvider = envPositiveInteger('ARGUS_PROVIDER_MAX_ATTEMPTS');
-  const retryBaseDelayMs = envNonNegativeInteger('ARGUS_PROVIDER_RETRY_BASE_MS');
-  const retryMaxDelayMs = envNonNegativeInteger('ARGUS_PROVIDER_RETRY_MAX_MS');
-
-  // If no env vars set, return undefined to avoid recreating the router
-  if (!defaultProvider && !reconProvider && !hunterProvider && !falsifierProvider &&
-      !validatorProvider && refusalFallback === undefined && providerFallback === undefined &&
-      maxAttemptsPerProvider === undefined && retryBaseDelayMs === undefined &&
-      retryMaxDelayMs === undefined) {
-    return undefined;
-  }
-
-  const config: Partial<RouterConfig> = {};
-
-  if (defaultProvider) {
-    config.defaultProvider = defaultProvider;
-  }
-
-  const overrides: Partial<Record<ProviderRole, ProviderName>> = {};
-  if (reconProvider) overrides.recon = reconProvider;
-  if (hunterProvider) overrides.hunter = hunterProvider;
-  if (falsifierProvider) overrides.falsifier = falsifierProvider;
-  if (validatorProvider) overrides.validator = validatorProvider;
-
-  if (Object.keys(overrides).length > 0) {
-    config.providerOverrides = overrides;
-  }
-  if (refusalFallback !== undefined) config.refusalFallback = refusalFallback;
-  if (providerFallback !== undefined) config.providerFallback = providerFallback;
-  if (maxAttemptsPerProvider !== undefined) {
-    config.maxAttemptsPerProvider = maxAttemptsPerProvider;
-  }
-  if (retryBaseDelayMs !== undefined) config.retryBaseDelayMs = retryBaseDelayMs;
-  if (retryMaxDelayMs !== undefined) config.retryMaxDelayMs = retryMaxDelayMs;
-
-  return config;
-}
-
-/**
- * Initialize router from environment configuration.
- *
- * Pattern: Following MCP-Agent's MCPApp singleton pattern where a single
- * centralized runtime manages all provider lifecycle.
- * See: https://github.com/lastmile-ai/mcp-agent
- *
- * When no env vars are set, loadConfigFromEnv returns undefined,
- * causing getRouter to reuse the existing singleton instance.
- */
-export function initRouterFromEnv(): ModelRouter {
-  const config = loadConfigFromEnv();
-  return getRouter(config);
 }

@@ -21,5 +21,5 @@
     "baseUrl": "."
   },
   "include": ["src/**/*"],
-  "exclude": ["node_modules", "dist", "test/vulnerable-repos", "src/v1"]
+  "exclude": ["node_modules", "dist", "test/vulnerable-repos"]
 }

@@ -8,7 +8,7 @@ import { finalizeFalsificationOutcome } from '../../src/verify/evidence-ledger.j
 
 function finding(): FindingV2 {
   return {
-    id: 'F-report', type: 'accounting', severity: 'medium', confidence: 0.8,
+    id: 'F-report', type: 'integer-underflow', severity: 'medium', confidence: 0.8,
     chain: 'evm', file: 'src/Vault.sol', lines: [1, 3], function: 'withdraw',
     codeSnippet: 'function withdraw() external {}', description: 'candidate',
     brokenAssumption: 'assets cover liabilities', exploitScenario: ['call withdraw'],

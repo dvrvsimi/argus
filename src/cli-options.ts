@@ -92,6 +92,8 @@ export function buildAuditOptions(options: unknown): AuditOptions {
   if (opts.reconNarrow === true) auditOptions.reconNarrow = true;
   if (opts.slotGraphRefresh === true) auditOptions.slotGraphRefresh = true;
   if (opts.executeTarget === true) auditOptions.allowTargetExecution = true;
+  const verdictStorePath = optionalString(opts.verdictStore);
+  if (verdictStorePath) auditOptions.verdictStorePath = resolve(verdictStorePath);
   const providerOverrideInputs: Array<[ProviderRole, unknown]> = [
     ['recon', opts.reconProvider],
     ['hunter', opts.hunterProvider],

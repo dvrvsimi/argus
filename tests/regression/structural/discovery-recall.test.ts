@@ -1,6 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 
 import { buildTargetedDiscoveryTasks } from '../../../src/agents/targeted-discovery.js';
 import type { AuditContext, FileContent, RelationalGraph, RelationalNode } from '../../../src/types/index.js';
@@ -297,13 +295,8 @@ describe('discovery recall regression harness', () => {
     expect(tasks.some((task) => task.source === 'arithmetic-boundary')).toBe(false);
   });
 
-  it('covers the recorded non-Graph ERC4626 view-arithmetic recall miss when the corpus is present', () => {
-    const targetPath = resolve(
-      process.cwd(),
-      'test/vulnerable-repos/agglayer-vault-bridge-v0.5.0/src/VaultBridgeToken.sol',
-    );
-    if (!existsSync(targetPath)) return;
-    const source = readFileSync(targetPath, 'utf8');
+  it('covers the recorded ERC4626 view-arithmetic recall shape with a synthetic fixture', () => {
+    const source = arithmeticBoundarySource;
     const corpusFiles: FileContent[] = [{
       path: 'src/VaultBridgeToken.sol',
       content: source,
@@ -323,6 +316,6 @@ describe('discovery recall regression harness', () => {
       task.attackQuestion.includes('maxWithdraw_') &&
       task.sourceSlices.some((slice) => slice.content.includes('Math.mulDiv') && slice.content.includes('maxWithdraw_')),
     );
-    expect(recalled, 'Agglayer ERC4626 view div-by-zero recall miss should be deterministically queued').toBeDefined();
+    expect(recalled, 'ERC4626 view div-by-zero recall shape should be deterministically queued').toBeDefined();
   });
 });

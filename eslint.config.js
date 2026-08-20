@@ -2,11 +2,11 @@ import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  { ignores: ['dist/**', 'node_modules/**', 'test/vulnerable-repos/**', 'src/v1/**'] },
+  { ignores: ['dist/**', 'node_modules/**', 'test/vulnerable-repos/**', 'tests/vulnerable-repos/**'] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ['src/**/*.ts'],
+    files: ['src/**/*.ts', 'tests/**/*.ts'],
     rules: {
       // TypeScript's noUnusedLocals/noUnusedParameters checks are stricter and
       // type-aware; avoid reporting the same issue twice with weaker semantics.
@@ -23,6 +23,8 @@ export default tseslint.config(
       'no-useless-assignment': 'off',
       'preserve-caught-error': 'off',
       'no-empty': 'off',
+      // Async-iterable failure fixtures intentionally reject before yielding.
+      'require-yield': 'off',
     },
   },
 );

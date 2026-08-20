@@ -353,7 +353,7 @@ export interface LoadOptions {
   /** Exact list of repo-relative file paths to include. Overrides
    * scopeGlobs when set — strict allow-list, written to a scope file
    * the Python extractor reads. */
-  scopeFiles?: string[];
+  scopeFiles?: readonly string[];
   /** Cache directory. Defaults to the Argus runtime cache, outside the target repo. */
   cacheDir?: string;
   /** When true, ignore an existing cache entry and re-extract. */
@@ -436,7 +436,7 @@ function normalizedScopeFiles(opts: LoadOptions): { files?: string[]; invalid: s
 /** Reject existing scope paths that resolve through symlinks outside the repo. */
 export async function validateRepoScopeFiles(
   repoPath: string,
-  values: string[] | undefined,
+  values: readonly string[] | undefined,
 ): Promise<{ files?: string[]; invalid: string[] }> {
   const lexical = normalizedScopeFiles({ repoPath, scopeFiles: values });
   if (!lexical.files || lexical.invalid.length > 0) return lexical;
@@ -1013,7 +1013,7 @@ export function toPosix(p: string): string {
  */
 export async function discoverFrameworkSubtrees(
   rootPath: string,
-  scopeFiles: string[],
+  scopeFiles: readonly string[],
 ): Promise<string[]> {
   const subtrees: string[] = [];
   const normalizedScope = scopeFiles.map(toPosix);

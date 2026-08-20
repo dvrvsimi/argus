@@ -150,7 +150,7 @@ These are review judgments, not serialized Argus verdicts and not disclosure-rea
 
 ### 0.7 Immediate execution order
 
-1. Add and verify a repository-local sealed-inspection helper before further broad target inspection. Until it exists, use the manual protocol in section 0.8.
+1. Verify the broker's sandboxed subprocess runner before any target-derived build or analyzer check. Bounded read/search inspection is now available through the broker; until the runner exists, checks fail closed.
 2. Establish isolated pinned-Foundry reproducibility and write the Arc-core scope manifest.
 3. Build the local candidate harness without modifying the acquired `arc-node` checkout.
 4. Resolve `ARC-CORE-01` first because it determines whether the denylist is a consensus control or a local admission policy.
@@ -161,7 +161,7 @@ These are review judgments, not serialized Argus verdicts and not disclosure-rea
 
 ### 0.8 Sealed-inspection protocol for continuing the Arc audit
 
-The Arc review must continue without streaming arbitrary acquired-repository content into conversation context. The control objective is **deterministic containment**: target material remains local, and only the minimum bounded evidence required for the current judgment is exposed to an active agent.
+The Arc review must continue without streaming arbitrary acquired-repository content into conversation context. The control objective is **deterministic containment**: target material remains local, and only the minimum bounded evidence required for the current judgment is exposed to an active agent. `src/inspection/target-inspection.ts` now enforces logical roots, canonical-path checks, target-local instruction rejection, bounded reads/searches, structured match facts, source hashes, and opaque evidence handles. Its subprocess-check operation fails closed until a sandboxed runner is supplied.
 
 #### Current path boundary
 
@@ -200,20 +200,18 @@ A new session must not depend on conversation recall for this audit. Its safe bo
 4. perform a path-only preflight; and
 5. continue at the first incomplete item in section 0.7.
 
-This does not promise that an external display classifier can never react to legitimate research terminology. It does provide the enforceable repository-side guarantee: broad or accidental target output is out of bounds, target content is inspected only through exact bounded paths, and future sessions resume from this sanitized ledger rather than replaying or rediscovering raw material.
+This does not promise that an external display classifier can never react to legitimate research terminology. It does provide the enforceable repository-side guarantee for broker-mediated inspection: broad or accidental target output is rejected or summarized, target content is inspected only through exact bounded paths, and future sessions resume from this sanitized ledger rather than replaying or rediscovering raw material. Subprocess containment is not complete until the sandboxed runner passes its tests.
 
 #### Enforcement status and next implementation task
 
-The policy is documented now, but a repository-local enforcement wrapper is **not yet implemented**. Before the next broad Arc inspection, add a small local helper that:
+The repository-local broker is implemented at `src/inspection/target-inspection.ts` and is wired into the model-facing `Read` tool and structured `Grep` content mode. Focused synthetic tests cover canonical-path containment, explicit-directory allowlists, target-local instruction rejection, acquisition-root enumeration rejection, nested dependency exclusions, bounded reads/searches/evidence retrieval, quarantine separation, structured search facts, and sandbox-required failures. Whole-repository `Glob` now fails closed unless an explicit source directory is supplied. Before the next broad Arc inspection, add the sandboxed command runner that:
 
-- accepts only real paths beneath an explicit allowlist;
-- rejects acquisition-group roots and configured exclusion trees;
-- supports path-only discovery and bounded exact-file inspection;
-- defaults to stripping comments/documentation from derived code views;
-- captures verbose command output locally and emits a fixed-schema summary; and
-- fails closed on path escape, excessive output, or an undeclared content class.
+- executes only fixed trusted checks in a read-only scoped mirror;
+- captures verbose command output locally and emits the broker's fixed-schema summary;
+- denies network access and rejects shell/response-file/subprocess escape; and
+- fails closed when a platform sandbox is unavailable.
 
-The wrapper must have focused synthetic tests, must not ingest prior reports or memory, and must not modify the acquired target. Once implemented, record its command contract and test result here before resuming G1.
+The runner must have focused synthetic tests, must not ingest prior reports or memory, and must not modify the acquired target. Once implemented, record its command contract and test result here before resuming G1.
 
 ---
 

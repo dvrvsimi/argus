@@ -137,7 +137,7 @@ describe('TASK 1 — falsifier hard-demotes typed kill rules to excluded_notabug
   it('hard-demotes refuted combinatorial multi-op recomposition candidates', () => {
     const finding = makeFinding({
       id: 'F-combinatorial-recompose',
-      type: 'rounding-recomposition',
+      type: 'rounding-recomposition' as unknown as FindingV2['type'],
       severity: 'medium',
       file: 'polymarket-v2-deployed/src/modules/CombinatorialModule.sol',
       function: 'inject',
@@ -159,7 +159,7 @@ describe('TASK 1 — falsifier hard-demotes typed kill rules to excluded_notabug
   it('hard-demotes migrated NegRisk native reportResult resolver-trust candidates', () => {
     const finding = makeFinding({
       id: 'F-native-report-result',
-      type: 'accounting-invariant-violation',
+      type: 'accounting-invariant-violation' as unknown as FindingV2['type'],
       severity: 'high',
       file: 'polymarket-v2-deployed/src/modules/NegRiskModule.sol',
       function: 'reportResult',
@@ -181,7 +181,7 @@ describe('TASK 1 — falsifier hard-demotes typed kill rules to excluded_notabug
   it('hard-demotes non-canonical migration payout normalization without a non-admin path', () => {
     const finding = makeFinding({
       id: 'F-migration-payout-normalization',
-      type: 'precision-boundary',
+      type: 'precision-boundary' as unknown as FindingV2['type'],
       severity: 'medium',
       file: 'polymarket-v2-deployed/src/modules/migration/BaseMigrationMixin.sol',
       function: '_resolveMigrationCondition',
@@ -210,7 +210,7 @@ describe('TASK 1 — falsifier hard-demotes typed kill rules to excluded_notabug
     const finding = makeFinding({
       file: 'src/SomeUnrelatedThing.sol',
       function: 'doStuff',
-      type: 'reentrancy',
+      type: 'reentrancy' as unknown as FindingV2['type'],
       description: 'an entirely novel reentrancy on an unrelated contract not covered by any profile rule',
       brokenAssumption: 'no reentrancy guard',
       exploitScenario: ['attacker re-enters doStuff during an external call and double-spends'],
@@ -234,7 +234,7 @@ describe('TASK 1 — falsifier hard-demotes typed kill rules to excluded_notabug
     // prose yields no kill-eligible typed match.
     const finding = makeFinding({
       file: 'src/Whatever.sol',
-      type: 'documented-design',
+      type: 'documented-design' as unknown as FindingV2['type'],
       description: 'the protocol intentionally allows operators to pause markets by design as documented',
       brokenAssumption: 'operators should not be able to pause',
       exploitScenario: ['operator pauses a market'],
@@ -279,7 +279,7 @@ describe('TASK 2 — the 6 previously-DEAD polymarket rules now reach the active
     const finding = makeFinding({
       file: 'src/UmaCtfAdapter.sol',
       function: 'resolve',
-      type: 'oracle-manipulation',
+      type: 'oracle-manipulation' as unknown as FindingV2['type'],
       description: 'the oracle returned wrong price / incorrect data because UMA holders voted maliciously in the DVM vote',
       brokenAssumption: 'oracle data is correct',
     });

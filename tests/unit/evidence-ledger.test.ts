@@ -26,7 +26,7 @@ import {
 function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
     id: 'F-ledger',
-    type: 'access-control',
+    type: 'access-control-missing',
     severity: 'high',
     confidence: 0.8,
     chain: 'evm',

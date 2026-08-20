@@ -327,6 +327,31 @@ export function classifyErrorKind(err: unknown): ProviderFailureKind {
 
   const message = errorMessage(err);
   const status = extractHttpStatus(err);
+  const machineCode = [extractStringField(err, 'code'), extractStringField(err, 'type')]
+    .filter((value): value is string => typeof value === 'string')
+    .join(' ');
+  const diagnostic = `${machineCode} ${message}`;
+
+  // Quota exhaustion is sometimes transported as HTTP 429 but is not a
+  // retryable rate limit. Its machine code/message therefore precedes status.
+  if (/\b(quota_exhausted|insufficient_quota|billing_hard_limit_reached)\b|\b(?:usage|spend|credit) limit (?:reached|exceeded)\b|\bcredit balance (?:is )?(?:empty|exhausted)\b/i.test(diagnostic)) {
+    return 'quota_exhausted';
+  }
+
+  // Structured HTTP status is authoritative. Check it before cancellation
+  // prose: SDK errors sometimes include "request aborted" while reporting a
+  // retryable 429/5xx response.
+  if (status === 401 || status === 403) return 'authentication';
+  if (status === 429) return 'rate_limit';
+  if (status === 529) return 'overloaded';
+  if (status !== undefined && [500, 502, 503, 504].includes(status)) {
+    return 'provider_unavailable';
+  }
+  if (status === 400) {
+    return /schema|response_format|json_schema/i.test(`${machineCode} ${message}`)
+      ? 'schema_contract'
+      : 'invalid_request';
+  }
 
   if (
     message.includes('AbortError') ||
@@ -336,24 +361,12 @@ export function classifyErrorKind(err: unknown): ProviderFailureKind {
     return 'cancelled';
   }
 
-  if (status === 401 || status === 403) return 'authentication';
-  if (status === 429) return 'rate_limit';
-  if (status === 529) return 'overloaded';
-  if (status !== undefined && [500, 502, 503, 504].includes(status)) {
-    return 'provider_unavailable';
-  }
-  if (status === 400) {
-    return /schema|response_format|json_schema/i.test(message)
-      ? 'schema_contract'
-      : 'invalid_request';
-  }
-
-  if (/401|403|unauthorized|forbidden|invalid api key|authentication/i.test(message)) {
+  if (/\b(?:unauthorized|forbidden|invalid api key|authentication failed)\b|\bhttp\s*(?:401|403)\b|\bstatus(?:\s+code)?\s*[:=]?\s*(?:401|403)\b/i.test(diagnostic)) {
     return 'authentication';
   }
-  if (message.includes('429') || /rate[-_]limit/i.test(message)) return 'rate_limit';
-  if (message.includes('529') || message.includes('overloaded')) return 'overloaded';
-  if (/\b(502|503|504)\b/.test(message) || /service unavailable/i.test(message)) {
+  if (/\brate[-_ ]limit(?:ed|ing|_exceeded)?\b|\b429\s+too many requests\b|\bhttp\s*429\b|\bstatus(?:\s+code)?\s*[:=]?\s*429\b/i.test(diagnostic)) return 'rate_limit';
+  if (/\boverloaded(?:_error)?\b|\bhttp\s*529\b|\bstatus(?:\s+code)?\s*[:=]?\s*529\b/i.test(diagnostic)) return 'overloaded';
+  if (/\bhttp\s*(?:502|503|504)\b|\bstatus(?:\s+code)?\s*[:=]?\s*(?:502|503|504)\b|\bservice unavailable\b/i.test(diagnostic)) {
     return 'provider_unavailable';
   }
   if (

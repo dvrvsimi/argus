@@ -28,12 +28,12 @@ import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, setRepositoryAccess
 import { AttemptLedger, clearAttemptLedger, getAttemptLedger, setAttemptLedger, summarizeAttemptLedger, type ProviderExecutionSummary } from './providers/attempt-ledger.js';
 import { errorFromFailure, extractProviderFailure, refusalFailureFromResult } from './providers/outcomes.js';
 import { isPolicyRefusalReason, isPolicyRefusalStopReason } from './providers/refusal.js';
-import { getGlobalRouterSnapshot, getRouter, loadConfigFromEnv, type ProviderName, type ProviderRole } from './providers/index.js';
+import { getRouter, type ProviderName, type ProviderRole } from './providers/index.js';
 
 // Tracing (Phase 1)
 import { Tracer } from './trace/tracer.js';
 import { ensureRuntimeScaffold, runtimePath } from './runtime/paths.js';
-import { getAuditRuntimeState, runWithAuditRuntimeState } from './runtime/audit-runtime-state.js';
+import { runWithAuditRuntimeState } from './runtime/audit-runtime-state.js';
 
 // Feedback (Phase 2)
 import { VerdictStore } from './feedback/store.js';
@@ -909,11 +909,13 @@ async function runRecon(
     // from the attempt ledger record the runner just wrote for this call.
     const reconProvider =
       getAttemptLedger()?.getAll().filter((r) => r.callName === 'recon').at(-1)
-        ?.outcome.attempts.at(-1)?.provider ?? 'anthropic';
+        ?.outcome.attempts.at(-1)?.provider;
     const reconModel = resolveModelForRole('recon');
-    const reconFailure = refusalFailureFromResult(reconProvider, reconModel, result) ?? {
+    const reconFailure = (reconProvider
+      ? refusalFailureFromResult(reconProvider, reconModel, result)
+      : null) ?? {
       kind: 'policy_refusal' as const,
-      provider: reconProvider,
+      provider: reconProvider ?? 'auto',
       model: reconModel,
       message: '',
       retryableSameProvider: false,
@@ -936,7 +938,7 @@ async function runRecon(
     log(`[RECON] JSON parse failed: ${msg}`);
     log(`[RECON] First 400 chars of model output: ${JSON.stringify(text.slice(0, 400))}`);
     log(`[RECON] Last 200 chars of model output: ${JSON.stringify(text.slice(-200))}`);
-    throw new Error(`Recon model returned unparseable output. Set ARGUS_RECON_MODEL=claude-sonnet-4-6 or run with --recon-model claude-sonnet-4-6 to get strict JSON. Original error: ${msg}`);
+    throw new Error(`Recon model returned unparseable output. Run with --recon-model claude-sonnet-4-6 (or the equivalent API/MCP model override) to get strict JSON. Original error: ${msg}`);
   }
 
   // Defaults
@@ -1027,11 +1029,13 @@ async function synthesizeProtocolEntry(
       // via the attached ProviderFailure, not string matching.
       const synthesisProvider =
         getAttemptLedger()?.getAll().filter((r) => r.callName === 'protocol-synthesis').at(-1)
-          ?.outcome.attempts.at(-1)?.provider ?? 'anthropic';
+          ?.outcome.attempts.at(-1)?.provider;
       throw errorFromFailure(
-        refusalFailureFromResult(synthesisProvider, resolveModelForRole('recon'), result) ?? {
+        (synthesisProvider
+          ? refusalFailureFromResult(synthesisProvider, resolveModelForRole('recon'), result)
+          : null) ?? {
           kind: 'policy_refusal',
-          provider: synthesisProvider,
+          provider: synthesisProvider ?? 'auto',
           model: resolveModelForRole('recon'),
           message: 'Protocol synthesis was not completed because the model provider refused the request under its policy.',
           retryableSameProvider: false,
@@ -1869,6 +1873,25 @@ export interface AuditOptions {
   slotGraphRefresh?: boolean;
   /** Execute target-provided build/test code. Disabled by default for untrusted clones. */
   allowTargetExecution?: boolean;
+  /** Audit-scoped verdict store; never carried through ambient process env. */
+  verdictStorePath?: string;
+}
+
+const MODEL_ROLE_TO_PROVIDER_ROLE: Record<ModelRole, ProviderRole> = {
+  recon: 'recon',
+  hunter: 'hunter',
+  hunter_adversarial: 'meta_hunter',
+  meta_hunter: 'meta_hunter',
+  validator: 'validator',
+  falsifier: 'falsifier',
+};
+
+/** Fail locally before scope/acquisition work or any billed provider call. */
+function preflightAuditProviders(): void {
+  const router = getRouter();
+  for (const role of Object.keys(MODEL_ROLE_TO_PROVIDER_ROLE) as ModelRole[]) {
+    router.preflightRole(MODEL_ROLE_TO_PROVIDER_ROLE[role], resolveModelForRole(role));
+  }
 }
 
 function buildEvmRuntimeProtocolSignals(
@@ -2181,17 +2204,9 @@ export async function audit(
   options?: AuditOptions,
 ): Promise<AuditResult> {
   const auditId = randomUUID();
-  const hasAuditRouterOverride = Boolean(options?.provider || options?.providerRouting);
-  const inheritedRouter = hasAuditRouterOverride ? undefined : getGlobalRouterSnapshot();
   return runWithAuditRuntimeState({
     auditId,
-    router: inheritedRouter?.router,
-    routerConfigSignature: inheritedRouter?.configSignature,
-    routerEnabled:
-      hasAuditRouterOverride ||
-      inheritedRouter !== undefined ||
-      process.env.ARGUS_USE_ROUTER === 'true' ||
-      process.env.ARGUS_USE_DIRECT_CLAUDE === 'true',
+    routerEnabled: true,
     accessPolicy: null,
     attemptLedger: null,
     providerState: new Map(),
@@ -2208,24 +2223,10 @@ async function runAudit(
   const startTime = Date.now();
 
   // Initialize infrastructure
-  const environmentRouterConfig = loadConfigFromEnv();
-  if (_options?.provider || _options?.providerRouting) {
-    getRouter({
-      ...environmentRouterConfig,
-      ..._options.providerRouting,
-      ...(_options.provider ? { defaultProvider: _options.provider } : {}),
-    });
-  } else {
-    getRouter(environmentRouterConfig); // Load provider config from env once — reused for all calls
-  }
-  // Environment-only provider settings are explicit routing intent too. The
-  // async audit state is authoritative inside agentCallAuto, so synchronize
-  // it after reading the environment rather than leaving a configured router
-  // stranded behind the legacy provider path.
-  if (environmentRouterConfig) {
-    const auditState = getAuditRuntimeState();
-    if (auditState) auditState.routerEnabled = true;
-  }
+  getRouter({
+    ..._options?.providerRouting,
+    defaultProvider: _options?.provider ?? 'auto',
+  });
   const effortProfile = _options?.effortProfile ?? 'balanced';
   const effortDefaults = auditEffortDefaults(effortProfile);
   const memoryStorageEnabled = _options?.memoryMode
@@ -2234,7 +2235,7 @@ async function runAudit(
       ? process.env.ARGUS_MEMORY_MODE !== 'off'
       : effortDefaults.useHistoricalMemory;
   const tracer = new Tracer();
-  const verdictStore = new VerdictStore();
+  const verdictStore = new VerdictStore(_options?.verdictStorePath);
   // Historical audit material is storage-only. The pipeline receives an
   // explicitly empty store with bundled/contextual memories disabled, while
   // the storage instances may persist this run after all decisions finish.
@@ -2257,6 +2258,7 @@ async function runAudit(
   // finally below can dispose it on every exit path.
   let executionContext: TargetExecutionContext | undefined;
   try {
+    preflightAuditProviders();
     await ensureRuntimeScaffold();
 
     // Roadmap §3.1: one isolated execution context per audit. Every
@@ -3394,8 +3396,7 @@ async function runAudit(
     // resolveHunters() includes it in the default EVM hunter set; this
     // block just guarantees the override-driven recon.hunters list also
     // contains it when slot-graph isn't explicitly disabled.
-    const targetExecutionEnabled =
-      _options?.allowTargetExecution === true || process.env.ARGUS_ALLOW_TARGET_EXECUTION === 'true';
+    const targetExecutionEnabled = _options?.allowTargetExecution === true;
     const slotGraphOff =
       process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true' || !targetExecutionEnabled;
     if (!slotGraphOff && !(recon.hunters ?? []).includes('slot-graph')) {
@@ -3886,6 +3887,7 @@ async function runAudit(
     // providerExecution health block consumed by the JSON report, the trace
     // root span, the metrics file, and the markdown coverage section.
     const providerExecution = summarizeAttemptLedger(getAttemptLedger());
+    const auditTotalCostUsd = providerExecution.knownCostUsd;
     const protocolContextDegraded = protocolMatch?.entry.contextDegraded === true;
     if (providerExecution.refused + providerExecution.failed > 0) {
       log(
@@ -3973,7 +3975,7 @@ async function runAudit(
       excluded_artifact_findings: partitions.excludedArtifact.length,
       excluded_breaker_findings: partitions.excludedBreaker.length,
       hunter_output_issues: coordResult.hunterOutputIssues.length,
-      total_cost_usd: coordResult.totalCostUsd,
+      total_cost_usd: auditTotalCostUsd,
       hunters_used: [...hunterStats.keys()],
       duration_ms: Date.now() - startTime,
       invariant_probe_plans: invariantProbePlans.length,
@@ -4007,7 +4009,7 @@ async function runAudit(
       partitions.survivedExcluded.length,
       partitions.excludedArtifact.length,
       partitions.excludedBreaker.length,
-      coordResult.totalCostUsd,
+      auditTotalCostUsd,
       verdictStore,
       // Historical breaker state is reporting/storage data only. It must not
       // enter an active audit's metrics or decision path.
@@ -4214,7 +4216,12 @@ async function runAudit(
       log(`Deployment: ${partitions.submittableNow.length} immediately submittable${suffix} (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
     }
     log(`Candidates: ${coordResult.candidates.length}`);
-    log(`Cost: $${coordResult.totalCostUsd.toFixed(4)}`);
+    log(
+      `Cost: $${auditTotalCostUsd.toFixed(4)} known` +
+      (providerExecution.unpricedAttempts > 0
+        ? ` (${providerExecution.unpricedAttempts} physical attempt(s) returned no price)`
+        : ''),
+    );
     log(`Duration: ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
     log(`\nReport: ${outputBase}`);
     log(`Trace:  ${tracePath}`);
@@ -4296,7 +4303,7 @@ async function runAudit(
       coverage,
       reportPath: outputBase,
       reportMarkdown: markdown,
-      totalCostUsd: coordResult.totalCostUsd,
+      totalCostUsd: auditTotalCostUsd,
       durationMs: Date.now() - startTime,
       chain: profile.chain,
       filesAnalyzed: loadedFiles.length,

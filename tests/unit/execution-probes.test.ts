@@ -10,6 +10,7 @@ import type { InvariantTarget } from '../../src/invariants/targets.js';
 import { createTargetExecutionContext } from '../../src/utils/execution-context.js';
 import { planInvariantProbes } from '../../src/invariants/probe-planner.js';
 import { buildRepositoryAccessPolicy } from '../../src/context/repository-access-policy.js';
+import { SecretValue } from '../../src/utils/secrets.js';
 
 const target: InvariantTarget = {
   id: 'protocol-reward-conservation-1',
@@ -143,6 +144,28 @@ describe('invariant execution probes', () => {
       expect(run.results[0]?.stdout.trim()).toBe(
         [executionContext.tempDir, executionContext.tempDir, executionContext.tempDir].join('|'),
       );
+    } finally {
+      await executionContext.dispose();
+    }
+  });
+
+  it('redacts audit-scoped secrets before probe output leaves the execution boundary', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-redaction-'));
+    const executionContext = await createTargetExecutionContext();
+    const rpcUrl = 'https://rpc.example/v3/private-key';
+    // Register the selected secret exactly as a fork-enabled Foundry command
+    // would, then make a synthetic target command echo it.
+    executionContext.envFor('foundry', { rpcUrl: new SecretValue(rpcUrl) });
+    try {
+      const run = await runInvariantExecutionProbes(
+        repo,
+        'evm',
+        [target],
+        match([process.execPath, '-e', `console.log(${JSON.stringify(rpcUrl)})`]),
+        { allowTargetExecution: true, executionContext },
+      );
+      expect(run.results[0]?.stdout).toContain('[redacted]');
+      expect(run.results[0]?.stdout).not.toContain('private-key');
     } finally {
       await executionContext.dispose();
     }

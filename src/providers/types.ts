@@ -197,6 +197,12 @@ export interface ModelProvider {
   isAvailable?(): boolean;
 
   /**
+   * Provider-specific, side-effect-free configuration validation for a
+   * selected model/role. Used before repository acquisition or model calls.
+   */
+  validateConfiguration?(model: string, role: ProviderRole): void;
+
+  /**
    * Effective effort sent by this provider for one requested level/model.
    * `null` means the provider/model cannot apply an effort control. This is
    * recorded separately from the request so deliberate downgrades are visible.

@@ -96,7 +96,7 @@ function truncate(text: string, max = 8_000): string {
 }
 
 function targetExecutionAllowed(explicit?: boolean): boolean {
-  return explicit === true || process.env.ARGUS_ALLOW_TARGET_EXECUTION === 'true';
+  return explicit === true;
 }
 
 function probeText(plan: InvariantProbePlan): string {
@@ -310,6 +310,11 @@ async function runCommand(
     env: targetEnvForCommand(command, executionContext),
     timeoutMs,
   });
+  // runTargetProcess redacts secrets explicitly supplied to it. The selected
+  // fork/RPC secret is registered by the audit-scoped execution context, so
+  // apply that context's redactor at this single result boundary before any
+  // output can reach traces, prompts, evidence records, or reports.
+  const redact = (text: string): string => executionContext?.redact(text) ?? text;
   const output = {
     tool: command === 'forge'
       ? 'forge' as const
@@ -324,8 +329,8 @@ async function runCommand(
               : 'command' as const,
     command: [command, ...args],
     durationMs: result.durationMs,
-    stdout: truncate(result.stdout) + (result.stdoutTruncated ? `\n[${result.stdoutBytes} stdout bytes total; tail retained]` : ''),
-    stderr: truncate(result.stderr) + (result.stderrTruncated ? `\n[${result.stderrBytes} stderr bytes total; tail retained]` : ''),
+    stdout: redact(truncate(result.stdout)) + (result.stdoutTruncated ? `\n[${result.stdoutBytes} stdout bytes total; tail retained]` : ''),
+    stderr: redact(truncate(result.stderr)) + (result.stderrTruncated ? `\n[${result.stderrBytes} stderr bytes total; tail retained]` : ''),
   };
 
   if (result.status === 'ok') {
@@ -333,7 +338,7 @@ async function runCommand(
   }
 
   if (result.status === 'spawn-error') {
-    return { ...output, status: 'tool-missing', failureKind: 'tool-missing', reason: result.error ?? `${command} not found on PATH` };
+    return { ...output, status: 'tool-missing', failureKind: 'tool-missing', reason: redact(result.error ?? `${command} not found on PATH`) };
   }
   if (result.status === 'timeout' || result.status === 'startup-timeout') {
     return { ...output, status: 'timeout', failureKind: 'timeout', reason: `${command} exceeded ${timeoutMs / 1000}s timeout` };
@@ -352,8 +357,10 @@ async function runCommand(
         : 'retried with --via-ir after stack-too-deep compile failure',
     };
   }
-  const reason = result.error
-    ?? `${command} exited with code ${result.code ?? 'null'}${result.signal ? ` signal ${result.signal}` : ''}`;
+  const reason = redact(
+    result.error ??
+    `${command} exited with code ${result.code ?? 'null'}${result.signal ? ` signal ${result.signal}` : ''}`,
+  );
   const failed = { ...output, status: 'failed' as const, reason };
   return { ...failed, failureKind: classifyProbeFailure(failed) };
 }
@@ -491,7 +498,7 @@ export async function runInvariantExecutionProbes(
     return {
       plans,
       results: [],
-      executionSkippedReason: 'target execution disabled; pass --execute-target or set ARGUS_ALLOW_TARGET_EXECUTION=true only for trusted/sandboxed clones',
+      executionSkippedReason: 'target execution disabled; pass --execute-target only for trusted/sandboxed clones',
     };
   }
 
@@ -535,7 +542,7 @@ export async function runRepositoryExecutionProbe(
       durationMs: 0,
       stdout: '',
       stderr: '',
-      reason: 'target execution disabled; pass --execute-target or set ARGUS_ALLOW_TARGET_EXECUTION=true only for trusted/sandboxed clones',
+      reason: 'target execution disabled; pass --execute-target only for trusted/sandboxed clones',
     };
   }
   if (process.env.ARGUS_EXECUTION_PROBES === 'false') {

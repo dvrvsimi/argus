@@ -62,7 +62,7 @@ import { finalizeFalsificationOutcome } from '../../src/verify/evidence-ledger.j
 function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
     id: 'F-bug3',
-    type: 'accounting-error',
+    type: 'integer-underflow',
     severity: 'critical',
     confidence: 0.9,
     chain: 'evm',
@@ -1170,7 +1170,7 @@ describe('proof-first PoC lifecycle', () => {
 
   it('keeps reentrancy activity as a non-promoting triage signal', () => {
     const pending = finding({
-      type: 'reentrancy',
+      type: 'reentrancy-classic',
       codeSnippet: 'function presentPOI() public {}',
       falsification: {
         finding_id: 'F-reentry-signal', trace_id: 'trace', survived: true,

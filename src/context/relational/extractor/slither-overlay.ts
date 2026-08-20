@@ -250,7 +250,10 @@ async function binaryExists(
     // Roadmap §3.1: the probe must run inside the audit execution context
     // when one exists — the raw runProcess fallback reaches the shared
     // per-UID home, which stays reachable for standalone/test callers only.
-    const { code } = await runProcess(name, ['--version'], process.cwd(), 3_000, executionContext);
+    // Process startup can exceed three seconds under a fully parallel test or
+    // audit host. Keep this a bounded local preflight without making ordinary
+    // scheduler contention look like a missing binary.
+    const { code } = await runProcess(name, ['--version'], process.cwd(), 10_000, executionContext);
     return code === 0;
   } catch {
     return false;

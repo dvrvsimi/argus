@@ -15,7 +15,6 @@ afterEach(async () => {
   delete process.env.ARGUS_ENV_TEST;
   delete process.env.ARGUS_ENV_POSITIVE_INT_TEST;
   delete process.env.ARGUS_MEMORY_TOP_K;
-  delete process.env.ARGUS_VERDICT_STORE;
   if (tempDir) await rm(tempDir, { recursive: true, force: true });
   tempDir = undefined;
 });
@@ -41,9 +40,13 @@ describe('numeric environment defaults', () => {
       record_id: 'r', audit_id: 'a', finding_id: 'f', target: '/repo', protocol_id: 'p',
       protocol_type: 'vault', chain: 'evm', type: 'accounting', severity: 'high', hunter: 'h',
       surface_families: [], evidence_classes: [], description: 'x', root_cause_key: 'x', file: 'A.sol',
-      timestamp: new Date(0).toISOString(),
+      timestamp: new Date(0).toISOString(), excluded: false,
     } as Parameters<typeof topKByRelevance>[0][number];
-    expect(topKByRelevance([memory], {})).toEqual([]);
+    expect(topKByRelevance([memory], {
+      protocolId: undefined,
+      protocolType: undefined,
+      surfaceFamilies: [],
+    })).toEqual([]);
   });
 
   it('excludes learned history but preserves built-in knowledge in clean-room mode', async () => {
@@ -64,11 +67,10 @@ describe('numeric environment defaults', () => {
     expect(attackMemory.blackboard).toBeUndefined();
   });
 
-  it('honors ARGUS_VERDICT_STORE instead of the global home-directory store', async () => {
+  it('accepts an explicit verdict-store path without ambient configuration', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'argus-verdict-store-'));
     const storePath = join(tempDir, 'verdicts.json');
-    process.env.ARGUS_VERDICT_STORE = storePath;
-    const store = new VerdictStore();
+    const store = new VerdictStore(storePath);
     await store.addVerdict({
       finding_id: 'F-1', audit_id: 'A-1', trace_id: 'T-1', status: 'false_positive',
       reason: 'test', timestamp: new Date(0).toISOString(),

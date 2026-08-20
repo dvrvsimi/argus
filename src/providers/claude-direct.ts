@@ -6,8 +6,8 @@
  * per-token via the Platform Console (NOT the Claude Max subscription —
  * see `anthropic.ts` for the OAuth subprocess path).
  *
- * Active when `ARGUS_USE_DIRECT_CLAUDE=true` or `ARGUS_PROVIDER=claude-direct`,
- * or when the router falls back to this provider via auto-selection.
+ * Active when selected through audit-scoped provider configuration or when
+ * the runner chooses it as an eligible fallback.
  *
  * Differences from the agent SDK path:
  *   - Uses Anthropic's prompt-cache breakpoints (explicit `cache_control`
@@ -48,6 +48,7 @@ import type { Tracer } from '../trace/tracer.js';
 import { normalizeSchemaForCodex } from './transport-helpers.js';
 import {
   attachProviderFailure,
+  classifyErrorKind,
   classifyProviderError,
   providerFailureKindDefaults,
   retryAfterMsFromError,
@@ -55,9 +56,9 @@ import {
   type ProviderFailureKind,
 } from './outcomes.js';
 
-// Physical retries are owned by ProviderCallRunner so each request is ledgered.
-const MAX_RETRIES = 0;
-const INITIAL_BACKOFF_MS = 5_000;
+// Physical retries are owned by ProviderCallRunner. This adapter does not
+// retry; its multi-turn loop remains one runner attempt pending per-turn
+// continuation/accounting support.
 const PER_CALL_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_TOKENS = 16_000;
 const PROMPT_CACHE_CONTROL: CacheControlEphemeral = { type: 'ephemeral' };
@@ -72,35 +73,18 @@ function normalizeAllowedToolName(name: string): string {
 }
 
 /**
- * Classify an error for retry purposes using the Anthropic SDK's typed
- * exception classes. Falls back to string matching only when the error
- * is not an SDK error (e.g., our own withTimeout wrapper).
+ * The Messages API returned a terminal response with no text blocks and no
+ * tool uses — a degenerate completion. Thrown so the runner records a typed
+ * coverage failure instead of an empty "completed" lane (roadmap §2.4;
+ * mirrors the Kimi adapter's empty-terminal protocol error).
  */
-function isRetryable(err: unknown): boolean {
-  if (err instanceof Anthropic.RateLimitError) return true;
-  if (err instanceof Anthropic.InternalServerError) return true;
-  if (err instanceof Anthropic.APIError) {
-    // 529 (overloaded) doesn't have a dedicated typed class; check status.
-    if (err.status === 529) return true;
-    if (err.status === 502 || err.status === 503 || err.status === 504) return true;
-    // All other APIErrors (400, 401, 403, 404, 413) are non-retryable.
-    return false;
-  }
-  // Non-SDK errors: only retry the narrow set we know how to handle.
-  if (err instanceof Error) {
-    const msg = err.message;
-    return (
-      msg.startsWith('timeout:') ||
-      msg.includes('ECONNRESET') ||
-      msg.includes('ETIMEDOUT') ||
-      msg.includes('fetch failed')
+class EmptyTerminalResponseError extends Error {
+  constructor(stopReason: string | null) {
+    super(
+      `claude-direct returned an empty terminal response (stop_reason=${stopReason ?? 'null'})`,
     );
+    this.name = 'EmptyTerminalResponseError';
   }
-  return false;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function markToolEffectsCommitted<T>(error: T): T {
@@ -340,10 +324,9 @@ export class ClaudeDirectProvider implements ModelProvider {
     if (!process.env.ANTHROPIC_API_KEY) {
       throw new Error('ANTHROPIC_API_KEY required for claude-direct provider');
     }
-    // Disable SDK-level retries: we run our own retry loop below with
-    // backoff tuned to our use case. With both layers enabled, a single
-    // rate-limit can produce 1 (SDK auto) × 4 (ours) = 4 total attempts
-    // with no coordination on the backoff.
+    // Disable SDK-level retries: ProviderCallRunner owns retry policy and the
+    // SDK default would create invisible adapter-internal attempts. Multi-turn
+    // requests remain grouped until the runner continuation contract lands.
     this.client = new Anthropic({ maxRetries: 0 });
   }
 
@@ -386,7 +369,7 @@ export class ClaudeDirectProvider implements ModelProvider {
     }
 
     try {
-      const result = await this.callWithRetry(options);
+      const result = await this.callOnce(options);
 
       if (spanId && tracer) {
         tracer.endSpan(spanId, {
@@ -431,8 +414,19 @@ export class ClaudeDirectProvider implements ModelProvider {
    * covers our timeout:/ECONNRESET/ETIMEDOUT wrappers and policy refusals).
    */
   classifyError(err: unknown, model: string): ProviderFailure {
+    if (err instanceof EmptyTerminalResponseError) {
+      const defaults = providerFailureKindDefaults('provider_internal');
+      return {
+        kind: 'provider_internal',
+        provider: 'claude-direct',
+        model,
+        message: err.message,
+        ...defaults,
+      };
+    }
     let kind: ProviderFailureKind | null = null;
-    if (err instanceof Anthropic.RateLimitError) kind = 'rate_limit';
+    if (classifyErrorKind(err) === 'quota_exhausted') kind = 'quota_exhausted';
+    else if (err instanceof Anthropic.RateLimitError) kind = 'rate_limit';
     else if (err instanceof Anthropic.AuthenticationError) kind = 'authentication';
     else if (err instanceof Anthropic.APIError || (err !== null && typeof err === 'object' && typeof (err as { status?: unknown }).status === 'number')) {
       const status = (err as { status: number }).status;
@@ -459,35 +453,6 @@ export class ClaudeDirectProvider implements ModelProvider {
       };
     }
     return classifyProviderError(err, 'claude-direct', model);
-  }
-
-  private async callWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      if (attempt > 0) {
-        const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
-        console.error(
-          `[Claude Direct RETRY] Attempt ${attempt + 1}/${MAX_RETRIES + 1}, waiting ${backoffMs / 1000}s...`,
-        );
-        await sleep(backoffMs);
-      }
-
-      try {
-        return await this.callOnce(options);
-      } catch (err) {
-        if (!isRetryable(err) || attempt === MAX_RETRIES) {
-          throw err;
-        }
-        const errLabel =
-          err instanceof Anthropic.APIError
-            ? `${err.constructor.name} (${err.status}, type=${err.type ?? 'unknown'})`
-            : err instanceof Error
-            ? err.message
-            : String(err);
-        console.error(`[Claude Direct RETRY] ${errLabel}`);
-      }
-    }
-
-    throw new Error('Claude Direct: no response after retries');
   }
 
   private async callOnce(options: ModelCallOptions): Promise<ModelCallResult> {
@@ -707,6 +672,12 @@ export class ClaudeDirectProvider implements ModelProvider {
       );
 
       if (toolUseBlocks.length === 0) {
+        // Roadmap §2.4: a terminal response carrying neither text nor tool
+        // uses is a typed coverage failure, not a successful empty lane.
+        // 'max_tokens' is truncation, which downstream machinery handles.
+        if (textBlocks.length === 0 && !lastText.trim() && stopReason !== 'max_tokens') {
+          throw new EmptyTerminalResponseError(stopReason);
+        }
         break;
       }
 

@@ -4,7 +4,7 @@ import { join } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { buildHunterPayload } from '../../src/agents/coordinator.js';
-import { buildHunterPreamble, buildValidatorContextBlock } from '../../src/context/hunter-preamble.js';
+import { buildPathHunterPreamble, buildValidatorContextBlock } from '../../src/context/hunter-preamble.js';
 import type { ProtocolMatch } from '../../src/context/protocol-context.js';
 import { planInvariantProbes } from '../../src/invariants/probe-planner.js';
 import { buildInvariantTargets } from '../../src/invariants/targets.js';
@@ -114,7 +114,11 @@ describe('protocol context integration', () => {
 
   it('reaches final hunter payload once without duplicated research/regression sections', () => {
     const match = protocolMatch();
-    const preamble = buildHunterPreamble('access-control', match, [], [], 'evm');
+    const preamble = buildPathHunterPreamble(
+      match,
+      { edges: [], stateAccesses: [], functions: [], guards: [] },
+      [], [], [], [], 'evm',
+    );
     const context: AuditContext = {
       auditId: 'unit-audit',
       targetDir: '/tmp/registry',

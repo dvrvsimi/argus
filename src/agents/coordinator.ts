@@ -139,7 +139,10 @@ export function pushPolicyRefusalHunterResult(
   const model = failure?.model ?? ledgerRecord?.outcome.attempts.at(-1)?.model ?? 'unknown';
   const durationMs = ledgerRecord?.durationMs ?? 0;
   const attemptCount = ledgerRecord?.outcome.attempts.length ?? 0;
-  const costUsd = ledgerRecord?.outcome.attempts.at(-1)?.costUsd ?? 0;
+  const costUsd = ledgerRecord?.outcome.attempts.reduce(
+    (sum, attempt) => sum + (attempt.costUsd ?? 0),
+    0,
+  ) ?? 0;
   const detail =
     `provider refused this defensive-review prompt; no hunter output was produced` +
     ` (provider=${provider ?? 'unknown'}, model=${model}, attempts=${attemptCount}, durationMs=${durationMs})`;
@@ -196,7 +199,10 @@ export function pushFailedHunterResult(
   const model = failure?.model ?? ledgerRecord?.outcome.attempts.at(-1)?.model ?? 'unknown';
   const durationMs = ledgerRecord?.durationMs ?? 0;
   const attemptCount = ledgerRecord?.outcome.attempts.length ?? 0;
-  const costUsd = ledgerRecord?.outcome.attempts.at(-1)?.costUsd ?? 0;
+  const costUsd = ledgerRecord?.outcome.attempts.reduce(
+    (sum, attempt) => sum + (attempt.costUsd ?? 0),
+    0,
+  ) ?? 0;
   const failureKind = failure?.kind;
   const outputStatus: HunterOutputStatus = failureKind === 'content_filter'
     ? 'content-filter'
@@ -465,13 +471,28 @@ export interface HunterOutputIssue {
   attemptCount?: number;
 }
 
-// Per-round parallel-call cap for the Anthropic provider. The default was 2,
+// Per-wave parallel-call caps. Membership-backed Kimi is deliberately lower:
+// request quota, rather than token billing, is the scarce resource there.
+// Every hunter wave (pattern, targeted, and meta) must pass through the same
+// limiter so a graph-heavy meta phase cannot bypass the protection.
+//
+// The Anthropic default was 2,
 // then 8 — but polymarket-run1 dispatched 14 hunters and the trace shows the
 // cap throttling "14 requested → 8 actual", serializing the round and adding
 // wall-clock. Raised 8 → 14 so a full hunter slate runs in one wave. The
 // actual ceiling is the user's Anthropic-tier RPM/TPM limit, not this number;
 // lower ARGUS_PARALLEL_LIMIT if you hit 429s on a smaller tier.
 const ANTHROPIC_PARALLEL_LIMIT = envPositiveInt('ARGUS_PARALLEL_LIMIT') ?? 14;
+
+function providerParallelLimit(provider: string, requested: number): number {
+  const configured = envPositiveInt('ARGUS_PARALLEL_LIMIT');
+  const defaultLimit = provider === 'anthropic'
+    ? 14
+    : provider === 'kimi'
+      ? 4
+      : 8;
+  return Math.max(1, Math.min(requested || 1, configured ?? defaultLimit));
+}
 // ─── Prompt Loading ─────────────────────────────────────────────────────────
 
 /**
@@ -1508,10 +1529,15 @@ export async function runCoordinator(
   const batchCount = Math.max(...[...hunterBatches.values()].map((batches) => batches.length), 0);
   const hunterProvider = getRouter().getProviderForRole('hunter').name;
   const requestedParallelism = pattern.reduce((sum, config) => sum + (hunterBatches.get(config.type)?.length ?? 0), 0);
-  const perRoundParallelism =
-    hunterProvider === 'anthropic'
-      ? Math.min(requestedParallelism, ANTHROPIC_PARALLEL_LIMIT)
-      : requestedParallelism;
+  const perRoundParallelism = hunterProvider === 'anthropic'
+    ? Math.max(1, Math.min(requestedParallelism || 1, ANTHROPIC_PARALLEL_LIMIT))
+    : providerParallelLimit(hunterProvider, requestedParallelism);
+  const metaProvider = getRouter().getProviderForRole('meta_hunter').name;
+  const requestedMetaParallelism = metaConfigs.reduce(
+    (sum, config) => sum + (hunterBatches.get(config.type)?.length ?? 0),
+    0,
+  );
+  const metaParallelism = providerParallelLimit(metaProvider, requestedMetaParallelism);
 
   const estimatedTotalCalls =
     pattern.reduce((sum, config) => sum + (hunterBatches.get(config.type)?.length ?? 0), 0) +
@@ -2041,13 +2067,13 @@ export async function runCoordinator(
       priorRejections: PriorRejection[],
       priorCandidates: PriorCandidate[],
     ): Promise<CandidateV2[]> => {
-      const promises: Array<Promise<SingleRunResult>> = [];
+      const tasks: Array<() => Promise<SingleRunResult>> = [];
       const owners: PromiseMeta[] = [];
       for (const metaConfig of configs) {
         const batches = hunterBatches.get(metaConfig.type) ?? [];
         for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
-          promises.push(
-            runMetaHunterCall(
+          tasks.push(
+            () => runMetaHunterCall(
               metaConfig,
               batchIdx,
               batches[batchIdx],
@@ -2064,7 +2090,10 @@ export async function runCoordinator(
         }
       }
 
-      const settledList = await Promise.allSettled(promises);
+      const settledList = await runWithConcurrencyLimit(
+        tasks,
+        metaParallelism,
+      );
       const waveCandidates: CandidateV2[] = [];
 
       for (let i = 0; i < settledList.length; i++) {
@@ -2177,13 +2206,13 @@ export async function runCoordinator(
     console.error('\n[HUNT] Running fallback chain/path-hunter pass after barren round 1...');
 
     type PromiseMeta = { hunterType: string; batchIdx: number };
-    const metaPromises: Array<Promise<SingleRunResult>> = [];
+    const metaTasks: Array<() => Promise<SingleRunResult>> = [];
     const metaPromiseOwners: PromiseMeta[] = [];
     for (const metaConfig of fallbackConfigs) {
       const batches = hunterBatches.get(metaConfig.type) ?? [];
       for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
-        metaPromises.push(
-          runMetaHunterCall(
+        metaTasks.push(
+          () => runMetaHunterCall(
             metaConfig,
             batchIdx,
             batches[batchIdx],
@@ -2200,7 +2229,7 @@ export async function runCoordinator(
       }
     }
 
-    const metaResults = await Promise.allSettled(metaPromises);
+    const metaResults = await runWithConcurrencyLimit(metaTasks, metaParallelism);
     let metaFindingsCount = 0;
 
     for (let i = 0; i < metaResults.length; i++) {
@@ -2270,6 +2299,11 @@ export async function runCoordinator(
       ? '\n[HUNT] Skipping meta-hunters: disabled by memory policy'
       : '\n[HUNT] Skipping meta-hunters: no prior findings, no candidates, and no relational graph');
   }
+
+  // Reconcile from the terminal lane records instead of incrementing only
+  // fulfilled promises. Refused/failed lanes carry the sum of every priced
+  // runner attempt, so retry spend cannot disappear from hunter totals.
+  totalCost = allHunterResults.reduce((sum, result) => sum + result.costUsd, 0);
 
   // 5. Deduplicate all findings across all rounds + meta
   const deduped = deduplicateFindings(allFindings);

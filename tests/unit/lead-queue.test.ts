@@ -97,7 +97,7 @@ describe('lead queue', () => {
         score: 0.82,
         rationale: 'owner is written by initialize without the guard enforced by setOwner',
       }],
-    } as AuditContext;
+    } as unknown as AuditContext;
 
     const queue = buildLeadQueue(context, []);
     const targets = leadQueueToInvariantTargets(queue);

@@ -79,8 +79,6 @@ program
       console.error(chalk.red(`Error: Path does not exist or is not a directory: ${absolutePath}`));
       process.exit(1);
     }
-    if (typeof options.verdictStore === 'string') process.env.ARGUS_VERDICT_STORE = resolve(options.verdictStore);
-
     // Dynamic import to avoid loading heavy dependencies until needed
     const orchestrator = await import('./orchestrator-v2.js');
 

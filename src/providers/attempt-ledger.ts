@@ -109,6 +109,10 @@ export interface ProviderExecutionSummary {
   failed: number;
   retried: number;
   fallbackSucceeded: number;
+  /** Sum of every attempt cost the provider reported across every phase. */
+  knownCostUsd: number;
+  /** Physical attempts whose provider did not return a price. */
+  unpricedAttempts: number;
   byProvider: Record<string, ProviderExecutionBucket>;
   byPhase: Record<string, ProviderExecutionBucket>;
   failuresByKind: Partial<Record<ProviderFailureKind, number>>;
@@ -169,6 +173,8 @@ export function summarizeAttemptLedger(
     failed: 0,
     retried: 0,
     fallbackSucceeded: 0,
+    knownCostUsd: 0,
+    unpricedAttempts: 0,
     byProvider: {},
     byPhase: {},
     failuresByKind: {},
@@ -196,6 +202,11 @@ export function summarizeAttemptLedger(
     }
 
     for (const attempt of outcome.attempts) {
+      if (typeof attempt.costUsd === 'number' && Number.isFinite(attempt.costUsd)) {
+        summary.knownCostUsd += attempt.costUsd;
+      } else {
+        summary.unpricedAttempts++;
+      }
       if (attempt.failure) {
         const kind = attempt.failure.kind;
         summary.failuresByKind[kind] = (summary.failuresByKind[kind] ?? 0) + 1;

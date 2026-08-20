@@ -141,7 +141,7 @@ describe('notABug typed rules — scoreRule', () => {
   });
 
   it('returns null on non-matching attack class', () => {
-    const finding = makeFinding({ type: 'rounding' });
+    const finding = makeFinding({ type: 'integer-underflow' });
     const match = scoreRule(finding, gtlwRule, { protocolId: 'graph-horizon' });
     expect(match).toBeNull();
   });

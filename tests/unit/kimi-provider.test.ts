@@ -109,16 +109,12 @@ describe('Kimi configuration', () => {
     });
   });
 
-  it('selects the membership profile only with a matching key/model/URL', () => {
-    const source = env({
-      KIMI_CODE_API_KEY: 'membership-key',
-      ARGUS_KIMI_SURFACE: 'kimi-code',
-      ARGUS_KIMI_MODEL: 'k3-256k',
-    });
+  it('selects the membership profile from its matching secret', () => {
+    const source = env({ KIMI_CODE_API_KEY: 'membership-key' });
     expect(loadKimiConfig('hunter', source)).toMatchObject({
       surface: 'kimi-code',
       baseUrl: 'https://api.kimi.com/coding/v1',
-      model: 'k3-256k',
+      model: 'k3',
     });
   });
 
@@ -131,49 +127,53 @@ describe('Kimi configuration', () => {
     });
   });
 
-  it('fails locally on missing credentials or cross-surface configuration', () => {
-    expect(() => loadKimiConfig('hunter', env({}))).toThrow('MOONSHOT_API_KEY');
-    expect(() => loadKimiConfig('hunter', env({
-      KIMI_CODE_API_KEY: 'membership-key',
-      ARGUS_KIMI_SURFACE: 'kimi-code',
-      ARGUS_KIMI_BASE_URL: 'https://api.moonshot.ai/v1',
-    }))).toThrow('KIMI_CODE_API_KEY requires');
-    expect(() => loadKimiConfig('hunter', env({
+  it('prefers the membership surface when both credentials are present', () => {
+    // AGENTS.md provider-specific safety: Kimi Code membership is the primary
+    // surface when KIMI_CODE_API_KEY is available; the pay-per-token open
+    // platform must not win silently just because MOONSHOT_API_KEY exists.
+    expect(inferKimiSurface(env({
       MOONSHOT_API_KEY: 'platform-key',
-      ARGUS_KIMI_MODEL: 'k3',
-    }))).toThrow("model 'k3' is incompatible");
+      KIMI_CODE_API_KEY: 'membership-key',
+    }))).toBe('kimi-code');
+    // Non-secret ambient settings cannot switch away from membership.
+    expect(inferKimiSurface(env({
+      MOONSHOT_API_KEY: 'platform-key',
+      KIMI_CODE_API_KEY: 'membership-key',
+      ARGUS_KIMI_SURFACE: 'open-platform',
+    }))).toBe('kimi-code');
   });
 
-  it('uses bounded lane ceilings and rejects invalid timeout ordering', () => {
+  it('fails locally when the membership-primary default has no credential', () => {
+    expect(() => loadKimiConfig('hunter', env({}))).toThrow('KIMI_CODE_API_KEY');
+  });
+
+  it('uses fixed bounded lane ceilings and ignores non-secret env configuration', () => {
     expect(kimiRoleCeiling('recon')).toBe(8_192);
     expect(kimiRoleCeiling('adversarial_hunter')).toBe(32_768);
     expect(kimiRoleCeiling('meta_hunter')).toBe(32_768);
     expect(kimiRoleCeiling('poc_generation')).toBe(65_536);
-    expect(() => loadKimiConfig('hunter', env({
+    expect(loadKimiConfig('hunter', env({
       MOONSHOT_API_KEY: 'platform-key',
       ARGUS_KIMI_IDLE_TIMEOUT_MS: '1000',
       ARGUS_KIMI_ABSOLUTE_TIMEOUT_MS: '500',
-    }))).toThrow('must be smaller');
-    expect(() => loadKimiConfig('hunter', env({
-      MOONSHOT_API_KEY: 'platform-key',
-      ARGUS_KIMI_TOOL_RESULT_MAX_BYTES: '128',
-    }))).toThrow('must be at least 1024');
+      ARGUS_KIMI_MAX_COMPLETION_TOKENS: '1',
+    }))).toMatchObject({
+      idleTimeoutMs: 120_000,
+      absoluteTimeoutMs: 1_800_000,
+      maxCompletionTokens: 16_384,
+    });
   });
 
-  it('reports availability only when the selected surface has its own credential', () => {
-    const previousSurface = process.env.ARGUS_KIMI_SURFACE;
+  it('reports availability when either credential selects its matching surface', () => {
     const previousPlatformKey = process.env.MOONSHOT_API_KEY;
     const previousCodeKey = process.env.KIMI_CODE_API_KEY;
     try {
-      process.env.ARGUS_KIMI_SURFACE = 'kimi-code';
       process.env.MOONSHOT_API_KEY = 'wrong-surface-key';
       delete process.env.KIMI_CODE_API_KEY;
-      expect(new KimiProvider().isAvailable()).toBe(false);
+      expect(new KimiProvider().isAvailable()).toBe(true);
       process.env.KIMI_CODE_API_KEY = 'matching-surface-key';
       expect(new KimiProvider().isAvailable()).toBe(true);
     } finally {
-      if (previousSurface === undefined) delete process.env.ARGUS_KIMI_SURFACE;
-      else process.env.ARGUS_KIMI_SURFACE = previousSurface;
       if (previousPlatformKey === undefined) delete process.env.MOONSHOT_API_KEY;
       else process.env.MOONSHOT_API_KEY = previousPlatformKey;
       if (previousCodeKey === undefined) delete process.env.KIMI_CODE_API_KEY;
@@ -184,7 +184,7 @@ describe('Kimi configuration', () => {
   it('classifies local configuration failures as fatal capability mismatches', () => {
     let caught: unknown;
     try {
-      loadKimiConfig('hunter', env({ ARGUS_KIMI_SURFACE: 'invalid' }));
+      loadKimiConfig('hunter', env({}));
     } catch (error) {
       caught = error;
     }
@@ -212,6 +212,22 @@ describe('Kimi error, effort, cost, and loop guards', () => {
     expect(classifyKimiError({ status: 429, message: 'membership quota exhausted' }).kind).toBe('quota_exhausted');
     expect(isKimiRetryable(classifyKimiError({ status: 429, message: 'rate limit' }))).toBe(true);
     expect(isKimiRetryable(classifyKimiError({ status: 503, message: 'unavailable' }))).toBe(true);
+    expect(isKimiRetryable(classifyKimiError(new Error('Connection error.')))).toBe(true);
+    expect(isKimiRetryable(classifyKimiError(new Error('Request timed out.')))).toBe(true);
+  });
+
+  it('classifies generic HTTP 400 responses as terminal invalid requests', () => {
+    const raw = {
+      status: 400,
+      error: { type: 'invalid_request_error', message: 'unsupported parameter' },
+      message: 'unsupported parameter',
+    };
+    expect(classifyKimiError(raw).kind).toBe('invalid_request');
+    expect(new KimiProvider().classifyError?.(raw, 'k3')).toMatchObject({
+      kind: 'invalid_request',
+      retryableSameProvider: false,
+      fallbackEligible: false,
+    });
   });
 
   it('calculates the cached/uncached split and clamps cached tokens', () => {
@@ -299,7 +315,7 @@ describe('Kimi provider transport', () => {
       description: 'inspect a synthetic fixture',
       inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } },
       effect: 'read-only',
-      handler: vi.fn(async () => ({ content: [{ type: 'text', text: 'bounded evidence' }] })),
+      handler: vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'bounded evidence' }] })),
     };
     const { client, bodies } = streamingClient([
       stream([

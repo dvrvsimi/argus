@@ -389,7 +389,14 @@ function bundleProvidesImplementationLogic(bundle: ExplorerSourceBundle): boolea
   return sourceFiles.length > 0 && !bundleLooksLikeProxyBoilerplate(bundle.files, bundle.contractName);
 }
 
-async function fetchEtherscanLikeBundle(origin: string, address: string): Promise<ExplorerSourceBundle | null> {
+async function fetchEtherscanLikeBundle(
+  origin: string,
+  address: string,
+  visited = new Set<string>(),
+): Promise<ExplorerSourceBundle | null> {
+  const normalizedAddress = normalizeAddress(address);
+  if (visited.has(normalizedAddress)) return null;
+  visited.add(normalizedAddress);
   const url = `${origin}/api?module=contract&action=getsourcecode&address=${address}`;
   const payload = await fetchJson(url) as {
     result?: Array<Record<string, unknown>>;
@@ -406,7 +413,7 @@ async function fetchEtherscanLikeBundle(origin: string, address: string): Promis
   if (!sourceCode.trim() && !implementationAddress) return null;
 
   if (proxy && implementationAddress && normalizeAddress(implementationAddress) !== normalizeAddress(address)) {
-    const implementationBundle = await fetchEtherscanLikeBundle(origin, implementationAddress);
+    const implementationBundle = await fetchEtherscanLikeBundle(origin, implementationAddress, visited);
     if (implementationBundle && bundleProvidesImplementationLogic(implementationBundle)) {
       return {
         ...implementationBundle,
@@ -434,7 +441,14 @@ async function fetchEtherscanLikeBundle(origin: string, address: string): Promis
   };
 }
 
-async function fetchBlockscoutBundle(origin: string, address: string): Promise<ExplorerSourceBundle | null> {
+async function fetchBlockscoutBundle(
+  origin: string,
+  address: string,
+  visited = new Set<string>(),
+): Promise<ExplorerSourceBundle | null> {
+  const normalizedAddress = normalizeAddress(address);
+  if (visited.has(normalizedAddress)) return null;
+  visited.add(normalizedAddress);
   const url = `${origin}/api/v2/smart-contracts/${address}`;
   const payload = await fetchJson(url) as Record<string, unknown>;
   const files = parseBlockscoutSourceCode(payload);
@@ -452,7 +466,7 @@ async function fetchBlockscoutBundle(origin: string, address: string): Promise<E
   const isProxy = Boolean(payload.is_proxy) || Boolean(implementationAddress);
 
   if (isProxy && implementationAddress && normalizeAddress(implementationAddress) !== normalizeAddress(address)) {
-    const implementationBundle = await fetchBlockscoutBundle(origin, implementationAddress);
+    const implementationBundle = await fetchBlockscoutBundle(origin, implementationAddress, visited);
     if (implementationBundle && bundleProvidesImplementationLogic(implementationBundle)) {
       return {
         ...implementationBundle,

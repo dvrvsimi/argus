@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { readFile, realpath, stat } from 'fs/promises';
+import { realpath, stat } from 'fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'path';
 import { minimatch } from 'minimatch';
 import type { ToolDefinition, ToolResult } from '../providers/types.js';
@@ -10,10 +10,13 @@ import {
 } from '../context/repository-access-policy.js';
 import { glob, extractGlobBaseDirectory } from './glob.js';
 import { ripGrep, ripgrepTypeGlobs } from './ripgrep.js';
+import { sanitizeInspectionPath, TargetInspectionBroker } from '../inspection/target-inspection.js';
 
 const DEFAULT_GREP_LIMIT = 250;
 const DEFAULT_GLOB_LIMIT = 100;
 const MAX_READ_LINES = 2_000;
+const MAX_READ_BYTES = 256 * 1024;
+const MAX_STRUCTURED_SEARCH_FILES = 1_000;
 const SEARCH_EXCLUSION_GLOBS = [
   '!**/.git/**',
   '!**/.svn/**',
@@ -137,6 +140,10 @@ function grepLinePath(
   return match && isAbsolute(match[1]) ? match[1] : null;
 }
 
+function isInstructionFile(path: string): boolean {
+  return basename(path).toLowerCase() === 'agents.md';
+}
+
 /** Drop grep result lines whose subject file the policy denies. */
 function filterGrepLinesByPolicy(
   lines: string[],
@@ -150,6 +157,7 @@ function filterGrepLinesByPolicy(
     // continuations) are dropped conservatively — in scoped mode nothing
     // unattributable may surface.
     if (!subject) return false;
+    if (isInstructionFile(subject)) return false;
     return isPolicyReadAllowed(policy, toRepoRelativePosix(repoRoot, subject));
   });
 }
@@ -179,7 +187,7 @@ function filterGrepLinesByPolicy(
 /** Allowed (readable) repo-relative file paths under a scoped policy. */
 function scopedAllowedFiles(policy: RepositoryAccessPolicy): string[] {
   return [...policy.primary, ...policy.evidence]
-    .filter((path) => !policy.excluded.has(path))
+    .filter((path) => !policy.excluded.has(path) && !isInstructionFile(path))
     .sort();
 }
 
@@ -230,6 +238,44 @@ async function scopedSearchCandidates(
   return { ok: true, files };
 }
 
+async function unscopedDirectorySearchCandidates(
+  repoRoot: string,
+  searchPath: string,
+  globPattern?: string,
+  type?: string,
+): Promise<{ ok: true; files: string[] } | { ok: false; error: ToolResult }> {
+  let typeGlobs: string[] | null = null;
+  if (type) {
+    const types = await ripgrepTypeGlobs();
+    typeGlobs = types.get(type) ?? null;
+    if (!typeGlobs) {
+      return { ok: false, error: errorResult(`Error searching files: rg: unrecognized file type: ${type}`) };
+    }
+  }
+  const discovered = await glob(
+    '**/*',
+    searchPath,
+    MAX_STRUCTURED_SEARCH_FILES + 1,
+    AbortSignal.timeout(30_000),
+  );
+  if (discovered.truncated || discovered.files.length > MAX_STRUCTURED_SEARCH_FILES) {
+    return {
+      ok: false,
+      error: errorResult(
+        `Structured search file set exceeds ${MAX_STRUCTURED_SEARCH_FILES}; provide a narrower explicit source directory, glob, or type.`,
+      ),
+    };
+  }
+  const files = discovered.files.filter((file) => {
+    if (isInstructionFile(file)) return false;
+    const relToSearch = relative(searchPath, file).split(sep).join('/') || basename(file);
+    if (globPattern && !matchSearchGlob(globPattern, relToSearch)) return false;
+    if (typeGlobs && !typeGlobs.some((candidate) => matchSearchGlob(candidate, relToSearch))) return false;
+    return isWithinDirectory(file, repoRoot);
+  });
+  return { ok: true, files };
+}
+
 /**
  * Ignore globs (`!path`) that prune the policy's excluded files from an
  * UNSCOPED traversal, anchored at the search root. Excluded files outside
@@ -264,6 +310,7 @@ async function readHandler(
   cwd: string,
   args: Record<string, unknown>,
   policy?: RepositoryAccessPolicy,
+  inspection?: TargetInspectionBroker,
 ): Promise<ToolResult> {
   const filePath = String(args.file_path ?? '');
   const bounded = await resolveRepoBoundedPath(cwd, filePath);
@@ -282,22 +329,38 @@ async function readHandler(
   const startLine = Math.max(parseNumberArg(args.offset) ?? 1, 1);
   const requestedLimit = parseNumberArg(args.limit);
   const lineLimit = requestedLimit ? Math.min(requestedLimit, MAX_READ_LINES) : MAX_READ_LINES;
+  const requestedBytes = parseNumberArg(args.max_bytes);
+  const byteLimit = requestedBytes
+    ? Math.min(Math.max(Math.floor(requestedBytes), 1), MAX_READ_BYTES)
+    : MAX_READ_BYTES;
 
   try {
     const fileStats = await stat(fullPath);
     if (!fileStats.isFile()) {
       return errorResult(`Path is not a file: ${filePath}`);
     }
+    if (fileStats.size > byteLimit) {
+      return errorResult(
+        `File exceeds the hard bounded read limit (${byteLimit} bytes): ${relPath}. Use a structured search or an approved derived representation.`,
+      );
+    }
 
-    const content = await readFile(fullPath, 'utf-8');
-    const lines = content.split('\n');
-    const startIndex = startLine - 1;
-    const endIndex = Math.min(startIndex + lineLimit, lines.length);
-    const rendered = lines
-      .slice(startIndex, endIndex)
-      .map((line, index) => `${startIndex + index + 1}\t${line}`)
-      .join('\n');
-
+    const summary = inspection
+      ? await inspection.inspect({
+          operation: 'read',
+          rootId: 'repo',
+          relativePath: relPath,
+          startLine,
+          lineLimit,
+          maxBytes: byteLimit,
+        })
+      : null;
+    if (summary && summary.status !== 'ok') {
+      return errorResult(
+        `Bounded read ${summary.status} for ${relPath}; request a narrower explicit range or a structured search.`,
+      );
+    }
+    const rendered = summary?.excerpt ?? '';
     if (rendered.length === 0) {
       return textResult(`File is empty or range is beyond EOF: ${relative(repoRoot, fullPath)}`);
     }
@@ -306,9 +369,9 @@ async function readHandler(
       // Scoped read provenance (ScopedReadResult, roadmap §1.3): the corpus
       // role and content hash travel with the content so evidence reads are
       // visibly tagged and every read is attributable.
-      const sha256 = createHash('sha256').update(content).digest('hex');
+      const sha256 = summary?.sourceHash ?? createHash('sha256').update(rendered).digest('hex');
       return textResult(
-        `Path: ${relPath}\nPurpose: ${purpose}\nSHA256: ${sha256}\n\n${rendered}`,
+        `Path: ${relPath}\nPurpose: ${purpose}\nSHA256: ${sha256}\nBytes: ${summary?.bytes ?? byteLimit}\n\n${rendered}`,
       );
     }
 
@@ -322,6 +385,7 @@ async function grepHandler(
   cwd: string,
   args: Record<string, unknown>,
   policy?: RepositoryAccessPolicy,
+  inspection?: TargetInspectionBroker,
 ): Promise<ToolResult> {
   const pattern = String(args.pattern ?? '');
   const bounded = await resolveRepoBoundedPath(cwd, typeof args.path === 'string' ? args.path : undefined);
@@ -356,6 +420,56 @@ async function grepHandler(
   const context = parseNumberArg(args.context) ?? parseNumberArg(args['-C']);
   const contextBefore = parseNumberArg(args['-B']);
   const contextAfter = parseNumberArg(args['-A']);
+
+  if (inspection && outputMode === 'content') {
+    if (multiline) {
+      return errorResult('Structured content search does not support multiline patterns; use an exact bounded read.');
+    }
+    if (context !== undefined || contextBefore !== undefined || contextAfter !== undefined) {
+      return errorResult('Structured content search returns match locations only and does not support context-line options.');
+    }
+    const searchStats = await stat(searchPath).catch(() => null);
+    let files: string[];
+    if (policy?.scoped) {
+      const candidates = await scopedSearchCandidates(policy, repoRoot, searchPath, globPattern, type);
+      if (!candidates.ok) return candidates.error;
+      files = candidates.files.map((file) => relative(repoRoot, file).split(sep).join('/'));
+    } else if (searchStats?.isFile()) {
+      files = [relative(repoRoot, searchPath).split(sep).join('/')];
+    } else if (searchStats?.isDirectory() && searchPath !== repoRoot) {
+      const candidates = await unscopedDirectorySearchCandidates(
+        repoRoot,
+        searchPath,
+        globPattern,
+        type,
+      );
+      if (!candidates.ok) return candidates.error;
+      files = candidates.files.map((file) => relative(repoRoot, file).split(sep).join('/'));
+    } else {
+      return errorResult('Structured content search requires an explicit file, explicit source directory, or declared scoped policy.');
+    }
+    if (files.length === 0) return textResult('No matches found');
+    const summary = await inspection.inspect({
+      operation: 'search',
+      rootId: 'repo',
+      files,
+      pattern,
+      caseInsensitive,
+    });
+    if (summary.status !== 'ok') {
+      return errorResult(`Structured search ${summary.status}; use a narrower explicit file set or bounded read.`);
+    }
+    const offset = Math.max(parseNumberArg(args.offset) ?? 0, 0);
+    const requested = parseNumberArg(args.head_limit);
+    const limit = requested === 0 ? undefined : (requested ?? DEFAULT_GREP_LIMIT);
+    const visible = limit === undefined
+      ? (summary.facts ?? []).slice(offset)
+      : (summary.facts ?? []).slice(offset, offset + limit);
+    if (visible.length === 0) return textResult('No matches found');
+    const rendered = visible.map((fact) => `${fact.path}:${fact.line}:${fact.column}`).join('\n');
+    const omitted = summary.omitted || (limit !== undefined && (summary.facts?.length ?? 0) > visible.length);
+    return textResult(omitted ? `${rendered}\n\n[Structured matches truncated]` : rendered);
+  }
 
   const rgArgs = ['--hidden', '--max-columns', '500'];
   for (const exclusion of SEARCH_EXCLUSION_GLOBS) {
@@ -434,9 +548,12 @@ async function grepHandler(
     }
     // Scoped mode: matches in excluded/undeclared files must not surface.
     // Filter BEFORE pagination so limits apply to visible results.
-    const visibleResults = policy
+    const visibleResults = (policy
       ? filterGrepLinesByPolicy(results, repoRoot, outputMode, policy)
-      : results;
+      : results).filter((line) => {
+        const subject = grepLinePath(line, outputMode);
+        return !subject || !isInstructionFile(subject);
+      });
     const limit = headLimit === 0 ? undefined : (headLimit ?? DEFAULT_GREP_LIMIT);
     const paginated = limit === undefined
       ? visibleResults.slice(offset)
@@ -493,6 +610,9 @@ async function globHandler(
   const bounded = await resolveRepoBoundedPath(cwd, typeof args.path === 'string' ? args.path : undefined);
   if (!bounded.ok) return bounded.error;
   const { fullPath: searchPath, repoRoot } = bounded;
+  if (!policy?.scoped && searchPath === repoRoot) {
+    return errorResult('Repository-root globbing is disabled; provide an explicit source directory.');
+  }
 
   if (isAbsolute(pattern) && !isWithinDirectory(resolve(pattern), repoRoot)) {
     return errorResult(
@@ -548,7 +668,9 @@ async function globHandler(
       ? result.files.filter((file) =>
           isPolicyReadAllowed(policy, toRepoRelativePosix(repoRoot, file)))
       : result.files;
-    const filenames = visibleFiles.map((file) => relative(repoRoot, file));
+    const filenames = visibleFiles
+      .filter((file) => !isInstructionFile(file))
+      .map((file) => sanitizeInspectionPath(relative(repoRoot, file)));
 
     if (filenames.length === 0) {
       return textResult('No files found');
@@ -566,6 +688,10 @@ async function globHandler(
 }
 
 function buildFileTools(cwd: string, policy?: RepositoryAccessPolicy): ToolDefinition[] {
+  const inspection = new TargetInspectionBroker({
+    auditId: 'file-tools',
+    roots: [{ id: 'repo', path: policy?.root ?? cwd, role: 'target', allowedDirectories: ['.'] }],
+  });
   const scopeNote = policy
     ? ' Access is restricted by the audit scope policy: excluded paths are always denied, and when a scope is declared, undeclared paths are denied too.'
     : '';
@@ -584,16 +710,17 @@ function buildFileTools(cwd: string, policy?: RepositoryAccessPolicy): ToolDefin
           file_path: { type: 'string', description: 'Path to the file to read.' },
           offset: { type: 'number', description: '1-indexed line number to start reading from.' },
           limit: { type: 'number', description: `Maximum number of lines to read (max ${MAX_READ_LINES}).` },
+          max_bytes: { type: 'number', description: `Hard maximum file size to read (max ${MAX_READ_BYTES} bytes).` },
         },
         required: ['file_path'],
       },
-      handler: async (args) => readHandler(cwd, args, policy),
+      handler: async (args) => readHandler(cwd, args, policy, inspection),
     },
     {
       name: 'Grep',
       effect: 'read-only',
       description:
-        'Search file contents using ripgrep-compatible regular expressions across the codebase. Use this to find patterns, identifiers, function names, modifiers, storage accesses, and repeated security-relevant constructs before deciding which files to read. You can restrict the search with path, glob, type, pagination, case-insensitive matching, and multiline mode. Prefer this over broad file reads when you are exploring where a pattern appears.' +
+        'Search files using ripgrep-compatible regular expressions. Content mode returns bounded path:line:column locations without matching source text; it supports explicit files, explicit source directories, or declared scope files, plus glob/type/pagination/case-insensitive filters. Context-line and multiline options are rejected in structured content mode. Prefer this before bounded exact reads.' +
         scopeNote,
       inputSchema: {
         type: 'object',
@@ -619,7 +746,7 @@ function buildFileTools(cwd: string, policy?: RepositoryAccessPolicy): ToolDefin
         },
         required: ['pattern'],
       },
-      handler: async (args) => grepHandler(cwd, args, policy),
+      handler: async (args) => grepHandler(cwd, args, policy, inspection),
     },
     {
       name: 'Glob',

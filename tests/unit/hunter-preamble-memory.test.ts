@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildHunterPreamble } from '../../src/context/hunter-preamble.js';
+import { buildPathHunterPreamble } from '../../src/context/hunter-preamble.js';
+import type { CallGraph } from '../../src/context/deterministic.js';
 import type { ProtocolMatch } from '../../src/context/protocol-context.js';
 import { formatHuntMemoryContext, formatValidationMemoryContext, type MemoryRetrieval } from '../../src/memory/store.js';
 
@@ -48,7 +49,8 @@ describe('hunter preamble offensive context', () => {
   };
 
   it('renders critical bug patterns, regression checks, and research references', () => {
-    const preamble = buildHunterPreamble('access-control', match, [], [], 'evm');
+    const graph: CallGraph = { edges: [], stateAccesses: [], functions: [], guards: [] };
+    const preamble = buildPathHunterPreamble(match, graph, [], [], [], [], 'evm');
 
     expect(preamble).toContain('<critical_bug_patterns>');
     expect(preamble).toContain('stale delegated authority');

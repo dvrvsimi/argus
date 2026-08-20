@@ -1,8 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { getRouter, loadConfigFromEnv, resetRouter } from '../../src/providers/router.js';
+import { getRouter, resetRouter } from '../../src/providers/router.js';
 
-afterEach(() => resetRouter());
+afterEach(() => {
+  resetRouter();
+  vi.unstubAllEnvs();
+});
 
 describe('provider router defaults', () => {
   it('reuses the router for semantically identical repeated configuration', () => {
@@ -23,40 +26,37 @@ describe('provider router defaults', () => {
     expect(router.getProvider('kimi')).toBeDefined();
   });
 
-  it('loads explicit fallback and physical-attempt policy from the environment', () => {
-    const previous = {
-      refusal: process.env.ARGUS_REFUSAL_FALLBACK,
-      provider: process.env.ARGUS_PROVIDER_FALLBACK,
-      attempts: process.env.ARGUS_PROVIDER_MAX_ATTEMPTS,
-      retryBase: process.env.ARGUS_PROVIDER_RETRY_BASE_MS,
-      retryMax: process.env.ARGUS_PROVIDER_RETRY_MAX_MS,
-    };
-    try {
-      process.env.ARGUS_REFUSAL_FALLBACK = 'true';
-      process.env.ARGUS_PROVIDER_FALLBACK = 'false';
-      process.env.ARGUS_PROVIDER_MAX_ATTEMPTS = '2';
-      process.env.ARGUS_PROVIDER_RETRY_BASE_MS = '25';
-      process.env.ARGUS_PROVIDER_RETRY_MAX_MS = '500';
-      expect(loadConfigFromEnv()).toMatchObject({
-        refusalFallback: true,
-        providerFallback: false,
-        maxAttemptsPerProvider: 2,
-        retryBaseDelayMs: 25,
-        retryMaxDelayMs: 500,
-      });
-      process.env.ARGUS_PROVIDER_MAX_ATTEMPTS = '0';
-      expect(() => loadConfigFromEnv()).toThrow('positive integer');
-    } finally {
-      if (previous.refusal === undefined) delete process.env.ARGUS_REFUSAL_FALLBACK;
-      else process.env.ARGUS_REFUSAL_FALLBACK = previous.refusal;
-      if (previous.provider === undefined) delete process.env.ARGUS_PROVIDER_FALLBACK;
-      else process.env.ARGUS_PROVIDER_FALLBACK = previous.provider;
-      if (previous.attempts === undefined) delete process.env.ARGUS_PROVIDER_MAX_ATTEMPTS;
-      else process.env.ARGUS_PROVIDER_MAX_ATTEMPTS = previous.attempts;
-      if (previous.retryBase === undefined) delete process.env.ARGUS_PROVIDER_RETRY_BASE_MS;
-      else process.env.ARGUS_PROVIDER_RETRY_BASE_MS = previous.retryBase;
-      if (previous.retryMax === undefined) delete process.env.ARGUS_PROVIDER_RETRY_MAX_MS;
-      else process.env.ARGUS_PROVIDER_RETRY_MAX_MS = previous.retryMax;
-    }
+  it('loads fallback and physical-attempt policy from audit-scoped configuration', () => {
+    const router = getRouter({
+      defaultProvider: 'kimi',
+      refusalFallback: true,
+      providerFallback: false,
+      maxAttemptsPerProvider: 2,
+      retryBaseDelayMs: 25,
+      retryMaxDelayMs: 500,
+    });
+    expect(router.getConfig()).toMatchObject({
+      defaultProvider: 'kimi',
+      refusalFallback: true,
+      providerFallback: false,
+      maxAttemptsPerProvider: 2,
+      retryBaseDelayMs: 25,
+      retryMaxDelayMs: 500,
+    });
+  });
+
+  it('fails local preflight when an explicitly selected provider has no credential', () => {
+    vi.stubEnv('KIMI_CODE_API_KEY', '');
+    vi.stubEnv('MOONSHOT_API_KEY', '');
+    const router = getRouter({ defaultProvider: 'kimi' });
+    expect(() => router.preflightRole('hunter', 'k3')).toThrow(/missing credentials/u);
+  });
+
+  it('preflights the membership model and rejects an open-platform model on that surface', () => {
+    vi.stubEnv('KIMI_CODE_API_KEY', 'membership-secret');
+    vi.stubEnv('MOONSHOT_API_KEY', '');
+    const router = getRouter({ defaultProvider: 'kimi' });
+    expect(router.preflightRole('hunter', 'k3').name).toBe('kimi');
+    expect(() => router.preflightRole('hunter', 'kimi-k3')).toThrow(/not available.*kimi-code/u);
   });
 });

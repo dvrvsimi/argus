@@ -101,14 +101,14 @@ describe('guard-asymmetry hunter-payload block', () => {
     missingGuards: ['mod:onlyowner'], score: 0.85, rationale: 'r',
   };
   it('renders a <guard_asymmetry> block (with the weak path + missing guard) when leads exist', () => {
-    const block = formatGuardAsymmetry({ guardAsymmetryLeads: [lead] } as AuditContext);
+    const block = formatGuardAsymmetry({ guardAsymmetryLeads: [lead] } as unknown as AuditContext);
     expect(block).toContain('<guard_asymmetry');
     expect(block).toContain('initialize');
     expect(block).toContain('mod:onlyowner');
   });
   it('emits nothing when there are no leads (no wasted tokens)', () => {
-    expect(formatGuardAsymmetry({ guardAsymmetryLeads: [] } as AuditContext)).toBe('');
-    expect(formatGuardAsymmetry({} as AuditContext)).toBe('');
+    expect(formatGuardAsymmetry({ guardAsymmetryLeads: [] } as unknown as AuditContext)).toBe('');
+    expect(formatGuardAsymmetry({} as unknown as AuditContext)).toBe('');
   });
 });
 
@@ -119,14 +119,14 @@ describe('liability-omission hunter-payload block + wiring', () => {
     mintFn: { id: 'V::Vault::buyUSDG', name: 'buyUSDG' }, liabilityWriters: 2, score: 0.7, rationale: 'r',
   };
   it('renders a <liability_omission> block (asset + omitted liability) when leads exist', () => {
-    const block = formatLiabilityOmission({ liabilityOmissionLeads: [lead] } as AuditContext);
+    const block = formatLiabilityOmission({ liabilityOmissionLeads: [lead] } as unknown as AuditContext);
     expect(block).toContain('<liability_omission');
     expect(block).toContain('poolAmounts');
     expect(block).toContain('usdgAmounts');
   });
   it('emits nothing when there are no leads', () => {
-    expect(formatLiabilityOmission({ liabilityOmissionLeads: [] } as AuditContext)).toBe('');
-    expect(formatLiabilityOmission({} as AuditContext)).toBe('');
+    expect(formatLiabilityOmission({ liabilityOmissionLeads: [] } as unknown as AuditContext)).toBe('');
+    expect(formatLiabilityOmission({} as unknown as AuditContext)).toBe('');
   });
   it('orchestrator computes leads and the coordinator injects the block', () => {
     expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/findLiabilityOmissions\(relationalGraph\)/);
@@ -142,14 +142,14 @@ describe('approval-drain hunter-payload block + wiring', () => {
     score: 0.75, rationale: 'dispatches to an attacker-controlled target',
   };
   it('renders an <approval_drain> block (with the function + rationale) when leads exist', () => {
-    const block = formatApprovalDrain({ approvalDrainLeads: [lead] } as AuditContext);
+    const block = formatApprovalDrain({ approvalDrainLeads: [lead] } as unknown as AuditContext);
     expect(block).toContain('<approval_drain');
     expect(block).toContain('Router.swap');
     expect(block).toContain('attacker-controlled target');
   });
   it('emits nothing when there are no leads', () => {
-    expect(formatApprovalDrain({ approvalDrainLeads: [] } as AuditContext)).toBe('');
-    expect(formatApprovalDrain({} as AuditContext)).toBe('');
+    expect(formatApprovalDrain({ approvalDrainLeads: [] } as unknown as AuditContext)).toBe('');
+    expect(formatApprovalDrain({} as unknown as AuditContext)).toBe('');
   });
   it('orchestrator computes leads from the slot-graph artifact and the coordinator injects the block', () => {
     expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/findApprovalDrains\(outcome\.result\.artifact\)/);

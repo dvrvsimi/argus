@@ -45,7 +45,6 @@ import {
 import { genericTemplate, type TemplateParams } from '../../src/poc/templates.js';
 import {
   appendProofAttempt,
-  falsifierAttemptRecord,
   pocAttemptRecord,
   reduceFindingEvidence,
   seedEvidenceFromFalsification,
@@ -769,7 +768,7 @@ esac`;
 function ledgerFinding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
     id: 'F-fork',
-    type: 'access-control',
+    type: 'access-control-missing',
     severity: 'high',
     confidence: 0.8,
     chain: 'evm',

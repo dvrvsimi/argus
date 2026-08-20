@@ -34,9 +34,10 @@ import type { Tracer } from '../trace/tracer.js';
 import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
 import {
   attachProviderFailure,
-  classifyErrorKind,
   classifyProviderError,
+  providerFailureKindDefaults,
   type ProviderFailure,
+  type ProviderFailureKind,
 } from './outcomes.js';
 
 // ─── Types for OpenAI Chat Completions API ─────────────────────────────────
@@ -82,34 +83,36 @@ interface OpenAIToolDef {
   };
 }
 
-// ─── Retry Configuration ───────────────────────────────────────────────────
-
-// Physical retries are owned by ProviderCallRunner so each request is ledgered.
-const MAX_RETRIES = 0;
-const INITIAL_BACKOFF_MS = 5_000;
+// Physical retries are owned by ProviderCallRunner. This adapter does not
+// retry; its multi-turn loop is still one runner attempt pending per-turn
+// continuation/accounting support.
 const PER_CALL_TIMEOUT_MS = 300_000; // 5 min
 
 /**
- * Roadmap §2.1: retryability is derived from the typed failure kind instead
- * of a standalone string match. The kind set below reproduces the legacy
- * matcher exactly: 429/rate_limit → rate_limit; overloaded → overloaded;
- * 502/503 → provider_unavailable; timeout → deadline_exceeded;
- * ECONNRESET/ETIMEDOUT → transport.
+ * The Responses API returned a non-completed terminal status ('failed' or
+ * 'cancelled'). Thrown so the runner records a typed coverage failure
+ * instead of an empty "completed" lane (roadmap §2.1/§2.4).
  */
-const RETRYABLE_KINDS = new Set([
-  'rate_limit',
-  'overloaded',
-  'provider_unavailable',
-  'deadline_exceeded',
-  'transport',
-]);
-
-function isRetryable(err: unknown): boolean {
-  return RETRYABLE_KINDS.has(classifyErrorKind(err));
+class ResponsesTerminalStatusError extends Error {
+  constructor(
+    readonly status: string,
+    detail?: string,
+  ) {
+    super(`OpenAI Responses terminal status '${status}'${detail ? `: ${detail}` : ''}`);
+    this.name = 'ResponsesTerminalStatusError';
+  }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+/**
+ * A call ended with neither text nor tool calls — a degenerate completion.
+ * Thrown so the runner records a typed coverage failure instead of an empty
+ * "completed" lane (mirrors the Kimi adapter's empty-terminal guard).
+ */
+class EmptyTerminalResponseError extends Error {
+  constructor(api: 'responses' | 'chat', stopReason: string | null) {
+    super(`OpenAI ${api} call returned an empty terminal response (stop_reason=${stopReason ?? 'null'})`);
+    this.name = 'EmptyTerminalResponseError';
+  }
 }
 
 function markToolEffectsCommitted<T>(error: T): T {
@@ -230,7 +233,7 @@ export class OpenAIProvider implements ModelProvider {
     }
 
     try {
-      const result = await this.callWithRetry(options);
+      const result = await this.callApi(options);
 
       if (spanId && tracer) {
         tracer.endSpan(spanId, {
@@ -272,18 +275,40 @@ export class OpenAIProvider implements ModelProvider {
    * policy_refusal.
    */
   classifyError(err: unknown, model: string): ProviderFailure {
+    if (err instanceof ResponsesTerminalStatusError) {
+      const kind: ProviderFailureKind =
+        err.status === 'cancelled' ? 'cancelled' : 'provider_internal';
+      const defaults = providerFailureKindDefaults(kind);
+      return {
+        kind,
+        provider: 'openai',
+        model,
+        message: err.message,
+        ...defaults,
+      };
+    }
+    if (err instanceof EmptyTerminalResponseError) {
+      const defaults = providerFailureKindDefaults('provider_internal');
+      return {
+        kind: 'provider_internal',
+        provider: 'openai',
+        model,
+        message: err.message,
+        ...defaults,
+      };
+    }
     return classifyProviderError(err, 'openai', model);
   }
 
   // ─── Core API Call ─────────────────────────────────────────────────────────
 
-  private async callWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {
+  private async callApi(options: ModelCallOptions): Promise<ModelCallResult> {
     if (process.env.ARGUS_OPENAI_API_MODE === 'chat') {
-      return this.callChatCompletionsWithRetry(options);
+      return this.callChatCompletions(options);
     }
 
     try {
-      return await this.callResponsesWithRetry(options);
+      return await this.callResponses(options);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (options.outputSchema && /schema|response_format|text\.format|json_schema/i.test(message)) {
@@ -312,7 +337,7 @@ export class OpenAIProvider implements ModelProvider {
     return allTools;
   }
 
-  private async callResponsesWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {
+  private async callResponses(options: ModelCallOptions): Promise<ModelCallResult> {
     const startMs = Date.now();
     const userPrompt = joinCacheableUserPrompt(options);
     const allTools = this.buildTools(options);
@@ -369,37 +394,30 @@ export class OpenAIProvider implements ModelProvider {
         ...(textFormat ? { text: textFormat } : {}),
       };
 
-      let response: ResponsesCreateResponse | null = null;
-      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-        if (attempt > 0) {
-          const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
-          console.error(`[OpenAI RETRY] Attempt ${attempt + 1}/${MAX_RETRIES + 1}, waiting ${backoffMs / 1000}s...`);
-          await sleep(backoffMs);
-        }
-
-        try {
-          const client = await this.getClient();
-          if (!client.responses?.create) {
-            throw new Error('client.responses.create is unavailable');
-          }
-          response = await withAbortableTimeout(
-            (signal) => client.responses.create(requestBody, { signal }) as Promise<ResponsesCreateResponse>,
-            PER_CALL_TIMEOUT_MS,
-            `openai_responses_${options.callName}_turn${turn}`,
-          );
-          break;
-        } catch (err) {
-          if (!isRetryable(err) || attempt === MAX_RETRIES) {
-            throw allToolCalls.length > 0 ? markToolEffectsCommitted(err) : err;
-          }
-          console.error(
-            `[OpenAI RETRY] ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+      // One request for this turn, with no adapter retry. The enclosing
+      // multi-turn call is still one runner attempt pending continuation work.
+      const client = await this.getClient();
+      if (!client.responses?.create) {
+        throw new Error('client.responses.create is unavailable');
       }
+      const response: ResponsesCreateResponse = await withAbortableTimeout(
+        (signal) => client.responses.create(requestBody, { signal }) as Promise<ResponsesCreateResponse>,
+        PER_CALL_TIMEOUT_MS,
+        `openai_responses_${options.callName}_turn${turn}`,
+      ).catch((err: unknown) => {
+        // A tool handler in an earlier turn may have committed an effect;
+        // the runner must not replay this call after that point.
+        throw allToolCalls.length > 0 ? markToolEffectsCommitted(err) : err;
+      });
 
-      if (!response) {
-        throw new Error('OpenAI Responses: no response after retries');
+      // §2.4: a non-completed terminal status is a typed coverage failure,
+      // never an empty "completed" lane.
+      if (response.status === 'failed' || response.status === 'cancelled') {
+        throw new ResponsesTerminalStatusError(
+          response.status,
+          (response as { error?: { message?: string } }).error?.message ??
+            response.incomplete_details?.reason,
+        );
       }
 
       previousResponseId = response.id;
@@ -462,6 +480,13 @@ export class OpenAIProvider implements ModelProvider {
       nextInput = toolOutputs;
     }
 
+    // §2.4: an empty terminal response (no text, no tool calls) is a typed
+    // coverage failure — mirrors the Kimi adapter's empty-terminal guard.
+    // 'max_output_tokens' is truncation, which downstream machinery handles.
+    if (!lastText.trim() && allToolCalls.length === 0 && stopReason !== 'max_output_tokens') {
+      throw new EmptyTerminalResponseError('responses', stopReason);
+    }
+
     const durationMs = Date.now() - startMs;
 
     return {
@@ -484,7 +509,7 @@ export class OpenAIProvider implements ModelProvider {
     };
   }
 
-  private async callChatCompletionsWithRetry(options: ModelCallOptions): Promise<ModelCallResult> {
+  private async callChatCompletions(options: ModelCallOptions): Promise<ModelCallResult> {
     const startMs = Date.now();
     const userPrompt = joinCacheableUserPrompt(options);
 
@@ -540,36 +565,18 @@ export class OpenAIProvider implements ModelProvider {
         }
       }
 
-      // API call with retry
-      let response: ChatCompletionResponse | null = null;
-      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-        if (attempt > 0) {
-          const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
-          console.error(`[OpenAI RETRY] Attempt ${attempt + 1}/${MAX_RETRIES + 1}, waiting ${backoffMs / 1000}s...`);
-          await sleep(backoffMs);
-        }
-
-        try {
-          const client = await this.getClient();
-          response = await withAbortableTimeout(
-            (signal) => client.chat.completions.create(requestBody, { signal }) as Promise<ChatCompletionResponse>,
-            PER_CALL_TIMEOUT_MS,
-            `openai_${options.callName}_turn${turn}`,
-          );
-          break;
-        } catch (err) {
-          if (!isRetryable(err) || attempt === MAX_RETRIES) {
-            throw allToolCalls.length > 0 ? markToolEffectsCommitted(err) : err;
-          }
-          console.error(
-            `[OpenAI RETRY] ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-
-      if (!response) {
-        throw new Error('OpenAI: no response after retries');
-      }
+      // One request for this turn, with no adapter retry. The enclosing
+      // multi-turn call is still one runner attempt pending continuation work.
+      const client = await this.getClient();
+      const response: ChatCompletionResponse = await withAbortableTimeout(
+        (signal) => client.chat.completions.create(requestBody, { signal }) as Promise<ChatCompletionResponse>,
+        PER_CALL_TIMEOUT_MS,
+        `openai_${options.callName}_turn${turn}`,
+      ).catch((err: unknown) => {
+        // A tool handler in an earlier turn may have committed an effect;
+        // the runner must not replay this call after that point.
+        throw allToolCalls.length > 0 ? markToolEffectsCommitted(err) : err;
+      });
 
       // Accumulate usage
       if (response.usage) {
@@ -649,6 +656,13 @@ export class OpenAIProvider implements ModelProvider {
       if (stopReason === 'stop') {
         break;
       }
+    }
+
+    // §2.4: an empty terminal response (no text, no tool calls) is a typed
+    // coverage failure — mirrors the Kimi adapter's empty-terminal guard.
+    // 'length' is truncation, which downstream machinery handles.
+    if (!lastText.trim() && allToolCalls.length === 0 && stopReason !== 'length') {
+      throw new EmptyTerminalResponseError('chat', stopReason);
     }
 
     const durationMs = Date.now() - startMs;

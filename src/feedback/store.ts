@@ -122,7 +122,7 @@ export class VerdictStore {
   private readonly dependencies: VerdictStoreDependencies;
 
   constructor(storePath?: string, dependencies: Partial<VerdictStoreDependencies> = {}) {
-    this.storePath = storePath ?? (process.env.ARGUS_VERDICT_STORE?.trim() || DEFAULT_PATH);
+    this.storePath = storePath ?? DEFAULT_PATH;
     this.dependencies = { ...DEFAULT_DEPENDENCIES, ...dependencies };
   }
 

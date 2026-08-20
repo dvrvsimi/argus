@@ -21,6 +21,7 @@ import {
   computeFileKey,
   computeRepoHashPrefix,
   getCachedGraph,
+  pruneCacheOnStartup,
   setCachedGraph,
   safeMtimeMs,
   type CacheOptions,
@@ -113,6 +114,11 @@ export async function runRelationalPipeline(
 ): Promise<PipelineResult> {
   const log = options.logger ?? ((m) => console.error(m));
   const start = Date.now();
+
+  // Best-effort maintenance belongs at the cache's only production entry
+  // point. Keeping this here prevents the graph cache from growing without
+  // bound while preserving the pipeline's non-fatal cache semantics.
+  await pruneCacheOnStartup(options.cacheOptions);
 
   const solFiles = options.files.filter((f) => f.path.endsWith('.sol'));
   const repoHashPrefix = computeRepoHashPrefix(solFiles.map((f) => f.path));

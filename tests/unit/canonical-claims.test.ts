@@ -451,7 +451,7 @@ describe('discovery recall v2 metric split', () => {
       file: 'contracts/Vault.sol',
       lines: [10, 20],
       severity: 'high',
-    } as FindingV2;
+    } as unknown as FindingV2;
 
     const summary = summarizeDiscoveryRecall([candidate({ id: 'CAND-1' })], [finding]);
     expect(summary.v2.candidateArtifactFamilies['oracle-boundary']).toBe(1);

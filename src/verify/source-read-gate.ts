@@ -296,6 +296,7 @@ const CLASSIFIERS: SourceReadClaimClassifier[] = [
     presencePatterns: SELECTOR_COLLISION_PRESENCE,
     // INTENTIONALLY keep comments — NatSpec is the signal here.
     stripCommentsBeforeMatch: false,
+    presenceScope: 'file',
     killMessageFor: ({ file, matchedLineNumbers, matchedSnippets }) =>
       `Candidate flags a selector collision that ${file} documents in NatSpec/comments at line(s) ${matchedLineNumbers.join(', ')}: ${truncate(matchedSnippets[0] ?? '', 200)}. Documented design — not a bug.`,
   },
@@ -572,20 +573,130 @@ function sourceWindowForFinding(lines: string[], finding: FindingV2): {
   lines: string[];
   lineOffset: number;
 } {
-  if (!finding.lines) {
-    return { content: lines.join('\n'), lines, lineOffset: 0 };
-  }
-  if (finding.lines[0] < 1 || finding.lines[0] > lines.length || finding.lines[1] < finding.lines[0]) {
-    return { content: lines.join('\n'), lines, lineOffset: 0 };
-  }
-  const start = Math.max(1, finding.lines[0] - 8);
-  const end = Math.min(lines.length, finding.lines[1] + 8);
+  const functionSpan = solidityFunctionSpan(lines, finding);
+  const cited = finding.lines;
+  const hasValidCitedRange = Boolean(
+    cited &&
+    cited[0] >= 1 &&
+    cited[0] <= lines.length &&
+    cited[1] >= cited[0],
+  );
+  // Prefer the exact named function body (signature + modifiers + checks).
+  // If it cannot be resolved, use only the cited line range. The former ±8
+  // line heuristic could see a guard on an adjacent function and suppress a
+  // true finding before the falsifier ever assessed it.
+  const start = functionSpan?.start ?? (hasValidCitedRange ? cited![0] : 1);
+  const end = functionSpan?.end ?? (hasValidCitedRange ? Math.min(lines.length, cited![1]) : 0);
+  if (end < start) return { content: '', lines: [], lineOffset: 0 };
   const windowLines = lines.slice(start - 1, end);
   return {
     content: windowLines.join('\n'),
     lines: windowLines,
     lineOffset: start - 1,
   };
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripStringLiteralsPreserveLayout(value: string): string {
+  const chars = [...value];
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let index = 0; index < chars.length; index++) {
+    const char = chars[index];
+    if (!quote) {
+      if (char === '"' || char === "'") {
+        quote = char;
+        chars[index] = ' ';
+      }
+      continue;
+    }
+    if (char === '\n') continue;
+    chars[index] = ' ';
+    if (escaped) {
+      escaped = false;
+    } else if (char === '\\') {
+      escaped = true;
+    } else if (char === quote) {
+      quote = null;
+    }
+  }
+  return chars.join('');
+}
+
+/** Resolve a named Solidity function/constructor to its brace-balanced span. */
+function solidityFunctionSpan(
+  lines: string[],
+  finding: FindingV2,
+): { start: number; end: number } | null {
+  const rawName = finding.function?.trim();
+  if (!rawName) return null;
+  const tail = rawName.split('.').at(-1) ?? rawName;
+  const name = tail.replace(/\s*\(.*$/s, '').trim();
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) && name !== 'constructor') return null;
+
+  // Comments are already stripped by the caller for code classifiers. Strip
+  // string contents too before brace matching: braces or fake declarations
+  // inside revert text must not widen a function span into its neighbour.
+  const content = stripStringLiteralsPreserveLayout(lines.join('\n'));
+  const collectSpans = (declaration: RegExp): Array<{ start: number; end: number }> => {
+    const found: Array<{ start: number; end: number }> = [];
+    declaration.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = declaration.exec(content)) !== null) {
+      let open = -1;
+      for (let index = match.index + match[0].length; index < content.length; index++) {
+        if (content[index] === ';') break; // interface/abstract declaration
+        if (content[index] === '{') {
+          open = index;
+          break;
+        }
+      }
+      if (open < 0) continue;
+      let depth = 0;
+      let close = -1;
+      for (let index = open; index < content.length; index++) {
+        if (content[index] === '{') depth++;
+        else if (content[index] === '}' && --depth === 0) {
+          close = index;
+          break;
+        }
+      }
+      if (close < 0) continue;
+      found.push({
+        start: content.slice(0, match.index).split('\n').length,
+        end: content.slice(0, close).split('\n').length,
+      });
+    }
+    return found;
+  };
+
+  const declaration = name === 'constructor'
+    ? /\bconstructor\s*\(/g
+    : new RegExp(`\\bfunction\\s+${escapeRegex(name)}\\b`, 'g');
+  let spans = collectSpans(declaration);
+  if (spans.length === 0) {
+    // A malformed model location must not widen to the entire file. A
+    // single executable declaration is unambiguous, however, and preserves
+    // the useful deterministic gate when only the metadata name drifted.
+    const allSpans = collectSpans(
+      /\b(?:function\s+[A-Za-z_$][A-Za-z0-9_$]*|constructor)\s*\(/g,
+    );
+    if (allSpans.length !== 1) return null;
+    spans = allSpans;
+  }
+
+  const cited = finding.lines;
+  if (cited) {
+    const overlapping = spans.find((span) => span.start <= cited[1] && span.end >= cited[0]);
+    if (overlapping) return overlapping;
+    return [...spans].sort((a, b) =>
+      Math.abs(a.start - cited[0]) - Math.abs(b.start - cited[0]),
+    )[0];
+  }
+  return spans[0];
 }
 
 function findPresence(content: string, lines: string[], patterns: RegExp[], lineOffset = 0): PresenceMatch {
@@ -624,5 +735,6 @@ export const __test = {
   claimTextFor,
   checkSourceNotLoadedSelfAck,
   findPresence,
+  solidityFunctionSpan,
   stripSolidityComments,
 };

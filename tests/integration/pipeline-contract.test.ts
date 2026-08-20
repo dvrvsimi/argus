@@ -132,7 +132,7 @@ describe('deterministic pipeline contract: scope to report', () => {
 
     const finding: FindingV2 = {
       id: 'F-pipeline', claimId: 'claim-pipeline', invariantTargetId: target.id,
-      type: 'arithmetic-boundary', severity: 'medium', confidence: 0.9,
+      type: 'integer-underflow', severity: 'medium', confidence: 0.9,
       chain: 'evm', file: 'src/Adapter.sol', lines: [2, 4], function: 'preview',
       codeSnippet: 'Math.mulDiv(amount, 1e18, capacity)', description: 'zero capacity panics',
       brokenAssumption: target.property, exploitScenario: ['call preview at zero capacity'],

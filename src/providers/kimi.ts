@@ -15,7 +15,6 @@ import {
   KIMI_SURFACE_DEFAULTS,
   kimiLane,
   loadKimiConfig,
-  supportedKimiModels,
   type KimiProviderConfig,
   type KimiSurface,
 } from './kimi-config.js';
@@ -525,11 +524,11 @@ export class KimiProvider implements ModelProvider {
   }
 
   supportsModel(model: string): boolean {
-    try {
-      return supportedKimiModels().includes(model);
-    } catch {
-      return false;
-    }
+    // Surface-specific compatibility is checked after loading the selected
+    // credential profile in call(). Router capability checks must not depend
+    // on ambient credentials or reject an injected/test configuration early.
+    return Object.values(KIMI_SURFACE_DEFAULTS)
+      .some((surface) => surface.models.includes(model));
   }
 
   supportsEffort(): boolean { return true; }
@@ -550,9 +549,20 @@ export class KimiProvider implements ModelProvider {
     }
   }
 
+  validateConfiguration(model: string, role: ProviderRole): void {
+    const config = loadKimiConfig(role);
+    const supported = KIMI_SURFACE_DEFAULTS[config.surface].models;
+    if (!supported.includes(model)) {
+      throw new KimiConfigError(
+        `[kimi] model '${model}' is not available on the selected '${config.surface}' surface; ` +
+        `choose one of: ${supported.join(', ')}`,
+      );
+    }
+  }
+
   defaultModelForRole(role: ProviderRole): string {
-    const lane = kimiLane(role);
-    return process.env[`ARGUS_KIMI_MODEL_${lane.toUpperCase()}`]?.trim() || defaultKimiModel();
+    void role;
+    return defaultKimiModel();
   }
 
   effectiveEffort(_model: string, requested: EffortLevel): EffortLevel {
@@ -565,6 +575,7 @@ export class KimiProvider implements ModelProvider {
       content_filter: { kind: 'content_filter', retryableSameProvider: false, fallbackEligible: true },
       config: { kind: 'capability_mismatch', retryableSameProvider: false, fallbackEligible: false },
       protocol: { kind: 'schema_contract', retryableSameProvider: false, fallbackEligible: false },
+      invalid_request: { kind: 'invalid_request', retryableSameProvider: false, fallbackEligible: false },
       context_length: { kind: 'context_length', retryableSameProvider: false, fallbackEligible: false },
       quota_exhausted: { kind: 'quota_exhausted', retryableSameProvider: false, fallbackEligible: true },
       auth: { kind: 'authentication', retryableSameProvider: false, fallbackEligible: true },

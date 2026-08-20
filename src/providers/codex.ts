@@ -303,7 +303,10 @@ function getTimeoutMs(callName: string): number {
   if (Number.isFinite(envOverride) && envOverride >= 0) return envOverride;
 
   void callName;
-  return 0;
+  // Match the longest provider ceiling used by the other adapters. A hung
+  // `codex exec` must not hold the entire audit open indefinitely; operators
+  // can still set 0 explicitly for an intentionally unbounded local run.
+  return 30 * 60_000;
 }
 
 function getIdleTimeoutMs(callName: string): number {

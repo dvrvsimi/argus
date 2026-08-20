@@ -7,12 +7,12 @@
  *   <audit_framing>          — one-line role framing (not verbose roleplay)
  *   <protocol_context>       — curated trust model, invariants, not_a_bug
  *   <historical_exploits>    — curated exploit catalog entries for this type
- *   <mindset>                — BUG-CLASS-SCOPED procedural framework
  *   <output_contract>        — required artifact fields + anti-hedging rule
  *
- * The mindset is scoped per hunter class — a DoS hunter does NOT get the
- * value-extraction "find any path to funds" frame, because that filters out
- * bricking/censorship/griefing bugs by construction.
+ * Live entry points: buildPathHunterPreamble (meta/chain hunters, called from
+ * src/agents/coordinator.ts) and buildValidatorContextBlock (falsifier
+ * validator). Pattern hunters receive their output contract via the JSON
+ * schema instead of this module.
  */
 import type { ProtocolMatch, SpecificCheckEntry } from './protocol-context.js';
 import { coerceStringArray } from '../utils/coerce.js';
@@ -22,34 +22,6 @@ import type { StateDependency, UnresolvedDependency } from './context-expander.j
 import type { ChainType } from '../types/index.js';
 
 export type HunterClass = 'value' | 'auth' | 'dos' | 'cross' | 'adversarial';
-
-/**
- * Map hunter names to bug-class frames. Each class gets a different
- * procedural mindset — see buildMindsetBlock below.
- */
-export const HUNTER_CLASS_MAP: Record<string, HunterClass> = {
-  // Solana
-  'account-validation': 'auth',
-  'account-validation-advanced': 'auth',
-  'access-control': 'auth',
-  'oracle-manipulation': 'value',
-  'cpi-security': 'cross',
-  // EVM
-  'reentrancy': 'value',
-  'flash-loan': 'value',
-  'proxy-upgrade': 'cross',
-  'token-behavior': 'value',
-  'accounting-invariants': 'cross',
-  'precision-boundaries': 'cross',
-  // Stellar/Soroban
-  'stellar-auth': 'auth',
-  'stellar-storage': 'dos',
-  'stellar-unsafe-ops': 'dos',
-  // Adversarial hunter (Opus-tier, profit-first backward reasoning)
-  'adversarial': 'adversarial',
-  // Meta-hunter
-  'path-hunter': 'cross',
-};
 
 /** Escape a string for safe inclusion inside XML tag bodies.
  *
@@ -553,177 +525,6 @@ ${items}
 </historical_exploits>`;
 }
 
-/**
- * <mindset> — BUG-CLASS-SCOPED procedural framework.
- *
- * Each hunter class gets its own procedure. Mindset is a FORCING FUNCTION
- * for a specific failure mode, not a personality. See the design discussion
- * with the user — a single global mindset filters out bug classes.
- */
-function buildMindsetBlock(hunterClass: HunterClass): string {
-  // Universal profit-priority preamble injected into ALL pattern hunter mindsets.
-  // Each hunter still does exhaustive pattern scanning, but RANKS findings by
-  // economic impact and spends more tokens tracing high-value paths first.
-  const profitPriority = `<profit_priority>
-    <!-- UNIVERSAL: applies to ALL hunter classes -->
-    Before you begin scanning, answer these THREE questions to orient your search:
-    1. WHERE IS THE MONEY? Identify every value accumulation point this code touches
-       (pools, vaults, balances, fee accumulators, collateral, reward distributors).
-    2. HOW DOES IT LEAVE? List every function that moves value out (withdraw, transfer,
-       redeem, claim, liquidate, swap, burn-and-bridge).
-    3. WHAT WOULD I BREAK? For each exit, what single invariant violation would let me
-       extract more than I deserve?
-    Use these answers to PRIORITIZE your scan — check high-value paths first.
-    When you find a vulnerability, always trace it to economic impact: how much can
-    an attacker extract, and what does it cost them? Findings with clear profit
-    paths should be reported at higher severity than equivalent findings on
-    low-value or no-value paths.
-  </profit_priority>`;
-
-  if (hunterClass === 'value') {
-    return `<mindset hunter_class="value_extraction">
-  ${profitPriority}
-  <frame>
-    You are looking for paths to extract value from the protocol. Starting
-    condition: you control a key with mass capital ($100M+ liquid). Work
-    BACKWARDS from profit.
-  </frame>
-  <procedure>
-    <step name="CAPITAL">Where does value sit in this protocol? (pools, vaults, user balances, prefunded messages, fee accumulators)</step>
-    <step name="ENTRY">What functions move or read that value? Who can call them?</step>
-    <step name="PATH">Is there a sequence of calls that changes accounting in your favor? Rounding, oracle manipulation, reentrancy, share-price, fee-on-transfer?</step>
-    <step name="MEV">Can a mempool observer frontrun, backrun, or sandwich any value-moving transaction for profit? Does any swap, liquidation, or large transfer create extractable MEV?</step>
-    <step name="EXIT">Can you withdraw the gained value? Or is it locked by a secondary check?</step>
-    <step name="PREVENTION">What mitigation would stop this? Does the code already implement it?</step>
-  </procedure>
-  <also_consider>
-    Not every bug is profitable. If the exit path fails but the attack still
-    causes non-financial harm (censorship, griefing, DoS-for-one-user, reputation
-    damage), report it anyway — use IMPACT_TYPE=dos or IMPACT_TYPE=griefing.
-  </also_consider>
-</mindset>`;
-  }
-
-  if (hunterClass === 'dos') {
-    return `<mindset hunter_class="denial_of_service">
-  ${profitPriority}
-  <frame>
-    You are looking for inputs or sequences that make the contract unusable
-    for legitimate users. Cost to attacker is acceptable if impact is bricking,
-    freezing funds, or blocking a critical operation. Profit is NOT a
-    requirement — do not filter findings by economic feasibility.
-    However: DoS that blocks withdrawals or liquidations has INDIRECT profit
-    potential (attacker shorts the token, then bricks liquidations). Consider
-    this when assessing severity.
-  </frame>
-  <procedure>
-    <step name="TARGET">Which operation must stay available? (withdraw, liquidate, redeem, deliver_message) — prioritize operations that move value.</step>
-    <step name="BRICK_VECTORS">Can an attacker cause a panic, unbounded loop, out-of-gas, or state corruption on the critical path?</step>
-    <step name="PERSISTENT_GRIEF">Can the brick persist? Does it require a one-shot input or repeated attention?</step>
-    <step name="BLAST_RADIUS">Does the brick affect one user, one pool, or the whole contract?</step>
-    <step name="PROFIT_ANGLE">Even if the DoS itself isn't profitable, can the attacker profit INDIRECTLY? (brick liquidations → bad debt → protocol insolvency, brick withdrawals → users can't exit → attacker shorts the token)</step>
-    <step name="ESCAPE">Is there an admin recovery? Does it require centralized action?</step>
-  </procedure>
-  <also_consider>
-    Panics from unwrap/expect/arithmetic on user-controlled input are
-    high-impact on protocols where the call is on a critical path. Low-impact
-    on paths that a user can retry with different input. Distinguish the two.
-  </also_consider>
-</mindset>`;
-  }
-
-  if (hunterClass === 'auth') {
-    return `<mindset hunter_class="authorization">
-  ${profitPriority}
-  <frame>
-    You are enumerating privileged operations and verifying that each one is
-    callable ONLY by the intended actor. While you exhaustively enumerate ALL
-    auth issues, PRIORITIZE by what the wrong caller can steal or destroy.
-    A missing auth on a value-moving function is critical. A missing auth
-    on a view function is informational.
-  </frame>
-  <procedure>
-    <step name="ENUMERATE">List every state-changing function in scope.</step>
-    <step name="EXPECTED_CALLER">For each, what is the intended caller? (owner, user-over-own-state, specific role, anyone)</step>
-    <step name="ACTUAL_CALLER">What check enforces that? (require_auth, has_role, msg.sender == x, signature verification)</step>
-    <step name="DIVERGENCE">Is there a code path where expected ≠ actual? (missing check, wrong check, role can be self-assigned, auth cached across calls)</step>
-    <step name="IMPACT">If the divergence exists, what can the wrong caller do? TRACE TO VALUE: can they steal funds, redirect fees, mint tokens, manipulate prices, or brick withdrawals?</step>
-  </procedure>
-  <also_consider>
-    Auth bugs that touch value-moving functions are critical even if the profit
-    path is indirect. A missing auth on setFeeRecipient() lets an attacker
-    redirect all protocol fees to themselves — that's financial impact.
-  </also_consider>
-</mindset>`;
-  }
-
-  if (hunterClass === 'adversarial') {
-    return `<mindset hunter_class="adversarial_reasoning">
-  <frame>
-    You are an elite attacker with mass capital (flash loans, $100M+), deep
-    DeFi composability knowledge, and complete knowledge of this codebase.
-    You do NOT scan for patterns — you reason BACKWARD from profitable outcomes.
-    Ignore all single-pattern vulnerability categories. Think in attack CHAINS.
-  </frame>
-  <procedure>
-    <step name="PROFIT_TARGETS">List every place value accumulates: pools, vaults, fee accumulators, user balances, locked collateral, reward distributors. These are your targets.</step>
-    <step name="EXTRACTION_PRIMITIVES">For each target, list every function that moves value OUT: withdraw, redeem, claim, transfer, liquidate, swap. These are your exit routes.</step>
-    <step name="BACKWARD_CHAIN">For each exit route, trace backward: what state must be true for this function to send me more value than I deserve? Can I manipulate that state? What sequence of calls across multiple contracts gets me there?</step>
-    <step name="AMPLIFICATION">Would flash loans amplify this? Can I borrow $100M from Aave/dYdX/Balancer/Maker, manipulate a price/share/balance/oracle in the same transaction, extract profit, and repay? The profit doesn't need to be large — $1 profit on a $100M flash loan is still an exploit.</step>
-    <step name="MEV_EXTRACTION">For each state-changing transaction visible in the mempool:
-      - Can an attacker FRONTRUN to manipulate price/state before execution?
-      - Can an attacker BACKRUN to extract residual value after execution?
-      - Can an attacker SANDWICH (frontrun + backrun) for guaranteed profit?
-      Check: swaps without slippage protection, liquidations that move price, large deposits/withdrawals that shift share price, oracle updates that lag behind DEX price.</step>
-    <step name="CROSS_CONTRACT_REENTRY">Map every external call (token transfers, callbacks, flash loan receivers, ERC-777 hooks, ERC-1155 callbacks, permit+transferFrom combos). For each:
-      - Can you re-enter during the callback into a DIFFERENT function that reads stale state?
-      - Can a read-only reentrancy (e.g., re-entering a view function used by another protocol) corrupt a price feed or balance check?
-      - Does the protocol interact with arbitrary tokens that might have transfer hooks?</step>
-    <step name="ORACLE_MANIPULATION">Classify every oracle dependency:
-      - TWAP oracles: can you manipulate across multiple blocks? What's the window length vs block time?
-      - Spot price oracles (Uniswap pool.slot0, reserve ratios): manipulable within a single tx via flash loans
-      - Chainlink feeds: stale price check present? What's the heartbeat? Can you exploit the gap between heartbeat updates?
-      - Protocol-internal oracles (e.g., vault share price as oracle): can you donate/withdraw to manipulate?
-      For each: trace who reads this oracle and what decisions depend on it (liquidations, collateral value, swap rates).</step>
-    <step name="EXTERNAL_COMPOSABILITY">What if you use external protocols as TOOLS?
-      - Borrow from Aave to amplify an attack
-      - Use Curve/Balancer pools to create price impact
-      - Exploit ERC-4626 vault share price as a manipulable oracle
-      - Chain governance actions across protocols (vote in protocol A to change state that protocol B depends on)
-      - Use create2 to deploy a contract at a predictable address that the target protocol will interact with</step>
-    <step name="EDGE_CASES">What happens at extremes? Zero amounts, max uint256, first depositor, last withdrawer, empty pool, single-wei rounding, donation before first deposit. These boundary conditions often hide exploitable arithmetic.</step>
-  </procedure>
-  <anti_patterns>
-    DO NOT:
-    - Report single-pattern findings (reentrancy, access control, etc.) — pattern hunters already cover these
-    - Report admin/owner misbehavior — trusted roles are not attackers
-    - Report findings without a concrete profit calculation
-    - Report "theoretical" concerns — every finding MUST have a transaction sequence
-    Report ONLY multi-step attack chains that pattern hunters would miss.
-  </anti_patterns>
-</mindset>`;
-  }
-
-  // cross
-  return `<mindset hunter_class="cross_contract">
-  ${profitPriority}
-  <frame>
-    You are reasoning about trust boundaries between contracts or modules.
-    Each boundary is a pair of assumptions; one side's invariant is the
-    other side's precondition. PRIORITIZE boundaries that carry value —
-    a broken trust boundary on a token transfer is critical, on a view
-    function is informational.
-  </frame>
-  <procedure>
-    <step name="BOUNDARIES">Identify every external call or cross-contract interaction. PRIORITIZE calls that move value or read balances/prices.</step>
-    <step name="ASSUMPTIONS">For each, what does the calling side assume about the callee? (return value honest, state consistent, no reentrancy, return data well-formed, no transfer hooks)</step>
-    <step name="VIOLATE">Can any of these assumptions be violated from the other side? (malicious token with hooks, malicious callback, upgrade-in-between, storage-collision in proxy, CPI to non-hardcoded program, read-only reentrancy returning stale values)</step>
-    <step name="PROPAGATE">If violated, how does the corruption propagate? (reentrancy, stale state, wrong-program, return-bomb) TRACE TO VALUE: does the corrupted state affect any balance, price, or accounting?</step>
-    <step name="MITIGATION">What prevents the violation? Whitelist, checks-effects-interactions, reentrancy guard, hardcoded program ID?</step>
-  </procedure>
-</mindset>`;
-}
-
 /** <output_contract> — artifact discipline scoped into the existing HunterFinding schema. */
 function buildOutputContractBlock(): string {
   return `<output_contract>
@@ -1068,11 +869,6 @@ ${capped.map(d => `  <unresolved>
 </unresolved_cross_contract_dependencies>`;
 }
 
-/**
- * Build the full preamble block for a given hunter + protocol match.
- * Returns an XML-tagged string that should be prepended to the hunter's
- * user message.
- */
 interface ReconInvariant {
   property: string;
   type: string;
@@ -1109,73 +905,6 @@ function buildInvariantsBlock(invariants: ReconInvariant[]): string {
 
   block += '\n</invariants>';
   return block;
-}
-
-export function buildHunterPreamble(
-  hunterType: string,
-  match: ProtocolMatch,
-  hypotheses?: VulnerabilityHypothesis[],
-  invariants?: ReconInvariant[],
-  chain?: ChainType,
-  stateDependencies?: StateDependency[],
-  unresolvedDependencies?: UnresolvedDependency[],
-  priorFindingsContext?: string,
-): string {
-  let hunterClass = HUNTER_CLASS_MAP[hunterType];
-  if (!hunterClass) {
-    console.warn(
-      `[hunter-preamble] No HUNTER_CLASS_MAP entry for "${hunterType}" — falling back to 'value'. Add a mapping in HUNTER_CLASS_MAP to silence this.`,
-    );
-    hunterClass = 'value';
-  }
-
-  const blocks = [
-    buildFramingBlock(),
-  ];
-
-  // Feature 1: Attacker model — inserted right after framing, before protocol context
-  if (chain) {
-    blocks.push(buildAttackerModelBlock(hunterClass, chain, match.entry.type));
-  }
-
-  blocks.push(buildProtocolContextBlock(match));
-
-  // Only include historical_exploits if we have entries — an empty <none/>
-  // block is just tokens for nothing.
-  if (match.relevantExploits.length > 0) {
-    blocks.push(buildExploitsBlock(match));
-  }
-  // Inject recon-derived security invariants so hunters know which properties matter
-  if (invariants && invariants.length > 0) {
-    const invBlock = buildInvariantsBlock(invariants);
-    if (invBlock) blocks.push(invBlock);
-  }
-
-  // Feature 4: State dependency injection (PriceSleuth-inspired)
-  if (stateDependencies && stateDependencies.length > 0) {
-    const depBlock = buildStateDependencyBlock(stateDependencies);
-    if (depBlock) blocks.push(depBlock);
-  }
-  if (unresolvedDependencies && unresolvedDependencies.length > 0) {
-    const unresBlock = buildUnresolvedDepsBlock(unresolvedDependencies);
-    if (unresBlock) blocks.push(unresBlock);
-  }
-
-  // Inject prior findings from past Argus audits (cross-audit learning)
-  if (priorFindingsContext) {
-    blocks.push(`<prior_argus_findings>
-${priorFindingsContext}
-</prior_argus_findings>`);
-  }
-
-  blocks.push(buildMindsetBlock(hunterClass));
-  if (hypotheses && hypotheses.length > 0) {
-    const hypBlock = buildHypothesisBlock(hypotheses, hunterClass);
-    if (hypBlock) blocks.push(hypBlock);
-  }
-  blocks.push(buildOutputContractBlock());
-
-  return blocks.join('\n\n');
 }
 
 /**

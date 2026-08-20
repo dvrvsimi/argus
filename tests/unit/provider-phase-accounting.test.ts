@@ -462,6 +462,28 @@ describe('PoC phase accounting (roadmap §2.4)', () => {
     expect(result.success).toBe(false);
     expect(result.failureCategory).toBe('reasoning');
   });
+
+  it('typed provider failure during PoC generation stays a provider error', async () => {
+    const client = {
+      messages: {
+        create: async () => {
+          throw attachProviderFailure(new Error('synthetic transport interruption'), {
+            kind: 'transport',
+            provider: 'kimi',
+            model: 'k3',
+            message: 'synthetic transport interruption',
+            retryableSameProvider: true,
+            fallbackEligible: true,
+          } satisfies ProviderFailure);
+        },
+      },
+    };
+    const result = await generatePoC(pocFinding, pocConfig, client as never);
+
+    expect(result.success).toBe(false);
+    expect(result.failureCategory).toBe('provider-error');
+    expect(result.failureReason).toContain('LLM generation failed');
+  });
 });
 
 // ─── §2.4: hunter empty-output classification ────────────────────────────────
@@ -685,6 +707,24 @@ describe('providerExecution aggregation (roadmap §2.5)', () => {
     expect(summary.byProvider).toEqual({});
     expect(summary.byPhase).toEqual({});
     expect(summary.failuresByKind).toEqual({});
+  });
+
+  it('sums priced attempts across all phases and exposes unpriced attempts', () => {
+    const ledger = new AttemptLedger();
+    ledger.record(record('hunter_logic_round1_b0', {
+      kind: 'completed',
+      result: {} as never,
+      attempts: [
+        attempt({ attemptId: 'a1', costUsd: 0.12 }),
+        attempt({ attemptId: 'a2', provider: 'openai', costUsd: 0.34 }),
+        attempt({ attemptId: 'a3' }),
+      ],
+    }));
+
+    expect(summarizeAttemptLedger(ledger)).toMatchObject({
+      knownCostUsd: 0.46,
+      unpricedAttempts: 1,
+    });
   });
 
   it('keeps pre-route capability failures visible with zero physical attempts', () => {

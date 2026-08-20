@@ -86,6 +86,4 @@ export {
   getGlobalRouterSnapshot,
   getRouter,
   resetRouter,
-  loadConfigFromEnv,
-  initRouterFromEnv,
 } from './router.js';

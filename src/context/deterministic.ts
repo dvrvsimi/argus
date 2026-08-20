@@ -10,11 +10,11 @@
  * rank them — do NOT try to be clever here. Cleverness belongs in the
  * curated protocol library, not in this extractor.
  */
-import { readFile } from 'fs/promises';
 import { join } from 'path';
-import { existsSync, readdirSync } from 'fs';
+import { existsSync, lstatSync, readdirSync } from 'fs';
 import { detectSemantics } from '../knowledge/semantic-graph.js';
 import type { FileContent } from '../types/index.js';
+import { readContainedTextFile } from './scope-resolver.js';
 
 export type { FileContent };
 
@@ -1009,27 +1009,28 @@ export async function extractDeterministic(
   // 1. Dependencies from Cargo.toml / package.json
   const deps: string[] = [];
   let overflowChecks: boolean | null = null;
+  const readOptionalControlFile = async (path: string, maxBytes: number): Promise<string | null> => {
+    const result = await readContainedTextFile(repoPath, path, { maxBytes });
+    return result.ok ? result.content : null;
+  };
 
-  const cargoPath = join(repoPath, 'Cargo.toml');
-  if (existsSync(cargoPath)) {
-    const cargoContent = await readFile(cargoPath, 'utf-8');
+  const cargoContent = await readOptionalControlFile('Cargo.toml', 1024 * 1024);
+  if (cargoContent !== null) {
     deps.push(...extractCargoDeps(cargoContent));
     overflowChecks = extractOverflowChecks(cargoContent);
   }
-  const pkgPath = join(repoPath, 'package.json');
-  if (existsSync(pkgPath)) {
-    const pkgContent = await readFile(pkgPath, 'utf-8');
+  const pkgContent = await readOptionalControlFile('package.json', 2 * 1024 * 1024);
+  if (pkgContent !== null) {
     deps.push(...extractNpmDeps(pkgContent));
   }
 
   // Foundry: extract dependency names from remappings.txt and lib/ subdirectories.
   // This covers Foundry repos that use `forge install` instead of npm for deps.
-  const remappingsPath = join(repoPath, 'remappings.txt');
-  if (existsSync(remappingsPath)) {
+  const remappingsContent = await readOptionalControlFile('remappings.txt', 1024 * 1024);
+  if (remappingsContent !== null) {
     try {
-      const content = await readFile(remappingsPath, 'utf-8');
       // remappings.txt lines look like: @openzeppelin/=lib/openzeppelin-contracts/
-      for (const line of content.split('\n')) {
+      for (const line of remappingsContent.split('\n')) {
         const m = line.match(/^@?([^/=]+)/);
         if (m && m[1].length > 2) deps.push(m[1]);
       }
@@ -1037,7 +1038,15 @@ export async function extractDeterministic(
   }
   // Also scan lib/ directory names as dependency signals
   const libDir = join(repoPath, 'lib');
-  if (existsSync(libDir)) {
+  let safeLibDirectory = false;
+  try {
+    safeLibDirectory = existsSync(libDir) &&
+      lstatSync(libDir).isDirectory() &&
+      !lstatSync(libDir).isSymbolicLink();
+  } catch {
+    safeLibDirectory = false;
+  }
+  if (safeLibDirectory) {
     try {
       for (const entry of readdirSync(libDir, { withFileTypes: true })) {
         if (entry.isDirectory()) deps.push(entry.name);
@@ -1092,9 +1101,8 @@ export async function extractDeterministic(
   let readmeSnippet = '';
   const readmeCandidates = ['README.md', 'README.MD', 'Readme.md', 'readme.md'];
   for (const name of readmeCandidates) {
-    const p = join(repoPath, name);
-    if (existsSync(p)) {
-      const content = await readFile(p, 'utf-8');
+    const content = await readOptionalControlFile(name, 64 * 1024);
+    if (content !== null) {
       readmeSnippet = content.slice(0, 4000);
       break;
     }

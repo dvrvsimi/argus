@@ -11,7 +11,6 @@
  * If a scope file exists, we use it — recon is only for repos without scope.
  */
 
-import { readFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { glob } from 'glob';
 import {
@@ -26,6 +25,7 @@ import {
 export type { ScopePlatform } from './scope-resolver.js';
 
 const MAX_SCOPE_DECLARATION_BYTES = 1024 * 1024;
+const MAX_CONTRACT_DISCOVERY_BYTES = 4 * 1024 * 1024;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -1338,8 +1338,12 @@ export async function matchContractNamesToFiles(
       });
 
       for (const file of allSolFiles) {
-        const content = await readFile(join(repoPath, file), 'utf-8');
-        if (new RegExp(`\\bcontract\\s+${name}\\s*[{\\s]`).test(content)) {
+        const source = await readContainedTextFile(repoPath, file, {
+          maxBytes: MAX_CONTRACT_DISCOVERY_BYTES,
+          allowContainedSymlinks: true,
+        });
+        if (!source.ok) continue;
+        if (new RegExp(`\\bcontract\\s+${name}\\s*[{\\s]`).test(source.content)) {
           console.log(`[SCOPE]   ${name} → ${file} (declaration)`);
           matches.push(file);
           break;

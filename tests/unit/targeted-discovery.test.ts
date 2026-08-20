@@ -127,7 +127,7 @@ describe('targeted discovery task builder', () => {
         score: 0.9,
         rationale: 'owner written by initialize and setOwner, but only setOwner is guarded',
       }],
-    } as AuditContext;
+    } as unknown as AuditContext;
 
     const tasks = buildTargetedDiscoveryTasks(context, files);
 
@@ -152,7 +152,7 @@ describe('targeted discovery task builder', () => {
         score: 0.9 - index * 0.01,
         rationale: 'guard mismatch',
       })),
-    } as AuditContext;
+    } as unknown as AuditContext;
 
     const tasks = buildTargetedDiscoveryTasks(context, files, { maxTasks: 2, maxTasksPerFile: 1 });
 
@@ -176,7 +176,7 @@ describe('targeted discovery task builder', () => {
           score: 0.9,
           rationale: 'guard mismatch',
         }],
-      } as AuditContext;
+      } as unknown as AuditContext;
 
       expect(buildTargetedDiscoveryTasks(context, files)).toHaveLength(0);
     } finally {
@@ -196,7 +196,7 @@ describe('targeted discovery task builder', () => {
     ].join('\n');
     const arithmeticFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
     const tasks = buildTargetedDiscoveryTasks(
-      { profile: { language: 'solidity' } } as AuditContext,
+      { profile: { language: 'solidity' } } as unknown as AuditContext,
       arithmeticFiles,
       { maxTasksPerFile: 8 },
     );
@@ -219,7 +219,7 @@ describe('targeted discovery task builder', () => {
     ].join('\n');
     const arithmeticFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
     const tasks = buildTargetedDiscoveryTasks(
-      { profile: { language: 'solidity' } } as AuditContext,
+      { profile: { language: 'solidity' } } as unknown as AuditContext,
       arithmeticFiles,
       { maxTasksPerFile: 8 },
     );
@@ -248,7 +248,7 @@ describe('targeted discovery task builder', () => {
       '}',
     ].join('\n');
     const arithmeticFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
-    const tasks = buildTargetedDiscoveryTasks({ profile: { language: 'solidity' } } as AuditContext, arithmeticFiles);
+    const tasks = buildTargetedDiscoveryTasks({ profile: { language: 'solidity' } } as unknown as AuditContext, arithmeticFiles);
     expect(tasks.filter((task) => task.source === 'arithmetic-boundary')).toEqual([]);
   });
 
@@ -263,7 +263,7 @@ describe('targeted discovery task builder', () => {
       '}',
     ].join('\n');
     const commentFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
-    const tasks = buildTargetedDiscoveryTasks({ profile: { language: 'solidity' } } as AuditContext, commentFiles);
+    const tasks = buildTargetedDiscoveryTasks({ profile: { language: 'solidity' } } as unknown as AuditContext, commentFiles);
     expect(tasks.filter((task) => task.source === 'arithmetic-boundary')).toEqual([]);
   });
 
@@ -276,7 +276,7 @@ describe('targeted discovery task builder', () => {
       '}',
     ].join('\n');
     const stringFiles = [{ path: 'contracts/Adapter.sol', content: source, chars: source.length }];
-    const tasks = buildTargetedDiscoveryTasks({ profile: { language: 'solidity' } } as AuditContext, stringFiles);
+    const tasks = buildTargetedDiscoveryTasks({ profile: { language: 'solidity' } } as unknown as AuditContext, stringFiles);
     expect(tasks.filter((task) => task.source === 'arithmetic-boundary')).toEqual([]);
   });
 
@@ -301,7 +301,7 @@ describe('targeted discovery task builder', () => {
         score: 0.85,
         rationale: 'attacker controls external call target',
       }],
-    } as AuditContext;
+    } as unknown as AuditContext;
 
     const tasks = buildTargetedDiscoveryTasks(context, routerFiles);
 
@@ -372,7 +372,7 @@ describe('targeted discovery task builder', () => {
         edges: [],
         stateMachines: [],
       } satisfies Partial<RelationalGraph>,
-    } as AuditContext;
+    } as unknown as AuditContext;
 
     const tasks = buildTargetedDiscoveryTasks(context, routerFiles);
 
@@ -507,7 +507,7 @@ describe('targeted discovery task builder', () => {
         ],
         stateMachines: [],
       } satisfies Partial<RelationalGraph>,
-    } as AuditContext;
+    } as unknown as AuditContext;
 
     const tasks = buildTargetedDiscoveryTasks(context, exchangeFiles, { maxTasks: 8, maxTasksPerFile: 8 });
     const chainTask = tasks.find((task) =>
@@ -703,7 +703,7 @@ describe('targeted discovery task builder', () => {
         ],
         stateMachines: [],
       } satisfies Partial<RelationalGraph>,
-    } as AuditContext;
+    } as unknown as AuditContext;
 
     const tasks = buildTargetedDiscoveryTasks(context, guardedExchangeFiles, { maxTasks: 12, maxTasksPerFile: 12 });
     const reuseTask = tasks.find((task) => task.id.startsWith('semantic-reuse-') && task.attackQuestion.includes('_settle'));
@@ -765,7 +765,7 @@ describe('targeted discovery task builder', () => {
         score: 0.9,
         rationale: 'guard mismatch',
       }],
-    } as AuditContext;
+    } as unknown as AuditContext;
 
     const tasks = buildTargetedDiscoveryTasks(context, largeFiles);
 
@@ -788,7 +788,7 @@ describe('targeted discovery task builder', () => {
         score: 0.9,
         rationale: 'owner written by initialize and setOwner, but only setOwner is guarded',
       }],
-    } as AuditContext;
+    } as unknown as AuditContext;
     const [task] = buildTargetedDiscoveryTasks(context, files);
     const prompt = formatDiscoveryTaskPrompt(task, 'solidity');
 

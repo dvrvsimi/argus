@@ -4,8 +4,7 @@
  * Provider behavior:
  *   - `agentCall()`: force the Claude Agent SDK / OAuth path
  *   - `agentCallRouted()`: force the provider router
- *   - `agentCallAuto()`: choose based on env (`ARGUS_USE_DIRECT_CLAUDE`,
- *     `ARGUS_USE_ROUTER`, provider overrides)
+ *   - `agentCallAuto()`: use the audit-scoped router when an audit is active
  *
  * Common features passed through when supported by the active provider:
  *   - effort: varies by role (low for recon, high for hunters, max for falsifier)
@@ -23,6 +22,7 @@ import { homedir } from 'os';
 import { join, resolve } from 'path';
 import {
   getRouter,
+  getGlobalRouterSnapshot,
   defaultKimiModel,
   AnthropicProvider,
   ProviderCallRunner,
@@ -129,8 +129,8 @@ export type { EffortLevel, ToolCallRecord };
 
 // ─── Model Role Type ────────────────────────────────────────────────────────
 //
-// IMPORTANT: Do NOT import model names directly. Use resolveModelForRole()
-// which respects provider config and env overrides.
+// IMPORTANT: Do NOT import model names directly. Use resolveModelForRole(),
+// which respects audit-scoped provider and model configuration.
 
 /** Internal — defines the set of valid roles. Not exported. */
 const MODEL_ROLES = {
@@ -272,19 +272,12 @@ function modelRoleToProviderRole(role: ModelRole): ProviderRole {
 }
 
 function getModelOverride(role: ModelRole): string | undefined {
-  const auditOverride = getAuditRuntimeState()?.modelOverrides?.[role]?.trim();
-  if (auditOverride) return auditOverride;
-  const specificKey = `ARGUS_${role.toUpperCase()}_MODEL`;
-  return process.env[specificKey] ?? process.env.ARGUS_MODEL;
+  return getAuditRuntimeState()?.modelOverrides?.[role]?.trim() || undefined;
 }
 
 function kimiDefaultModelForRole(role: ModelRole): string {
-  const lane = role === 'hunter_adversarial'
-    ? 'ADVERSARIAL'
-    : role === 'meta_hunter'
-      ? 'COMPOSITION'
-      : role.toUpperCase();
-  return process.env[`ARGUS_KIMI_MODEL_${lane}`]?.trim() || defaultKimiModel();
+  void role;
+  return defaultKimiModel();
 }
 
 /**
@@ -292,9 +285,8 @@ function kimiDefaultModelForRole(role: ModelRole): string {
  *
  * Precedence:
  * 1. Audit-scoped role override supplied by CLI/MCP/API
- * 2. Legacy role/global environment override
- * 3. Provider-aware default based on the active router configuration
- * 4. Anthropic default when routing is disabled
+ * 2. Provider-aware default based on the active router configuration
+ * 3. Anthropic default when routing is disabled
  */
 export function resolveModelForRole(role: ModelRole): string {
   const override = getModelOverride(role);
@@ -559,17 +551,13 @@ export async function agentCall(
 // ─── Router Integration ─────────────────────────────────────────────────────
 
 /**
- * Check if provider routing is enabled.
- * Set ARGUS_USE_ROUTER=true to use the multi-provider router.
+ * Check if provider routing is enabled by audit-scoped or explicit
+ * programmatic configuration.
  */
 export function isRouterEnabled(): boolean {
   const auditState = getAuditRuntimeState();
   if (auditState) return auditState.routerEnabled;
-  return process.env.ARGUS_USE_ROUTER === 'true';
-}
-
-export function isDirectModeEnabled(): boolean {
-  return process.env.ARGUS_USE_DIRECT_CLAUDE === 'true';
+  return getGlobalRouterSnapshot() !== undefined;
 }
 
 /**
@@ -621,8 +609,8 @@ export function sideEffectClassForCall(
 
 /**
  * Build the CallIntent for one call. Explicit provider configuration
- * (ARGUS_PROVIDER / role overrides, or agentCall's forced anthropic path)
- * maps to strict mode; ARGUS_*_MODEL env overrides make the model explicit.
+ * (audit-scoped provider / role overrides, or agentCall's forced anthropic
+ * path) maps to strict mode.
  */
 function buildCallIntent(
   options: AgentCallOptions,
@@ -634,9 +622,7 @@ function buildCallIntent(
     (role === 'hunter' || role === 'meta_hunter') && lowerCallName.includes('adversarial')
     ? 'hunter_adversarial'
     : role;
-  const explicitModel = lowerCallName.includes('poc')
-    ? process.env.ARGUS_POC_MODEL ?? getModelOverride(modelRole)
-    : getModelOverride(modelRole);
+  const explicitModel = getModelOverride(modelRole);
   const modelSource = options.modelSource ?? (
     explicitModel !== undefined && explicitModel === options.model
       ? 'explicit'
@@ -750,7 +736,7 @@ export async function agentCallRouted(
   };
 
   // Roadmap §2.2/§2.3: execute through the runner. An explicitly configured
-  // provider (ARGUS_PROVIDER / role override) is strict intent — no silent
+  // provider (audit default / role override) is strict intent — no silent
   // failure fallback (the router's model-based rerouting is preserved inside
   // the runner); 'auto' stays auto. The returned shape is unchanged.
   const routerConfig = router.getConfig();
@@ -785,8 +771,8 @@ export async function agentCallRouted(
 /**
  * Unified entry point that routes based on configuration.
  *
- * When `ARGUS_USE_DIRECT_CLAUDE=true` or `ARGUS_USE_ROUTER=true`, calls flow
- * through the provider router. Otherwise, the legacy Claude Agent SDK path is used.
+ * Audit-scoped or explicit programmatic router configuration uses the
+ * provider router. Standalone calls without it use the Claude Agent SDK path.
  */
 export async function agentCallAuto(
   options: AgentCallOptions,
@@ -794,7 +780,7 @@ export async function agentCallAuto(
   parentSpanId?: string,
 ): Promise<AgentCallResult> {
   const contextualOptions = await withResearchContext(options);
-  if (isDirectModeEnabled() || isRouterEnabled()) {
+  if (isRouterEnabled()) {
     return agentCallRouted(contextualOptions, tracer, parentSpanId);
   }
   return agentCall(contextualOptions, tracer, parentSpanId);

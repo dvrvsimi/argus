@@ -3,7 +3,7 @@ import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { describe, expect, it } from 'vitest';
 import type { CallGraph } from '../../src/context/deterministic.js';
-import type { FindingV2 } from '../../src/types/index.js';
+import type { AuditContext, FindingV2 } from '../../src/types/index.js';
 import { canAutoDisproveNotABug, isProofBackedInvariantFailure, matchesNotABug } from '../../src/verify/falsifier.js';
 import { selectRelevantInvariantProbeResults } from '../../src/verify/falsifier.js';
 import { classifyProbeFailure, runRepositoryExecutionProbe } from '../../src/verify/execution.js';
@@ -17,7 +17,7 @@ import { deduplicateFindings, selectRelevantEvidenceFiles, variantAwareFindingKe
 function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
     id: 'F-001',
-    type: 'access-control',
+    type: 'access-control-missing',
     severity: 'high',
     confidence: 0.8,
     chain: 'evm',
@@ -144,7 +144,7 @@ describe('verification gates', () => {
   it('does not auto-disprove material-impact findings with transition-only not-a-bug rules', () => {
     const result = matchesNotABug(
       finding({
-        type: 'stale-oracle-migration-boundary',
+        type: 'oracle-staleness',
         file: 'contracts/modules/PositionMigration.sol',
         function: 'migratePosition',
         description: 'A legacy position can migrate using a stale cached oracle value and withdraw value before a fresh root creates under-backed accounting.',
@@ -214,7 +214,7 @@ describe('verification gates', () => {
       },
       {
         id: 'target-governance-auth',
-        source: 'profile',
+        source: 'recon',
         property: 'Governance upgrades must require owner authorization.',
         type: 'governance',
         critical: true,
@@ -390,7 +390,7 @@ describe('verification gates', () => {
   });
 
   it('retrieves evidence relevant to the hunter batch instead of fixed insertion order', () => {
-    const context = {
+    const context: AuditContext = {
       auditId: 'audit',
       targetDir: '/repo',
       repoPath: '/repo',

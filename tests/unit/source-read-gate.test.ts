@@ -49,7 +49,7 @@ describe('source-read gate — missing-initializer', () => {
   it('kills when file contains an isInitialized re-init guard', () => {
     const finding = makeFinding({
       file: 'contracts/GraphTokenLockWallet.sol',
-      type: 'missing-initializer',
+      type: 'proxy-uninitialized',
       description: 'initialize() lacks initializer modifier — anyone can reinitialize the contract',
       brokenAssumption: 'no reinit guard',
     });
@@ -75,7 +75,7 @@ describe('source-read gate — missing-initializer', () => {
 
   it('kills on initializer modifier presence in deployed signature line', () => {
     const finding = makeFinding({
-      type: 'uninitialized-storage',
+      type: 'proxy-uninitialized',
       description: 'directly initializable — initialize can be called twice',
     });
     const fileContentMap = new Map<string, string>();
@@ -103,7 +103,7 @@ describe('source-read gate — missing-initializer', () => {
 describe('source-read gate — missing-reentrancy-guard', () => {
   it('kills when nonReentrant is present in the file', () => {
     const finding = makeFinding({
-      type: 'reentrancy',
+      type: 'reentrancy-classic',
       description: 'collect() is missing reentrancy guard; vulnerable to cross-contract reentrancy',
     });
     const fileContentMap = new Map<string, string>();
@@ -130,7 +130,7 @@ describe('source-read gate — missing-reentrancy-guard', () => {
 describe('source-read gate — missing-access-control', () => {
   it('kills when onlyOwner is present', () => {
     const finding = makeFinding({
-      type: 'access-control',
+      type: 'access-control-missing',
       description: 'setReclaimAddress lacks access control — anyone can call it',
     });
     const fileContentMap = new Map<string, string>();
@@ -158,7 +158,7 @@ describe('source-read gate — missing-access-control', () => {
 
   it('does not kill from an unrelated guard far outside the cited function window', () => {
     const finding = makeFinding({
-      type: 'access-control',
+      type: 'access-control-missing',
       description: 'dangerous lacks access control — anyone can call it',
       function: 'dangerous',
       lines: [31, 33],
@@ -181,13 +181,60 @@ describe('source-read gate — missing-access-control', () => {
     const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
     expect(result).toBeNull();
   });
+
+  it('does not kill from a guard on an immediately adjacent function', () => {
+    const finding = makeFinding({
+      type: 'access-control-missing',
+      description: 'dangerous lacks access control — anyone can call it',
+      function: 'dangerous',
+      lines: [5, 7],
+      codeSnippet: 'function dangerous() external { value = 1; }',
+    });
+    const fileContentMap = new Map<string, string>([[
+      'contracts/Foo.sol',
+      [
+        'contract Foo {',
+        '  function guarded() external onlyOwner {',
+        '    value = 2;',
+        '  }',
+        '  function dangerous() external {',
+        '    value = 1;',
+        '  }',
+        '}',
+      ].join('\n'),
+    ]]);
+
+    expect(runSourceReadGate(finding, { fileContentMap }, 'span-1')).toBeNull();
+  });
+
+  it('does not let braces in a string widen the cited function into its neighbour', () => {
+    const finding = makeFinding({
+      type: 'access-control-missing',
+      description: 'dangerous lacks access control — anyone can call it',
+      function: 'dangerous',
+      lines: [2, 4],
+    });
+    const fileContentMap = new Map<string, string>([[
+      'contracts/Foo.sol',
+      [
+        'contract Foo {',
+        '  function dangerous() external {',
+        '    require(enabled, "literal { brace");',
+        '  }',
+        '  function guarded() external onlyOwner {}',
+        '}',
+      ].join('\n'),
+    ]]);
+
+    expect(runSourceReadGate(finding, { fileContentMap }, 'span-1')).toBeNull();
+  });
 });
 
 describe('source-read gate — selector collision', () => {
   it('kills when NatSpec documents the collision intent', () => {
     const finding = makeFinding({
       file: 'contracts/HorizonStaking.sol',
-      type: 'selector-collision',
+      type: 'proxy-function-clashing',
       description: 'function selector collision between Horizon and legacy staking',
     });
     const fileContentMap = new Map<string, string>();
@@ -248,7 +295,7 @@ describe('source-read gate — self-acknowledgment', () => {
 describe('source-read gate — claimTextFor', () => {
   it('joins type, description, brokenAssumption, scenarios, reasoning fields', () => {
     const finding = makeFinding({
-      type: 'access-control',
+      type: 'access-control-missing',
       description: 'desc',
       brokenAssumption: 'broken',
       exploitScenario: ['step1', 'step2'],

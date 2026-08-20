@@ -8,7 +8,7 @@ import type { MemoryQuery, MemoryRetrieval } from '../../src/memory/store.js';
 function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
     id: 'F-1',
-    type: 'accounting',
+    type: 'integer-underflow',
     severity: 'high',
     confidence: 0.8,
     chain: 'evm',
@@ -25,6 +25,7 @@ function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
     excluded: false,
     trace_id: '',
     audit_id: 'audit',
+    perspective: 'unit-test',
     ...overrides,
   };
 }
@@ -56,7 +57,8 @@ describe('falsification preparation phase', () => {
           planId: 'probe-1',
           targetIds: ['inv-1'],
           kind: 'skeleton',
-          runner: 'vitest',
+          artifactKind: 'non-executable-blueprint',
+          runner: 'unknown',
           files: ['/tmp/generated-probes/probe-1.test.ts'],
           executable: false,
           reason: 'requires target-specific setup',

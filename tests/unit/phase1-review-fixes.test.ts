@@ -248,7 +248,7 @@ describe('fix 2: falsifier provenance attached on every return path', () => {
   }
 
   it('static-gate failure path carries provenance', async () => {
-    const root = await freshRepo('prov-static');
+    await freshRepo('prov-static');
     const finding = makeFinding({ lines: [500, 510] }); // out of range → static failure
     const out = await falsifyFinding(finding, scopedCtx(), new Tracer(), new Tracer().startSpan('audit', 't'));
 
@@ -258,9 +258,9 @@ describe('fix 2: falsifier provenance attached on every return path', () => {
   });
 
   it('deterministic demotion path (excluded attack class) carries provenance', async () => {
-    const root = await freshRepo('prov-excluded-class');
+    await freshRepo('prov-excluded-class');
     const finding = makeFinding({
-      type: 'social-engineering',
+      type: 'access-control-bypass',
       description: 'a phishing lure against the vault operator lets an attacker trick them into calling withdraw.',
     });
     const out = await falsifyFinding(
@@ -282,7 +282,7 @@ describe('fix 2: falsifier provenance attached on every return path', () => {
   });
 
   it('normal LLM-validated path carries provenance', async () => {
-    const root = await freshRepo('prov-validated');
+    await freshRepo('prov-validated');
     const finding = makeFinding();
     const out = await falsifyFinding(finding, scopedCtx(), new Tracer(), new Tracer().startSpan('audit', 't'));
 

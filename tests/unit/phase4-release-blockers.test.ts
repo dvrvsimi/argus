@@ -392,7 +392,7 @@ describe('claim-level policy reductions (blocker 4)', () => {
 
     const result = promoteHighEvidenceCandidates(claims, [], context, files);
     expect(result.promoted).toHaveLength(1);
-    const prerequisites = result.promoted[0].prerequisites.join('\n');
+    const prerequisites = (result.promoted[0]!.prerequisites ?? []).join('\n');
     expect(prerequisites).toContain('Runtime dependency: requires the L2 sequencer uptime feed address');
     expect(prerequisites).toContain('Runtime dependency: requires the deployed proxy implementation slot layout');
   });

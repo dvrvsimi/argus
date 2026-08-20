@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { coerceStringArray } from '../../src/utils/coerce.js';
-import { buildHunterPreamble, buildPathHunterPreamble } from '../../src/context/hunter-preamble.js';
+import { buildPathHunterPreamble } from '../../src/context/hunter-preamble.js';
 import type { ProtocolMatch } from '../../src/context/protocol-context.js';
 import type { CallGraph } from '../../src/context/deterministic.js';
 
@@ -94,10 +94,11 @@ describe('hunter preamble tolerates string-shaped profile list fields', () => {
     readmeSnippet: '',
   } as unknown as ProtocolMatch;
 
-  it('buildHunterPreamble does not throw and renders the coerced trace entries', () => {
+  it('buildPathHunterPreamble does not throw and renders the coerced trace entries', () => {
     let preamble = '';
+    const emptyGraph: CallGraph = { edges: [], stateAccesses: [], functions: [], guards: [] };
     expect(() => {
-      preamble = buildHunterPreamble('reentrancy', stringShapedMatch, [], [], 'evm');
+      preamble = buildPathHunterPreamble(stringShapedMatch, emptyGraph, [], [], [], [], 'evm');
     }).not.toThrow();
 
     expect(preamble).toContain('<must_trace>');
@@ -112,7 +113,7 @@ describe('hunter preamble tolerates string-shaped profile list fields', () => {
   });
 
   it('buildPathHunterPreamble (the chain-hunter path) does not throw', () => {
-    const emptyGraph: CallGraph = { edges: [], stateAccesses: [] };
+    const emptyGraph: CallGraph = { edges: [], stateAccesses: [], functions: [], guards: [] };
     expect(() => {
       buildPathHunterPreamble(stringShapedMatch, emptyGraph, [], [], [], [], 'evm');
     }).not.toThrow();

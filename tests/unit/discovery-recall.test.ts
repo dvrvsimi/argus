@@ -71,7 +71,7 @@ describe('discovery recall summary', () => {
       file: 'src/Vault.sol',
       lines: [40, 44],
       severity: 'low',
-    } as FindingV2;
+    } as unknown as FindingV2;
 
     const summary = summarizeDiscoveryRecall([candidate()], [finding]);
     expect(summary.families['view-zero-denominator']).toBe(2);

@@ -1046,7 +1046,7 @@ export interface AuditContext {
   sourceCode: string;
   /** Recon profile from Phase 1. */
   profile: CodebaseProfile;
-  /** Full protocol match from knowledge base — fed byte-for-byte into buildHunterPreamble(). */
+  /** Full protocol match from knowledge base — fed byte-for-byte into buildPathHunterPreamble(). */
   protocolMatch: import('../context/protocol-context.js').ProtocolMatch | null;
   /** Runtime protocol signals inferred from loaded code and deployment-facing structure. */
   protocolRuntimeSignals?: string[];
@@ -1144,8 +1144,6 @@ export interface AuditContext {
       suppressedPrefixes: number;
     };
   };
-  /** Prior findings context from past audits (cross-audit learning). */
-  priorFindingsContext?: string;
   /**
    * Pre-computed slot-graph context (Tier 2 static analysis).
    * Populated only when ARGUS_SLOT_GRAPH_HUNT=1 and slither succeeded.

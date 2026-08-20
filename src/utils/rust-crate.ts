@@ -2,7 +2,7 @@
  * Shared Rust crate utilities: proc-macro detection, Cargo.toml parsing,
  * workspace-aware config lookups, function boundary extraction.
  *
- * Single source of truth — used by both post-filter.ts and scope-filter.ts.
+ * Single source of truth — used by scope-filter.ts.
  */
 
 import { readFile } from 'fs/promises';

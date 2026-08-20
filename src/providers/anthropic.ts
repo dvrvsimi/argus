@@ -79,12 +79,33 @@ const HARD_CEILING_MS = envPositiveInt('ARGUS_HARD_CEILING_MS') ?? 2_700_000; //
 // the 45-min global net (a meta call that needs >40 min is almost certainly
 // stuck and the global ceiling still catches it).
 const META_HARD_CEILING_MS = envPositiveInt('ARGUS_META_HARD_CEILING_MS') ?? 2_400_000; // 40 min
-// Physical retries are owned by ProviderCallRunner so every SDK query is
-// represented as a distinct ProviderAttempt. Legacy retry env vars no longer
-// create invisible adapter-internal requests.
-const MAX_RATE_LIMIT_RETRIES = 0;
-const MAX_NETWORK_RETRIES = 0;
-const INITIAL_BACKOFF_MS = envPositiveInt('ARGUS_INITIAL_BACKOFF_MS') ?? 5_000;
+// Physical retries are owned by ProviderCallRunner. This adapter issues one
+// Agent-SDK query per runner attempt and performs no hidden retry; the SDK may
+// still make multiple model turns inside that query until runner-visible
+// per-turn accounting is implemented.
+
+/**
+ * The Agent SDK ended the call with a non-success result subtype
+ * (error_max_turns, error_during_execution, error_max_budget_usd). Thrown so
+ * the runner records a typed coverage failure instead of an empty
+ * "completed" lane (roadmap §2.1/§2.4).
+ */
+class AnthropicErrorTermination extends Error {
+  constructor(
+    readonly subtype: string,
+    readonly resultStopReason: string | null,
+  ) {
+    super(
+      `Anthropic agent call terminated without success: ${subtype}` +
+        (resultStopReason ? ` (stop_reason: ${resultStopReason})` : ''),
+    );
+    this.name = 'AnthropicErrorTermination';
+  }
+}
+
+function isAnthropicErrorTermination(err: unknown): err is AnthropicErrorTermination {
+  return err instanceof AnthropicErrorTermination;
+}
 
 /**
  * Scale the idle-streaming timeout by effort. High/xhigh/max engage deep
@@ -130,30 +151,6 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
-function isRateLimited(err: unknown): boolean {
-  const m = errorMessage(err);
-  return (
-    m.includes('429') ||
-    m.includes('rate_limit') ||
-    m.includes('rate-limit') ||
-    m.includes('overloaded') ||
-    m.includes('overloaded_error') ||
-    m.includes('529')
-  );
-}
-
-function isNetworkError(err: unknown): boolean {
-  const m = errorMessage(err);
-  return (
-    m.includes('ECONNRESET') ||
-    m.includes('ETIMEDOUT') ||
-    m.includes('ENOTFOUND') ||
-    m.includes('EAI_AGAIN') ||
-    m.includes('socket hang up') ||
-    m.includes('fetch failed')
-  );
-}
-
 function isIdleTimeout(err: unknown): boolean {
   const m = errorMessage(err);
   return m.startsWith('idle-timeout:') || m.startsWith('hard-ceiling:');
@@ -163,23 +160,6 @@ function isAborted(err: unknown): boolean {
   if (err instanceof AbortError) return true;
   const m = errorMessage(err);
   return m.includes('AbortError') || m.includes('aborted') || m.includes('AbortSignal');
-}
-
-async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error('aborted'));
-      return;
-    }
-    const timer = setTimeout(resolve, ms);
-    if (signal) {
-      const onAbort = (): void => {
-        clearTimeout(timer);
-        reject(new Error('aborted'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-  });
 }
 
 // ─── Scoped file-tool MCP server (roadmap §1.3) ─────────────────────────────
@@ -291,6 +271,16 @@ export class AnthropicProvider implements ModelProvider {
    * transport, policy_refusal).
    */
   classifyError(err: unknown, model: string): ProviderFailure {
+    if (isAnthropicErrorTermination(err)) {
+      const defaults = providerFailureKindDefaults('provider_internal');
+      return {
+        kind: 'provider_internal',
+        provider: 'anthropic',
+        model,
+        message: errorMessage(err),
+        ...defaults,
+      };
+    }
     if (isIdleTimeout(err)) {
       const defaults = providerFailureKindDefaults('deadline_exceeded');
       return {
@@ -326,7 +316,8 @@ export class AnthropicProvider implements ModelProvider {
       spanId = tracer.startSpan('agent_call', options.callName, parentSpanId);
     }
 
-    // Mutable result collectors — reset at the start of each retry attempt.
+    // Mutable result collectors for the single SDK query this call executes
+    // (physical retries are owned by ProviderCallRunner, not this adapter).
     const textParts: string[] = [];
     const toolCalls: ToolCallRecord[] = [];
     let costUsd = 0;
@@ -334,9 +325,6 @@ export class AnthropicProvider implements ModelProvider {
     let sessionId: string | null = null;
     let stopReason: string | null = null;
     let numTurns = 0;
-    let successfulAttempt = 0;
-    let rateLimitRetries = 0;
-    let networkRetries = 0;
     // Stream-event keepalive counter. When includePartialMessages is
     // enabled, every API stream event (text_delta, thinking_delta,
     // input_json_delta, ping) arrives as a `stream_event` message and
@@ -350,12 +338,8 @@ export class AnthropicProvider implements ModelProvider {
     // honored and the idle watchdog must defer to the wall-clock ceiling.
     let messageCount = 0;
 
-    // Bound attempts by retry budget for each class. Idle-timeout and abort
-    // don't get retried at all — see error classification below.
-    const MAX_ATTEMPTS = MAX_RATE_LIMIT_RETRIES + MAX_NETWORK_RETRIES + 1;
-
-    // Hoisted out of the loop: same closure every attempt, just different
-    // AbortController per attempt.
+    // Hoisted closure over the collectors above; executes exactly one SDK
+    // query per logical call.
     const consumeResult = async (abortController: AbortController): Promise<void> => {
       // Scope enforcement (roadmap §1.3): when an access policy is attached,
       // the unrestricted SDK built-in Read/Grep/Glob are replaced by the
@@ -626,10 +610,12 @@ export class AnthropicProvider implements ModelProvider {
                   textParts.push(message.result);
                 }
               } else {
-                const errorDetail = message.subtype ?? 'unknown_error';
-                console.error(
-                  `[SDK] Call '${options.callName}' ended with ${errorDetail}` +
-                    (stopReason ? ` (stop_reason: ${stopReason})` : ''),
+                // Never let an SDK error termination surface as an empty
+                // successful result — throw so it classifies as a typed
+                // coverage failure.
+                throw new AnthropicErrorTermination(
+                  (message.subtype as string) ?? 'unknown_error',
+                  stopReason,
                 );
               }
               break;
@@ -661,50 +647,26 @@ export class AnthropicProvider implements ModelProvider {
       }
     };
 
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      if (attempt > 0) {
-        const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
-        console.error(
-          `[RETRY] ${options.callName} attempt ${attempt + 1}/${MAX_ATTEMPTS}, waiting ${backoffMs / 1000}s...`,
-        );
-        await sleep(backoffMs);
-        // Reset collectors for retry
-        textParts.length = 0;
-        toolCalls.length = 0;
-        costUsd = 0;
-        usage = { input_tokens: 0, output_tokens: 0 };
-        sessionId = null;
-        stopReason = null;
-        numTurns = 0;
+    // Single adapter attempt with no hidden retry. ProviderCallRunner owns
+    // retry/fallback; SDK-internal multi-turn accounting remains the explicit
+    // migration target documented in AGENTS.md.
+    const abortController = new AbortController();
+    try {
+      await consumeResult(abortController);
+      if (
+        textParts.join('').trim().length === 0 &&
+        toolCalls.length === 0 &&
+        stopReason !== 'max_tokens'
+      ) {
+        throw new AnthropicErrorTermination('empty_success', stopReason);
       }
-
-      const abortController = new AbortController();
-      try {
-        await consumeResult(abortController);
-        successfulAttempt = attempt;
-        break;
-      } catch (err) {
-        const errorMsg = errorMessage(err);
-        // Idle-timeout, hard-ceiling, and bare abort are NOT retried — the
-        // same inputs will produce the same stall. Surface to the
-        // orchestrator immediately.
-        const isTerminal = isIdleTimeout(err) || isAborted(err);
-        const shouldRetry =
-          !isTerminal &&
-          ((isRateLimited(err) && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) ||
-            (isNetworkError(err) && networkRetries < MAX_NETWORK_RETRIES));
-
-        if (!shouldRetry || attempt === MAX_ATTEMPTS - 1) {
-          if (spanId && tracer) {
-            tracer.endSpan(spanId, { error: errorMsg, retries: attempt });
-          }
-          // Roadmap §2.1: thrown errors carry the typed classification.
-          throw attachProviderFailure(err, this.classifyError(err, options.model));
-        }
-        if (isRateLimited(err)) rateLimitRetries++;
-        else if (isNetworkError(err)) networkRetries++;
-        console.error(`[RETRY] ${options.callName}: ${errorMsg}`);
+    } catch (err) {
+      const errorMsg = errorMessage(err);
+      if (spanId && tracer) {
+        tracer.endSpan(spanId, { error: errorMsg });
       }
+      // Roadmap §2.1: thrown errors carry the typed classification.
+      throw attachProviderFailure(err, this.classifyError(err, options.model));
     }
 
     const durationMs = Date.now() - startMs;
@@ -723,7 +685,6 @@ export class AnthropicProvider implements ModelProvider {
         findings_count: toolCalls.filter(
           (t) => t.toolName === 'mcp__argus__report_finding',
         ).length,
-        retries: successfulAttempt,
       });
     }
 

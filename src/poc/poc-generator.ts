@@ -57,7 +57,7 @@ import {
 import { functionSelector } from '../utils/keccak.js';
 import { sanitizedTargetEnvFor } from '../utils/child-env.js';
 import { existingFoundryConfigError, foundryInvocationConfigError } from '../utils/foundry-config-guard.js';
-import { resolveExecutable, runTargetProcess } from '../utils/subprocess.js';
+import { resolveExecutable, runTargetProcess, type TargetProcessStatus } from '../utils/subprocess.js';
 import { SecretValue } from '../utils/secrets.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
 
@@ -139,6 +139,8 @@ export interface CompilerFeedback {
 
 export interface ExecutionResult {
   passed: boolean;
+  /** Typed subprocess termination, retained so timeouts never become invariant failures. */
+  processStatus?: TargetProcessStatus;
   output: string;
   revertReason?: string;
   gasUsed?: number;
@@ -211,7 +213,7 @@ export interface PoCResult {
    *  inconclusive, NEVER a reasoning failure of the exploit hypothesis.
    *  'fork-preflight' (roadmap §6.2): the configured fork failed chain/block/
    *  code identity verification — inconclusive, never a proof. */
-  failureCategory?: 'syntactic' | 'harness' | 'invariant' | 'reasoning' | 'timeout' | 'foundry-missing' | 'provider-refusal' | 'fork-preflight';
+  failureCategory?: 'syntactic' | 'harness' | 'invariant' | 'reasoning' | 'timeout' | 'foundry-missing' | 'provider-refusal' | 'provider-error' | 'fork-preflight';
   /** Executed assertion bound to the finding's claimed call and observed state. */
   observationProof?: PoCObservationProof;
   /** Fork trace evidence that the configured deployed target executed the claimed method. */
@@ -292,7 +294,11 @@ export interface PoCExecutionProof {
 
 // ─── Model ──────────────────────────────────────────────────────────────────
 
-const POC_MODEL = 'claude-sonnet-4-20250514';
+// The production PoC adapter ignores the model field and resolves the model
+// via resolveModelForRole (see src/phases/post-hunt.ts). This sentinel keeps
+// the Anthropic-SDK-shaped AnthropicLike contract satisfied without naming a
+// concrete provider model that nothing actually uses.
+const POC_MODEL_SENTINEL = 'adapter-selected';
 
 const SOLIDITY_RESERVED_WORDS = new Set([
   'address', 'after', 'alias', 'apply', 'auto', 'case', 'catch', 'constant', 'contract',
@@ -770,21 +776,6 @@ function identifiers(value: string): Set<string> {
   return new Set(value.match(/\b[A-Za-z_]\w*\b/g) ?? []);
 }
 
-export function sourceBindsConfiguredFork(source: string, config: PoCConfig): boolean {
-  const code = maskSolidityCommentsAndStrings(source);
-  const forkAtBlock = new RegExp(
-    `\\bvm\\s*\\.\\s*createSelectFork\\s*\\([\\s\\S]{0,500},\\s*${config.blockNumber}\\s*\\)`,
-  ).test(code);
-  const chainCheck = new RegExp(
-    `\\brequire\\s*\\(\\s*block\\s*\\.\\s*chainid\\s*==\\s*${config.chainId}\\b`,
-  ).test(code);
-  // State-forging cheatcodes can make a configured address behave like a
-  // local mock. Such harnesses may be useful diagnostically but cannot grant
-  // automatic live-target proof.
-  const mutatesForkState = hasStateForgingPoCAction(source);
-  return forkAtBlock && chainCheck && !mutatesForkState;
-}
-
 /**
  * Verdict-grade PoCs may impersonate callers, but may not manufacture the
  * observed state transition. This covers both forge-std helpers (`deal`,
@@ -1177,7 +1168,7 @@ async function callLLM(
   // adapter. Keeping this layer single-attempt prevents an outer loop from
   // silently multiplying the configured physical-attempt budget.
   const response = await client.messages.create({
-    model: POC_MODEL,
+    model: POC_MODEL_SENTINEL,
     max_tokens: 8192,
     system: systemPrompt,
     messages: [{ role: 'user', content: userPrompt }],
@@ -1402,6 +1393,7 @@ export async function executeTest(
   if (configError) {
     return {
       passed: false,
+      processStatus: 'spawn-error',
       output: configError,
       revertReason: configError,
       balanceDeltas: [],
@@ -1435,6 +1427,7 @@ export async function executeTest(
 
     return {
       passed: outcome.isSingleStructuredPass,
+      processStatus: result.status,
       output: result.stdout.slice(0, 5000),
       ...(!outcome.isSingleStructuredPass
         ? { revertReason: 'Forge exited successfully without exactly one anchored passing test result' }
@@ -1457,6 +1450,7 @@ export async function executeTest(
 
   return {
     passed: false,
+    processStatus: result.status,
     output: fullOutput.slice(0, 5000),
     revertReason,
     gasUsed,
@@ -1602,12 +1596,20 @@ async function generatePoCCandidate(
   // secrets registered with the audit context), on top of the per-process
   // redaction runTargetProcess applies at capture time.
   const redact = (text: string): string => (executionContext ? executionContext.redact(text) : text);
-  const redactExecution = (result: ExecutionResult): ExecutionResult => ({
-    ...result,
-    output: redact(result.output),
-    revertReason: result.revertReason === undefined ? undefined : redact(result.revertReason),
-    trace: result.trace === undefined ? undefined : redact(result.trace),
-  });
+  const redactExecution = (result: ExecutionResult): ExecutionResult => {
+    const trace = result.trace === undefined ? undefined : redact(result.trace);
+    return {
+      ...result,
+      output: redact(result.output),
+      revertReason: result.revertReason === undefined ? undefined : redact(result.revertReason),
+      trace,
+      // Bind the representation actually retained and parsed after all audit-
+      // scoped redaction, not the pre-redaction subprocess capture.
+      traceHash: trace === undefined
+        ? result.traceHash
+        : createHash('sha256').update(trace).digest('hex'),
+    };
+  };
 
   log(`[PoC] Generating for finding ${finding.id} (${finding.type})`);
 
@@ -1698,8 +1700,9 @@ async function generatePoCCandidate(
     const message = err instanceof Error ? err.message : String(err);
     // Roadmap §2.4: a provider refusal is NOT a reasoning failure — the
     // finding's PoC status stays inconclusive with a provider-refusal marker.
+    const providerFailure = extractProviderFailure(err);
     const refusal =
-      extractProviderFailure(err)?.kind === 'policy_refusal' ||
+      providerFailure?.kind === 'policy_refusal' ||
       isPolicyRefusalReason(err);
     return {
       findingId: finding.id,
@@ -1708,7 +1711,7 @@ async function generatePoCCandidate(
       failureReason: refusal
         ? `PoC generation refused by model provider policy: ${message}`
         : `LLM generation failed: ${message}`,
-      failureCategory: refusal ? 'provider-refusal' : 'reasoning',
+      failureCategory: refusal ? 'provider-refusal' : providerFailure ? 'provider-error' : 'reasoning',
     };
   }
 
@@ -1907,8 +1910,9 @@ async function generatePoCCandidate(
     } catch (correctionErr: unknown) {
       // Same §2.4 accounting for the compiler-feedback LLM round: refusal is
       // inconclusive/provider-refusal, not a syntactic failure of the PoC.
+      const providerFailure = extractProviderFailure(correctionErr);
       const refusal =
-        extractProviderFailure(correctionErr)?.kind === 'policy_refusal' ||
+        providerFailure?.kind === 'policy_refusal' ||
         isPolicyRefusalReason(correctionErr);
       return {
         findingId: finding.id,
@@ -1919,7 +1923,7 @@ async function generatePoCCandidate(
         failureReason: refusal
           ? 'PoC compiler-feedback round refused by model provider policy'
           : 'LLM correction failed during compiler feedback loop',
-        failureCategory: refusal ? 'provider-refusal' : 'syntactic',
+        failureCategory: refusal ? 'provider-refusal' : providerFailure ? 'provider-error' : 'syntactic',
       };
     }
   }
@@ -1993,6 +1997,20 @@ async function generatePoCCandidate(
   let execution = redactExecution(
     await executeTest(config.workDir, testPath, forkRpcUrl, config.blockNumber, forgeTimeout, forgePath, forkEnv),
   );
+
+  if (execution.processStatus === 'timeout' || execution.processStatus === 'startup-timeout') {
+    return {
+      findingId: finding.id,
+      success: false,
+      testSource: source,
+      testPath: testFullPath,
+      compilerRounds,
+      execution: stripFullTrace(execution),
+      forkIdentity,
+      failureReason: `PoC execution exceeded its ${forgeTimeout}ms subprocess deadline`,
+      failureCategory: 'timeout',
+    };
+  }
 
   let observationProof = findClaimBoundPoCObservation(source, finding);
   let executionProof = buildExecutionProof(execution, source);
@@ -2115,6 +2133,19 @@ async function generatePoCCandidate(
         execution = redactExecution(
           await executeTest(config.workDir, testPath, forkRpcUrl, config.blockNumber, forgeTimeout, forgePath, forkEnv),
         );
+        if (execution.processStatus === 'timeout' || execution.processStatus === 'startup-timeout') {
+          return {
+            findingId: finding.id,
+            success: false,
+            testSource: source,
+            testPath: testFullPath,
+            compilerRounds,
+            execution: stripFullTrace(execution),
+            forkIdentity,
+            failureReason: `Repaired PoC execution exceeded its ${forgeTimeout}ms subprocess deadline`,
+            failureCategory: 'timeout',
+          };
+        }
         observationProof = findClaimBoundPoCObservation(source, finding);
         executionProof = buildExecutionProof(execution, source);
         if (execution.passed && observationProof && executionProof) {
@@ -2151,8 +2182,24 @@ async function generatePoCCandidate(
           };
         }
       }
-    } catch {
-      // Trace feedback failed — fall through to failure
+    } catch (traceError: unknown) {
+      const providerFailure = extractProviderFailure(traceError);
+      const refusal = providerFailure?.kind === 'policy_refusal' || isPolicyRefusalReason(traceError);
+      return {
+        findingId: finding.id,
+        success: false,
+        testSource: source,
+        testPath: testFullPath,
+        compilerRounds,
+        execution: stripFullTrace(execution),
+        forkIdentity,
+        failureReason: refusal
+          ? 'PoC trace-feedback round refused by model provider policy'
+          : providerFailure
+            ? `PoC trace-feedback provider failure: ${providerFailure.kind}`
+            : `PoC trace-feedback repair failed: ${traceError instanceof Error ? traceError.message : String(traceError)}`,
+        failureCategory: refusal ? 'provider-refusal' : providerFailure ? 'provider-error' : 'reasoning',
+      };
     }
   }
 
