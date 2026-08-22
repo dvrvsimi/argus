@@ -1,5 +1,4 @@
-import { mkdir, readFile, writeFile } from 'fs/promises';
-import { existsSync } from 'fs';
+import { mkdir, writeFile } from 'fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import { posix } from 'path';
 
@@ -11,6 +10,7 @@ import {
   matchContractNamesToFiles,
   type DetectedScope,
   type ImmunefiProgramAsset,
+  type SealedScopeInventory,
 } from '../context/scope-detector.js';
 import { acquiredCodeDir } from '../runtime/paths.js';
 import { getExplorerOriginCandidates } from './explorer-host-aliases.js';
@@ -614,20 +614,17 @@ export function normalizeAcquisitionRelativePath(value: string): string | null {
 }
 
 async function copyLocalFilesToCorpus(
-  repoPath: string,
   corpusRoot: string,
   paths: string[],
+  inspection: SealedScopeInventory,
 ): Promise<string[]> {
   const copied: string[] = [];
   for (const relativePath of unique(paths)) {
     const normalized = normalizeAcquisitionRelativePath(relativePath);
     if (!normalized) continue;
-    const repoAbs = resolve(repoPath);
-    const sourcePath = resolve(repoAbs, normalized);
-    const fromRepo = relative(repoAbs, sourcePath);
-    if (!fromRepo || fromRepo === '..' || fromRepo.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRepo)) continue;
-    if (!existsSync(sourcePath)) continue;
-    const content = await readFile(sourcePath, 'utf-8');
+    if (!inspection.files.includes(normalized)) continue;
+    const content = await inspection.readText(normalized, 4 * 1024 * 1024);
+    if (content === null) continue;
     await writeCorpusFile(corpusRoot, normalized, content);
     copied.push(normalized);
   }
@@ -676,6 +673,59 @@ async function materializeRemoteBundle(
   return written;
 }
 
+interface AcquisitionIndexEntry {
+  canonicalUrl: string;
+  acquiredCommit: string | null;
+  sourceKind: 'immunefi-scope' | ExplorerSourceBundle['sourceKind'];
+  materializedPath: string | null;
+  implementationAddress?: string;
+}
+
+async function writeAcquisitionIndex(
+  auditId: string,
+  immunefiUrl: string,
+  materializedPath: string,
+  assets: readonly ImmunefiResolvedAsset[],
+): Promise<string> {
+  const groupRoot = acquiredCodeDir(auditId);
+  const indexPath = join(groupRoot, 'acquisition-index.json');
+  const relativeMaterializedPath = relative(groupRoot, resolve(materializedPath)).split('\\').join('/');
+  const materializedInsideGroup = relativeMaterializedPath === '' || (
+    relativeMaterializedPath !== '..' &&
+    !relativeMaterializedPath.startsWith('../') &&
+    !isAbsolute(relativeMaterializedPath)
+  );
+  const indexedMaterializedPath = materializedInsideGroup
+    ? (relativeMaterializedPath || '.')
+    : null;
+  const entries: AcquisitionIndexEntry[] = [
+    {
+      canonicalUrl: new URL(immunefiUrl).toString(),
+      acquiredCommit: null,
+      sourceKind: 'immunefi-scope',
+      materializedPath: indexedMaterializedPath,
+    },
+    ...assets
+      .filter((asset) => asset.mode === 'verified-explorer')
+      .map((asset) => ({
+        canonicalUrl: new URL(asset.source).toString(),
+        acquiredCommit: null,
+        sourceKind: asset.sourceKind ?? 'explorer-page-html',
+        materializedPath: indexedMaterializedPath,
+        ...(asset.implementationAddress ? { implementationAddress: asset.implementationAddress } : {}),
+      })),
+  ];
+  await mkdir(groupRoot, { recursive: true });
+  await writeFile(indexPath, JSON.stringify({
+    schemaVersion: 1,
+    auditId,
+    acquisitionRoot: relative(acquiredCodeDir(), groupRoot).split('\\').join('/'),
+    ...(materializedInsideGroup ? {} : { suppliedRepositoryPath: resolve(materializedPath) }),
+    entries,
+  }, null, 2), 'utf-8');
+  return indexPath;
+}
+
 function dedupeScopePaths(paths: string[]): string[] {
   return unique(paths.map((path) => path.replace(/\\/g, '/')));
 }
@@ -683,13 +733,14 @@ function dedupeScopePaths(paths: string[]): string[] {
 async function resolveAssetLocally(
   asset: ImmunefiProgramAsset,
   repoPath: string,
+  inspection: SealedScopeInventory,
 ): Promise<{ matchedFiles: string[]; matchedNames: string[]; unresolvedNames: string[] }> {
   const matchedFiles: string[] = [];
   const matchedNames: string[] = [];
   const unresolvedNames: string[] = [];
 
   for (const contractName of asset.contractNames) {
-    const files = await matchContractNamesToFiles([contractName], repoPath);
+    const files = await matchContractNamesToFiles([contractName], repoPath, inspection);
     if (files.length > 0) {
       matchedFiles.push(...files);
       matchedNames.push(contractName);
@@ -710,7 +761,11 @@ export async function prepareImmunefiCodebase(
   repoPath: string,
   auditId: string,
   logger?: (message: string) => void,
+  localInspection?: SealedScopeInventory,
 ): Promise<ImmunefiAcquisitionResult> {
+  if (!localInspection) {
+    throw new Error('Immunefi acquisition requires a sealed local target inventory and bounded reader');
+  }
   const assets = (await fetchImmunefiAssets(immunefiUrl))
     .filter((asset) => !isLikelyNonCodeImmunefiAsset(asset));
   const contractNames = unique(assets.flatMap((asset) => asset.contractNames));
@@ -720,7 +775,7 @@ export async function prepareImmunefiCodebase(
   const localMatchedFiles: string[] = [];
 
   for (const asset of assets) {
-    const localResolution = await resolveAssetLocally(asset, repoPath);
+    const localResolution = await resolveAssetLocally(asset, repoPath, localInspection);
     if (localResolution.matchedFiles.length > 0) {
       localMatchedFiles.push(...localResolution.matchedFiles);
     }
@@ -754,8 +809,8 @@ export async function prepareImmunefiCodebase(
     }
   }
 
-  const completedLocalFiles = await completeScopedContractFamilies(contractNames, unique(localMatchedFiles), repoPath);
-  const expandedLocalFiles = await expandArtifactBackedScope(completedLocalFiles, repoPath);
+  const completedLocalFiles = await completeScopedContractFamilies(contractNames, unique(localMatchedFiles), repoPath, localInspection);
+  const expandedLocalFiles = await expandArtifactBackedScope(completedLocalFiles, repoPath, localInspection);
 
   if (unresolved.length === 0) {
     const manifestPath = join(acquiredCodeDir(auditId), 'manifest.local.json');
@@ -768,6 +823,7 @@ export async function prepareImmunefiCodebase(
       unresolvedAssets: [],
       scopeFiles: dedupeScopePaths(expandedLocalFiles),
     }, null, 2), 'utf-8');
+    await writeAcquisitionIndex(auditId, immunefiUrl, repoPath, locallyResolved);
     return {
       effectiveRepoPath: repoPath,
       detectedScope: {
@@ -786,7 +842,7 @@ export async function prepareImmunefiCodebase(
 
   const corpusRoot = join(acquiredCodeDir(auditId), 'corpus');
   await mkdir(corpusRoot, { recursive: true });
-  const copiedLocalFiles = await copyLocalFilesToCorpus(repoPath, corpusRoot, expandedLocalFiles);
+  const copiedLocalFiles = await copyLocalFilesToCorpus(corpusRoot, expandedLocalFiles, localInspection);
   const remoteOutcomes = await mapWithConcurrency(
     unresolvedAssets.map((asset, index) => ({ asset, unresolved: unresolved[index] })),
     REMOTE_ACQUISITION_CONCURRENCY,
@@ -848,6 +904,12 @@ export async function prepareImmunefiCodebase(
     unresolvedAssets: stillUnresolved,
     scopeFiles,
   }, null, 2), 'utf-8');
+  await writeAcquisitionIndex(
+    auditId,
+    immunefiUrl,
+    corpusRoot,
+    [...locallyResolved, ...remotelyResolved],
+  );
 
   // Soft-skip assets whose source URL points at a bare GitHub repo / off-bundle
   // surface that the acquisition pipeline cannot fetch as "verified deployed

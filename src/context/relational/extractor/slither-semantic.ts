@@ -24,6 +24,7 @@ import {
   runApiProbe,
   toPosix,
   validateRepoScopeFiles,
+  type SandboxedProcessInvoker,
 } from '../../../static-analysis/slot-graph-loader.js';
 import { envPositiveInt } from '../../../utils/env.js';
 import { runTargetProcess } from '../../../utils/subprocess.js';
@@ -41,6 +42,10 @@ export interface SlitherSemanticOptions {
   skipApiProbe?: boolean;
   /** Audit-scoped execution context (roadmap §3.1). */
   executionContext?: TargetExecutionContext;
+  /** Manifest-bound subprocess invoker required by production callers. */
+  sandboxInvoker?: SandboxedProcessInvoker;
+  /** Project-relative analyzer paths mapped back to audited target paths. */
+  scopePathMappings?: ReadonlyArray<{ targetPrefix: string; projectPrefix: string }>;
 }
 
 export interface SlitherSemanticResult {
@@ -138,7 +143,7 @@ export async function extractRepoSemanticGraph(
 
   const pythonBin = await detectPythonBin(options.pythonBin);
   if (!options.skipApiProbe) {
-    const probe = await runApiProbe(pythonBin, options.executionContext);
+    const probe = await runApiProbe(pythonBin, options.executionContext, options.sandboxInvoker);
     if (!probe.ok) {
       return {
         succeeded: false,
@@ -276,13 +281,14 @@ async function runSemanticExtractor(options: RunSemanticExtractorOptions): Promi
       await writeFile(scopeFile, JSON.stringify(options.scopeFiles.map(toPosix)), 'utf-8');
       args.push('--scope-file', scopeFile);
     }
-    const extractorEnv = await buildSlitherEnv(options.executionContext);
+    const extractorEnv = await buildSlitherEnv(options.executionContext, options.sandboxInvoker);
+    const invoke = options.sandboxInvoker ?? runTargetProcess;
     const [slitherVersion, solcVersion, processResult] = await Promise.all([
-      detectSlitherVersion(options.pythonBin, options.executionContext),
-      detectSolcVersion(options.executionContext),
+      detectSlitherVersion(options.pythonBin, options.executionContext, options.sandboxInvoker),
+      detectSolcVersion(options.executionContext, options.sandboxInvoker),
       // Roadmap §3.3: absolute resolution, hard deadline with process-group
       // kill, bounded capped capture (stdout carries the artifact JSON).
-      runTargetProcess({
+      invoke({
         command: options.pythonBin,
         args,
         cwd: options.repoRoot,
@@ -303,6 +309,9 @@ async function runSemanticExtractor(options: RunSemanticExtractorOptions): Promi
         note: parseExtractorFailure(processResult.stderr, processResult.code),
       };
     }
+    if (processResult.status !== 'ok') {
+      return { succeeded: false, note: processResult.error ?? `sandbox rejected semantic extractor result (${processResult.status})` };
+    }
     if (processResult.stdoutTruncated) {
       return { succeeded: false, note: `semantic extractor stdout exceeded the capture bound (${processResult.stdoutBytes} bytes)` };
     }
@@ -310,7 +319,11 @@ async function runSemanticExtractor(options: RunSemanticExtractorOptions): Promi
     if (!isSemanticArtifact(parsed)) {
       return { succeeded: false, note: 'semantic extractor output did not match schema' };
     }
-    const artifact = prefixArtifactFiles(parsed, options.filePrefix);
+    const artifact = remapArtifactFiles(
+      prefixArtifactFiles(parsed, options.filePrefix),
+      options.scopePathMappings,
+      options.repoRoot,
+    );
     artifact.diagnostics.push(`toolchain: slither=${slitherVersion} solc=${solcVersion}`);
     return {
       succeeded: true,
@@ -422,6 +435,77 @@ function prefixArtifactFiles(artifact: SemanticArtifact, prefix: string): Semant
     }
   }
   return prefixed;
+}
+
+function remapArtifactPath(
+  value: string,
+  mappings: SlitherSemanticOptions['scopePathMappings'],
+): string {
+  if (!mappings || mappings.length === 0) return value;
+  const normalized = toPosix(value);
+  const match = [...mappings]
+    .sort((left, right) => right.projectPrefix.length - left.projectPrefix.length)
+    .find(({ projectPrefix }) => projectPrefix === '.' || normalized === projectPrefix || normalized.startsWith(`${projectPrefix}/`));
+  if (!match) return normalized;
+  const suffix = match.projectPrefix === '.' ? normalized : normalized.slice(match.projectPrefix.length).replace(/^\//u, '');
+  return match.targetPrefix === '.' ? suffix : [match.targetPrefix, suffix].filter(Boolean).join('/');
+}
+
+function remapArtifactFiles(
+  artifact: SemanticArtifact,
+  mappings: SlitherSemanticOptions['scopePathMappings'],
+  targetRepoRoot: string,
+): SemanticArtifact {
+  if (!mappings || mappings.length === 0) return artifact;
+  const remapRange = (range: SemanticSourceRange | undefined): void => {
+    if (range?.file) range.file = remapArtifactPath(range.file, mappings);
+  };
+  const remapId = (id: string | undefined): string | undefined => {
+    if (!id) return id;
+    const separator = id.indexOf('::');
+    return separator < 0
+      ? remapArtifactPath(id, mappings)
+      : `${remapArtifactPath(id.slice(0, separator), mappings)}${id.slice(separator)}`;
+  };
+  artifact.repoPath = targetRepoRoot;
+  for (const contract of artifact.contracts) {
+    remapRange(contract.sourceRange);
+    contract.stateVariables.forEach((variable) => remapRange(variable.sourceRange));
+    for (const semanticFunction of contract.functions) {
+      semanticFunction.file = remapArtifactPath(semanticFunction.file, mappings);
+      semanticFunction.id = remapId(semanticFunction.id) ?? semanticFunction.id;
+      remapRange(semanticFunction.sourceRange);
+      for (const node of semanticFunction.nodes) {
+        if (node && typeof node === 'object' && 'id' in node) {
+          (node as { id?: string }).id = remapId((node as { id?: string }).id);
+        }
+        if (node && typeof node === 'object' && 'sourceRange' in node) {
+          remapRange((node as { sourceRange?: SemanticSourceRange }).sourceRange);
+        }
+      }
+      semanticFunction.cfgEdges = semanticFunction.cfgEdges.map((edge) => ({
+        from: remapId(edge.from) ?? edge.from,
+        to: remapId(edge.to) ?? edge.to,
+      }));
+      for (const guard of semanticFunction.guards) {
+        guard.id = remapId(guard.id) ?? guard.id;
+        guard.nodeId = remapId(guard.nodeId);
+        guard.dominatesOperationIds = guard.dominatesOperationIds?.map((id) => remapId(id) ?? id);
+        remapRange(guard.sourceRange);
+      }
+      for (const operation of semanticFunction.operations) {
+        operation.id = remapId(operation.id) ?? operation.id;
+        remapRange(operation.sourceRange as SemanticSourceRange | undefined);
+      }
+      for (const transition of semanticFunction.stateTransitions) {
+        const record = transition as typeof transition & { operationId?: string; guardOperationIds?: string[] };
+        record.operationId = remapId(record.operationId);
+        record.guardOperationIds = record.guardOperationIds?.map((id) => remapId(id) ?? id);
+        remapRange(transition.sourceRange as SemanticSourceRange | undefined);
+      }
+    }
+  }
+  return artifact;
 }
 
 function normalizeRange(range: SemanticSourceRange | undefined): RelationalSourceRange | undefined {

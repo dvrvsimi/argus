@@ -1014,6 +1014,7 @@ describe('hunter failure result metadata (roadmap §2.4)', () => {
         attemptCount: 1,
         durationMs: 123,
         costUsd: 0.17,
+        outputStatus: 'provider-failure',
         error: 'boom',
       });
       // The lane must surface in Coverage & Provider Health.

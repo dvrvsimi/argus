@@ -188,6 +188,7 @@ export interface PriorCandidate {
   severityGuess?: string;
   file: string;
   function?: string;
+  lines?: [number, number];
   hypothesis: string;
   evidence: string;
   nextProbe: string;
@@ -212,6 +213,15 @@ export interface PriorCandidate {
   // verdicts for injection as composition seeds into chain-hunter's
   // payload. Optional for backward-compat with prior-stored candidates.
   hunter?: string;
+  sourcePremises?: Array<{
+    kind: string;
+    file: string;
+    line: number;
+    endLine: number;
+    subject: string;
+    expectation: string;
+    expectedValue?: string;
+  }>;
 }
 
 /**
@@ -256,7 +266,7 @@ export function formatPriorRoundContext(
         : '';
       lines.push(
         `    <finding id="${esc(f.id)}" type="${esc(f.type)}" severity="${f.severity}" file="${esc(f.file)}"${f.function ? ` function="${esc(f.function)}"` : ''}${corrobStr}>`,
-        `      ${esc(truncate(f.description, 500))}`,
+        `      ${esc(truncate(f.description, 240))}`,
         `    </finding>`,
       );
     }
@@ -272,7 +282,7 @@ export function formatPriorRoundContext(
         : `file="${esc(r.file)}"`;
       lines.push(
         `    <rejection id="${esc(r.id)}" type="${esc(r.type)}" ${locAttr}>`,
-        `      ${esc(truncate(r.reason, 500))}`,
+        `      ${esc(truncate(r.reason, 240))}`,
         `    </rejection>`,
       );
     }
@@ -290,19 +300,21 @@ export function formatPriorRoundContext(
         c.severityGuess ? `severity_guess="${esc(c.severityGuess)}"` : '',
         `file="${esc(c.file)}"`,
         c.function ? `function="${esc(c.function)}"` : '',
+        c.lines ? `lines="${c.lines[0]}-${c.lines[1]}"` : '',
       ].filter(Boolean).join(' ');
       lines.push(
         `    <candidate ${attrs}>`,
-        `      <hypothesis>${esc(truncate(c.hypothesis, 500))}</hypothesis>`,
-        c.rootCause ? `      <root_cause>${esc(truncate(c.rootCause, 300))}</root_cause>` : '',
-        c.invariant ? `      <invariant>${esc(truncate(c.invariant, 300))}</invariant>` : '',
-        `      <evidence>${esc(truncate(c.evidence, 500))}</evidence>`,
-        `      <next_probe>${esc(truncate(c.nextProbe, 400))}</next_probe>`,
-        c.falsificationCondition ? `      <falsification_condition>${esc(truncate(c.falsificationCondition, 300))}</falsification_condition>` : '',
-        c.runtimeDependency ? `      <runtime_dependency>${esc(truncate(c.runtimeDependency, 300))}</runtime_dependency>` : '',
-        c.severityRationale ? `      <severity_rationale>${esc(truncate(c.severityRationale, 300))}</severity_rationale>` : '',
-        c.duplicateRisk ? `      <duplicate_risk>${esc(truncate(c.duplicateRisk, 300))}</duplicate_risk>` : '',
-        c.blocker ? `      <blocker>${esc(truncate(c.blocker, 300))}</blocker>` : '',
+        `      <hypothesis>${esc(truncate(c.hypothesis, 240))}</hypothesis>`,
+        c.rootCause ? `      <root_cause>${esc(truncate(c.rootCause, 160))}</root_cause>` : '',
+        c.invariant ? `      <invariant>${esc(truncate(c.invariant, 160))}</invariant>` : '',
+        `      <evidence>${esc(truncate(c.evidence, 240))}</evidence>`,
+        `      <next_probe>${esc(truncate(c.nextProbe, 180))}</next_probe>`,
+        c.falsificationCondition ? `      <falsification_condition>${esc(truncate(c.falsificationCondition, 160))}</falsification_condition>` : '',
+        c.runtimeDependency ? `      <runtime_dependency>${esc(truncate(c.runtimeDependency, 160))}</runtime_dependency>` : '',
+        c.blocker ? `      <blocker>${esc(truncate(c.blocker, 160))}</blocker>` : '',
+        ...(c.sourcePremises ?? []).slice(0, 4).map((premise) =>
+          `      <source_premise kind="${esc(premise.kind)}" file="${esc(premise.file)}" lines="${premise.line}-${premise.endLine}" subject="${esc(premise.subject)}" expectation="${esc(premise.expectation)}"${premise.expectedValue ? ` expected_value="${esc(premise.expectedValue)}"` : ''} />`,
+        ),
         `    </candidate>`,
       );
     }
@@ -506,10 +518,12 @@ export function resolveHunters(
     console.error(`[HUNTERS] Unknown chain "${chain}" from recon, defaulting to evm`);
   }
   const valid = VALID_HUNTERS_BY_CHAIN[resolvedChain];
+  const slotGraphOff = process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true';
   const defaultRequested = resolvedChain === 'evm'
     ? [...valid].filter((hunter) =>
         hunter !== 'accounting-invariants' &&
-        hunter !== 'precision-boundaries')
+        hunter !== 'precision-boundaries' &&
+        !(slotGraphOff && hunter === 'slot-graph'))
     : [...valid];
   // slot-graph is on by default. The hunter dispatches with the pre-
   // computed static-analysis hypotheses when slither is reachable, and
@@ -521,14 +535,17 @@ export function resolveHunters(
   // see deep in-source triggers. Guided/strict modes are used once scope,
   // surface context, and protocol-specific evidence have already narrowed the
   // hunt to a better-fitting subset.
-  const requested = (resolvedChain === 'evm' && selectionMode === 'default') || reconHunters.length === 0
-    ? defaultRequested
+  const requested = resolvedChain === 'evm' && selectionMode === 'default'
+    ? [...new Set([...defaultRequested, ...reconHunters])]
+    : reconHunters.length === 0
+      ? defaultRequested
     : reconHunters;
 
   const configs: HunterConfig[] = [];
   const seen = new Set<string>();
 
   for (const h of requested) {
+    if (slotGraphOff && h === 'slot-graph') continue;
     if (seen.has(h)) continue;
     seen.add(h);
 

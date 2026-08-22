@@ -53,6 +53,32 @@ export function defaultKimiModel(env: NodeJS.ProcessEnv = process.env): string {
   return KIMI_SURFACE_DEFAULTS[surface].models[0];
 }
 
+/**
+ * Provider-native model split for Kimi role-default calls.
+ *
+ * Kimi Code exposes both K3 variants. The operator-selected policy keeps the
+ * deep composition/adversarial/falsification lanes on `k3`, while the smaller
+ * recon, ordinary-hunter, and validator lanes use `k3-256k`. Open Platform has
+ * only `kimi-k3`, so it remains unchanged. Explicit audit-scoped model
+ * overrides still take precedence in sdk-client.
+ */
+export function defaultKimiModelForRole(
+  roleOrCallName?: string | ProviderRole,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const surface = inferKimiSurface(env);
+  if (surface !== 'kimi-code') return KIMI_SURFACE_DEFAULTS[surface].models[0];
+
+  switch (kimiLane(roleOrCallName)) {
+    case 'recon':
+    case 'hunter':
+    case 'validator':
+      return 'k3-256k';
+    default:
+      return 'k3';
+  }
+}
+
 export function supportedKimiModels(env: NodeJS.ProcessEnv = process.env): readonly string[] {
   return KIMI_SURFACE_DEFAULTS[inferKimiSurface(env)].models;
 }
@@ -131,7 +157,7 @@ export function loadKimiConfig(
     surface,
     apiKey,
     baseUrl,
-    model: defaults.models[0],
+    model: defaultKimiModelForRole(lane, env),
     maxCompletionTokens: kimiRoleCeiling(lane),
     idleTimeoutMs: KIMI_IDLE_TIMEOUT_MS,
     absoluteTimeoutMs: KIMI_ABSOLUTE_TIMEOUT_MS,

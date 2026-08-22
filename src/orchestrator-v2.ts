@@ -17,8 +17,8 @@
  */
 
 import 'dotenv/config';
-import { readFile, readdir, mkdir, open } from 'fs/promises';
-import { resolve, join, relative, dirname, basename } from 'path';
+import { readFile, mkdir, open } from 'fs/promises';
+import { resolve, dirname, basename, sep } from 'path';
 import { existsSync } from 'fs';
 import { randomUUID } from 'crypto';
 import chalk from 'chalk';
@@ -30,36 +30,44 @@ import { errorFromFailure, extractProviderFailure, refusalFailureFromResult } fr
 import { isPolicyRefusalReason, isPolicyRefusalStopReason } from './providers/refusal.js';
 import { getRouter, type ProviderName, type ProviderRole } from './providers/index.js';
 
-// Tracing (Phase 1)
+// Tracing
 import { Tracer } from './trace/tracer.js';
-import { ensureRuntimeScaffold, runtimePath } from './runtime/paths.js';
+import { acquiredCodeDir, acquisitionGroupRootFor, ensureRuntimeScaffold, runtimePath, vulnerableReposDir } from './runtime/paths.js';
+import { buildSourceBundleIdentity } from './context/source-provenance.js';
 import { runWithAuditRuntimeState } from './runtime/audit-runtime-state.js';
+import { TargetInspectionBroker } from './inspection/target-inspection.js';
+import { createPlatformTargetInspectionBroker } from './inspection/sandbox-runner.js';
+import {
+  prepareTargetExecution,
+  type PreparedTargetExecution,
+} from './inspection/target-execution-manifest.js';
 
-// Feedback (Phase 2)
+// Feedback
 import { VerdictStore } from './feedback/store.js';
 import type { Verdict, VerdictStatus } from './feedback/verdicts.js';
 
 import type { InvariantExecutionProbeResult } from './verify/execution.js';
 import { effectiveFindingStatus } from './verify/evidence-ledger.js';
 
-// Coordinator (Phase 5)
+// Hunter coordinator
 import { runCoordinator, type CandidateV2, type HunterOutputIssue } from './agents/coordinator.js';
 
-// Circuit Breaker (Phase 6)
+// Circuit breaker
 import { CircuitBreaker } from './breaker/rules.js';
 
 // Metrics
 import { buildAuditMetrics } from './metrics/tracker.js';
-import { MemoryStore } from './memory/store.js';
+import { createPostRunMemoryWriter } from './memory/store.js';
 import { AttackMemoryStore } from './memory/attack-memory.js';
 import { runPostRunMemoryIndexing } from './memory/post-run-indexing.js';
-import { planAuditCrashTracePath, writeAuditOutputs } from './report/output.js';
+import { planAuditCrashRawProviderOutputPath, planAuditCrashTracePath, writeAuditOutputs } from './report/output.js';
 import {
   buildAuditReportV3,
   deriveAuditCoverage,
+  deriveReportProofCeiling,
   type AuditCoverageSummary,
 } from './report/schema-v3.js';
-import { promoteHighEvidenceCandidates } from './phases/candidate-promotion.js';
+import { promoteHighEvidenceCandidates, type CandidatePromotionRejection } from './phases/candidate-promotion.js';
 import { summarizeDiscoveryRecall } from './phases/discovery-recall.js';
 import {
   canonicalizeDiscoveryClaims,
@@ -75,6 +83,7 @@ import { auditEffortDefaults, type AuditEffort } from './config/audit-effort.js'
 import {
   buildLeadQueue,
   leadQueueToInvariantTargets,
+  synchronizePromotedLeadLifecycle,
   type LeadQueueEntry,
 } from './phases/lead-queue.js';
 import {
@@ -113,15 +122,12 @@ import {
 } from './context/surface-context.js';
 import { expandContext } from './context/context-expander.js';
 import { detectSemantics, generateHypotheses } from './context/semantic-detector.js';
-import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, type DetectedScope } from './context/scope-detector.js';
+import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, type DetectedScope, type SealedScopeInventory } from './context/scope-detector.js';
 import {
   resolveScopeDeclaration,
-  ScopeResolutionError,
   isBuildArtifactOrDependencyPath,
-  isContainedRegularFile,
   isRuntimeArtifactPath,
   normalizeContainedRepoPath,
-  readContainedTextFile,
   type ResolvedScope,
   type ScopeDeclaration,
   type ScopePlatform,
@@ -303,32 +309,10 @@ export function selectEvidencePaths(allRepoFiles: string[], loadedPaths: Set<str
 
 // ─── File Utilities ──────────────────────────────────────────────────────────
 
-/** Directories to skip during file enumeration — never contain auditable source. */
-const SKIP_DIRS = new Set([
-  'node_modules', 'target', '.git', 'build', 'dist',
-  'forge-std', 'lib',              // vendored dependencies
-  'out', 'artifacts', 'cache',     // forge/hardhat build artifacts
-]);
-
 const MAX_RECON_CONFIG_BYTES = 1024 * 1024;
 const MAX_SOURCE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_PRIMARY_CORPUS_BYTES = 64 * 1024 * 1024;
 const MAX_EVIDENCE_CORPUS_BYTES = 16 * 1024 * 1024;
-
-async function readRepositoryText(
-  repoPath: string,
-  path: string,
-  maxBytes: number,
-): Promise<Awaited<ReturnType<typeof readContainedTextFile>>> {
-  return readContainedTextFile(repoPath, path, {
-    maxBytes,
-    // Source trees produced by package managers and verified-source
-    // acquisition can legitimately contain contained symlink dependencies.
-    // The reader still resolves and verifies that the final file stays under
-    // the repository root before materializing any bytes.
-    allowContainedSymlinks: true,
-  });
-}
 
 async function readBoundedLocalTextFile(path: string, maxBytes: number): Promise<string> {
   const handle = await open(path, 'r');
@@ -362,22 +346,76 @@ async function readBoundedLocalTextFile(path: string, maxBytes: number): Promise
   }
 }
 
-async function getAllFiles(dir: string, base: string = dir): Promise<string[]> {
-  const entries = await readdir(dir, { withFileTypes: true });
-  const files: string[] = [];
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const fullPath = join(dir, entry.name);
-    const repoRelativePath = relative(base, fullPath);
-    if (isRuntimeArtifactPath(repoRelativePath)) continue;
-    if (entry.isDirectory()) {
-      if (SKIP_DIRS.has(entry.name)) continue;
-      files.push(...await getAllFiles(fullPath, base));
-    } else {
-      files.push(repoRelativePath);
-    }
+async function getAllInspectedFiles(inspection: TargetInspectionBroker): Promise<string[]> {
+  const inventory = await inspection.inspect({
+    operation: 'enumerate',
+    rootId: 'repo',
+    relativeDir: '.',
+    recursive: true,
+    maxEntries: 10_000,
+  });
+  if (inventory.status !== 'ok' || inventory.omitted) {
+    throw new Error(
+      inventory.omitted?.reason === 'entry_limit'
+        ? 'Sealed target inventory exceeded its hard entry limit; narrow the declared target root'
+        : `Sealed target inventory failed closed (${inventory.status})`,
+    );
   }
-  return files;
+  return inventory.entries ?? [];
+}
+
+function createAuditTargetInspection(repoPath: string, auditId: string): TargetInspectionBroker {
+  const acquisitionGroupRoot = acquisitionGroupRootFor(repoPath, vulnerableReposDir());
+  return createPlatformTargetInspectionBroker({
+    auditId,
+    roots: [{ id: 'repo', path: repoPath, role: 'target', allowedDirectories: ['.'] }],
+    // An acquisition root or its first-level group is never a valid audit
+    // root. A child checkout remains bindable because the broker rejects
+    // only exact forbidden-root equality.
+    forbiddenRoots: [
+      vulnerableReposDir(),
+      ...(acquisitionGroupRoot ? [acquisitionGroupRoot] : []),
+      acquiredCodeDir(),
+      acquiredCodeDir(auditId),
+    ],
+    excludedPrefixes: ['test/vulnerable-repos'],
+    maxReadBytes: MAX_SOURCE_FILE_BYTES,
+    maxEntries: 10_000,
+  });
+}
+
+function isAcquiredTargetPath(repoPath: string): boolean {
+  const target = resolve(repoPath);
+  const acquisitionRoot = resolve(vulnerableReposDir());
+  return target === acquisitionRoot || target.startsWith(acquisitionRoot + sep);
+}
+
+function sealedScopeInventory(
+  inspection: TargetInspectionBroker,
+  files: ReadonlySet<string>,
+): SealedScopeInventory {
+  return {
+    files: [...files],
+    async readText(path, maxBytes) {
+      const read = await inspection.readSource('repo', path, maxBytes);
+      return read.status === 'ok' ? read.content : null;
+    },
+  };
+}
+
+async function readInspectedRepositoryText(
+  inspection: TargetInspectionBroker,
+  path: string,
+  maxBytes: number,
+): Promise<
+  | { ok: true; content: string; bytes: number }
+  | { ok: false; reason: string; detail: string }
+> {
+  const loaded = await inspection.readSource('repo', path, maxBytes);
+  if (loaded.status !== 'ok') {
+    return { ok: false, reason: loaded.status === 'too_large' ? 'too-large' : 'inspection-rejected', detail: loaded.status };
+  }
+  return { ok: true, content: loaded.content, bytes: loaded.bytes };
 }
 
 // FileContent imported from types/index.ts
@@ -801,6 +839,7 @@ async function runRecon(
   repoPath: string,
   tracer: Tracer,
   parentSpanId: string,
+  inspection: TargetInspectionBroker,
   scopeContext?: string,
   preferredChain?: ChainType,
   effortProfile: AuditEffort = 'balanced',
@@ -822,7 +861,7 @@ async function runRecon(
 
   const spanId = tracer.startSpan('phase', 'recon', parentSpanId);
   const reconPrompt = await loadPrompt('recon');
-  const enumeratedFiles = await getAllFiles(repoPath);
+  const enumeratedFiles = await getAllInspectedFiles(inspection);
   // Recon is itself a repository consumer. Its prompt must never enumerate,
   // preview, or read a path that the already-installed access policy denies;
   // provider-side scoped tools are a second boundary, not a substitute for
@@ -835,9 +874,8 @@ async function runRecon(
   const configFiles = ['Cargo.toml', 'package.json', 'foundry.toml', 'hardhat.config.ts', 'hardhat.config.js'];
 
   for (const configFile of configFiles) {
-    const configPath = join(repoPath, configFile);
-    if (allowedFiles.has(configFile) && existsSync(configPath)) {
-      const configRead = await readRepositoryText(repoPath, configFile, MAX_RECON_CONFIG_BYTES);
+    if (allowedFiles.has(configFile)) {
+      const configRead = await readInspectedRepositoryText(inspection, configFile, MAX_RECON_CONFIG_BYTES);
       if (configRead.ok) {
         contextFiles += `\n### ${configFile}\n\`\`\`\n${configRead.content}\n\`\`\`\n`;
       } else {
@@ -865,7 +903,7 @@ async function runRecon(
   }
 
   for (const srcFile of previewFiles) {
-    const sourceRead = await readRepositoryText(repoPath, srcFile, MAX_SOURCE_FILE_BYTES);
+    const sourceRead = await readInspectedRepositoryText(inspection, srcFile, MAX_SOURCE_FILE_BYTES);
     if (sourceRead.ok) {
       const preview = sourceRead.content.slice(0, 2000);
       contextFiles += `\n### ${srcFile} (preview)\n\`\`\`\n${preview}\n\`\`\`\n`;
@@ -1214,6 +1252,8 @@ export function generateMarkdownReport(
   lines.push(`**Target:** ${target}`);
   lines.push(`**Date:** ${new Date().toISOString().split('T')[0]}`);
   lines.push(`**Chain:** ${profile.chain} | **Language:** ${profile.language}${profile.framework ? ` | **Framework:** ${profile.framework}` : ''}`);
+  const proofCeiling = deriveReportProofCeiling(findings);
+  lines.push(`**Proof ceiling:** ${proofCeiling.level} — ${proofCeiling.detail}`);
   lines.push('');
 
   const partitions = partitionFindings(findings);
@@ -1873,6 +1913,8 @@ export interface AuditOptions {
   slotGraphRefresh?: boolean;
   /** Execute target-provided build/test code. Disabled by default for untrusted clones. */
   allowTargetExecution?: boolean;
+  /** Operator-authored manifest that seals the target, harness, and toolchain identities. */
+  targetExecutionManifestPath?: string;
   /** Audit-scoped verdict store; never carried through ambient process env. */
   verdictStorePath?: string;
 }
@@ -1991,7 +2033,11 @@ function scanSiblingPatternCandidates(
  * slot-graph compile.
  */
 
-async function resolveCallerExclusions(repoPath: string, patterns: string[]): Promise<ResolvedScope> {
+async function resolveCallerExclusions(
+  repoPath: string,
+  patterns: string[],
+  availableFiles?: ReadonlySet<string>,
+): Promise<ResolvedScope> {
   return resolveScopeDeclaration(repoPath, {
     source: 'caller exclusions',
     kind: 'caller-globs',
@@ -1999,7 +2045,7 @@ async function resolveCallerExclusions(repoPath: string, patterns: string[]): Pr
     includes: [],
     excludes: patterns,
     authoritative: false,
-  });
+  }, { availableFiles });
 }
 
 export interface ExplicitScopeFileResolution {
@@ -2038,6 +2084,7 @@ export async function resolveExplicitScopeFile(
   content: string,
   callerExcludedPaths: Iterable<string> = [],
   source?: string,
+  availableFiles?: ReadonlySet<string>,
 ): Promise<ExplicitScopeFileResolution> {
   const parsed = parseScopeTxt(content);
   const declaration: ScopeDeclaration = {
@@ -2050,6 +2097,7 @@ export async function resolveExplicitScopeFile(
   };
   const resolved = await resolveScopeDeclaration(repoPath, declaration, {
     callerExcludes: callerExcludedPaths,
+    availableFiles,
   });
   return {
     inScope: resolved.primaryFiles,
@@ -2096,6 +2144,8 @@ export interface AuditResult {
    * with a reason — never silently discarded.
    */
   withheldPathCollisionCandidates: CandidateV2[];
+  /** Typed deterministic rejections emitted before falsification. */
+  prePromotionRejections: CandidatePromotionRejection[];
   /**
    * THE canonical claim set (roadmap §Phase 4): claimIds, fingerprints,
    * representatives, FULL structured contributions (the in-memory list is
@@ -2236,11 +2286,9 @@ async function runAudit(
       : effortDefaults.useHistoricalMemory;
   const tracer = new Tracer();
   const verdictStore = new VerdictStore(_options?.verdictStorePath);
-  // Historical audit material is storage-only. The pipeline receives an
-  // explicitly empty store with bundled/contextual memories disabled, while
-  // the storage instances may persist this run after all decisions finish.
-  const memoryStore = new MemoryStore(false, false);
-  const storageMemoryStore = new MemoryStore(memoryStorageEnabled, false);
+  // Historical audit material is storage-only. This capability exposes no
+  // retrieval or policy methods and is invoked only after report publication.
+  const storageMemoryStore = createPostRunMemoryWriter(memoryStorageEnabled);
   const attackMemoryStore = new AttackMemoryStore(memoryStorageEnabled);
 
   // Root span
@@ -2257,7 +2305,22 @@ async function runAudit(
   // Roadmap §3.1: the audit-scoped execution context is declared here so the
   // finally below can dispose it on every exit path.
   let executionContext: TargetExecutionContext | undefined;
+  let preparedTargetExecution: PreparedTargetExecution | undefined;
+  let analyzerSandboxInvoker: import('./static-analysis/slot-graph-loader.js').SandboxedProcessInvoker | undefined;
   try {
+    if (_options?.poc) {
+      throw new Error('PoC execution is unavailable until its Forge/fork subprocesses are routed through a separately authorized sandbox runner; refusing the legacy host-process path');
+    }
+    if (_options?.allowTargetExecution === true) {
+      if (!_options.targetExecutionManifestPath) {
+        throw new Error('Target execution requires an explicit --execution-manifest with sealed target, harness, and toolchain identities');
+      }
+      preparedTargetExecution = await prepareTargetExecution(
+        repoPath,
+        _options.targetExecutionManifestPath,
+        auditId,
+      );
+    }
     preflightAuditProviders();
     await ensureRuntimeScaffold();
 
@@ -2265,7 +2328,12 @@ async function runAudit(
     // target-affected subprocess (forge, slither, cargo/npm/anchor probes)
     // runs with writable tool homes redirected into this context and
     // credential-bearing host config roots withheld.
-    executionContext = await createTargetExecutionContext();
+    executionContext = await createTargetExecutionContext(process.env, {
+      sandboxBackend: preparedTargetExecution?.backend,
+    });
+    analyzerSandboxInvoker = preparedTargetExecution?.analyzer && preparedTargetExecution.createAnalyzerInvoker
+      ? preparedTargetExecution.createAnalyzerInvoker(executionContext)
+      : undefined;
 
     log(memoryStorageEnabled
       ? '\n[MEMORY] Storage-only mode: prior artifacts are excluded from prompts, routing, ranking, and suppression'
@@ -2275,13 +2343,15 @@ async function runAudit(
     let detectedScope: DetectedScope | null = null;
     let excludedPaths = new Set<string>();
     let effectiveRepoPath = repoPath;
+    let targetInspection = createAuditTargetInspection(effectiveRepoPath, auditId);
+    let targetInventory = new Set(await getAllInspectedFiles(targetInspection));
     // Acquisition-manifest evidence (import closure of in-scope entries),
     // captured here when a manifest drives scope and merged into the
     // evidence corpus below. Empty unless a manifest scoped the audit.
     let manifestEvidencePaths: string[] = [];
 
     if (_options?.exclude && _options.exclude.length > 0) {
-      const resolvedExcludes = await resolveCallerExclusions(effectiveRepoPath, _options.exclude);
+      const resolvedExcludes = await resolveCallerExclusions(effectiveRepoPath, _options.exclude, targetInventory);
       excludedPaths = new Set(resolvedExcludes.excludedFiles);
       log(`\n[SCOPE] Applying ${resolvedExcludes.excludedFiles.length} caller-specified exclusions`);
     }
@@ -2301,7 +2371,8 @@ async function runAudit(
     const callerAssertedScope = Boolean(
       (_options?.scope && _options.scope.length > 0) ||
       _options?.scopeFile ||
-      _options?.immunefiUrl,
+      _options?.immunefiUrl ||
+      isAcquiredTargetPath(effectiveRepoPath),
     );
     if (!callerAssertedScope) {
       const manifestScope = await resolveManifestScope(effectiveRepoPath, excludedPaths);
@@ -2325,12 +2396,16 @@ async function runAudit(
     if (_options?.immunefiUrl) {
       log(`\n[SCOPE] Checking local repo against Immunefi scope before remote acquisition: ${_options.immunefiUrl}`);
       try {
-        const localImmunefiScope = await createImmunefiScope(_options.immunefiUrl, repoPath);
+        const localImmunefiScope = await createImmunefiScope(
+          _options.immunefiUrl,
+          repoPath,
+          sealedScopeInventory(targetInspection, targetInventory),
+        );
         if (localImmunefiScope.inScope.length > 0) {
           const localResolved = await resolveScopeDeclaration(
             repoPath,
             localImmunefiScope.resolved!.declaration,
-            { callerExcludes: excludedPaths },
+            { callerExcludes: excludedPaths, availableFiles: targetInventory },
           );
           detectedScope = {
             ...localImmunefiScope,
@@ -2355,8 +2430,11 @@ async function runAudit(
           repoPath,
           auditId,
           (message) => log(message),
+          sealedScopeInventory(targetInspection, targetInventory),
         );
         effectiveRepoPath = acquisition.effectiveRepoPath;
+        targetInspection = createAuditTargetInspection(effectiveRepoPath, auditId);
+        targetInventory = new Set(await getAllInspectedFiles(targetInspection));
         detectedScope = acquisition.detectedScope;
         log(`[ACQUIRE] Mode: ${acquisition.mode}. Resolved ${acquisition.resolvedAssets.length} in-scope assets.`);
         log(`[ACQUIRE] Manifest: ${acquisition.manifestPath}`);
@@ -2364,7 +2442,7 @@ async function runAudit(
           log(`[ACQUIRE] Using materialized corpus: ${effectiveRepoPath}`);
         }
         if (_options?.exclude && _options.exclude.length > 0) {
-          const resolvedExcludes = await resolveCallerExclusions(effectiveRepoPath, _options.exclude);
+          const resolvedExcludes = await resolveCallerExclusions(effectiveRepoPath, _options.exclude, targetInventory);
           excludedPaths = new Set(resolvedExcludes.excludedFiles);
         }
         const acquiredDeclaration: ScopeDeclaration = {
@@ -2378,7 +2456,7 @@ async function runAudit(
         const acquiredResolved = await resolveScopeDeclaration(
           effectiveRepoPath,
           acquiredDeclaration,
-          { callerExcludes: excludedPaths },
+          { callerExcludes: excludedPaths, availableFiles: targetInventory },
         );
         detectedScope = {
           ...detectedScope,
@@ -2399,7 +2477,7 @@ async function runAudit(
         includes: _options.scope,
         excludes: [],
         authoritative: true,
-      }, { callerExcludes: excludedPaths });
+      }, { callerExcludes: excludedPaths, availableFiles: targetInventory });
 
       detectedScope = {
         platform: 'unknown',
@@ -2410,38 +2488,6 @@ async function runAudit(
         resolved,
       };
       log(`\n[SCOPE] Using caller-specified scope globs (${detectedScope.inScope.length} files)`);
-    } else if (_options?.immunefiUrl && !detectedScope) {
-      log(`\n[SCOPE] Fetching Immunefi scope from: ${_options.immunefiUrl}`);
-      // Immunefi scope was explicitly requested, so it is an authoritative
-      // declaration: a fetch failure or a zero-match result fails closed
-      // (ScopeResolutionError) instead of silently widening to whole-repo
-      // deterministic selection (roadmap §1.2).
-      let immunefiScope: DetectedScope;
-      try {
-        immunefiScope = await createImmunefiScope(_options.immunefiUrl, effectiveRepoPath);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        throw new ScopeResolutionError(
-          `Immunefi scope fetch failed for ${_options.immunefiUrl}: ${msg}. Refusing whole-repository fallback.`,
-        );
-      }
-      if (immunefiScope.inScope.length === 0) {
-        throw new ScopeResolutionError(
-          `Immunefi scope from ${_options.immunefiUrl} matched 0 files in the scoped repo ` +
-          `(contract names from the bounty page do not match shipped source, ABI, or config artifacts). ` +
-          `Refusing whole-repository fallback.`,
-        );
-      }
-      const immunefiResolved = await resolveScopeDeclaration(
-        effectiveRepoPath,
-        immunefiScope.resolved!.declaration,
-        { callerExcludes: excludedPaths },
-      );
-      immunefiScope.inScope = immunefiResolved.primaryFiles;
-      immunefiScope.outOfScope = immunefiResolved.excludedFiles;
-      immunefiScope.resolved = immunefiResolved;
-      detectedScope = immunefiScope;
-      log(`[SCOPE] Matched ${detectedScope.inScope.length} scoped files from Immunefi scope`);
     } else if (_options?.scopeFile) {
       let content: string;
       try {
@@ -2456,6 +2502,7 @@ async function runAudit(
         content,
         excludedPaths,
         _options.scopeFile,
+        targetInventory,
       );
 
       // Scope-file negations become first-class exclusions for every later
@@ -2474,7 +2521,7 @@ async function runAudit(
         resolved: resolvedScope.resolved,
       };
       log(`\n[SCOPE] Using explicit scope file: ${_options.scopeFile} (${detectedScope.inScope.length} files)`);
-    } else if (!detectedScope) {
+    } else if (!detectedScope && !isAcquiredTargetPath(effectiveRepoPath)) {
       // Auto-detect from repo
       detectedScope = await detectScope(effectiveRepoPath);
       if (detectedScope?.explicit) {
@@ -2533,6 +2580,9 @@ async function runAudit(
       ];
     }
 
+    // One sealed inspection binding owns target inventory and source reads.
+    // Acquisition-group roots are categorically invalid inspection roots;
+    // callers must identify the exact corpus checkout/materialized directory.
     // ─── Repository access policy (roadmap §1.3) ─────────────────────────
     // Scope now binds model filesystem tools, not just the prompt. Every
     // embedded audit call (recon, hunters, falsifier) inherits this policy
@@ -2575,7 +2625,7 @@ async function runAudit(
     // ─── Step 1: Filesystem Enumeration (deterministic, no LLM) ────────────
     // Enumerate every file in the repo BEFORE any LLM runs.
     // This is the single source of truth for what exists on disk.
-    const allRepoFiles = await getAllFiles(effectiveRepoPath);
+    const allRepoFiles = [...targetInventory];
     const allRepoFileSet = new Set(allRepoFiles);
 
     // ─── Step 2: Build File Set (scope-first, filesystem-first) ──────────
@@ -2594,19 +2644,12 @@ async function runAudit(
       // false positive on every materialized-corpus audit.
       const validScope: string[] = [];
       const missingScope: string[] = [];
-      const recoveredFromDisk: string[] = [];
       for (const p of detectedScope.inScope) {
         if (allRepoFileSet.has(p)) {
           validScope.push(p);
-        } else if (isContainedRegularFile(effectiveRepoPath, p)) {
-          validScope.push(p);
-          recoveredFromDisk.push(p);
         } else {
           missingScope.push(p);
         }
-      }
-      if (recoveredFromDisk.length > 0) {
-        log(`[SCOPE] Recovered ${recoveredFromDisk.length} scope path(s) from disk that the in-memory enumeration missed (likely race vs late corpus materialization)`);
       }
       if (missingScope.length > 0) {
         log(`[SCOPE] ${missingScope.length} scoped paths not found on disk (stale scope?):`);
@@ -2623,8 +2666,8 @@ async function runAudit(
       //
       // Build artifacts and vendored/embedded deps are NEVER primary hunt
       // targets (forge `out/`, vendored `lib/`, embedded solady/oz/forge-std
-      // sub-trees inside verified-source snapshots). getAllFiles already skips
-      // the artifact/dep DIRS; this predicate additionally catches embedded
+      // sub-trees inside verified-source snapshots). The broker inventory
+      // skips artifact/dependency directories; this predicate additionally catches embedded
       // dep sub-trees living under `src/` (e.g. `src/.../solady/...`). The
       // excluded matches are routed to the evidence corpus below.
       const allContractFiles = allRepoFiles.filter(isContractFile);
@@ -2661,8 +2704,8 @@ async function runAudit(
         log(`  Warning: Primary corpus reached the ${MAX_PRIMARY_CORPUS_BYTES}-byte materialization limit; skipped ${filePath}`);
         continue;
       }
-      const sourceRead = await readRepositoryText(
-        effectiveRepoPath,
+      const sourceRead = await readInspectedRepositoryText(
+        targetInspection,
         filePath,
         Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
       );
@@ -2711,6 +2754,7 @@ async function runAudit(
       effectiveRepoPath,
       tracer,
       rootSpanId,
+      targetInspection,
       scopeContext,
       _options?.preferredChain,
       effortProfile,
@@ -2807,8 +2851,8 @@ async function runAudit(
         if (!loadedPathSet.has(p) && !excludedPaths.has(p)) {
           const remainingBytes = MAX_PRIMARY_CORPUS_BYTES - primaryCorpusBytes;
           if (remainingBytes <= 0) break;
-          const sourceRead = await readRepositoryText(
-            effectiveRepoPath,
+          const sourceRead = await readInspectedRepositoryText(
+            targetInspection,
             p,
             Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
           );
@@ -2935,8 +2979,8 @@ async function runAudit(
         log(`[EVIDENCE] Reached the ${MAX_EVIDENCE_CORPUS_BYTES}-byte materialization limit; skipped ${evidencePath}`);
         continue;
       }
-      const evidenceRead = await readRepositoryText(
-        effectiveRepoPath,
+      const evidenceRead = await readInspectedRepositoryText(
+        targetInspection,
         evidencePath,
         Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
       );
@@ -3096,8 +3140,8 @@ async function runAudit(
             log(`  Warning: Primary corpus limit prevented profile-targeted load ${candidate}`);
             continue;
           }
-          const sourceRead = await readRepositoryText(
-            effectiveRepoPath,
+          const sourceRead = await readInspectedRepositoryText(
+            targetInspection,
             candidate,
             Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
           );
@@ -3148,8 +3192,8 @@ async function runAudit(
           log(`  Warning: Evidence corpus limit prevented auxiliary load ${auxiliaryPath}`);
           continue;
         }
-        const evidenceRead = await readRepositoryText(
-          effectiveRepoPath,
+        const evidenceRead = await readInspectedRepositoryText(
+          targetInspection,
           auxiliaryPath,
           Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
         );
@@ -3388,18 +3432,31 @@ async function runAudit(
     );
     let hunterSelectionMode: 'default' | 'guided' | 'strict' = routedHunters.selectionMode;
     if (recon.chain === 'evm') {
-      recon.hunters = routedHunters.hunters;
+      const profileAssignedHunters = (protocolMatch?.entry.hunterAssignments ?? [])
+        .map((assignment) => assignment.hunter)
+        .filter((hunter) => typeof hunter === 'string' && hunter.length > 0);
+      recon.hunters = [...new Set([...routedHunters.hunters, ...profileAssignedHunters])];
       log(`[HUNT] Surface-aware routing selected hunters: ${recon.hunters.join(', ')}`);
+      if (profileAssignedHunters.length > 0) {
+        log(`[HUNT] Protocol profile required hunters: ${[...new Set(profileAssignedHunters)].join(', ')}`);
+      }
     }
 
-    // Slot-graph hunter is on by default. Disable via ARGUS_SLOT_GRAPH_OFF=1.
+    // Slot-graph hunting is selected by default, but compiler-backed graph
+    // extraction still requires explicit target-execution authorization.
     // resolveHunters() includes it in the default EVM hunter set; this
     // block just guarantees the override-driven recon.hunters list also
     // contains it when slot-graph isn't explicitly disabled.
-    const targetExecutionEnabled = _options?.allowTargetExecution === true;
+    // Foundry build/tests and compiler analyzers are independently routed
+    // through the sealed harness below. Analyzer availability is determined
+    // only by a successfully prepared manifest and injected sandbox invoker.
+    const boundTargetExecutionEnabled = preparedTargetExecution !== undefined;
+    const compilerAnalyzerExecutionEnabled = analyzerSandboxInvoker !== undefined;
     const slotGraphOff =
-      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true' || !targetExecutionEnabled;
-    if (!slotGraphOff && !(recon.hunters ?? []).includes('slot-graph')) {
+      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true' || !compilerAnalyzerExecutionEnabled;
+    if (slotGraphOff) {
+      recon.hunters = (recon.hunters ?? []).filter((hunter) => hunter !== 'slot-graph');
+    } else if (!(recon.hunters ?? []).includes('slot-graph')) {
       recon.hunters = [...(recon.hunters ?? []), 'slot-graph'];
     }
 
@@ -3446,8 +3503,17 @@ async function runAudit(
         hunters: hunterTypes,
         logger: log,
         tokenBudget: graphTokenBudget,
-        allowTargetExecution: targetExecutionEnabled,
+        allowTargetExecution: compilerAnalyzerExecutionEnabled,
         executionContext,
+        analyzer: preparedTargetExecution?.analyzer && analyzerSandboxInvoker
+          ? {
+              pythonBin: preparedTargetExecution.analyzer.pythonPath,
+              slitherPath: preparedTargetExecution.analyzer.slitherPath,
+              sandboxInvoker: analyzerSandboxInvoker,
+              scopePathMappings: preparedTargetExecution.analyzer.scopePathMappings,
+              callgraphScriptPath: preparedTargetExecution.analyzer.scriptPathsByName['slither-callgraph.py']!,
+            }
+          : undefined,
         memorySeedsProvider: undefined,
       });
       relationalGraph = pipelineResult.graph;
@@ -3537,7 +3603,7 @@ async function runAudit(
       relationalAvailable = false;
     }
 
-    // ─── Phase 4.5: Slot-graph pre-compute (on by default) ────────────────
+    // ─── Compiler-backed slot-graph pre-compute ───────────────────────────
     // Tier 2 static-analysis pipeline: slither extracts (W, R) pairs on every
     // storage/transient slot, the ranker scores them, the slot-graph hunter
     // judges each as REAL/REFUTED. This is a core capability — always run
@@ -3549,9 +3615,11 @@ async function runAudit(
     let approvalDrainLeads: AuditContext['approvalDrainLeads'];
     let slotGraphAvailable = false;
     const slotGraphDisabled =
-      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true' || !targetExecutionEnabled;
-    if (!targetExecutionEnabled) {
-      log('[SLOT-GRAPH] Skipped compiler-backed extraction for an untrusted target; pass --execute-target only for trusted or externally sandboxed clones');
+      process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true' || !compilerAnalyzerExecutionEnabled;
+    if (!compilerAnalyzerExecutionEnabled) {
+      log(boundTargetExecutionEnabled
+        ? '[SLOT-GRAPH] Skipped: the prepared execution manifest did not provide a sealed analyzer runtime'
+        : '[SLOT-GRAPH] Skipped compiler-backed extraction; target execution was not explicitly enabled with a sealed manifest');
     }
     if (!slotGraphDisabled) {
       try {
@@ -3577,6 +3645,12 @@ async function runAudit(
           cacheDir: runtimePath('cache', 'slot-graph'),
           scopeFiles,
           executionContext,
+          sandboxInvoker: analyzerSandboxInvoker,
+          pythonBin: preparedTargetExecution?.analyzer?.pythonPath,
+          sandboxIdentity: preparedTargetExecution?.analyzer
+            ? `pinned-analyzer:${preparedTargetExecution.analyzer.identitySha256}`
+            : undefined,
+          scopePathMappings: preparedTargetExecution?.analyzer?.scopePathMappings,
           // Fallback globs apply only when scopeFiles is empty (e.g. a
           // non-Solidity audit where the orchestrator didn't load .sol).
           scopeGlobs: scopeFiles.length === 0 ? ['src/**/*.sol', '**/*.sol'] : undefined,
@@ -3644,6 +3718,7 @@ async function runAudit(
       }
     }
 
+    const sourceBundleIdentity = buildSourceBundleIdentity(loadedFiles);
     const context: AuditContext = {
       auditId,
       targetDir: effectiveRepoPath,
@@ -3689,7 +3764,7 @@ async function runAudit(
       slotGraphAvailable,
     };
 
-    // ─── Phase 5: Coordinator (V1 hunters × multi-run) ──────────────────
+    // ─── Hunter coordinator (multi-run) ──────────────────────────────────
     log(`\n${chalk.bold('[HUNT]')} Running hunters...`);
     const coordResult = await runCoordinator(context, tracer, rootSpanId, {
       effortProfile,
@@ -3753,6 +3828,7 @@ async function runAudit(
       context,
       loadedFiles,
     );
+    synchronizePromotedLeadLifecycle(leadQueue, candidatePromotion.promoted);
     const promotedCandidateFindings = candidatePromotion.promoted;
     coordResult.evidenceOnlyCandidates = candidatePromotion.evidenceOnlyCandidates;
     coordResult.outOfScopeCandidates = candidatePromotion.outOfScopeCandidates;
@@ -3834,7 +3910,7 @@ async function runAudit(
 
     log(`\n[HUNT] Total: ${coordResult.findings.length} unique findings (${coordResult.totalFindingsRaw} raw), ${coordResult.candidates.length} candidates from ${hunterStats.size} hunters`);
 
-    // ─── Phase 3: Falsification ──────────────────────────────────────────
+    // ─── Verification and falsification ──────────────────────────────────
     const postHunt = await executePostHuntPhases({
       auditId,
       repoPath: effectiveRepoPath,
@@ -3852,7 +3928,6 @@ async function runAudit(
       invariantTargets: bugFindingInvariantTargets,
       protocolMatch,
       surfaceContext,
-      memoryStore,
       immunefiUrl: _options?.immunefiUrl,
       callGraph: deterministicCtx.callGraph,
       relationalGraph,
@@ -3863,8 +3938,9 @@ async function runAudit(
       scanSiblingPatternCandidates,
       reconInvariants: recon.invariants,
       protocolRuntimeSignals: protocolMatch?.runtimeSignals,
-      allowTargetExecution: _options?.allowTargetExecution,
+      allowTargetExecution: boundTargetExecutionEnabled,
       executionContext,
+      sandboxHarness: preparedTargetExecution?.harness,
       accessPolicy: activeRepositoryAccessPolicy,
       evidenceFiles,
     });
@@ -3985,6 +4061,7 @@ async function runAudit(
       provider_execution: providerExecution,
       coverage_status: coverage.status,
       coverage_gaps: coverage.gaps.length,
+      source_bundle_sha256: sourceBundleIdentity.sha256,
     });
 
     // ─── Output ──────────────────────────────────────────────────────────
@@ -4017,12 +4094,14 @@ async function runAudit(
       providerExecution,
       discoveryRecall.v2,
       coverage,
+      sourceBundleIdentity,
     );
 
     const reportTimestamp = new Date().toISOString();
     const jsonReportBody = {
       audit_id: auditId,
       target: repoPath,
+      source_bundle_identity: sourceBundleIdentity,
       timestamp: reportTimestamp,
       // Unified scope resolution metadata (roadmap §1.1): which declaration
       // drove scope, what it resolved to, and per-pattern diagnostics
@@ -4070,6 +4149,7 @@ async function runAudit(
         // Distinct canonical claims withheld by the promotion path-key cap
         // (visible, not discarded).
         path_collision_withheld_candidates: coordResult.withheldPathCollisionCandidates?.length ?? 0,
+        pre_promotion_rejections: candidatePromotion.prePromotionRejections.length,
         discovery_concrete_candidates: discoveryRecall.concreteCandidates,
         discovery_harness_ready_candidates: discoveryRecall.harnessReadyCandidates,
         discovery_non_reportable_concrete_candidates: discoveryRecall.nonReportableConcreteCandidates,
@@ -4127,6 +4207,11 @@ async function runAudit(
       },
       invariant_targets: bugFindingInvariantTargets,
       lead_queue: leadQueue,
+      pre_promotion_rejections: candidatePromotion.prePromotionRejections.map((rejection) => ({
+        candidate_id: rejection.candidate.id,
+        code: rejection.code,
+        reason: rejection.reason,
+      })),
       lead_probe_targets: leadInvariantTargets,
       invariant_probe_coverage: {
         plans: invariantProbePlans,
@@ -4194,6 +4279,7 @@ async function runAudit(
     const outputBase = outputArtifacts.markdownPath;
     const jsonPath = outputArtifacts.jsonPath;
     const tracePath = outputArtifacts.tracePath;
+    const rawProviderOutputPath = outputArtifacts.rawProviderOutputPath;
 
     const postRunMemory = await runPostRunMemoryIndexing({
       enabled: memoryStorageEnabled,
@@ -4225,6 +4311,7 @@ async function runAudit(
     log(`Duration: ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
     log(`\nReport: ${outputBase}`);
     log(`Trace:  ${tracePath}`);
+    log(`Raw provider output: ${rawProviderOutputPath}`);
     log(`JSON:   ${jsonPath}`);
     log(`\nTo add verdicts: argus verdict ${jsonPath}`);
     log(`${chalk.bold('═'.repeat(60))}`);
@@ -4239,6 +4326,7 @@ async function runAudit(
       outOfScopeCandidates: coordResult.outOfScopeCandidates ?? [],
       needsContextCandidates: coordResult.needsContextCandidates ?? [],
       withheldPathCollisionCandidates: coordResult.withheldPathCollisionCandidates ?? [],
+      prePromotionRejections: candidatePromotion.prePromotionRejections,
       canonicalClaims,
       rawCandidates: coordResult.rawCandidates ?? [],
       leadQueue,
@@ -4339,14 +4427,16 @@ async function runAudit(
     const hasSpans = tracer.getSpanCount() > 0;
     if (hasSpans) {
       const crashTracePath = planAuditCrashTracePath(auditId, outputPath);
+      const crashRawProviderOutputPath = planAuditCrashRawProviderOutputPath(auditId, outputPath);
       const crashTraceDir = resolve(dirname(crashTracePath));
       try {
         if (!existsSync(crashTraceDir)) {
           await mkdir(crashTraceDir, { recursive: true });
         }
-        await tracer.flush(crashTracePath);
+        await tracer.flush(crashTracePath, true, crashRawProviderOutputPath);
         log(`\n[ERROR] Pipeline failed: ${errorMsg}${failureSuffix}`);
         log(`[ERROR] Partial trace saved: ${crashTracePath}`);
+        log(`[ERROR] Raw provider output saved separately: ${crashRawProviderOutputPath}`);
       } catch {
         log(`\n[ERROR] Pipeline failed: ${errorMsg}${failureSuffix}`);
         log(`[ERROR] Could not save crash trace`);
@@ -4367,6 +4457,7 @@ async function runAudit(
     // HOME/scratch and any tool caches target builds wrote) on every exit
     // path. Best-effort: disposal failure must not mask a pipeline error.
     if (executionContext) await executionContext.dispose().catch(() => {});
+    if (preparedTargetExecution) await preparedTargetExecution.dispose().catch(() => {});
   }
 }
 

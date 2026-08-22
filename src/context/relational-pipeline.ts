@@ -45,6 +45,7 @@ import {
 import { buildRelationalContext } from './relational/rendering.js';
 import { type RankableHunter } from './relational-rank.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
+import type { SandboxedProcessInvoker } from '../static-analysis/slot-graph-loader.js';
 
 export interface PipelineOptions {
   /** Absolute path to the repo root (for Slither cwd + cache key computation). */
@@ -63,6 +64,14 @@ export interface PipelineOptions {
   allowTargetExecution?: boolean;
   /** Audit-scoped execution context (roadmap §3.1) for slither subprocesses. */
   executionContext?: TargetExecutionContext;
+  /** Manifest-pinned analyzer runtime used by both Slither overlays. */
+  analyzer?: {
+    pythonBin: string;
+    slitherPath: string;
+    sandboxInvoker: SandboxedProcessInvoker;
+    scopePathMappings: ReadonlyArray<{ targetPrefix: string; projectPrefix: string }>;
+    callgraphScriptPath: string;
+  };
   /** Reachability BFS depth for augmentation. Defaults to 4. */
   reachabilityDepth?: number;
   /**
@@ -177,12 +186,15 @@ export async function runRelationalPipeline(
   // non-fatal; fallback graph facts remain the baseline when Slither cannot
   // compile the repo.
   let semanticNote = 'skipped';
-  if (!options.forceFallback && options.allowTargetExecution === true && solFiles.length > 0) {
+  if (!options.forceFallback && options.allowTargetExecution === true && options.analyzer && solFiles.length > 0) {
     try {
       const semantic = await extractRepoSemanticGraph({
         repoRoot: options.repoRoot,
         scopeFiles: solFiles.map((file) => file.path),
         executionContext: options.executionContext,
+        pythonBin: options.analyzer?.pythonBin,
+        sandboxInvoker: options.analyzer?.sandboxInvoker,
+        scopePathMappings: options.analyzer?.scopePathMappings,
       });
       const stats = applySlitherSemanticOverlay(merged, semantic);
       semanticNote = semantic.succeeded
@@ -199,12 +211,16 @@ export async function runRelationalPipeline(
   // overlay better-resolved call edges on top of the regex-extracted nodes.
   // Failure is non-fatal — log and continue with the regex graph.
   let slitherNote = 'skipped';
-  if (!options.forceFallback && options.allowTargetExecution === true && solFiles.length > 0) {
+  if (!options.forceFallback && options.allowTargetExecution === true && options.analyzer && solFiles.length > 0) {
     try {
       const overlay = await extractRepoCallGraph({
         repoRoot: options.repoRoot,
         scopeFiles: solFiles.map((file) => file.path),
         executionContext: options.executionContext,
+        slitherPath: options.analyzer?.slitherPath,
+        pythonBin: options.analyzer?.pythonBin,
+        callgraphScriptPath: options.analyzer?.callgraphScriptPath,
+        sandboxInvoker: options.analyzer?.sandboxInvoker,
       });
       const stats = applySlitherOverlay(merged, overlay);
       slitherNote = overlay.succeeded

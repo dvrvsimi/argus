@@ -313,7 +313,9 @@ function profilePlans(
   protocolMatch: ProtocolMatch | null | undefined,
   targets: InvariantTarget[],
   definedContracts: Set<string>,
+  allRepoFiles: string[],
 ): InvariantProbePlan[] {
+  const knownFiles = new Set(allRepoFiles.map((path) => path.replace(/^\.\//u, '')));
   return (protocolMatch?.entry.executableProbes ?? []).map((probe, index) => {
     const text = [probe.name, probe.reason, ...(probe.surfaces ?? []), ...(probe.invariantKeywords ?? [])].join(' ');
     // A `--match-contract <C>` probe whose contract does NOT exist would run zero tests and exit 0
@@ -321,10 +323,17 @@ function profilePlans(
     const mcIdx = probe.command.indexOf('--match-contract');
     const wantedContract = mcIdx >= 0 ? probe.command[mcIdx + 1] : undefined;
     const contractMissing = wantedContract !== undefined && !definedContracts.has(wantedContract);
+    const scriptCandidate = probe.command[0] === 'node' ? probe.command[1]?.replace(/^\.\//u, '') : undefined;
+    const scriptMissing = scriptCandidate !== undefined && !knownFiles.has(scriptCandidate);
     const inferredTargetIds = targetIdsForProbeText(text, targets);
     const targetIds = [...new Set([...(probe.targetIds ?? []), ...inferredTargetIds])];
     const binding = profileBinding(probe);
-    const executable = probe.command.length > 0 && !contractMissing;
+    const executable = probe.command.length > 0 && !contractMissing && !scriptMissing;
+    const missingReason = contractMissing
+      ? `no contract '${wantedContract}' in scope`
+      : scriptMissing
+        ? `no script '${scriptCandidate}' in scope`
+        : null;
     return {
       id: `profile-${slugify(probe.name)}-${index + 1}`,
       kind: 'profile-provided',
@@ -332,8 +341,8 @@ function profilePlans(
       command: probe.command,
       targetIds,
       confidence: 0.9,
-      reason: contractMissing
-        ? `${probe.reason} [SKIPPED: no contract '${wantedContract}' in scope — this probe is a template to author, not a runnable test]`
+      reason: missingReason
+        ? `${probe.reason} [SKIPPED: ${missingReason} — this probe is a template to author, not a runnable test]`
         : probe.reason,
       source: 'profile',
       executable,
@@ -341,8 +350,8 @@ function profilePlans(
       artifactKind: executable ? 'executable-test' : 'non-executable-blueprint',
       binding,
       ...(!executable ? {
-        nonExecutableReason: contractMissing
-          ? `The selected contract '${wantedContract}' is absent from the loaded repository scope.`
+        nonExecutableReason: missingReason
+          ? `The selected profile command is unavailable: ${missingReason}.`
           : 'The profile entry does not declare an executable command.',
       } : {}),
       ...targetPlanMetadata(targetIds, targets),
@@ -448,7 +457,7 @@ export function planInvariantProbes(input: PlanInvariantProbesInput): InvariantP
   const runners = detectProbeRunners(input.repoPath, input.files ?? []);
   const definedContracts = collectDefinedContracts(input.files ?? []);
   const plannedTests = [
-    ...profilePlans(input.protocolMatch, input.targets, definedContracts),
+    ...profilePlans(input.protocolMatch, input.targets, definedContracts, input.allRepoFiles ?? []),
     ...existingTestPlans(input.files ?? [], input.allRepoFiles ?? [], input.targets, runners),
   ]
     .sort((a, b) => b.confidence - a.confidence)

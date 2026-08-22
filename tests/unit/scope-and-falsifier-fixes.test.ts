@@ -170,6 +170,23 @@ describe('BUG-1: scope resolver prefers contracts/ over build/', () => {
     expect(matched).not.toContain(buildCopy);
   });
 
+  it('applies SCOPE_IGNORE to sealed inventories as well as filesystem globs', async () => {
+    const inventory = {
+      files: [
+        'contracts/Canonical.sol',
+        'lib/Canonical.sol',
+        'test/Canonical.sol',
+        'scripts/Canonical.sol',
+        'src/Canonical.sol',
+      ],
+      readText: async () => 'contract Canonical {}',
+    };
+
+    const matched = await matchContractNamesToFiles(['Canonical'], '/synthetic', inventory);
+
+    expect(matched).toEqual(['contracts/Canonical.sol']);
+  });
+
   it('also prefers contracts/libraries/<Name>.sol over build/<Name>.sol', async () => {
     repo = await mkdtemp(join(tmpdir(), 'argus-scope-bug1-libs-'));
     const canonical = 'packages/subgraph-service/contracts/libraries/AllocationHandler.sol';
@@ -647,9 +664,7 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     repo = undefined;
   });
 
-  it('tags a finding whose cited file is in the pre-loaded scope as `deployed`', async () => {
-    // File in fileContentMap == proxy for "in the deployed bytecode surface".
-    // No repo needed for this branch — the map lookup is authoritative.
+  it('separates audited-snapshot inclusion from verified deployed identity', async () => {
     const allocHandler = 'packages/subgraph-service/contracts/libraries/AllocationHandler.sol';
     const status = detectDeploymentStatus(finding({ file: allocHandler }), {
       fileContentMap: new Map([
@@ -657,12 +672,19 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
       ]),
     });
 
-    expect(status.status).toBe('deployed');
-    expect(status.evidence).toContain('pre-loaded scope set');
+    expect(status.status).toBe('unknown');
+    expect(status.auditedSnapshotStatus).toBe('included');
+    expect(status.evidence).toContain('audited source snapshot');
     expect(status.evidence).toContain(allocHandler);
+
+    const verified = detectDeploymentStatus(finding({ file: allocHandler }), {
+      fileContentMap: new Map([[allocHandler, 'library AllocationHandler {}']]),
+      deploymentVerification: { status: 'verified-match', evidence: 'synthetic source hash match' },
+    });
+    expect(verified.status).toBe('both');
   });
 
-  it('tags a finding citing a file that exists on disk but is OUTSIDE the pre-loaded scope as `local-only` (F1 case, whole-repo)', async () => {
+  it('records repository-only snapshot status without guessing deployment (whole-repo)', async () => {
     // F1 reproduction: AllocationHandler.sol on disk (it's on the `main`
     // branch in the repo), but the orchestrator did not pre-load it because
     // the deployed proxy implementation is at a different file. Pre-fix:
@@ -684,12 +706,13 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
       { fileContentMap: new Map(), repoPath: repo },
     );
 
-    expect(status.status).toBe('local-only');
-    expect(status.evidence).toContain('pre-deployment regression');
+    expect(status.status).toBe('unknown');
+    expect(status.auditedSnapshotStatus).toBe('repository-only');
+    expect(status.evidence).toContain('not included in the audited snapshot');
     expect(status.evidence).toContain(allocHandler);
   });
 
-  it('under a scoped policy, keeps `local-only` for PRIMARY-scoped files that were not pre-loaded (F1 preserved)', async () => {
+  it('requires a verified mismatch before tagging a primary-scoped file `local-only`', async () => {
     // The legitimate pre-deployment-regression case Phase 1 preserves: the
     // cited file IS declared primary scope, the orchestrator just didn't
     // load it (recon narrowing) — locally-present vs deployed distinction
@@ -712,8 +735,18 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
       },
     );
 
-    expect(status.status).toBe('local-only');
-    expect(status.evidence).toContain('pre-deployment regression');
+    expect(status.status).toBe('unknown');
+    expect(status.auditedSnapshotStatus).toBe('repository-only');
+
+    const verifiedMismatch = detectDeploymentStatus(
+      finding({ file: allocHandler }),
+      {
+        fileContentMap: new Map(), repoPath: repo,
+        accessPolicy: scopedPolicy(repo, { primary: [allocHandler] }),
+        deploymentVerification: { status: 'verified-mismatch', evidence: 'synthetic deployed hash mismatch' },
+      },
+    );
+    expect(verifiedMismatch.status).toBe('local-only');
   });
 
   it('under a scoped policy, NEVER launders evidence/undeclared citations through `local-only`', async () => {
@@ -759,7 +792,7 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     );
 
     expect(status.status).toBe('unknown');
-    expect(status.evidence).toContain('could not determine');
+    expect(status.evidence).toContain('could not be determined');
   });
 
   it('tags as `unknown` when no repoPath is supplied (legacy callers, fixtures)', () => {
@@ -771,10 +804,10 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     );
 
     expect(status.status).toBe('unknown');
-    expect(status.evidence).toContain('no repoPath supplied');
+    expect(status.evidence).toContain('deployed source identity was not verified');
   });
 
-  it('F1 case end-to-end under a scoped policy after the provenance fix: static gate routes to needs-context AND deployment tag is `local-only`', async () => {
+  it('keeps snapshot-only scope context separate from unknown deployment identity', async () => {
     // SEMANTICS CHANGE (review fix): pre-fix, the F1 flow passed the static
     // gate on on-disk existence and could be promoted to
     // pre-deployment-regression after LLM validation. Post-fix the static
@@ -806,8 +839,10 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     expect(staticResult?.status).toBe('needs-context');
     expect(staticResult?.survived).toBe(true);
     expect(staticResult?.reportabilityBlocker).toContain('bytes were never loaded');
-    // Deployment tag: local-only (BUG-4 contract preserved)
-    expect(deploymentResult.status).toBe('local-only');
+    // Snapshot membership is known, but deployed identity remains unknown
+    // until a source/bytecode comparison is supplied.
+    expect(deploymentResult.status).toBe('unknown');
+    expect(deploymentResult.auditedSnapshotStatus).toBe('repository-only');
   });
 
   it('under a scoped policy, an undeclared citation gets needs-context from the static gate AND `unknown` deployment tag', async () => {

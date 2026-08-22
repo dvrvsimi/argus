@@ -87,7 +87,20 @@ describe('candidate promotion phase', () => {
     expect(promoted[0].audit_id).toBe('audit-1');
     expect(promoted[0].codeSnippet).toContain('withdraw');
     expect(promoted[0].invariantTargetId).toBe('target-asset-conservation');
+    expect(promoted[0].affectedAsset).toEqual({ name: 'token principal', chain: 'evm' });
     expect(promoted[0].hunterExploitPath?.entryPoint).toContain('contracts/Vault.sol:10');
+  });
+
+  it('returns a typed record for a deterministic pre-promotion rejection', () => {
+    const unread = candidate({
+      evidence: 'The issue appears reachable, but I did not read contracts/Vault.sol.',
+    });
+    const result = promoteHighEvidenceCandidates(claimsFor([unread], files), [], context, files);
+    expect(result.promoted).toHaveLength(0);
+    expect(result.prePromotionRejections).toEqual([
+      expect.objectContaining({ code: 'source-self-acknowledged-unread', candidate: unread }),
+    ]);
+    expect(unread.promotionReason).toContain('Rejected before promotion');
   });
 
   it('does not promote low-evidence or duplicate-path candidates', () => {
@@ -190,8 +203,32 @@ function scopedPolicy(overrides: { primary?: string[]; evidence?: string[] } = {
 const evidenceContents = new Map([['docs/Helper.sol', EVIDENCE_CONTENT]]);
 
 describe('candidate promotion source-provenance gate (scoped policy)', () => {
-  it('promotes primary-cited candidates with content-hashed provenance attached', () => {
+  it('keeps a scoped candidate without source premises visible as needs-context', () => {
     const cand = candidate();
+    const result = promoteHighEvidenceCandidates(claimsFor([cand], files, {
+      policy: scopedPolicy(),
+      evidenceContents,
+    }), [], context, files);
+
+    expect(result.promoted).toHaveLength(0);
+    expect(result.needsContextCandidates).toContain(cand);
+    expect(result.prePromotionRejections).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'source-premise-missing', candidate: cand }),
+    ]));
+  });
+
+  it('promotes primary-cited candidates with content-hashed provenance attached', () => {
+    const cand = candidate({
+      sourcePremises: [{
+        kind: 'source-span',
+        file: 'contracts/Vault.sol',
+        line: 10,
+        endLine: 13,
+        subject: 'withdraw',
+        expectation: 'present',
+        snippet: 'function withdraw(uint256 amount) external {',
+      }],
+    });
     const result = promoteHighEvidenceCandidates(claimsFor([cand], files, {
       policy: scopedPolicy(),
       evidenceContents,

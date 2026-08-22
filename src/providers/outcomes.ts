@@ -22,6 +22,7 @@ import {
   isPolicyRefusalStopReason,
   isPolicyRefusalText,
 } from './refusal.js';
+import type { PromptManifest } from './prompt-manifest.js';
 
 // ─── Failure Kinds (roadmap §2.1) ───────────────────────────────────────────
 
@@ -70,6 +71,8 @@ export interface ProviderFailure {
   retryAfterMs?: number;
   rawStopReason?: string | null;
   rawProviderStatus?: string | null;
+  /** Where the provider call terminated, without retaining response prose. */
+  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'unknown';
   diagnostics?: RedactedProviderDiagnostics;
 }
 
@@ -85,6 +88,8 @@ export interface ProviderAttempt {
   outcome: 'completed' | 'refused' | 'failed' | 'cancelled';
   /** Why this provider/attempt was chosen (route-selected, retry, fallback). */
   routeReason: string;
+  /** Hash-only identity of the prompt material used by this attempt. */
+  promptManifest?: PromptManifest;
   /** Requested and provider-effective reasoning effort for this attempt. */
   requestedEffort?: EffortLevel;
   effectiveEffort?: EffortLevel | null;
@@ -92,6 +97,9 @@ export interface ProviderAttempt {
   usage?: ModelCallResult['usage'];
   /** Cost of this attempt in USD, when the provider returned in-band. */
   costUsd?: number;
+  /** Every request boundary observable inside this adapter invocation. */
+  /** Present on all runner-produced attempts; optional for legacy records. */
+  readonly requests?: readonly import('./types.js').ProviderRequestRecord[];
   /**
    * Whether this attempt executed any tool call. Conservative fallback gate:
    * once a `non-idempotent` logical call has committed tool effects, the
@@ -170,6 +178,34 @@ const SENSITIVE_DIAGNOSTIC_KEY =
   /(token|secret|password|credential|authorization|cookie|api[-_]?key|access[-_]?key)/i;
 const DIAGNOSTIC_STRING_LIMIT = 500;
 const DIAGNOSTIC_MAX_DEPTH = 2;
+const PROVIDER_MESSAGE_LIMIT = 500;
+
+const SECRET_TEXT_PATTERNS: RegExp[] = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+/giu,
+  /\b(?:sk|key|token|secret|password)[-_][A-Za-z0-9._~+/=-]{8,}/giu,
+  /\b(?:api[-_]?key|access[-_]?token|authorization|password|secret)\s*[:=]\s*[^\s,;]+/giu,
+];
+
+/** Redact common credential forms and place a hard bound on provider prose. */
+export function sanitizeProviderMessage(value: unknown, limit = PROVIDER_MESSAGE_LIMIT): string {
+  let text: string;
+  try {
+    text = value instanceof Error ? value.message : String(value);
+  } catch {
+    text = 'unknown provider error';
+  }
+  for (const pattern of SECRET_TEXT_PATTERNS) text = text.replace(pattern, '[redacted]');
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+/** Normalize messages/diagnostics even when a provider supplied a typed failure. */
+export function sanitizeProviderFailure(failure: ProviderFailure): ProviderFailure {
+  return {
+    ...failure,
+    message: sanitizeProviderMessage(failure.message),
+    ...(failure.diagnostics ? { diagnostics: redactDiagnostics(failure.diagnostics) } : {}),
+  };
+}
 
 /**
  * Redact one diagnostics entry: strings truncated, arrays recursed into
@@ -227,6 +263,10 @@ export function redactDiagnostics(
  * keep working while typed consumers read the classification directly.
  */
 export function attachProviderFailure<T>(err: T, failure: ProviderFailure): T {
+  // Preserve the failure object's identity for legacy consumers while making
+  // the object safe before it can escape through a thrown error.
+  failure.message = sanitizeProviderMessage(failure.message);
+  if (failure.diagnostics) failure.diagnostics = redactDiagnostics(failure.diagnostics);
   if (err !== null && (typeof err === 'object' || typeof err === 'function')) {
     (err as { providerFailure?: ProviderFailure }).providerFailure = failure;
   }
@@ -247,15 +287,16 @@ export function extractProviderFailure(err: unknown): ProviderFailure | undefine
 
 /** Build a thrown Error from a terminal failure, preserving refusal.ts compat. */
 export function errorFromFailure(failure: ProviderFailure): Error {
-  const err = new Error(failure.message);
+  const safeFailure = sanitizeProviderFailure(failure);
+  const err = new Error(safeFailure.message);
   err.name = 'ProviderCallError';
-  attachProviderFailure(err, failure);
-  if (failure.rawProviderStatus !== undefined) {
-    (err as { providerStatus?: string | null }).providerStatus = failure.rawProviderStatus;
+  attachProviderFailure(err, safeFailure);
+  if (safeFailure.rawProviderStatus !== undefined) {
+    (err as { providerStatus?: string | null }).providerStatus = safeFailure.rawProviderStatus;
   }
-  if (failure.diagnostics !== undefined) {
+  if (safeFailure.diagnostics !== undefined) {
     (err as { diagnostics?: RedactedProviderDiagnostics }).diagnostics =
-      failure.diagnostics;
+      safeFailure.diagnostics;
   }
   return err;
 }
@@ -263,8 +304,7 @@ export function errorFromFailure(failure: ProviderFailure): Error {
 // ─── Generic Classification ─────────────────────────────────────────────────
 
 function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return String(err);
+  return sanitizeProviderMessage(err);
 }
 
 function extractHttpStatus(err: unknown): number | undefined {
@@ -324,6 +364,12 @@ export function retryAfterMsFromError(err: unknown): number | undefined {
 export function classifyErrorKind(err: unknown): ProviderFailureKind {
   // Policy refusal is authoritative — check before any string heuristic.
   if (isPolicyRefusalReason(err)) return 'policy_refusal';
+
+  if (err !== null && typeof err === 'object' &&
+    ((err as { name?: unknown }).name === 'AbortError' ||
+      (err as { code?: unknown }).code === 'ABORT_ERR')) {
+    return 'cancelled';
+  }
 
   const message = errorMessage(err);
   const status = extractHttpStatus(err);

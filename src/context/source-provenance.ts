@@ -31,6 +31,31 @@ export function hashFileContent(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
+export interface SourceBundleIdentity {
+  sha256: string;
+  fileCount: number;
+  totalBytes: number;
+  files: Array<{ path: string; sha256: string; bytes: number }>;
+}
+
+/** Stable identity for the exact source corpus consumed by one audit arm. */
+export function buildSourceBundleIdentity(
+  files: ReadonlyArray<{ path: string; content: string }>,
+): SourceBundleIdentity {
+  const entries = files.map((file) => ({
+    path: file.path.replace(/\\/g, '/'),
+    sha256: hashFileContent(file.content),
+    bytes: Buffer.byteLength(file.content, 'utf8'),
+  })).sort((a, b) => a.path.localeCompare(b.path));
+  const canonical = entries.map((entry) => `${entry.path}\0${entry.sha256}\0${entry.bytes}`).join('\n');
+  return {
+    sha256: hashFileContent(canonical),
+    fileCount: entries.length,
+    totalBytes: entries.reduce((sum, entry) => sum + entry.bytes, 0),
+    files: entries,
+  };
+}
+
 export interface CandidateProvenanceResolution {
   /**
    * Policy classification of the cited file: 'primary' or 'evidence' when the

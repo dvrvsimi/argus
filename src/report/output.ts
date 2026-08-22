@@ -5,5 +5,6 @@ export type {
 export {
   planAuditOutputPaths,
   planAuditCrashTracePath,
+  planAuditCrashRawProviderOutputPath,
   writeAuditOutputs,
 } from './artifact-service.js';

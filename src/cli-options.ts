@@ -91,7 +91,16 @@ export function buildAuditOptions(options: unknown): AuditOptions {
   if (opts.memory === false) auditOptions.memoryMode = 'off';
   if (opts.reconNarrow === true) auditOptions.reconNarrow = true;
   if (opts.slotGraphRefresh === true) auditOptions.slotGraphRefresh = true;
-  if (opts.executeTarget === true) auditOptions.allowTargetExecution = true;
+  const executionManifest = optionalString(opts.executionManifest);
+  if (opts.executeTarget === true) {
+    if (!executionManifest) {
+      throw new Error('--execution-manifest is required with --execute-target');
+    }
+    auditOptions.allowTargetExecution = true;
+    auditOptions.targetExecutionManifestPath = resolve(executionManifest);
+  } else if (executionManifest) {
+    throw new Error('--execution-manifest requires --execute-target');
+  }
   const verdictStorePath = optionalString(opts.verdictStore);
   if (verdictStorePath) auditOptions.verdictStorePath = resolve(verdictStorePath);
   const providerOverrideInputs: Array<[ProviderRole, unknown]> = [
@@ -145,18 +154,7 @@ export function buildAuditOptions(options: unknown): AuditOptions {
 
   const hasPocOption = opts.rpcUrl !== undefined || opts.forkBlock !== undefined || opts.chainId !== undefined || opts.pocWorkDir !== undefined;
   if (hasPocOption) {
-    if (!opts.rpcUrl || opts.forkBlock === undefined || opts.chainId === undefined) {
-      throw new Error('--rpc-url, --fork-block, and --chain-id are required together for PoC generation');
-    }
-    auditOptions.poc = {
-      rpcUrl: String(opts.rpcUrl),
-      blockNumber: parseRequiredInteger(opts.forkBlock, '--fork-block', 0),
-      chainId: parseRequiredInteger(opts.chainId, '--chain-id', 1),
-      addresses: {},
-      ...(typeof opts.pocWorkDir === 'string' && opts.pocWorkDir.length > 0
-        ? { workDir: resolve(opts.pocWorkDir) }
-        : {}),
-    };
+    throw new Error('PoC execution is unavailable until Forge/fork subprocesses use a separately authorized sandbox runner');
   }
 
   return auditOptions;

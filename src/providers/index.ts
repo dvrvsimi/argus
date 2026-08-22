@@ -21,6 +21,9 @@ export type {
   RedactedProviderDiagnostics,
   ProviderFailure,
   ProviderAttempt,
+  ProviderRequestContext,
+  ProviderRequestRecord,
+  ProviderRequestVisibility,
   ProviderCallOutcome,
   CallIntent,
 } from './types.js';
@@ -37,6 +40,8 @@ export {
   providerFailureKindDefaults,
   redactDiagnostics,
   refusalFailureFromResult,
+  sanitizeProviderFailure,
+  sanitizeProviderMessage,
 } from './outcomes.js';
 
 // Logical-call runner + audit-scoped attempt ledger (roadmap §2.2)
@@ -48,6 +53,8 @@ export {
   setAttemptLedger,
   type LogicalCallRecord,
 } from './attempt-ledger.js';
+export { buildPromptManifest } from './prompt-manifest.js';
+export type { PromptManifest, PromptComponentDigest } from './prompt-manifest.js';
 
 // Providers
 export { AnthropicProvider } from './anthropic.js';
@@ -65,6 +72,7 @@ export {
 } from './kimi-errors.js';
 export {
   defaultKimiModel,
+  defaultKimiModelForRole,
   inferKimiSurface,
   kimiLane,
   kimiRoleCeiling,

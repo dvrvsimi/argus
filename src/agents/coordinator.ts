@@ -1,5 +1,5 @@
 /**
- * Phase 5: Hunter coordination.
+ * Hunter coordination.
  *
  * Architecture:
  *   - Role prompt: loaded byte-for-byte from tuned .md files, then prefixed
@@ -76,6 +76,7 @@ import { getRouter } from '../providers/index.js';
 import { CandidateSchema, FindingSchema, type RawCandidate, type RawFinding } from '../engine/tools.js';
 import type { Tracer } from '../trace/tracer.js';
 import type { AuditContext, FindingV2, SourceProvenance } from '../types/index.js';
+import type { SourcePremise, SourcePremiseValidationSummary } from '../verify/source-premises.js';
 import { inferReasoningFromRawFinding } from '../reasoning/chains.js';
 import { citedGraphNodes } from '../verify/static-checks.js';
 import { preserveForTrace } from '../trace/tracer.js';
@@ -98,20 +99,16 @@ function formatSettledError(reason: unknown, stackLines = 3): string {
   const diagnostics = (reason as Error & { diagnostics?: unknown }).diagnostics;
   if (diagnostics && typeof diagnostics === 'object') {
     const record = diagnostics as Record<string, unknown>;
-    const stdoutTail = typeof record.stdoutTail === 'string' ? record.stdoutTail.trim() : '';
-    const stderrTail = typeof record.stderrTail === 'string' ? record.stderrTail.trim() : '';
     const providerStatus = typeof record.providerStatus === 'string' ? record.providerStatus : '';
     const progressEvents = typeof record.progressEvents === 'number' ? record.progressEvents : undefined;
 
     const summary: Record<string, unknown> = {};
-    for (const key of ['nativeRepoInspection', 'schemaMode', 'exitCode', 'signal']) {
+    for (const key of ['nativeRepoInspection', 'schemaMode', 'exitCode', 'signal', 'stdoutDigest', 'stderrDigest', 'rawOutputDigest', 'hadPartialOutput']) {
       if (key in record) summary[key] = record[key];
     }
     if (providerStatus) summary.providerStatus = providerStatus;
     if (progressEvents !== undefined) summary.progressEvents = progressEvents;
     if (Object.keys(summary).length > 0) parts.push(`diagnostics=${JSON.stringify(summary)}`);
-    if (stdoutTail) parts.push(`stdoutTail:\n${stdoutTail}`);
-    if (stderrTail) parts.push(`stderrTail:\n${stderrTail}`);
   }
 
   if (reason.stack) {
@@ -119,6 +116,14 @@ function formatSettledError(reason: unknown, stackLines = 3): string {
     if (stack) parts.push(stack);
   }
   return parts.join('\n');
+}
+
+function ledgerIdentityForCall(callName: string): Pick<SingleRunResult, 'callId' | 'promptManifestId'> {
+  const record = getAttemptLedger()?.getAll().filter((entry) => entry.callName === callName).at(-1);
+  return {
+    callId: record?.callId,
+    promptManifestId: record?.promptManifest?.id,
+  };
 }
 
 export function pushPolicyRefusalHunterResult(
@@ -162,6 +167,10 @@ export function pushPolicyRefusalHunterResult(
     provider,
     failureKind: failure?.kind ?? 'policy_refusal',
     attemptCount,
+    callName: params.callName,
+    callId: ledgerRecord?.callId,
+    promptManifestId: ledgerRecord?.promptManifest?.id,
+    terminationStage: failure?.terminationStage,
   });
   issues.push({
     hunter: params.hunter,
@@ -175,6 +184,10 @@ export function pushPolicyRefusalHunterResult(
     provider,
     failureKind: failure?.kind ?? 'policy_refusal',
     attemptCount,
+    callName: params.callName,
+    callId: ledgerRecord?.callId,
+    promptManifestId: ledgerRecord?.promptManifest?.id,
+    terminationStage: failure?.terminationStage,
   });
 }
 
@@ -222,10 +235,15 @@ export function pushFailedHunterResult(
     costUsd,
     durationMs,
     effort: 'unknown',
+    outputStatus,
     error: params.error,
     provider,
     failureKind,
     attemptCount,
+    callName: params.callName,
+    callId: ledgerRecord?.callId,
+    promptManifestId: ledgerRecord?.promptManifest?.id,
+    terminationStage: failure?.terminationStage,
   });
   issues.push({
     hunter: params.hunter,
@@ -383,6 +401,12 @@ export interface HunterRunResult {
   provider?: string;
   failureKind?: string;
   attemptCount?: number;
+  /** Exact logical call identity; required for runner-produced rows. */
+  callName?: string;
+  callId?: string;
+  promptManifestId?: string;
+  taskId?: string;
+  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'unknown';
 }
 
 type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated' | 'policy-refusal' | 'content-filter' | 'empty-suspicious' | 'provider-failure';
@@ -407,6 +431,8 @@ export interface CandidateV2 {
   lifecycleStage?: string;
   nextAction?: string;
   promotionReason?: string;
+  sourcePremises?: SourcePremise[];
+  sourcePremiseValidation?: SourcePremiseValidationSummary;
   actor?: string;
   controlledVariables?: string[];
   impactAsset?: string;
@@ -469,6 +495,11 @@ export interface HunterOutputIssue {
   provider?: string;
   failureKind?: string;
   attemptCount?: number;
+  callName?: string;
+  callId?: string;
+  promptManifestId?: string;
+  taskId?: string;
+  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'unknown';
 }
 
 // Per-wave parallel-call caps. Membership-backed Kimi is deliberately lower:
@@ -657,7 +688,7 @@ const DIRECT_HUNTER_OUTPUT_SCHEMA: Record<string, unknown> = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['id', 'type', 'status', 'location', 'hypothesis', 'evidence', 'nextProbe'],
+        required: ['id', 'type', 'status', 'location', 'hypothesis', 'evidence', 'nextProbe', 'sourcePremises'],
         properties: {
           id: { type: 'string' },
           type: { type: 'string' },
@@ -701,6 +732,24 @@ const DIRECT_HUNTER_OUTPUT_SCHEMA: Record<string, unknown> = {
           runtimeDependency: { type: ['string', 'null'] },
           severityRationale: { type: ['string', 'null'] },
           duplicateRisk: { type: ['string', 'null'] },
+          sourcePremises: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['kind', 'file', 'line', 'endLine', 'subject', 'expectation'],
+              properties: {
+                kind: { type: 'string', enum: ['source-span', 'guard-presence', 'modifier-presence', 'declaration-value', 'call-edge', 'state-access'] },
+                file: { type: 'string' },
+                line: { type: 'number' },
+                endLine: { type: 'number' },
+                subject: { type: 'string' },
+                expectation: { type: 'string', enum: ['present', 'absent', 'equals', 'read', 'write'] },
+                expectedValue: { type: ['string', 'null'] },
+                snippet: { type: ['string', 'null'] },
+              },
+            },
+          },
         },
       },
     },
@@ -1644,6 +1693,10 @@ export async function runCoordinator(
           invalidCandidates: r.invalidCandidates,
           normalizationWarnings: r.normalizationWarnings,
           rawOutputChars: r.rawOutputChars,
+          callName: r.callName,
+          callId: r.callId,
+          promptManifestId: r.promptManifestId,
+          taskId: r.taskId,
         });
         if (r.outputStatus !== 'ok') {
           hunterOutputIssues.push({
@@ -1655,6 +1708,10 @@ export async function runCoordinator(
             invalidCandidates: r.invalidCandidates,
             normalizationWarnings: r.normalizationWarnings,
             rawOutputChars: r.rawOutputChars,
+            callName: r.callName,
+            callId: r.callId,
+            promptManifestId: r.promptManifestId,
+            taskId: r.taskId,
           });
         }
         totalCost += r.costUsd;
@@ -1822,6 +1879,9 @@ export async function runCoordinator(
           invalidCandidates: r.invalidCandidates,
           normalizationWarnings: r.normalizationWarnings,
           rawOutputChars: r.rawOutputChars,
+          callName: r.callName,
+          callId: r.callId,
+          promptManifestId: r.promptManifestId,
         });
         if (r.outputStatus !== 'ok') {
           hunterOutputIssues.push({
@@ -1833,6 +1893,9 @@ export async function runCoordinator(
             invalidCandidates: r.invalidCandidates,
             normalizationWarnings: r.normalizationWarnings,
             rawOutputChars: r.rawOutputChars,
+            callName: r.callName,
+            callId: r.callId,
+            promptManifestId: r.promptManifestId,
           });
         }
         totalCost += r.costUsd;
@@ -1942,8 +2005,11 @@ export async function runCoordinator(
       `[HUNT] Round ${roundNum}: ${roundFindingsCount} findings, ${roundCandidatesCount} candidates, ${roundRejectionsCount} rejections`,
     );
 
+    // A rejected task is a coverage failure, not evidence that the surface
+    // was clean. In particular, do not let the opt-in barren-round escape
+    // hatch terminate an audit after every provider lane threw/refused.
     const roundHadOutputIssues = roundResults.some(
-      (settled) => settled.status === 'fulfilled' && settled.value.outputStatus !== 'ok',
+      (settled) => settled.status === 'rejected' || settled.value.outputStatus !== 'ok',
     );
 
     if (roundNum === 1 && roundFindingsCount === 0 && roundCandidatesCount === 0 && roundRejectionsCount === 0 && !roundHadOutputIssues) {
@@ -2116,6 +2182,9 @@ export async function runCoordinator(
             invalidCandidates: r.invalidCandidates,
             normalizationWarnings: r.normalizationWarnings,
             rawOutputChars: r.rawOutputChars,
+            callName: r.callName,
+            callId: r.callId,
+            promptManifestId: r.promptManifestId,
           });
           if (r.outputStatus !== 'ok') {
             hunterOutputIssues.push({
@@ -2127,6 +2196,9 @@ export async function runCoordinator(
               invalidCandidates: r.invalidCandidates,
               normalizationWarnings: r.normalizationWarnings,
               rawOutputChars: r.rawOutputChars,
+              callName: r.callName,
+              callId: r.callId,
+              promptManifestId: r.promptManifestId,
             });
           }
           totalCost += r.costUsd;
@@ -2252,6 +2324,9 @@ export async function runCoordinator(
           invalidCandidates: r.invalidCandidates,
           normalizationWarnings: r.normalizationWarnings,
           rawOutputChars: r.rawOutputChars,
+          callName: r.callName,
+          callId: r.callId,
+          promptManifestId: r.promptManifestId,
         });
         if (r.outputStatus !== 'ok') {
           hunterOutputIssues.push({
@@ -2263,6 +2338,9 @@ export async function runCoordinator(
             invalidCandidates: r.invalidCandidates,
             normalizationWarnings: r.normalizationWarnings,
             rawOutputChars: r.rawOutputChars,
+            callName: r.callName,
+            callId: r.callId,
+            promptManifestId: r.promptManifestId,
           });
         }
         totalCost += r.costUsd;
@@ -2476,6 +2554,7 @@ async function runMetaHunterCall(
   tracer: Tracer,
   parentSpanId: string,
 ): Promise<SingleRunResult> {
+  const callName = `hunter_${config.type}_meta_b${batchIdx}`;
   const spanId = tracer.startSpan(
     'phase',
     `meta_${config.type}_b${batchIdx}`,
@@ -2601,12 +2680,18 @@ async function runMetaHunterCall(
         cacheableUserPrefix: payload.variableTail.length > 0 ? payload.cacheablePrefix : undefined,
         model: config.model,
         systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
-        callName: `hunter_${config.type}_meta_b${batchIdx}`,
+        callName,
         providerRole: 'meta_hunter',
         maxTurns: metaHunterMaxTurns(),
         effort,
         cwd: context.repoPath,
         outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
+        promptComponents: {
+          prior_context: priorContext,
+          source_bundle: codeContent,
+          relational_context: relationalSlice,
+          meta_directive: synthesisDirective,
+        },
         onProgress,
       },
       tracer,
@@ -2657,7 +2742,7 @@ async function runMetaHunterCall(
       // model produced no output, malformed JSON, an error message, or
       // ran out of budget mid-emit. Disk space is cheaper than re-running.
       // Cap via ARGUS_TRACE_TRUNCATE_CHARS (default unlimited).
-      raw_output: preserveForTrace(result.text),
+      raw_output_ref: tracer.captureRawArtifact(result.text),
       cost_usd: result.costUsd,
     });
 
@@ -2681,6 +2766,8 @@ async function runMetaHunterCall(
       invalidCandidates: parsedOutput.invalidCandidates,
       normalizationWarnings: parsedOutput.normalizationWarnings,
       rawOutputChars: result.text.length,
+      callName,
+      ...ledgerIdentityForCall(callName),
     };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
@@ -2698,6 +2785,7 @@ async function runTargetedDiscoveryCall(
   tracer: Tracer,
   parentSpanId: string,
 ): Promise<SingleRunResult> {
+  const callName = `targeted_${task.hunter}_${taskIdx}`;
   const spanId = tracer.startSpan('phase', `targeted_${task.hunter}_${task.id}`, parentSpanId);
   const effort = targetedDiscoveryEffort(task.score);
   let lastProgressLine = '';
@@ -2746,11 +2834,16 @@ async function runTargetedDiscoveryCall(
         prompt,
         model: config.model,
         systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
-        callName: `targeted_${task.hunter}_${taskIdx}`,
+        callName,
         maxTurns: targetedDiscoveryMaxTurns(),
         effort,
         cwd: context.repoPath,
         outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
+        promptComponents: {
+          targeted_task: formatDiscoveryTaskPrompt(task, context.profile.language),
+          relational_context: relationalSlice,
+          support_context: targetedSupportContext,
+        },
         onProgress,
       },
       tracer,
@@ -2796,7 +2889,7 @@ async function runTargetedDiscoveryCall(
       normalization_warnings: parsedOutput.normalizationWarnings,
       output_status: parsedOutput.outputStatus,
       raw_output_chars: result.text.length,
-      raw_output: preserveForTrace(result.text),
+      raw_output_ref: tracer.captureRawArtifact(result.text),
       cost_usd: result.costUsd,
       token_usage: result.usage,
     });
@@ -2816,6 +2909,9 @@ async function runTargetedDiscoveryCall(
       invalidCandidates: parsedOutput.invalidCandidates,
       normalizationWarnings: parsedOutput.normalizationWarnings,
       rawOutputChars: result.text.length,
+      callName,
+      taskId: task.id,
+      ...ledgerIdentityForCall(callName),
     };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
@@ -2847,6 +2943,10 @@ interface SingleRunResult {
   invalidCandidates: number;
   normalizationWarnings: string[];
   rawOutputChars: number;
+  callName: string;
+  callId?: string;
+  promptManifestId?: string;
+  taskId?: string;
 }
 
 /**
@@ -2869,6 +2969,7 @@ async function runSingleHunterCall(
   parentSpanId: string,
 ): Promise<SingleRunResult> {
   const { round } = roundConfig;
+  const callName = `hunter_${config.type}_round${round}_b${batchIdx}`;
   const effort = roundConfig.effortOverride ?? config.effort;
   let lastProgressLine = '';
   const onProgress = (phase: string, progress: number, message?: string) => {
@@ -2941,11 +3042,17 @@ async function runSingleHunterCall(
         cacheableUserPrefix: payload.variableTail.length > 0 ? payload.cacheablePrefix : undefined,
         model: config.model,
         systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
-        callName: `hunter_${config.type}_round${round}_b${batchIdx}`,
+        callName,
         maxTurns: hunterMaxTurns(),
         effort,
         cwd: context.repoPath,
         outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
+        promptComponents: {
+          prior_context: priorContext,
+          source_bundle: codeContent,
+          relational_context: relationalSliceSingle,
+          round_directive: roundConfig.directive,
+        },
         onProgress,
       },
       tracer,
@@ -2993,7 +3100,7 @@ async function runSingleHunterCall(
       output_status: parsedOutput.outputStatus,
       raw_output_chars: result.text.length,
       // Full raw model output — see the meta-hunter span for rationale.
-      raw_output: preserveForTrace(result.text),
+      raw_output_ref: tracer.captureRawArtifact(result.text),
       cost_usd: result.costUsd,
       token_usage: result.usage,
     });
@@ -3018,6 +3125,8 @@ async function runSingleHunterCall(
       invalidCandidates: parsedOutput.invalidCandidates,
       normalizationWarnings: parsedOutput.normalizationWarnings,
       rawOutputChars: result.text.length,
+      callName,
+      ...ledgerIdentityForCall(callName),
     };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
@@ -3144,6 +3253,7 @@ function rawCandidateToV2(
     runtimeDependency: raw.runtimeDependency,
     severityRationale: raw.severityRationale,
     duplicateRisk: raw.duplicateRisk,
+    sourcePremises: raw.sourcePremises,
     hunter: hunterType,
     round,
     batch,
@@ -3182,6 +3292,7 @@ function candidateToPriorCandidate(candidate: CandidateV2): PriorCandidate {
     severityGuess: candidate.severityGuess,
     file: candidate.file,
     function: candidate.function,
+    lines: candidate.lines,
     hypothesis: candidate.hypothesis,
     evidence: candidate.evidence,
     nextProbe: candidate.nextProbe,
@@ -3198,6 +3309,15 @@ function candidateToPriorCandidate(candidate: CandidateV2): PriorCandidate {
     severityRationale: candidate.severityRationale,
     duplicateRisk: candidate.duplicateRisk,
     hunter: candidate.hunter,
+    sourcePremises: candidate.sourcePremises?.map((premise) => ({
+      kind: premise.kind,
+      file: premise.file,
+      line: premise.line,
+      endLine: premise.endLine,
+      subject: premise.subject,
+      expectation: premise.expectation,
+      expectedValue: premise.expectedValue,
+    })),
   };
 }
 

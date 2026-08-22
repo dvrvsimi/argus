@@ -5,16 +5,15 @@
  * denied lines afterwards — excluded files were still OPENED (grep) and
  * ENUMERATED (glob). Post-fix:
  *
- *   - scoped Grep passes the policy's allowed files as EXPLICIT ripgrep
- *     targets (rg never walks the tree), and applies the user's glob/type
- *     filters in-process (rg ignores them for explicit targets);
+ *   - scoped Grep passes the policy's allowed files to the sealed inspection
+ *     broker, which returns locations/counts without matching source prose;
  *   - scoped Glob matches the pattern in-process against the allowed set —
  *     ripgrep is never spawned at all;
- *   - whole-repo policies prune `excluded` paths up front via `!` ignore
- *     globs so rg never opens them either.
+ *   - whole-repo searches require an explicit source directory so the broker
+ *     never receives an unbounded repository-root content search.
  *
- * The "never opened" guarantee is pinned two ways: by recording every
- * ripGrep invocation (targets + args), and with a FIFO at an excluded path
+ * The "never opened" guarantee is pinned two ways: by proving ripgrep is not
+ * invoked for brokered searches, and with a FIFO at an excluded path
  * (any open() of a FIFO with no writer blocks until the 30s abort fires, so
  * a regression surfaces as a tool error instead of a clean result).
  */
@@ -123,18 +122,9 @@ describe('scoped Grep: traversal constrained to the allowed file set', () => {
     expect(text).toContain('docs/spec.md');
     expect(text).not.toContain('secret/Owner.sol');
 
-    // Traversal proof: rg received ONLY explicit allowed file targets —
-    // never the repo root / a directory — so it could not open the
-    // excluded file even transiently.
-    expect(ripGrepCalls.length).toBeGreaterThan(0);
-    for (const call of ripGrepCalls) {
-      expect(Array.isArray(call.target)).toBe(true);
-      for (const target of call.target as string[]) {
-        expect(target).not.toBe(root);
-        expect(target).not.toContain('secret');
-        expect(['/src/A.sol', '/docs/spec.md'].some((suffix) => target.endsWith(suffix))).toBe(true);
-      }
-    }
+    // The sealed broker performs the bounded search; ripgrep never receives
+    // a target path and therefore cannot traverse the excluded file.
+    expect(ripGrepCalls.length).toBe(0);
   });
 
   it('an excluded FIFO is never opened (would block until the abort timeout)', async () => {
@@ -207,25 +197,17 @@ describe('scoped Glob: in-process matching, no tree enumeration', () => {
   });
 });
 
-describe('whole-repo policy: excluded paths pruned via ignore globs', () => {
-  it('grep prunes excluded files up front (never opened by rg)', async () => {
+describe('whole-repo policy: root traversal fails closed', () => {
+  it('rejects whole-repository content search without an explicit source directory', async () => {
     const root = await makeRepo();
     const policy = buildRepositoryAccessPolicy(root, null, new Set(['secret/Owner.sol']));
     const grep = toolByName(createScopedFileTools(policy), 'Grep');
 
     const result = await grep.handler({ pattern: 'vault' });
 
-    expect(result.content[0].text).toContain('src/A.sol');
-    expect(result.content[0].text).not.toContain('secret/Owner.sol');
-    // Whole-repo mode still searches from the root (a single string target),
-    // but the exclusion is pushed into rg as an ignore glob so the file is
-    // never opened. (The target is the realpath'd root — /tmp is a symlink
-    // on macOS — so assert on shape, not equality.)
-    const searchCalls = ripGrepCalls.filter((c) => typeof c.target === 'string');
-    expect(searchCalls.length).toBeGreaterThan(0);
-    for (const call of searchCalls) {
-      expect(call.args).toContain('!secret/Owner.sol');
-    }
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('requires an explicit file, explicit source directory, or declared scoped policy');
+    expect(ripGrepCalls.length).toBe(0);
   });
 
   it('rejects whole-repository globbing without an explicit source directory', async () => {

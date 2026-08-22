@@ -1,16 +1,21 @@
-import { readdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { stat } from 'node:fs/promises';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // Fault injection for the L4 partial-construction cleanup: fail chmod/mkdir
 // after mkdtemp and assert the would-be context root is removed.
 let failNextChmod = false;
+let lastMkdtempRoot: string | null = null;
 
 vi.mock('node:fs/promises', async (importActual) => {
   const actual = await importActual<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    mkdtemp: async (...args: Parameters<typeof actual.mkdtemp>) => {
+      const root = await actual.mkdtemp(...args);
+      lastMkdtempRoot = root;
+      return root;
+    },
     chmod: async (...args: Parameters<typeof actual.chmod>) => {
       if (failNextChmod) {
         failNextChmod = false;
@@ -25,18 +30,17 @@ const { createTargetExecutionContext } = await import('../../src/utils/execution
 
 afterEach(() => {
   failNextChmod = false;
+  lastMkdtempRoot = null;
 });
 
 describe('createTargetExecutionContext partial construction (review L4)', () => {
   it('removes the mkdtemp root when construction fails partway', async () => {
-    const before = new Set(await readdir(tmpdir()));
     failNextChmod = true;
 
     await expect(createTargetExecutionContext({ PATH: '/bin' }))
       .rejects.toThrow('injected chmod failure');
 
-    const leaked = (await readdir(tmpdir()))
-      .filter((name) => name.startsWith('argus-exec-') && !before.has(name));
-    expect(leaked).toEqual([]);
+    expect(lastMkdtempRoot).toMatch(/argus-exec-/u);
+    await expect(stat(lastMkdtempRoot!)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

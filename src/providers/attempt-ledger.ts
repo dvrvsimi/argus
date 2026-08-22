@@ -17,6 +17,7 @@ import type {
   ProviderFailureKind,
 } from './types.js';
 import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
+import type { PromptManifest } from './prompt-manifest.js';
 
 export interface LogicalCallRecord {
   callId: string;
@@ -25,6 +26,8 @@ export interface LogicalCallRecord {
   /** ISO-8601 start time of the logical call. */
   startedAt: string;
   durationMs: number;
+  /** Hash-only identity of prompt components for forensic comparison. */
+  promptManifest?: PromptManifest;
   /** Terminal outcome; `attempts` retains every physical attempt. */
   outcome: ProviderCallOutcome;
 }
@@ -104,6 +107,14 @@ export interface ProviderExecutionBucket {
 export interface ProviderExecutionSummary {
   calls: number;
   attempts: number;
+  /** Adapter-observable request/session boundaries nested under attempts. */
+  requests: number;
+  directRequests: number;
+  opaqueSessions: number;
+  unobservedAdapterSessions: number;
+  completedRequests: number;
+  failedRequests: number;
+  cancelledRequests: number;
   completed: number;
   refused: number;
   failed: number;
@@ -113,9 +124,28 @@ export interface ProviderExecutionSummary {
   knownCostUsd: number;
   /** Physical attempts whose provider did not return a price. */
   unpricedAttempts: number;
+  /** Request-level price total; kept separate from aggregate attempt cost. */
+  knownRequestCostUsd: number;
+  unpricedRequests: number;
   byProvider: Record<string, ProviderExecutionBucket>;
   byPhase: Record<string, ProviderExecutionBucket>;
   failuresByKind: Partial<Record<ProviderFailureKind, number>>;
+  /** Content-free per-call provenance for refusal/performance comparison. */
+  logicalCalls: Array<{
+    callId: string;
+    callName: string;
+    phase: string;
+    role: CallIntent['role'];
+    promptManifest?: PromptManifest;
+    attempts: Array<{
+      attemptId: string;
+      provider: string;
+      model: string;
+      outcome: 'completed' | 'refused' | 'failed' | 'cancelled';
+      terminationStage?: import('./outcomes.js').ProviderFailure['terminationStage'];
+      requestIds: string[];
+    }>;
+  }>;
 }
 
 /**
@@ -168,6 +198,13 @@ export function summarizeAttemptLedger(
   const summary: ProviderExecutionSummary = {
     calls: 0,
     attempts: 0,
+    requests: 0,
+    directRequests: 0,
+    opaqueSessions: 0,
+    unobservedAdapterSessions: 0,
+    completedRequests: 0,
+    failedRequests: 0,
+    cancelledRequests: 0,
     completed: 0,
     refused: 0,
     failed: 0,
@@ -175,14 +212,32 @@ export function summarizeAttemptLedger(
     fallbackSucceeded: 0,
     knownCostUsd: 0,
     unpricedAttempts: 0,
+    knownRequestCostUsd: 0,
+    unpricedRequests: 0,
     byProvider: {},
     byPhase: {},
     failuresByKind: {},
+    logicalCalls: [],
   };
   if (!ledger) return summary;
 
   for (const record of ledger.getAll()) {
     const { outcome } = record;
+    summary.logicalCalls.push({
+      callId: record.callId,
+      callName: record.callName,
+      phase: inferCallPhase(record.callName, record.intent.role),
+      role: record.intent.role,
+      promptManifest: record.promptManifest,
+      attempts: outcome.attempts.map((attempt) => ({
+        attemptId: attempt.attemptId,
+        provider: attempt.provider,
+        model: attempt.model,
+        outcome: attempt.outcome,
+        terminationStage: attempt.failure?.terminationStage,
+        requestIds: (attempt.requests ?? []).map((request) => request.requestId),
+      })),
+    });
     summary.calls++;
     summary.attempts += outcome.attempts.length;
     if (outcome.kind === 'completed') summary.completed++;
@@ -210,6 +265,22 @@ export function summarizeAttemptLedger(
       if (attempt.failure) {
         const kind = attempt.failure.kind;
         summary.failuresByKind[kind] = (summary.failuresByKind[kind] ?? 0) + 1;
+      }
+      for (const request of attempt.requests ?? []) {
+        summary.requests++;
+        if (request.visibility === 'direct') summary.directRequests++;
+        else summary.opaqueSessions++;
+        if (request.visibility === 'unobserved-adapter-session') {
+          summary.unobservedAdapterSessions++;
+        }
+        if (request.outcome === 'completed') summary.completedRequests++;
+        else if (request.outcome === 'cancelled') summary.cancelledRequests++;
+        else summary.failedRequests++;
+        if (typeof request.costUsd === 'number' && Number.isFinite(request.costUsd)) {
+          summary.knownRequestCostUsd += request.costUsd;
+        } else {
+          summary.unpricedRequests++;
+        }
       }
     }
     // A post-processing failure occurs after the physical provider attempt

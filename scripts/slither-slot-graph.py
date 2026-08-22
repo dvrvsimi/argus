@@ -1252,7 +1252,7 @@ def extract(
         if target_diag:
             diagnostics.append(Diagnostic(level="info", message=target_diag))
         try:
-            slither = Slither(compile_target)
+            slither = Slither(compile_target, solc=os.environ.get("SOLC_PATH"))
         except Exception as e:  # noqa: BLE001
             diagnostics.append(Diagnostic(
                 level="warning",
@@ -1264,7 +1264,7 @@ def extract(
             slither = None
     if slither is None:
         try:
-            slither = Slither(repo_path)
+            slither = Slither(repo_path, solc=os.environ.get("SOLC_PATH"))
         except Exception as e:  # noqa: BLE001
             detail = str(e)
             # Actionable hint for the bare-parent case: crytic-compile's
@@ -1426,7 +1426,10 @@ def load_scope_file(path: str, repo_path: str) -> set[str]:
         normalized = entry.replace("\\", "/")
         if not normalized or os.path.isabs(normalized):
             raise ValueError(f"--scope-file entry must be repo-relative: {entry!r}")
-        candidate = os.path.realpath(os.path.join(repo_abs, normalized))
+        # Lexical containment is intentional here: a sealed analyzer project
+        # may contain manifest-verified symlinks into the immutable target.
+        # The broker/sandbox validates those links before this script runs.
+        candidate = os.path.abspath(os.path.join(repo_abs, normalized))
         try:
             contained = os.path.commonpath([repo_abs, candidate]) == repo_abs
         except ValueError:

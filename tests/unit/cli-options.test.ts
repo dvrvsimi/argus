@@ -18,35 +18,27 @@ describe('cli audit options', () => {
     expect(options.effortProfile).toBe('thorough');
   });
 
-  it('rejects incomplete PoC runtime options before audit execution', () => {
+  it('rejects legacy PoC runtime options before audit execution', () => {
     expect(() => buildAuditOptions({
       rpcUrl: 'http://127.0.0.1:8545',
       chainId: '1',
-    })).toThrow('--rpc-url, --fork-block, and --chain-id are required together');
+    })).toThrow('PoC execution is unavailable');
   });
 
-  it('normalizes complete PoC runtime options', () => {
-    const options = buildAuditOptions({
+  it('rejects complete PoC runtime options instead of exposing an unsandboxed path', () => {
+    expect(() => buildAuditOptions({
       rpcUrl: 'http://127.0.0.1:8545',
       forkBlock: '123',
       chainId: '1',
       pocWorkDir: 'tmp/poc',
-    });
-
-    expect(options.poc).toEqual({
-      rpcUrl: 'http://127.0.0.1:8545',
-      blockNumber: 123,
-      chainId: 1,
-      addresses: {},
-      workDir: resolve('tmp/poc'),
-    });
+    })).toThrow('PoC execution is unavailable');
   });
 
-  it('rejects fractional or non-positive PoC identity values', () => {
+  it('rejects PoC options before interpreting legacy identity values', () => {
     expect(() => buildAuditOptions({ rpcUrl: 'https://rpc.example', forkBlock: '1.5', chainId: '1' }))
-      .toThrow('safe integer');
+      .toThrow('PoC execution is unavailable');
     expect(() => buildAuditOptions({ rpcUrl: 'https://rpc.example', forkBlock: '1', chainId: '0' }))
-      .toThrow('greater than or equal to 1');
+      .toThrow('PoC execution is unavailable');
   });
 
   it('maps --no-memory to clean-room audit mode', () => {
@@ -58,13 +50,20 @@ describe('cli audit options', () => {
       reconNarrow: true,
       slotGraphRefresh: true,
       executeTarget: true,
+      executionManifest: 'tmp/execution.json',
       verdictStore: 'tmp/verdicts.json',
     })).toMatchObject({
       reconNarrow: true,
       slotGraphRefresh: true,
       allowTargetExecution: true,
+      targetExecutionManifestPath: resolve('tmp/execution.json'),
       verdictStorePath: resolve('tmp/verdicts.json'),
     });
+  });
+
+  it('requires the execution opt-in and sealed manifest together', () => {
+    expect(() => buildAuditOptions({ executeTarget: true })).toThrow('--execution-manifest is required');
+    expect(() => buildAuditOptions({ executionManifest: 'execution.json' })).toThrow('requires --execute-target');
   });
 
   it('normalizes explicit provider fallback and physical-attempt controls', () => {

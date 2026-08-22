@@ -1,4 +1,136 @@
-import type { ModelCallOptions } from './types.js';
+import { randomUUID } from 'node:crypto';
+import type {
+  ModelCallOptions,
+  ModelCallResult,
+  ProviderRequestVisibility,
+} from './types.js';
+import { sanitizeProviderMessage } from './outcomes.js';
+
+export interface ProviderRequestSummary {
+  providerRequestId?: string;
+  usage?: ModelCallResult['usage'];
+  costUsd?: number;
+}
+
+function providerRequestIdFromError(error: unknown): string | undefined {
+  if (error === null || typeof error !== 'object') return undefined;
+  const record = error as Record<string, unknown>;
+  for (const key of ['requestId', 'request_id']) {
+    if (typeof record[key] === 'string' && record[key]) {
+      return sanitizeProviderMessage(record[key], 200);
+    }
+  }
+  const headers = record.headers;
+  if (headers !== null && typeof headers === 'object') {
+    const get = (headers as { get?: unknown }).get;
+    if (typeof get === 'function') {
+      const value = (get as (name: string) => unknown).call(headers, 'x-request-id');
+      if (typeof value === 'string' && value) return sanitizeProviderMessage(value, 200);
+    }
+    const value = (headers as Record<string, unknown>)['x-request-id'];
+    if (typeof value === 'string' && value) return sanitizeProviderMessage(value, 200);
+  }
+  return undefined;
+}
+
+/** Correlation fields shared by every provider-owned agent span. */
+export function providerCorrelationAttributes(
+  options: Pick<ModelCallOptions, 'providerRequestContext'>,
+): Record<string, unknown> {
+  const context = options.providerRequestContext;
+  return context
+    ? {
+        call_id: context.callId,
+        attempt_id: context.attemptId,
+        route_reason: context.routeReason,
+        prompt_manifest_id: context.promptManifestId,
+      }
+    : {};
+}
+
+/**
+ * Account for one adapter-visible request. Direct transports invoke this once
+ * per HTTP turn. SDK/CLI adapters invoke it once for the opaque session and
+ * explain why internal wire cardinality cannot be observed.
+ */
+export async function observeProviderRequest<T>(
+  options: Pick<ModelCallOptions, 'providerRequestContext' | 'signal'>,
+  metadata: {
+    operation: string;
+    visibility: ProviderRequestVisibility;
+    opacityReason?: string;
+  },
+  start: () => Promise<T>,
+  summarize?: (value: T) => ProviderRequestSummary,
+): Promise<T> {
+  const context = options.providerRequestContext;
+  if (!context) return start();
+  const record = (request: Parameters<typeof context.record>[0]): void => {
+    try {
+      context.record(request);
+    } catch {
+      // Request accounting is diagnostic-only and must not alter transport.
+    }
+  };
+
+  const startedAt = new Date().toISOString();
+  const startMs = Date.now();
+  const base = {
+    requestId: `request_${randomUUID()}`,
+    callId: context.callId,
+    attemptId: context.attemptId,
+    routeReason: context.routeReason,
+    operation: metadata.operation,
+    visibility: metadata.visibility,
+    startedAt,
+    ...(metadata.opacityReason
+      ? { opacityReason: sanitizeProviderMessage(metadata.opacityReason) }
+      : {}),
+  } as const;
+
+  try {
+    const value = await start();
+    let summary: ProviderRequestSummary = {};
+    try {
+      summary = summarize?.(value) ?? {};
+    } catch {
+      // Accounting enrichment is diagnostic-only and must not fail a call.
+    }
+    record({
+      ...base,
+      durationMs: Date.now() - startMs,
+      outcome: 'completed',
+      ...summary,
+    });
+    return value;
+  } catch (error) {
+    const cancelled = options.signal?.aborted === true ||
+      (error !== null && typeof error === 'object' &&
+        ((error as { name?: unknown }).name === 'AbortError' ||
+          (error as { code?: unknown }).code === 'ABORT_ERR'));
+    const providerRequestId = providerRequestIdFromError(error);
+    record({
+      ...base,
+      durationMs: Date.now() - startMs,
+      outcome: cancelled ? 'cancelled' : 'failed',
+      ...(providerRequestId ? { providerRequestId } : {}),
+      error: sanitizeProviderMessage(error),
+    });
+    throw error;
+  }
+}
+
+/** Link external cancellation to a provider-owned timeout controller. */
+export function linkAbortSignal(
+  controller: AbortController,
+  signal: AbortSignal | undefined,
+): () => void {
+  if (!signal) return () => {};
+  const abort = () => controller.abort(signal.reason);
+  if (signal.aborted) abort();
+  else signal.addEventListener('abort', abort, { once: true });
+  return () => signal.removeEventListener('abort', abort);
+}
 
 export function joinCacheableUserPrompt(options: Pick<ModelCallOptions, 'prompt' | 'cacheableUserPrefix'>): string {
   return typeof options.cacheableUserPrefix === 'string' && options.cacheableUserPrefix.length > 0

@@ -54,8 +54,11 @@ import {
   interruptedFailureFromResult,
   providerFailureKindDefaults,
   refusalFailureFromResult,
+  sanitizeProviderFailure,
+  sanitizeProviderMessage,
 } from './outcomes.js';
 import { getAttemptLedger } from './attempt-ledger.js';
+import { buildPromptManifest } from './prompt-manifest.js';
 import type { ModelRouter } from './router.js';
 import type { Tracer } from '../trace/tracer.js';
 
@@ -82,12 +85,7 @@ interface RouteSelection {
 }
 
 function safeErrorMessage(value: unknown): string {
-  try {
-    if (value instanceof Error) return String(value.message);
-    return String(value);
-  } catch {
-    return 'unknown post-processing error';
-  }
+  return sanitizeProviderMessage(value);
 }
 
 function errorFromUnknown(value: unknown, fallbackMessage: string): Error {
@@ -117,11 +115,36 @@ function ensureTypedError(error: Error, failure: ProviderFailure): Error {
 
 export class ProviderCallRunner {
   private readonly extraProviders = new Map<string, ModelProvider>();
+  private readonly now: () => number;
+  private readonly random: () => number;
+  private readonly sleep: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 
   constructor(
     private readonly router: ModelRouter,
-    options: { extraProviders?: ModelProvider[] } = {},
+    options: {
+      extraProviders?: ModelProvider[];
+      now?: () => number;
+      random?: () => number;
+      sleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+    } = {},
   ) {
+    this.now = options.now ?? Date.now;
+    this.random = options.random ?? Math.random;
+    this.sleep = options.sleep ?? ((delayMs, signal) => new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(Object.assign(new Error('provider retry wait aborted'), { name: 'AbortError' }));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(Object.assign(new Error('provider retry wait aborted'), { name: 'AbortError' }));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, delayMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    }));
     // Extra providers shadow router registrations. Used by agentCall to pin
     // the Anthropic SDK singleton while still flowing through the runner.
     for (const provider of options.extraProviders ?? []) {
@@ -151,7 +174,8 @@ export class ProviderCallRunner {
   ): Promise<ProviderRunResult> {
     const callId = `call_${randomUUID()}`;
     const callStartedAt = new Date().toISOString();
-    const callStartMs = Date.now();
+    const callStartMs = this.now();
+    const promptManifest = buildPromptManifest(options);
     const attempts: ProviderAttempt[] = [];
     const triedProviders = new Set<string>();
     const config = this.router.getConfig();
@@ -173,7 +197,8 @@ export class ProviderCallRunner {
             callName: options.callName,
             intent,
             startedAt: callStartedAt,
-            durationMs: Date.now() - callStartMs,
+            durationMs: this.now() - callStartMs,
+            promptManifest,
             outcome,
           });
         } catch (ledgerErr) {
@@ -186,7 +211,8 @@ export class ProviderCallRunner {
       return { outcome, result, error };
     };
 
-    const failTerminal = (failure: ProviderFailure, error?: Error): ProviderRunResult => {
+    const failTerminal = (rawFailure: ProviderFailure, error?: Error): ProviderRunResult => {
+      const failure = sanitizeProviderFailure(rawFailure);
       const terminalError = error
         ? ensureTypedError(error, failure)
         : errorFromFailure(failure);
@@ -194,6 +220,17 @@ export class ProviderCallRunner {
       // classification as the ledger, including post-processing failures.
       return finish({ kind: 'failed', failure, attempts }, undefined, terminalError);
     };
+
+    if (options.signal?.aborted) {
+      return failTerminal({
+        kind: 'cancelled',
+        provider: intent.requestedProvider ?? 'auto',
+        model: intent.requestedModel ?? options.model,
+        message: 'Provider call cancelled before route selection',
+        retryableSameProvider: false,
+        fallbackEligible: false,
+      });
+    }
 
     // ── route-selected ──
     const initialRoute = this.resolveRoute(intent, options);
@@ -219,8 +256,34 @@ export class ProviderCallRunner {
       attemptsOnCurrentProvider++;
 
       const attemptStartedAt = new Date().toISOString();
-      const attemptStartMs = Date.now();
+      const attemptStartMs = this.now();
       const attemptId = `${callId}_attempt_${++attemptCounter}`;
+      const requests: import('./types.js').ProviderRequestRecord[] = [];
+      const finalizedRequests = (
+        outcome: import('./types.js').ProviderRequestRecord['outcome'],
+        error?: unknown,
+      ): ProviderAttempt['requests'] => {
+        if (requests.length === 0) {
+          requests.push({
+            requestId: `request_${randomUUID()}`,
+            callId,
+            attemptId,
+            routeReason: selection.routeReason,
+            operation: `${providerName}.adapter.call`,
+            visibility: 'unobserved-adapter-session',
+            startedAt: attemptStartedAt,
+            durationMs: this.now() - attemptStartMs,
+            outcome,
+            ...(error === undefined ? {} : { error: sanitizeProviderMessage(error) }),
+            opacityReason:
+              'Adapter did not expose a request boundary; internal request cardinality is unavailable',
+          });
+        }
+        return Object.freeze(requests.map((request) => Object.freeze({
+          ...request,
+          ...(request.usage ? { usage: Object.freeze({ ...request.usage }) } : {}),
+        })));
+      };
 
       // The try wraps ONLY the provider invocation. Post-processing below
       // runs outside it: an error there is internal (the provider already
@@ -228,9 +291,42 @@ export class ProviderCallRunner {
       // and must never re-execute an already-terminal logical call.
       let result: ModelCallResult;
       try {
-        result = await provider.call({ ...options, model: attemptModel }, tracer, parentSpanId);
+        result = await provider.call({
+          ...options,
+          model: attemptModel,
+          providerRequestContext: {
+            callId,
+            attemptId,
+            routeReason: selection.routeReason,
+            promptManifestId: promptManifest.id,
+            record: (request) => requests.push(request),
+          },
+        }, tracer, parentSpanId);
       } catch (caught) {
-        const failure = this.classify(provider, caught, attemptModel);
+        const classified = this.classify(provider, caught, attemptModel);
+        // Only the audit caller's signal may terminate the logical call as
+        // cancelled. SDKs also use AbortError internally for transport and
+        // lifecycle failures; treating those as caller cancellation would
+        // suppress an otherwise eligible fallback.
+        const failure: ProviderFailure = options.signal?.aborted === true
+          ? {
+              kind: 'cancelled',
+              provider: providerName,
+              model: attemptModel,
+              message: 'Provider call cancelled by caller',
+              retryableSameProvider: false,
+              fallbackEligible: false,
+            }
+          : classified.kind === 'cancelled'
+            ? {
+                kind: 'provider_internal',
+                provider: providerName,
+                model: attemptModel,
+                message: classified.message,
+                retryableSameProvider: false,
+                fallbackEligible: true,
+              }
+            : classified;
         const error = ensureTypedError(
           caught instanceof Error ? caught : new Error(failure.message),
           failure,
@@ -257,11 +353,16 @@ export class ProviderCallRunner {
           provider: providerName,
           model: attemptModel,
           startedAt: attemptStartedAt,
-          durationMs: Date.now() - attemptStartMs,
+          durationMs: this.now() - attemptStartMs,
           outcome: failure.kind === 'cancelled' ? 'cancelled' : 'failed',
           routeReason: selection.routeReason,
+          promptManifest,
           ...(requestedEffort ? { requestedEffort, effectiveEffort } : {}),
           failure,
+          requests: finalizedRequests(
+            failure.kind === 'cancelled' ? 'cancelled' : 'failed',
+            caught,
+          ),
           toolEffectsCommitted,
         });
 
@@ -305,9 +406,31 @@ export class ProviderCallRunner {
           !nonIdempotentEffectsCommitted &&
           attemptsOnCurrentProvider < maxAttemptsPerProvider
         ) {
-          await this.waitBeforeRetry(failure, attemptsOnCurrentProvider, config);
-          selection = { provider, model: attemptModel, routeReason: `retry-same-provider:${failure.kind}` };
-          continue;
+          const retryWait = await this.waitBeforeRetry(
+            failure,
+            attemptsOnCurrentProvider,
+            config,
+            this.now() - callStartMs,
+            options.signal,
+          );
+          if (retryWait === 'scheduled') {
+            selection = { provider, model: attemptModel, routeReason: `retry-same-provider:${failure.kind}` };
+            continue;
+          }
+          if (retryWait === 'cancelled') {
+            return failTerminal({
+              kind: 'cancelled',
+              provider: providerName,
+              model: attemptModel,
+              message: 'Provider retry wait cancelled by caller',
+              retryableSameProvider: false,
+              fallbackEligible: false,
+            });
+          }
+          failure.diagnostics = {
+            ...(failure.diagnostics ?? {}),
+            retry_schedule: 'elapsed-cap',
+          };
         }
 
         // ── fallback-selected ──
@@ -341,11 +464,13 @@ export class ProviderCallRunner {
           provider: providerName,
           model: attemptModel,
           startedAt: attemptStartedAt,
-          durationMs: Date.now() - attemptStartMs,
+          durationMs: this.now() - attemptStartMs,
           routeReason: selection.routeReason,
+          promptManifest,
           ...(requestedEffort ? { requestedEffort, effectiveEffort } : {}),
           usage: result.usage,
           costUsd: result.costUsd,
+          requests: finalizedRequests('completed'),
           toolEffectsCommitted,
         };
 
@@ -401,10 +526,12 @@ export class ProviderCallRunner {
           provider: providerName,
           model: attemptModel,
           startedAt: attemptStartedAt,
-          durationMs: Date.now() - attemptStartMs,
+          durationMs: this.now() - attemptStartMs,
           outcome: 'completed',
           routeReason: selection.routeReason,
+          promptManifest,
           ...(requestedEffort ? { requestedEffort, effectiveEffort } : {}),
+          requests: finalizedRequests('completed'),
           // Do not touch the provider result again in the recovery path: the
           // accessor that threw may itself be result.toolCalls. Missing tool
           // metadata is already classified non-idempotent by sdk-client.
@@ -649,9 +776,11 @@ export class ProviderCallRunner {
   ): ProviderFailure {
     try {
       if (typeof provider.classifyError === 'function') {
-        return provider.classifyError(err, model);
+        return sanitizeProviderFailure(provider.classifyError(err, model));
       }
-      return classifyProviderError(err, provider.name as ConcreteProviderName, model);
+      return sanitizeProviderFailure(
+        classifyProviderError(err, provider.name as ConcreteProviderName, model),
+      );
     } catch {
       // A throwing adapter classifier must never escape the runner — that
       // would leave the logical call with zero recorded outcomes. Degrade to
@@ -661,7 +790,7 @@ export class ProviderCallRunner {
         kind: 'provider_internal',
         provider: provider.name as ConcreteProviderName,
         model,
-        message: err instanceof Error ? err.message : String(err),
+        message: sanitizeProviderMessage(err),
         retryableSameProvider: defaults.retryableSameProvider,
         fallbackEligible: defaults.fallbackEligible,
       };
@@ -688,17 +817,34 @@ export class ProviderCallRunner {
     failure: ProviderFailure,
     attemptsOnCurrentProvider: number,
     config: ReturnType<ModelRouter['getConfig']>,
-  ): Promise<void> {
+    elapsedMs: number,
+    signal?: AbortSignal,
+  ): Promise<'scheduled' | 'elapsed-cap' | 'cancelled'> {
     const base = Number.isSafeInteger(config.retryBaseDelayMs) && config.retryBaseDelayMs! >= 0
       ? config.retryBaseDelayMs!
       : 5_000;
     const maximum = Number.isSafeInteger(config.retryMaxDelayMs) && config.retryMaxDelayMs! >= 0
       ? config.retryMaxDelayMs!
       : 60_000;
+    const elapsedCap = Number.isSafeInteger(config.retryMaxElapsedMs) && config.retryMaxElapsedMs! >= 0
+      ? config.retryMaxElapsedMs!
+      : 180_000;
+    const jitterRatio = typeof config.retryJitterRatio === 'number' &&
+      Number.isFinite(config.retryJitterRatio)
+      ? Math.max(0, Math.min(1, config.retryJitterRatio))
+      : 0.2;
     const exponential = base * 2 ** Math.max(0, attemptsOnCurrentProvider - 1);
-    const requested = failure.retryAfterMs ?? exponential;
+    const jittered = exponential * (1 + ((this.random() * 2) - 1) * jitterRatio);
+    // Retry-After is an explicit provider floor and is not jittered downward.
+    const requested = failure.retryAfterMs ?? jittered;
     const delayMs = Math.max(0, Math.min(maximum, requested));
-    if (delayMs === 0) return;
-    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+    if (elapsedMs + delayMs > elapsedCap) return 'elapsed-cap';
+    if (delayMs === 0) return 'scheduled';
+    try {
+      await this.sleep(delayMs, signal);
+      return 'scheduled';
+    } catch {
+      return signal?.aborted ? 'cancelled' : 'elapsed-cap';
+    }
   }
 }

@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync } from 'fs';
-import { mkdtemp, rm } from 'fs/promises';
+import { lstatSync, readdirSync, readFileSync } from 'fs';
+import { mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 
@@ -11,16 +11,23 @@ import {
   reanchorScopeFile,
 } from '../../../static-analysis/slot-graph-loader.js';
 import { sanitizedTargetEnvFor } from '../../../utils/child-env.js';
-import { runTargetProcess } from '../../../utils/subprocess.js';
+import { runTargetProcess, type TargetProcessResult } from '../../../utils/subprocess.js';
+import type { SandboxedProcessInvoker } from '../../../static-analysis/slot-graph-loader.js';
 
 export async function extractRepoCallGraph(
   options: SlitherOverlayOptions,
 ): Promise<SlitherOverlayResult> {
   const empty: SlitherOverlayResult = { edges: [], succeeded: false, note: '' };
-  const exec = options.slitherPath ?? 'slither';
+  const sealed = options.sandboxInvoker !== undefined;
+  const exec = sealed ? options.pythonBin : options.slitherPath ?? 'slither';
+  const versionPrefixArgs = sealed ? ['-m', 'slither'] : [];
   const timeoutMs = options.slitherTimeoutMs ?? 60_000;
 
-  if (!(await binaryExists(exec, options.executionContext))) {
+  if (!exec || (sealed && !options.callgraphScriptPath)) {
+    return { ...empty, note: 'pinned Python interpreter or callgraph script is unavailable' };
+  }
+
+  if (!(await binaryExists(exec, versionPrefixArgs, options.executionContext, options.sandboxInvoker))) {
     return { ...empty, note: 'slither not on PATH' };
   }
 
@@ -64,14 +71,55 @@ export async function extractRepoCallGraph(
     }
   }
 
-  const outputDir = await mkdtemp(join(options.executionContext?.tempDir ?? tmpdir(), 'argus-slither-callgraph-'));
+  const outputDir = options.sandboxInvoker
+    ? undefined
+    : await mkdtemp(join(options.executionContext?.tempDir ?? tmpdir(), 'argus-slither-callgraph-'));
+  let scopeSidecarDir: string | undefined;
   try {
     // Run the printer from a scratch directory and point Slither at the
     // absolute repo. Call-graph DOT output is therefore never written into
     // or deleted from the audited clone.
-    const args = [repoAbs, '--print', 'call-graph', '--disable-color'];
-    const { code, stderr } = await runProcess(exec, args, outputDir, timeoutMs, options.executionContext);
-    const dotFiles = listDot(outputDir);
+    const args = sealed
+      ? [options.callgraphScriptPath!, repoAbs]
+      : [repoAbs, '--print', 'call-graph', '--disable-color'];
+    if (sealed && scopeFiles.length > 0) {
+      scopeSidecarDir = await mkdtemp(join(options.executionContext?.tempDir ?? tmpdir(), 'argus-callgraph-scope-'));
+      const scopeFile = join(scopeSidecarDir, 'scope-files.json');
+      await writeFile(scopeFile, JSON.stringify(scopeFiles), 'utf8');
+      args.push('--scope-file', scopeFile);
+    }
+    const processResult = await runProcess(
+      exec,
+      args,
+      outputDir ?? repoAbs,
+      timeoutMs,
+      options.executionContext,
+      options.sandboxInvoker,
+    );
+    const { code, stderr } = processResult;
+    if (sealed) {
+      if (code !== 0) return { ...empty, note: `callgraph extractor exit ${code}: ${stderr.slice(0, 300)}` };
+      if (processResult.stdout.length > 16 * 1024 * 1024) return { ...empty, note: 'callgraph extractor output exceeded the bound' };
+      const parsed = JSON.parse(processResult.stdout) as {
+        schemaVersion?: unknown;
+        edges?: unknown;
+        truncated?: unknown;
+        stats?: { functions?: unknown; scopedFunctions?: unknown; internalCalls?: unknown; highLevelCalls?: unknown; libraryCalls?: unknown };
+      };
+      if (parsed.schemaVersion !== '1.0' || !Array.isArray(parsed.edges) || parsed.edges.length > 200_000 || parsed.truncated === true) {
+        return { ...empty, note: 'callgraph extractor output failed schema or completeness checks' };
+      }
+      const edges = parsed.edges.filter(isOverlayEdge);
+      if (edges.length !== parsed.edges.length) return { ...empty, note: 'callgraph extractor emitted an invalid edge' };
+      const stats = parsed.stats;
+      const boundedStats = stats && [stats.functions, stats.scopedFunctions, stats.internalCalls, stats.highLevelCalls, stats.libraryCalls]
+        .every((value) => Number.isInteger(value) && Number(value) >= 0)
+        ? `; functions=${stats.functions} scoped=${stats.scopedFunctions} calls=${Number(stats.internalCalls) + Number(stats.highLevelCalls) + Number(stats.libraryCalls)}`
+        : '';
+      return { edges: dedupeOverlayEdges(edges), succeeded: true, note: `pinned callgraph extracted ${edges.length} edge(s)${boundedStats}` };
+    }
+    const artifactRoot = processResult.sandboxOutputRoot ?? outputDir;
+    const dotFiles = artifactRoot ? listDot(artifactRoot) : [];
     if (dotFiles.length === 0) {
       return {
         ...empty,
@@ -91,8 +139,21 @@ export async function extractRepoCallGraph(
   } catch (err) {
     return { ...empty, note: `slither error: ${err instanceof Error ? err.message : String(err)}` };
   } finally {
-    await rm(outputDir, { recursive: true, force: true }).catch(() => {});
+    if (outputDir) await rm(outputDir, { recursive: true, force: true }).catch(() => {});
+    if (scopeSidecarDir) await rm(scopeSidecarDir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+function isOverlayEdge(value: unknown): value is SlitherOverlayResult['edges'][number] {
+  if (!value || typeof value !== 'object') return false;
+  const edge = value as Record<string, unknown>;
+  return ['fromContract', 'fromFunction', 'toContract', 'toFunction'].every((key) =>
+    typeof edge[key] === 'string' && (edge[key] as string).length > 0 && (edge[key] as string).length <= 1_024) &&
+    (edge.fromSignature === undefined ||
+      (typeof edge.fromSignature === 'string' && edge.fromSignature.length > 0 && edge.fromSignature.length <= 4_096)) &&
+    (edge.toSignature === undefined ||
+      (typeof edge.toSignature === 'string' && edge.toSignature.length > 0 && edge.toSignature.length <= 4_096)) &&
+    (edge.callType === 'internal' || edge.callType === 'external');
 }
 
 export function parseSlitherCallGraphDot(dot: string): SlitherOverlayResult['edges'] {
@@ -207,10 +268,19 @@ export function applySlitherOverlay(
 
 function listDot(dir: string): string[] {
   try {
-    return readdirSync(dir)
+    const files = readdirSync(dir)
       .filter((file) => file.endsWith('.dot'))
       .map((file) => join(dir, file))
       .sort();
+    if (files.length > 256) return [];
+    let aggregateBytes = 0;
+    for (const file of files) {
+      const info = lstatSync(file);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > 2 * 1024 * 1024) return [];
+      aggregateBytes += info.size;
+      if (aggregateBytes > 16 * 1024 * 1024) return [];
+    }
+    return files;
   } catch {
     return [];
   }
@@ -244,7 +314,9 @@ function normalizeSlitherSignature(funcName: string): string | undefined {
 
 async function binaryExists(
   name: string,
+  prefixArgs: string[],
   executionContext?: SlitherOverlayOptions['executionContext'],
+  sandboxInvoker?: SandboxedProcessInvoker,
 ): Promise<boolean> {
   try {
     // Roadmap §3.1: the probe must run inside the audit execution context
@@ -253,7 +325,7 @@ async function binaryExists(
     // Process startup can exceed three seconds under a fully parallel test or
     // audit host. Keep this a bounded local preflight without making ordinary
     // scheduler contention look like a missing binary.
-    const { code } = await runProcess(name, ['--version'], process.cwd(), 10_000, executionContext);
+    const { code } = await runProcess(name, [...prefixArgs, '--version'], process.cwd(), 10_000, executionContext, sandboxInvoker);
     return code === 0;
   } catch {
     return false;
@@ -264,6 +336,7 @@ interface ProcessResult {
   stdout: string;
   stderr: string;
   code: number | null;
+  sandboxOutputRoot?: string;
 }
 
 /**
@@ -277,8 +350,10 @@ async function runProcess(
   cwd: string,
   timeoutMs: number,
   executionContext?: SlitherOverlayOptions['executionContext'],
+  sandboxInvoker?: SandboxedProcessInvoker,
 ): Promise<ProcessResult> {
-  const result = await runTargetProcess({
+  const invoke = sandboxInvoker ?? runTargetProcess;
+  const result: TargetProcessResult & { sandboxOutputRoot?: string } = await invoke({
     command: cmd,
     args,
     cwd,
@@ -291,5 +366,13 @@ async function runProcess(
   if (result.status === 'spawn-error') {
     throw new Error(result.error ?? `failed to spawn ${cmd}`);
   }
-  return { stdout: result.stdout, stderr: result.stderr, code: result.code };
+  if (result.status !== 'ok' && result.code === 0) {
+    throw new Error(result.error ?? `sandbox rejected ${cmd} result (${result.status})`);
+  }
+  return {
+    stdout: result.stdout,
+    stderr: result.stderr,
+    code: result.code,
+    ...(result.sandboxOutputRoot ? { sandboxOutputRoot: result.sandboxOutputRoot } : {}),
+  };
 }

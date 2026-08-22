@@ -2,8 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import type { FindingV2 } from '../../src/types/index.js';
 import { buildFalsificationContext } from '../../src/phases/falsification-prep.js';
-import type { MemoryStore } from '../../src/memory/store.js';
-import type { MemoryQuery, MemoryRetrieval } from '../../src/memory/store.js';
 
 function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
@@ -31,15 +29,7 @@ function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
 }
 
 describe('falsification preparation phase', () => {
-  it('builds file maps without reading historical validation memory', async () => {
-    const queries: MemoryQuery[] = [];
-    const memoryStore = {
-      retrieveForFalsification: async (query: MemoryQuery): Promise<MemoryRetrieval> => {
-        queries.push(query);
-        throw new Error('historical memory must not be queried');
-      },
-    } as Pick<MemoryStore, 'retrieveForFalsification'> as MemoryStore;
-
+  it('builds file maps without accepting a historical-memory capability', async () => {
     const result = await buildFalsificationContext({
       repoPath: '/tmp/protocol',
       chain: 'evm',
@@ -70,13 +60,11 @@ describe('falsification preparation phase', () => {
         scopeSufficiency: 'implementation-bearing',
         notes: [],
       },
-      memoryStore,
     });
 
     expect(result.context.fileContentMap.get('contracts/Vault.sol')).toContain('withdraw');
     expect(result.context.memoryContextByFindingId).toBeUndefined();
     expect(result.context.materializedProbeSet?.manifestPath).toBe('/tmp/generated-probes/manifest.json');
-    expect(queries).toHaveLength(0);
     expect(result).toMatchObject({ genericLessons: 0, genericFindings: 0, perFindingContexts: 0 });
   });
 });

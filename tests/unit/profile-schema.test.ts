@@ -58,4 +58,25 @@ describe('[SCHEMA-1] protocol profile schema', () => {
     };
     expect(ProtocolEntrySchema.safeParse(ok).success).toBe(true);
   });
+
+  it('rejects malformed known-issue and intended-design claim elements', () => {
+    const bad = {
+      id: 'x', displayName: 'X', type: 't', trustModel: 'tm', notABug: [],
+      knownIssueClaims: [{ id: 'KI-1', status: 'fixed' }],
+      intendedDesignClaims: [{ id: 'ID-1', claim: 'draft prose without provenance' }],
+    };
+    expect(ProtocolEntrySchema.safeParse(bad).success).toBe(false);
+  });
+
+  it('rejects incomplete program context instead of silently dropping policy facts', () => {
+    const bad = {
+      id: 'x', displayName: 'X', type: 't', trustModel: 'tm', notABug: [],
+      programContext: {
+        platform: 'HackerOne',
+        programUrl: 'https://hackerone.com/example',
+        asset: { identifier: 'repo', eligibleForBounty: true },
+      },
+    };
+    expect(ProtocolEntrySchema.safeParse(bad).success).toBe(false);
+  });
 });

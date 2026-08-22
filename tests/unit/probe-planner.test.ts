@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { detectProbeRunners, planInvariantProbes } from '../../src/invariants/probe-planner.js';
 import type { FileContent } from '../../src/types/index.js';
 import type { InvariantTarget } from '../../src/invariants/targets.js';
+import type { ProtocolMatch } from '../../src/context/protocol-context.js';
 
 const accountingTarget: InvariantTarget = {
   id: 'protocol-asset-conservation-1',
@@ -148,5 +149,41 @@ describe('invariant probe planner', () => {
     expect(plans[0].recipe?.id).toBe('bounded-view-arithmetic');
     expect(plans[0].kind).toBe('generated-unit-test');
     expect(plans[0].runner).toBe('foundry');
+  });
+
+  it('keeps a profile node probe as a blueprint when its declared script is absent', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-planner-'));
+    const protocolMatch = {
+      entry: {
+        id: 'synthetic', displayName: 'Synthetic', type: 'unknown', fingerprint: {},
+        trustModel: '', invariants: [], historicalExploitClasses: [], notABug: [], auditorHeuristics: [],
+        executableProbes: [{
+          name: 'missing script',
+          command: ['node', './missing-probe.mjs'],
+          reason: 'synthetic missing script check',
+          targetIds: [accountingTarget.id],
+        }],
+      },
+      genericEntry: null,
+      confidence: 1,
+      matchReason: 'unit test',
+      relevantExploits: [],
+      overflowChecksEnabled: null,
+      readmeSnippet: '',
+    } satisfies ProtocolMatch;
+
+    const plans = planInvariantProbes({
+      repoPath: repo,
+      chain: 'evm',
+      files: [],
+      allRepoFiles: [],
+      targets: [accountingTarget],
+      protocolMatch,
+    });
+    const profilePlan = plans.find((plan) => plan.source === 'profile');
+
+    expect(profilePlan?.executable).toBe(false);
+    expect(profilePlan?.artifactKind).toBe('non-executable-blueprint');
+    expect(profilePlan?.nonExecutableReason).toContain("no script 'missing-probe.mjs'");
   });
 });

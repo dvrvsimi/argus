@@ -1231,3 +1231,15 @@ export class MemoryStore {
     return { policy, reasons };
   }
 }
+
+/** Narrow post-run capability: deliberately exposes no retrieval or policy API. */
+export interface PostRunMemoryWriter {
+  syncFromReports(verdictStore?: VerdictStore): Promise<MemorySnapshot>;
+}
+
+export function createPostRunMemoryWriter(enabled: boolean): PostRunMemoryWriter {
+  const store = new MemoryStore(enabled, false);
+  return Object.freeze({
+    syncFromReports: (verdictStore?: VerdictStore) => store.syncFromReports(verdictStore),
+  });
+}

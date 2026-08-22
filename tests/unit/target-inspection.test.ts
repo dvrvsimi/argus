@@ -10,6 +10,7 @@ import {
 import {
   buildMacSandboxProfile,
   isAllowedInspectionInvocation,
+  sandboxedInspectionEnvironment,
 } from '../../src/inspection/sandbox-runner.js';
 import { createFileTools } from '../../src/utils/file-tools.js';
 
@@ -43,9 +44,11 @@ describe('TargetInspectionBroker', () => {
     );
 
     expect(profile).toContain('(deny default)');
-    expect(profile).toContain('(allow process-exec (literal "/usr/bin/git"))');
+    expect(profile).toContain('(import "dyld-support.sb")');
+    expect(profile).toContain('(allow process-exec (literal "/usr/bin/git")');
     expect(profile).toContain('(allow file-read* (literal "/usr/bin/git")');
-    expect(profile).toContain('(allow file-read* (literal "/dev/null")');
+    expect(profile).not.toContain('/var/select/developer_dir');
+    expect(profile).not.toContain('/Library/Developer/CommandLineTools');
     expect(profile).toContain('(subpath "/private/work/acquired-contract")');
     expect(profile).toContain('(allow file-write* (subpath "/private/tmp/argus-quarantine"))');
     expect(profile).toContain('(deny network*)');
@@ -59,11 +62,26 @@ describe('TargetInspectionBroker', () => {
   });
 
   it('accepts only the broker fixed-command grammar', () => {
-    expect(isAllowedInspectionInvocation('git', ['rev-parse', 'HEAD'])).toBe(true);
+    expect(isAllowedInspectionInvocation('git', ['rev-parse', 'HEAD'])).toBe(false);
     expect(isAllowedInspectionInvocation('git', ['status', '--porcelain=v1'])).toBe(true);
     expect(isAllowedInspectionInvocation('forge', ['--version'])).toBe(true);
     expect(isAllowedInspectionInvocation('git', ['status', '--porcelain=v1', '--exec-path=/tmp/bin'])).toBe(false);
     expect(isAllowedInspectionInvocation('sh', ['-c', 'git status'])).toBe(false);
+  });
+
+  it('starves sandboxed Git checks of host and user configuration', () => {
+    const env = sandboxedInspectionEnvironment('git', {
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/example',
+      GIT_CONFIG_GLOBAL: '/Users/example/.gitconfig',
+      GIT_CONFIG_SYSTEM: '/etc/gitconfig',
+    }, '/private/tmp/argus-git-quarantine');
+
+    expect(env.HOME).toBe('/private/tmp/argus-git-quarantine');
+    expect(env.GIT_CONFIG_NOSYSTEM).toBe('1');
+    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+    expect(env.GIT_CONFIG_SYSTEM).toBeUndefined();
+    expect(env.GIT_TERMINAL_PROMPT).toBe('0');
   });
 
   it('returns bounded, hash-bound source excerpts', async () => {
@@ -85,6 +103,69 @@ describe('TargetInspectionBroker', () => {
 
     expect(instruction.status).toBe('rejected');
     expect(escape.status).toBe('rejected');
+  });
+
+  it('enumerates the exact declared target root without surfacing instructions or dependencies', async () => {
+    const { root } = await fixture();
+    await mkdir(join(root, 'node_modules'), { recursive: true });
+    await writeFile(join(root, 'node_modules', 'ignored.js'), 'ignored');
+    const broker = new TargetInspectionBroker({
+      ...policy(root),
+      roots: [{ id: 'target', path: root, role: 'target', allowedDirectories: ['.'] }],
+    });
+    const result = await broker.inspect({
+      operation: 'enumerate',
+      rootId: 'target',
+      relativeDir: '.',
+    });
+
+    expect(result.status).toBe('ok');
+    expect(result.relativePath).toBe('.');
+    expect(result.entries).toContain('contracts');
+    expect(result.entries).not.toContain('AGENTS.md');
+    expect(result.entries).not.toContain('node_modules');
+  });
+
+  it('returns a recursive file-only inventory with mandatory exclusions applied at every depth', async () => {
+    const { root } = await fixture();
+    await mkdir(join(root, 'contracts', 'dist'), { recursive: true });
+    await writeFile(join(root, 'contracts', 'dist', 'Generated.sol'), 'contract Generated {}');
+    await writeFile(join(root, 'contracts', 'AGENTS.md'), 'nested target guidance');
+    const broker = new TargetInspectionBroker({
+      ...policy(root),
+      roots: [{ id: 'target', path: root, role: 'target', allowedDirectories: ['.'] }],
+    });
+
+    const result = await broker.inspect({
+      operation: 'enumerate',
+      rootId: 'target',
+      relativeDir: '.',
+      recursive: true,
+    });
+
+    expect(result.status).toBe('ok');
+    expect(result.entries).toEqual(['contracts/Vault.sol']);
+  });
+
+  it('bounds recursive traversal by directory visits even when directories are empty', async () => {
+    const { root } = await fixture();
+    for (let index = 0; index < 12; index++) {
+      await mkdir(join(root, 'empty', String(index)), { recursive: true });
+    }
+    const broker = new TargetInspectionBroker({
+      ...policy(root),
+      maxEntries: 5,
+      roots: [{ id: 'target', path: root, role: 'target', allowedDirectories: ['.'] }],
+    });
+    const result = await broker.inspect({
+      operation: 'enumerate',
+      rootId: 'target',
+      relativeDir: '.',
+      recursive: true,
+    });
+
+    expect(result.status).toBe('ok');
+    expect(result.omitted?.reason).toBe('entry_limit');
   });
 
   it('rejects nested dependency trees through path-segment exclusions', async () => {
@@ -146,6 +227,22 @@ describe('TargetInspectionBroker', () => {
       ...policy(root),
       forbiddenRoots: [root],
     });
+    const result = await broker.inspect({ operation: 'metadata', rootId: 'target' });
+
+    expect(result.status).toBe('rejected');
+  });
+
+  it('canonicalizes forbidden-root aliases before comparing directory identity', async () => {
+    const { root } = await fixture();
+    const links = await mkdtemp(join(tmpdir(), 'argus-inspection-forbidden-link-'));
+    tempRoots.push(links);
+    const groupAlias = join(links, 'group-alias');
+    await symlink(root, groupAlias);
+    const broker = new TargetInspectionBroker({
+      ...policy(join(groupAlias, 'contracts', '..')),
+      forbiddenRoots: [root],
+    });
+
     const result = await broker.inspect({ operation: 'metadata', rootId: 'target' });
 
     expect(result.status).toBe('rejected');
@@ -275,10 +372,76 @@ describe('TargetInspectionBroker', () => {
     expect(result.content[0].text).toContain('Repository-root globbing is disabled');
   });
 
+  it('resolves git HEAD from bounded loose-ref reads without invoking a runner', async () => {
+    const { root } = await fixture();
+    const objectId = '1'.repeat(40);
+    await mkdir(join(root, '.git', 'refs', 'heads'), { recursive: true });
+    await writeFile(join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(join(root, '.git', 'refs', 'heads', 'main'), `${objectId}\n`);
+    let runnerCalled = false;
+    const broker = new TargetInspectionBroker(policy(root), async () => {
+      runnerCalled = true;
+      throw new Error('git-head must not invoke a subprocess');
+    });
+
+    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+
+    expect(result.status).toBe('ok');
+    expect(runnerCalled).toBe(false);
+    expect(result.facts).toContainEqual({ kind: 'metadata', value: `commit=${objectId}` });
+    expect(result.facts).toContainEqual({ kind: 'metadata', value: 'resolution=loose-ref' });
+    expect(result.sourceHashes).toEqual({
+      '.git/HEAD': expect.stringMatching(/^[0-9a-f]{64}$/),
+      '.git/refs/heads/main': expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(result.sourceHash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('resolves packed and detached git HEAD identities through plain-file reads', async () => {
+    const { root } = await fixture();
+    const packedObjectId = '2'.repeat(40);
+    await mkdir(join(root, '.git'), { recursive: true });
+    await writeFile(join(root, '.git', 'HEAD'), 'ref: refs/heads/release\n');
+    await writeFile(join(root, '.git', 'packed-refs'), `# pack-refs\n${packedObjectId} refs/heads/release\n`);
+    const broker = new TargetInspectionBroker(policy(root));
+
+    const packed = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    expect(packed.status).toBe('ok');
+    expect(packed.facts).toContainEqual({ kind: 'metadata', value: `commit=${packedObjectId}` });
+    expect(packed.facts).toContainEqual({ kind: 'metadata', value: 'resolution=packed-ref' });
+    expect(packed.sourceHashes).toHaveProperty('.git/packed-refs');
+
+    const detachedObjectId = '3'.repeat(40);
+    await writeFile(join(root, '.git', 'HEAD'), `${detachedObjectId}\n`);
+    const detached = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    expect(detached.status).toBe('ok');
+    expect(detached.facts).toContainEqual({ kind: 'metadata', value: `commit=${detachedObjectId}` });
+    expect(detached.facts).toContainEqual({ kind: 'metadata', value: 'resolution=detached' });
+    expect(detached.sourceHashes).toEqual({ '.git/HEAD': expect.stringMatching(/^[0-9a-f]{64}$/) });
+  });
+
+  it('rejects malformed or escaping git reference metadata', async () => {
+    const { root, outside } = await fixture();
+    await mkdir(join(root, '.git', 'refs', 'heads'), { recursive: true });
+    await writeFile(join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await symlink(join(outside, 'secret.txt'), join(root, '.git', 'refs', 'heads', 'main'));
+    const broker = new TargetInspectionBroker(policy(root));
+
+    const escaped = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    expect(escaped.status).toBe('failed');
+    expect(escaped.diagnostics).toEqual(['git-reference-unreadable']);
+
+    await rm(join(root, '.git', 'refs', 'heads', 'main'));
+    await writeFile(join(root, '.git', 'HEAD'), 'ref: refs/heads/../outside\n');
+    const malformed = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    expect(malformed.status).toBe('failed');
+    expect(malformed.diagnostics).toEqual(['git-head-malformed']);
+  });
+
   it('fails checks closed when no sandboxed runner is supplied', async () => {
     const { root } = await fixture();
     const broker = new TargetInspectionBroker(policy(root));
-    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-status' });
 
     expect(result.status).toBe('sandbox-unavailable');
     expect(result.omitted?.reason).toBe('sandbox_required');
@@ -290,7 +453,7 @@ describe('TargetInspectionBroker', () => {
       throw new Error('runner failure');
     };
     const broker = new TargetInspectionBroker(policy(root), throwingRunner);
-    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-status' });
 
     expect(result.status).toBe('failed');
     expect(result.diagnostics).toEqual(['sandbox-runner-failed']);
@@ -308,7 +471,7 @@ describe('TargetInspectionBroker', () => {
       stderrBytes: 0,
     });
     const broker = new TargetInspectionBroker(policy(root), runner);
-    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'forge-version' });
 
     expect(result.status).toBe('ok');
     expect(result.evidence).toHaveLength(1);
@@ -330,13 +493,13 @@ describe('TargetInspectionBroker', () => {
       stderrBytes: 0,
     });
     const broker = new TargetInspectionBroker({ ...policy(root), quarantineDir: join(root, 'quarantine') }, runner);
-    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'forge-version' });
 
     expect(result.status).toBe('failed');
     expect(result.diagnostics).toEqual(['quarantine-path-rejected']);
 
     const safeBroker = new TargetInspectionBroker(policy(root), runner);
-    const safeResult = await safeBroker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    const safeResult = await safeBroker.inspect({ operation: 'check', rootId: 'target', check: 'forge-version' });
     const evidence = await safeBroker.readEvidence(safeResult.evidence![0], { maxBytes: 10 });
     expect(evidence.status).toBe('too_large');
     expect(evidence.bytes).toHaveLength(10);
@@ -357,7 +520,7 @@ describe('TargetInspectionBroker', () => {
       stderrTruncated: false,
     });
     const broker = new TargetInspectionBroker(policy(root), runner);
-    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'forge-version' });
     const evidence = await broker.readEvidence(result.evidence![0]);
 
     expect(evidence.status).toBe('too_large');
@@ -387,20 +550,22 @@ describe('TargetInspectionBroker', () => {
       sandboxed: true,
       status: 'ok',
       code: 0,
-      stdout: 'x'.repeat(100_000),
+      stdout: 'x'.repeat(5 * 1024 * 1024),
       stderr: '',
-      stdoutBytes: 100_000,
+      stdoutBytes: 5 * 1024 * 1024,
       stderrBytes: 0,
       stdoutTruncated: false,
       stderrTruncated: false,
     });
     const broker = new TargetInspectionBroker(policy(root), runner);
-    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'forge-version' });
     const handle = result.evidence![0];
     const evidence = await broker.readEvidence(handle, { maxBytes: 64 * 1024 });
 
-    expect(handle.bytes).toBeLessThanOrEqual(64 * 1024);
-    expect(handle.totalBytes).toBe(100_000);
+    expect(result.status).toBe('failed');
+    expect(result.diagnostics).toEqual(['sandbox-output-incomplete']);
+    expect(handle.bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    expect(handle.totalBytes).toBe(5 * 1024 * 1024);
     expect(handle.representation).toBe('redacted-utf8');
     expect(handle.truncated).toBe(true);
     expect(evidence.status).toBe('too_large');
@@ -420,7 +585,7 @@ describe('TargetInspectionBroker', () => {
       stderrBytes: 0,
     });
     const broker = new TargetInspectionBroker({ ...policy(root), quarantineDir: quarantineLink }, runner);
-    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
+    const result = await broker.inspect({ operation: 'check', rootId: 'target', check: 'forge-version' });
 
     expect(result.status).toBe('failed');
     expect(result.diagnostics).toEqual(['quarantine-path-rejected']);

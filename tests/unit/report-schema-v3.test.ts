@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildAuditReportV3, deriveAuditCoverage } from '../../src/report/schema-v3.js';
+import { buildAuditReportV3, deriveAuditCoverage, parseAuditReportV3 } from '../../src/report/schema-v3.js';
 import type { InvariantProbePlan } from '../../src/invariants/probe-planner.js';
 import type { FindingV2 } from '../../src/types/index.js';
 import type { InvariantExecutionProbeResult } from '../../src/verify/execution.js';
@@ -43,7 +43,9 @@ function probeResult(plan: InvariantProbePlan): InvariantExecutionProbeResult {
 
 describe('audit report schema v3', () => {
   it('derives complete, partial, and degraded coverage from concrete gaps', () => {
-    expect(deriveAuditCoverage({ findings: [] }).status).toBe('complete');
+    const zeroWork = deriveAuditCoverage({ findings: [] });
+    expect(zeroWork.status).toBe('degraded');
+    expect(zeroWork.gaps.find((gap) => gap.code === 'no-audit-work')?.blocking).toBe(true);
 
     const pending = finalizeFalsificationOutcome(finding(), {
       finding_id: 'F-report', trace_id: 'trace', survived: true,
@@ -70,17 +72,32 @@ describe('audit report schema v3', () => {
     const coverage = deriveAuditCoverage({ findings: [pending] });
     const report = buildAuditReportV3({
       auditId: 'audit', target: '/tmp/target', timestamp: '2026-08-17T00:00:00.000Z',
-      scopeResolution: { explicit: true }, coverage, findings: [pending],
+      scopeResolution: {
+        source: 'synthetic', platform: 'unknown', explicit: true,
+        declaration_kind: 'caller-globs', in_scope: ['src/Vault.sol'],
+        out_of_scope: [], evidence_files: [], diagnostics: [],
+      }, coverage, findings: [pending],
       body: { summary: { findings: 1 }, findings: ['legacy-value'] },
     });
     expect(report.schemaVersion).toBe('3.0');
     expect(report.coverageStatus).toBe('partial');
-    expect(report.scopeResolution).toEqual({ explicit: true });
+    expect(report.scopeResolution?.explicit).toBe(true);
+    expect(report.proofCeiling).toMatchObject({
+      level: 'static', confirmationGradeEvidence: false, basis: 'normalized-proof-ledger',
+    });
     expect(report.findings[0].id).toBe('F-report');
     expect(report.proofLedger[0]).toMatchObject({
       findingId: 'F-report', technicalStatus: 'candidate', proofLevel: 'static',
     });
     expect(report.proofLedger[0].attempts).toHaveLength(1);
+  });
+
+  it('rejects invalid persisted report envelopes and scope metadata at runtime', () => {
+    expect(() => parseAuditReportV3({
+      schemaVersion: '3.0', audit_id: 'audit', target: '/synthetic',
+      timestamp: 'not-a-timestamp', scopeResolution: { explicit: true },
+      coverageStatus: 'complete', coverage: {}, proofLedger: [], findings: [],
+    })).toThrow();
   });
 
   it('counts probe coverage by executable plan identity and flags a missing repository preflight', () => {
@@ -99,6 +116,41 @@ describe('audit report schema v3', () => {
     expect(coverage.status).toBe('partial');
   });
 
+  it('treats a skipped repository probe as no audit work', () => {
+    const coverage = deriveAuditCoverage({
+      findings: [],
+      repositoryExecutionProbe: {
+        tool: 'none', command: [], status: 'skipped', failureKind: 'none',
+        durationMs: 0, stdout: '', stderr: '', reason: 'sandbox unavailable',
+      },
+    });
+
+    expect(coverage.status).toBe('degraded');
+    expect(coverage.gaps.find((gap) => gap.code === 'no-audit-work')?.count).toBe(1);
+  });
+
+  it('treats a zero-test probe as blocking coverage loss', () => {
+    const plan = probePlan('probe-empty');
+    const empty = {
+      ...probeResult(plan),
+      status: 'failed' as const,
+      failureKind: 'no-test-work' as const,
+      stdout: 'No tests found in project!',
+      reason: 'no invariant work executed',
+    };
+    const coverage = deriveAuditCoverage({
+      findings: [],
+      invariantProbePlans: [plan],
+      invariantProbeResults: [empty],
+    });
+
+    expect(coverage.status).toBe('degraded');
+    expect(coverage.gaps.find((gap) => gap.code === 'invariant-probe-no-work')).toMatchObject({
+      blocking: true,
+      count: 1,
+    });
+  });
+
   it('does not publish a legacy strong label as normalized execution proof', () => {
     const legacy = finding();
     legacy.proofLevel = 'deterministic';
@@ -107,6 +159,7 @@ describe('audit report schema v3', () => {
       scopeResolution: null, coverage: deriveAuditCoverage({ findings: [legacy] }),
       findings: [legacy], body: {},
     });
+    expect(report.proofCeiling.level).toBe('static');
     expect(report.proofLedger[0]).toMatchObject({
       technicalStatus: 'candidate',
       proofLevel: 'static',

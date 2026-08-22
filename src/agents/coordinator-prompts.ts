@@ -3,11 +3,45 @@ import {
   type PriorCandidate,
 } from './hunters.js';
 import type { AuditContext } from '../types/index.js';
+import type { ProtocolMatch } from '../context/protocol-context.js';
+import { coerceStringArray } from '../utils/coerce.js';
+import { buildProtocolClaimContextBlock } from '../context/hunter-preamble.js';
 
 export interface HunterPayload {
   prompt: string;
   cacheablePrefix: string;
   variableTail: string;
+}
+
+/** Render the assignment authored for one hunter in the matched protocol profile. */
+export function buildProfileHunterAssignmentSegment(
+  hunterType: HunterType,
+  match: ProtocolMatch | null | undefined,
+): string {
+  const aliases = hunterType === 'chain-hunter' || hunterType === 'path-hunter'
+    ? new Set(['chain-hunter', 'path-hunter'])
+    : new Set([hunterType]);
+  const assignments = (match?.entry.hunterAssignments ?? []).filter((assignment) =>
+    aliases.has(assignment.hunter),
+  );
+  if (assignments.length === 0) return '';
+
+  const lines = ['<profile_hunter_assignment>'];
+  for (const assignment of assignments) {
+    const goal = assignment.goal ?? assignment.focus ?? '';
+    lines.push(`  <hunter>${escapeXml(assignment.hunter)}</hunter>`);
+    if (goal) lines.push(`  <goal>${escapeXml(goal)}</goal>`);
+    const inputs = coerceStringArray(assignment.playbookInputs);
+    if (inputs.length > 0) {
+      lines.push(`  <playbook_inputs>${inputs.map(escapeXml).join(' | ')}</playbook_inputs>`);
+    }
+    const passes = coerceStringArray(assignment.passes);
+    if (passes.length > 0) {
+      lines.push(`  <required_passes>${passes.map(escapeXml).join(' | ')}</required_passes>`);
+    }
+  }
+  lines.push('</profile_hunter_assignment>');
+  return lines.join('\n');
 }
 
 export const RELATIONAL_UNAVAILABLE_DIRECTIVE =
@@ -254,7 +288,19 @@ Required output shape:
       "probeType": "optional unit | fuzz | invariant | fork | live-runtime | manual | static",
       "runtimeDependency": "optional external runtime needed for validation",
       "severityRationale": "optional severity and downgrade reasoning",
-      "duplicateRisk": "optional known-report/scope-overlap risk"
+      "duplicateRisk": "optional known-report/scope-overlap risk",
+      "sourcePremises": [
+        {
+          "kind": "source-span | guard-presence | modifier-presence | declaration-value | call-edge | state-access",
+          "file": "exact scoped source path",
+          "line": 123,
+          "endLine": 130,
+          "subject": "function, declaration, guard token, state variable, or caller",
+          "expectation": "present | absent | equals | read | write",
+          "expectedValue": "required for declaration-value and call-edge",
+          "snippet": "exact bounded source substring"
+        }
+      ]
     }
   ]
 }
@@ -266,6 +312,8 @@ Optional fields only when they materially improve exploitability:
 - exploitPath
 - candidate.rootCause / invariant / actor / controlledVariables / impactAsset
 - candidate.falsificationCondition / probeType / runtimeDependency / severityRationale / duplicateRisk
+
+Every candidate MUST include at least one sourcePremise. Bind the claimed fact to an exact file/span and snippet. Use guard/modifier/declaration/call/state premise kinds when the claim depends on that fact; do not use prose as a substitute for a machine-checkable premise.
 
 If there are no valid findings, still preserve concrete near-misses in candidates.
 If there are no findings and no candidates, return exactly:
@@ -441,7 +489,7 @@ function stringList(value: unknown): string[] {
 
 export function formatDeploymentFrontier(context: AuditContext): string {
   const entry = context.protocolMatch?.entry as
-    | { deployedVsRepo?: { results?: unknown[] }; eligibleFrontier?: { note?: unknown; leads?: unknown[] } }
+    | { deployedVsRepo?: { results?: unknown[] }; eligibleFrontier?: { note?: unknown; status?: unknown; leads?: unknown[] } }
     | undefined;
   const dvr = entry?.deployedVsRepo;
   const frontier = entry?.eligibleFrontier;
@@ -450,10 +498,14 @@ export function formatDeploymentFrontier(context: AuditContext): string {
     parts.push(`  <deployed_vs_repo>\n${dvr.results.slice(0, 8).map((r) => `    - ${escapeXml(r)}`).join('\n')}\n  </deployed_vs_repo>`);
   }
   if (Array.isArray(frontier?.leads) && frontier.leads.length > 0) {
-    parts.push(`  <eligible_frontier note="${escapeXml(frontier.note)}">\n${frontier.leads.slice(0, 8).map((l) => `    - ${escapeXml(l)}`).join('\n')}\n  </eligible_frontier>`);
+    parts.push(`  <eligible_frontier status="${escapeXml(frontier.status)}" note="${escapeXml(frontier.note)}">\n${frontier.leads.slice(0, 8).map((l) => `    - ${escapeXml(l)}`).join('\n')}\n  </eligible_frontier>`);
   }
   if (parts.length === 0) return '';
-  return `<deployment_frontier note="Audit the LIVE deployed code. These are deployed-vs-repo drift facts + the eligible frontier where a stale-but-live bounty leaks (often on-chain). Do not re-derive already-swept ground.">
+  const liveDeploymentEstablished = Array.isArray(dvr?.results) && dvr.results.length > 0;
+  const note = liveDeploymentEstablished
+    ? 'Deployed-vs-repository evidence is present. Audit only the explicitly identified deployed code and do not infer deployment for other artifacts.'
+    : 'Deployment is not established. Treat this as a pre-deployment or eligibility frontier and do not describe repository code as live.';
+  return `<deployment_frontier note="${note}">
 ${parts.join('\n')}
 </deployment_frontier>`;
 }
@@ -473,6 +525,10 @@ export function buildHunterPayload(
     : [];
 
   const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
+  const profileHunterAssignment = buildProfileHunterAssignmentSegment(
+    hunterType,
+    context.protocolMatch,
+  );
   const evidenceCorpus = formatEvidenceCorpus(context, hunterType, codeContent);
   const invariantTargets = formatInvariantTargets(context);
 
@@ -501,6 +557,7 @@ export function buildHunterPayload(
   <rationale>${hunterIntent.rationale.join(' | ')}</rationale>
 </hunter_surface_intent>`
       : '',
+    profileHunterAssignment,
     context.protocolMatch
       ? `<protocol_context>
   <protocol>${context.protocolMatch.entry.displayName}</protocol>
@@ -511,6 +568,7 @@ export function buildHunterPayload(
   <runtime_signals>${(context.protocolRuntimeSignals ?? []).join(' | ')}</runtime_signals>
 </protocol_context>`
       : '',
+    context.protocolMatch ? buildProtocolClaimContextBlock(context.protocolMatch) : '',
     invariantTargets || '',
     formatGuardAsymmetry(context),
     formatLiabilityOmission(context),

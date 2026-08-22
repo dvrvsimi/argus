@@ -123,6 +123,72 @@ export interface FixRegressionCheckEntry {
   falsifiesIf?: ProfileStringList;
 }
 
+export interface ProtocolClaimSource {
+  kind: 'audit-report' | 'release-changelog' | 'architecture-decision-record' |
+    'security-advisory' | 'project-documentation' | 'source-code';
+  reference: string;
+  pinnedRevision?: string;
+  release?: string;
+  date?: string;
+}
+
+export interface KnownIssueClaimEntry {
+  id: string;
+  title: string;
+  claim: string;
+  status: 'fixed' | 'acknowledged' | 'open' | 'unknown';
+  source: ProtocolClaimSource;
+  affectedSurfaces: string[];
+  auditTreatment: string;
+  fixedIn?: string;
+  applicability?: string;
+  regressionChecks?: string[];
+}
+
+export interface IntendedDesignClaimEntry {
+  id: string;
+  title: string;
+  claim: string;
+  status: 'accepted' | 'draft' | 'superseded' | 'unknown';
+  source: ProtocolClaimSource;
+  affectedSurfaces: string[];
+  auditTreatment: string;
+  applicability?: string;
+  verifyAgainst?: string[];
+}
+
+export interface PriorAuditCorpusEntry {
+  status: 'available' | 'partial' | 'not-publicly-released' | 'unknown';
+  asOf: string;
+  limitation: string;
+  sourcesChecked: Array<{ reference: string; result: string }>;
+}
+
+export interface ProtocolProgramContext {
+  platform: string;
+  programUrl: string;
+  acquiredAt: string;
+  asset: {
+    identifier: string;
+    assetType: string;
+    eligibleForSubmission: boolean;
+    eligibleForBounty: boolean;
+    maxSeverity: 'none' | 'low' | 'medium' | 'high' | 'critical';
+  };
+  attackerModel: string[];
+  validationBoundary: string[];
+  policySources: Array<{
+    kind: 'asset-scope' | 'campaign-policy' | 'program-policy';
+    reference: string;
+    priority: number;
+    appliesTo: string;
+    sha256?: string;
+  }>;
+  conflictRule: string;
+  /** Program/audit prose cannot override behavior in the pinned source. */
+  behaviorClaimPrecedence: 'pinned-source';
+}
+
 export interface CriticalBugPatternEntry {
   pattern: string;
   whyCritical: string;
@@ -134,7 +200,9 @@ export interface CriticalBugPatternEntry {
 
 export interface HunterAssignmentEntry {
   hunter: string;
-  goal: string;
+  goal?: string;
+  /** Legacy name retained for existing curated profiles. */
+  focus?: string;
   /** Authored as string[] OR a single delimited string — coerce on read. */
   playbookInputs?: ProfileStringList;
   passes?: ProfileStringList;
@@ -190,6 +258,14 @@ export interface ProtocolEntry {
    * to typed rules is incremental — see src/types/notabug-rule.ts.
    */
   notABugRules?: import('../types/notabug-rule.js').NotABugRule[];
+  /** Explicit availability statement for prior third-party audit material. */
+  priorAuditCorpus?: PriorAuditCorpusEntry;
+  /** Source-pinned audit-program rules and authorization boundary. */
+  programContext?: ProtocolProgramContext;
+  /** Sourced disclosed defects; never interpreted as blanket design exclusions. */
+  knownIssueClaims?: KnownIssueClaimEntry[];
+  /** Sourced design intent with authority/status and explicit verification treatment. */
+  intendedDesignClaims?: IntendedDesignClaimEntry[];
   /**
    * Optional explicit Immunefi slug (e.g. "example-protocol", "ens", "ethena").
    * If absent, the loader derives it from `bountyMeta.program` URL.
@@ -461,6 +537,12 @@ function scoreSignalList(
   return { hits, total: signals.length * weight };
 }
 
+function dependencySignalMatches(signal: string, dependency: string): boolean {
+  const expected = signal.trim().toLowerCase();
+  const observed = dependency.trim().toLowerCase();
+  return observed === expected || observed.startsWith(`${expected}@`) || observed.endsWith(`/${expected}`);
+}
+
 /**
  * Score grouped signals: each sub-array is scored independently against the
  * blob, and the BEST group's { hits, total } is returned.  This prevents
@@ -519,9 +601,12 @@ function scoreMatch(entry: ProtocolEntry, ctx: DeterministicContext): number {
 
   // Dep matches (weighted higher — imports are strong signals)
   if (fp.deps && fp.deps.length > 0) {
-    const r = scoreSignalList(fp.deps, blob, 2);
-    hits += r.hits;
-    total += r.total;
+    total += fp.deps.length * 2;
+    for (const dependencySignal of fp.deps) {
+      if (ctx.dependencies.some((dependency) => dependencySignalMatches(dependencySignal, dependency))) {
+        hits += 2;
+      }
+    }
   }
 
   // Symbol matches (medium weight) — prefer groups if available
@@ -677,7 +762,7 @@ export async function matchProtocol(
     entry = scored[0].entry;
     confidence = scored[0].score;
     const fpDeps = (entry.fingerprint.deps || []).filter((d) =>
-      ctx.dependencies.some((dep) => dep.toLowerCase().includes(d.toLowerCase())),
+      ctx.dependencies.some((dep) => dependencySignalMatches(d, dep)),
     );
     matchReason = `Matched ${entry.id} via fingerprint score ${confidence.toFixed(2)}${
       fpDeps.length > 0 ? ` (deps: ${fpDeps.slice(0, 3).join(', ')})` : ''

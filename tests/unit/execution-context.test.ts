@@ -1,5 +1,5 @@
 import { existsSync, statSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { sanitizedTargetEnv } from '../../src/utils/child-env.js';
 import {
@@ -7,6 +7,11 @@ import {
   type TargetExecutionContext,
 } from '../../src/utils/execution-context.js';
 import { redactSecrets, SecretValue } from '../../src/utils/secrets.js';
+import type {
+  TargetSandboxBackend,
+  TargetSandboxRequest,
+  TargetSandboxResult,
+} from '../../src/inspection/target-sandbox.js';
 
 const ambient: NodeJS.ProcessEnv = {
   PATH: '/tools/bin',
@@ -35,6 +40,16 @@ const ambient: NodeJS.ProcessEnv = {
   RUSTC: '/host/bin/rustc',
   RUSTFLAGS: '-C linker=/host/bin/linker',
 };
+
+function sandboxRequest(): TargetSandboxRequest {
+  const identity = { expectedSha256: 'a'.repeat(64), verifySha256: async () => 'a'.repeat(64) };
+  return {
+    runner: 'foundry', command: '/bin/forge', args: ['build', '--offline'],
+    targetRoot: '/sealed/target', harnessRoot: '/sealed/harness', buildRoot: '/sealed/build',
+    scratchRoot: '/sealed/scratch', evidenceRoot: '/sealed/evidence', cwd: '/sealed/harness',
+    targetIdentity: identity, harnessIdentity: identity,
+  };
+}
 
 async function withContext(
   fn: (ctx: TargetExecutionContext) => void | Promise<void>,
@@ -169,6 +184,34 @@ describe('TargetExecutionContext', () => {
     await ctx[Symbol.asyncDispose]();
     expect(existsSync(root)).toBe(false);
     expect(() => ctx.envFor('foundry')).toThrow(/disposed/);
+    await expect(ctx.run(sandboxRequest())).rejects.toThrow(/disposed/);
+  });
+
+  it('fails closed when no sandbox backend was injected', async () => {
+    await withContext(async (ctx) => {
+      expect(ctx.sandboxAvailable).toBe(false);
+      await expect(ctx.run(sandboxRequest())).rejects.toMatchObject({
+        code: 'TARGET_SANDBOX_UNAVAILABLE',
+      });
+    });
+  });
+
+  it('delegates fully bound requests to the injected sandbox without a direct fallback', async () => {
+    const expected = { sandboxed: true, status: 'ok' } as unknown as TargetSandboxResult;
+    const run = vi.fn<(request: TargetSandboxRequest) => Promise<TargetSandboxResult>>(async () => expected);
+    const backend: TargetSandboxBackend = { platform: 'darwin-sandbox-exec', run };
+    const ctx = await createTargetExecutionContext(ambient, { sandboxBackend: backend });
+    try {
+      expect(ctx.sandboxAvailable).toBe(true);
+      await expect(ctx.run(sandboxRequest())).resolves.toBe(expected);
+      expect(run).toHaveBeenCalledOnce();
+      const delegated = run.mock.calls[0]?.[0];
+      expect(delegated?.command).toBe('/bin/forge');
+      expect(delegated?.env?.HOME).toBe(ctx.homeDir);
+      expect(delegated?.env).not.toHaveProperty('GITHUB_TOKEN');
+    } finally {
+      await ctx.dispose();
+    }
   });
 
   it('disposal succeeds even when a writable root was removed underneath', async () => {

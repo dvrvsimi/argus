@@ -6,6 +6,7 @@
  * when Argus is launched inside a Codex environment.
  */
 
+import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
@@ -21,6 +22,8 @@ import type {
 import {
   joinCacheableUserPrompt,
   normalizeSchemaForCodex as normalizeSchemaForCodexShared,
+  observeProviderRequest,
+  providerCorrelationAttributes,
 } from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
 import { isPolicyRefusalReason, isPolicyRefusalStopReason, isPolicyRefusalText } from './refusal.js';
@@ -298,23 +301,30 @@ export function normalizeSchemaForCodex(schema: Record<string, unknown>): Record
   return normalizeSchemaForCodexShared(schema);
 }
 
-function getTimeoutMs(callName: string): number {
+export function codexTimeoutMsForCall(callName: string): number {
   const envOverride = Number(process.env.ARGUS_CODEX_TIMEOUT_MS);
   if (Number.isFinite(envOverride) && envOverride >= 0) return envOverride;
 
-  void callName;
-  // Match the longest provider ceiling used by the other adapters. A hung
-  // `codex exec` must not hold the entire audit open indefinitely; operators
-  // can still set 0 explicitly for an intentionally unbounded local run.
-  return 30 * 60_000;
+  const lower = callName.toLowerCase();
+  if (lower.includes('_meta_') || lower.startsWith('falsify_') || lower.includes('valid')) {
+    return 15 * 60_000;
+  }
+  return 10 * 60_000;
 }
 
-function getIdleTimeoutMs(callName: string): number {
+export function codexIdleTimeoutMsForCall(callName: string): number {
   const envOverride = Number(process.env.ARGUS_CODEX_IDLE_TIMEOUT_MS);
   if (Number.isFinite(envOverride) && envOverride >= 0) return envOverride;
 
   void callName;
-  return 0;
+  return 6 * 60_000;
+}
+
+function diagnosticDigest(value: string): { sha256: string; bytes: number } {
+  return {
+    sha256: createHash('sha256').update(value, 'utf8').digest('hex'),
+    bytes: Buffer.byteLength(value, 'utf8'),
+  };
 }
 
 export function shouldTerminateCodexForIdle(
@@ -329,13 +339,6 @@ export function shouldTerminateCodexForIdle(
   // the model is reasoning or finalizing after repository inspection. Treat the
   // idle timeout as a startup/no-output guard when explicitly configured.
   return state.progressEvents === 0 && state.startedItems === 0 && state.completedItems === 0;
-}
-
-function getRetryLimit(): number {
-  // ProviderCallRunner owns the retry budget. Keeping this function at zero
-  // preserves the adapter's loop shape without hiding CLI invocations from
-  // the audit-scoped physical-attempt ledger.
-  return 0;
 }
 
 function mapEffortForCodex(effort: ModelCallOptions['effort']): 'low' | 'medium' | 'high' | 'xhigh' | null {
@@ -875,6 +878,13 @@ async function invokeCodexAttempt(
       env: sanitizedCodexEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    let externallyAborted = false;
+    const abortChild = () => {
+      externallyAborted = true;
+      child.kill('SIGTERM');
+    };
+    if (options.signal?.aborted) abortChild();
+    else options.signal?.addEventListener('abort', abortChild, { once: true });
 
     let stdout = '';
     let stderr = '';
@@ -898,8 +908,8 @@ async function invokeCodexAttempt(
       lastAgentMessageText: null,
     };
 
-    const timeoutMs = getTimeoutMs(options.callName);
-    const idleTimeoutMs = getIdleTimeoutMs(options.callName);
+    const timeoutMs = codexTimeoutMsForCall(options.callName);
+    const idleTimeoutMs = codexIdleTimeoutMsForCall(options.callName);
     const timeoutHandle = timeoutMs > 0
       ? setTimeout(() => {
           timedOut = true;
@@ -944,6 +954,7 @@ async function invokeCodexAttempt(
 
     const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
       child.once('error', (error) => {
+        options.signal?.removeEventListener('abort', abortChild);
         if (timeoutHandle) clearTimeout(timeoutHandle);
         if (idleTimeoutHandle) clearInterval(idleTimeoutHandle);
         reject(new CodexInvocationError(
@@ -960,6 +971,7 @@ async function invokeCodexAttempt(
       });
 
       child.once('close', (code, signal) => {
+        options.signal?.removeEventListener('abort', abortChild);
         if (timeoutHandle) clearTimeout(timeoutHandle);
         if (idleTimeoutHandle) clearInterval(idleTimeoutHandle);
         resolve({ code, signal });
@@ -970,6 +982,12 @@ async function invokeCodexAttempt(
 
     if (stdoutRemainder.trim()) {
       maybeParseProgressLine(stdoutRemainder, options, progressState);
+    }
+
+    if (externallyAborted) {
+      throw Object.assign(new Error(`[Codex] ${options.callName} aborted by caller`), {
+        name: 'AbortError',
+      });
     }
 
     if (timedOut) {
@@ -1013,8 +1031,8 @@ async function invokeCodexAttempt(
     });
 
     if (exit.code !== 0) {
-      const stdoutTail = stdout.trim().slice(-4_000);
-      const stderrTail = stderr.trim().slice(-4_000);
+      const stdoutDigest = diagnosticDigest(stdout);
+      const stderrDigest = diagnosticDigest(stderr);
       let salvageError: string | undefined;
 
       // A provider refusal is authoritative. Do not recover an earlier agent
@@ -1038,9 +1056,11 @@ async function invokeCodexAttempt(
               args,
               nativeRepoInspection,
               schemaMode: Boolean(schema),
-              stdoutTail,
-              stderrTail,
+              stdoutDigest,
+              stderrDigest,
               progressEvents: progressState.progressEvents,
+              hadPartialOutput: Boolean(progressState.lastAgentMessageText || progressState.outputTokens > 0),
+              stopReason: progressState.stopReason,
               providerStatus: 'refusal',
             },
           },
@@ -1092,9 +1112,10 @@ async function invokeCodexAttempt(
             args,
             nativeRepoInspection,
             schemaMode: Boolean(schema),
-            stdoutTail,
-            stderrTail,
+            stdoutDigest,
+            stderrDigest,
             progressEvents: progressState.progressEvents,
+            hadPartialOutput: Boolean(progressState.lastAgentMessageText || progressState.outputTokens > 0),
             providerStatus: progressState.providerStatus,
             ...(salvageError ? { salvageError } : {}),
           },
@@ -1151,7 +1172,8 @@ async function invokeCodexAttempt(
             diagnostics: {
               nativeRepoInspection,
               schemaMode: true,
-              rawPreview: rawText.slice(0, 500),
+              rawOutputDigest: diagnosticDigest(rawText),
+              hadPartialOutput: rawText.length > 0,
             },
             cause: error,
           },
@@ -1262,35 +1284,31 @@ export class CodexProvider implements ModelProvider {
       const schema = options.outputSchema ??
         (shouldWrapWithToolProtocol(options) ? buildToolProtocolSchema(options) : undefined);
 
-      const retryableKinds: CodexFailureKind[] = [];
-      let timeoutOccurred = false;
-      let lastError: unknown;
-      let attemptResult: CodexAttemptResult | null = null;
-      const maxAttempts = 1 + getRetryLimit();
-
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-          attemptResult = await invokeCodexAttempt(
+      // Exactly one CLI subprocess per adapter invocation. The CLI does not
+      // expose the lifecycle of any internal API requests, so the session is
+      // explicitly marked opaque and runner-level retries remain authoritative.
+      const attemptResult = await observeProviderRequest(
+        options,
+        {
+          operation: 'codex.exec',
+          visibility: 'opaque-cli-session',
+          opacityReason: 'Codex CLI does not expose per-wire request lifecycle callbacks',
+        },
+        () => invokeCodexAttempt(
             options,
             prompt,
             schema,
             nativeRepoInspection,
-            attempt,
-          );
-          break;
-        } catch (error) {
-          lastError = error;
-          if (!(error instanceof CodexInvocationError) || !error.retryable || attempt >= maxAttempts) {
-            throw error;
-          }
-          retryableKinds.push(error.kind);
-          timeoutOccurred ||= error.kind === 'timeout';
-        }
-      }
-
-      if (!attemptResult) {
-        throw lastError instanceof Error ? lastError : new Error(String(lastError));
-      }
+            1,
+          ),
+        (value) => ({
+          usage: {
+            input_tokens: value.metadata.inputTokens,
+            output_tokens: value.metadata.outputTokens,
+            cache_read_input_tokens: value.metadata.cachedInputTokens,
+          },
+        }),
+      );
 
       let text = attemptResult.rawText.trim();
       let toolCalls: ToolCallRecord[] = [];
@@ -1308,10 +1326,11 @@ export class CodexProvider implements ModelProvider {
             `[Codex] ${options.callName} returned tool output that failed JSON parsing`,
             {
               kind: 'output_parse_failure',
-              attempt: 1 + retryableKinds.length,
+              attempt: 1,
               retryable: false,
               diagnostics: {
-                rawPreview: text.slice(0, 500),
+                rawOutputDigest: diagnosticDigest(text),
+                hadPartialOutput: text.length > 0,
                 nativeRepoInspection,
                 schemaMode: Boolean(schema),
               },
@@ -1323,10 +1342,10 @@ export class CodexProvider implements ModelProvider {
       const durationMs = Date.now() - startMs;
       const metadata: CodexExecutionMetadata = {
         ...attemptResult.metadata,
-        retries: retryableKinds.length,
-        attempts: 1 + retryableKinds.length,
-        timeoutOccurred,
-        retriedKinds: retryableKinds,
+        retries: 0,
+        attempts: 1,
+        timeoutOccurred: false,
+        retriedKinds: [],
       };
 
       const result: ModelCallResult = {
@@ -1348,6 +1367,7 @@ export class CodexProvider implements ModelProvider {
 
       if (spanId && tracer) {
         tracer.endSpan(spanId, {
+          ...providerCorrelationAttributes(options),
           model: options.model,
           provider: 'codex',
           effort: options.effort,
@@ -1370,7 +1390,10 @@ export class CodexProvider implements ModelProvider {
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       if (spanId && tracer) {
-        tracer.endSpan(spanId, { error: errorMsg });
+        tracer.endSpan(spanId, {
+          ...providerCorrelationAttributes(options),
+          error: errorMsg,
+        });
       }
       // Roadmap §2.1: thrown errors carry the typed classification.
       throw attachProviderFailure(err, this.classifyError(err, options.model));
@@ -1413,6 +1436,18 @@ export class CodexProvider implements ModelProvider {
           kind === 'policy_refusal' ? false : err.retryable,
         fallbackEligible: providerFailureKindDefaults(kind).fallbackEligible,
         rawProviderStatus,
+        rawStopReason:
+          typeof err.diagnostics.stopReason === 'string'
+            ? err.diagnostics.stopReason
+            : null,
+        terminationStage:
+          err.kind === 'output_parse_failure'
+            ? 'terminal_validation'
+            : err.diagnostics.hadPartialOutput === true
+              ? 'after_partial_output'
+              : err.diagnostics.progressEvents === 0 || err.diagnostics.hadPartialOutput === false
+                ? 'before_output'
+                : 'unknown',
         diagnostics: redactDiagnostics(err.diagnostics),
       };
     }

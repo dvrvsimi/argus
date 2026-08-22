@@ -802,6 +802,26 @@ describe('runRelationalPipeline', () => {
 // ─── Hunter registry — chain-hunter replaces path-hunter ────────────────────
 
 describe('hunter registry — chain-hunter integration', () => {
+  it('keeps profile-required hunters in EVM default mode', () => {
+    const configs = resolveHunters(['accounting-invariants', 'precision-boundaries'], 'evm', 'default');
+    expect(configs.map((config) => config.type)).toEqual(expect.arrayContaining([
+      'accounting-invariants',
+      'precision-boundaries',
+    ]));
+  });
+
+  it('honors ARGUS_SLOT_GRAPH_OFF even when slot-graph was explicitly merged', () => {
+    const previous = process.env.ARGUS_SLOT_GRAPH_OFF;
+    try {
+      process.env.ARGUS_SLOT_GRAPH_OFF = '1';
+      const configs = resolveHunters(['slot-graph', 'reentrancy'], 'evm', 'default');
+      expect(configs.some((config) => config.type === 'slot-graph')).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.ARGUS_SLOT_GRAPH_OFF;
+      else process.env.ARGUS_SLOT_GRAPH_OFF = previous;
+    }
+  });
+
   it('registers chain-hunter as a meta hunter', () => {
     const configs = resolveHunters(['chain-hunter'], 'evm', 'strict');
     expect(configs.length).toBe(1);

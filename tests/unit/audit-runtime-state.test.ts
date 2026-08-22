@@ -96,6 +96,29 @@ describe('per-audit async runtime state', () => {
     }
   });
 
+  it('uses K3 256k for smaller Kimi Code lanes without role flags', async () => {
+    const previousCodeKey = process.env.KIMI_CODE_API_KEY;
+    const previousPlatformKey = process.env.MOONSHOT_API_KEY;
+    try {
+      process.env.KIMI_CODE_API_KEY = 'membership-secret';
+      delete process.env.MOONSHOT_API_KEY;
+      await runWithAuditRuntimeState({ auditId: 'audit-kimi-models', routerEnabled: true }, async () => {
+        getRouter({ defaultProvider: 'kimi' });
+        expect(resolveModelForRole('recon')).toBe('k3-256k');
+        expect(resolveModelForRole('hunter')).toBe('k3-256k');
+        expect(resolveModelForRole('validator')).toBe('k3-256k');
+        expect(resolveModelForRole('hunter_adversarial')).toBe('k3');
+        expect(resolveModelForRole('meta_hunter')).toBe('k3');
+        expect(resolveModelForRole('falsifier')).toBe('k3');
+      });
+    } finally {
+      if (previousCodeKey === undefined) delete process.env.KIMI_CODE_API_KEY;
+      else process.env.KIMI_CODE_API_KEY = previousCodeKey;
+      if (previousPlatformKey === undefined) delete process.env.MOONSHOT_API_KEY;
+      else process.env.MOONSHOT_API_KEY = previousPlatformKey;
+    }
+  });
+
   it('resolves adversarial models from the meta-hunter provider override', async () => {
     const previousAdversarial = process.env.ARGUS_HUNTER_ADVERSARIAL_MODEL;
     const previousGlobal = process.env.ARGUS_MODEL;

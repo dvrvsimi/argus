@@ -73,6 +73,21 @@ function declaration(partial: Partial<ScopeDeclaration>): ScopeDeclaration {
 // ─── resolveScopeDeclaration: the single pipeline ───────────────────────────
 
 describe('resolveScopeDeclaration', () => {
+  it('expands patterns only against a broker-supplied inventory when provided', async () => {
+    const root = await freshRepo('sealed-inventory');
+    await write(join(root, 'src', 'Allowed.sol'), 'contract Allowed {}');
+    await write(join(root, 'src', 'Undeclared.sol'), 'contract Undeclared {}');
+
+    const resolved = await resolveScopeDeclaration(root, declaration({
+      includes: ['src/**/*.sol'],
+    }), {
+      availableFiles: new Set(['src/Allowed.sol']),
+    });
+
+    expect(resolved.primaryFiles).toEqual(['src/Allowed.sol']);
+    expect(resolved.primaryFiles).not.toContain('src/Undeclared.sol');
+  });
+
   it('expands includes, subtracts expanded excludes, classifies docs/config as evidence', async () => {
     const root = await freshRepo('basic');
     await write(join(root, 'src', 'A.sol'), 'contract A {}');

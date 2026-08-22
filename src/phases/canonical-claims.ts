@@ -469,10 +469,10 @@ export function claimFingerprintForFinding(finding: FindingV2): ClaimFingerprint
     invariantId: finding.invariantTargetId,
     sinkKey: normalizeKey(finding.invariantTarget ?? finding.hunterExploitPath?.sinkOperation),
     rootCauseKey: normalizeKey(finding.brokenAssumption),
-    // Findings carry no structured actor/asset fields; undefined keys are
-    // compatible with anything, so candidate-side actors never veto here.
+    // Findings still carry no structured actor field. Affected assets are
+    // optional for compatibility, but when present participate in identity.
     actorKey: undefined,
-    assetKey: undefined,
+    assetKey: normalizeKey(finding.affectedAsset?.identifier ?? finding.affectedAsset?.address ?? finding.affectedAsset?.name),
     semanticTokens: claimSemanticTokens([
       finding.rootCauseKey,
       finding.brokenAssumption,

@@ -8,6 +8,7 @@ import type { ChainType, FileContent, Framework } from '../types/index.js';
 import {
   runInvariantExecutionProbes,
   runRepositoryExecutionProbe,
+  type SandboxExecutionHarness,
   type ExecutionProbeResult,
   type InvariantExecutionProbeRun,
 } from '../verify/execution.js';
@@ -30,6 +31,8 @@ export interface VerificationPreflightInput {
   allowTargetExecution?: boolean;
   /** Audit-scoped execution context (roadmap §3.1) for probe subprocesses. */
   executionContext?: TargetExecutionContext;
+  /** Full broker/harness/root binding required before any target-derived process runs. */
+  sandboxHarness?: SandboxExecutionHarness;
   accessPolicy?: RepositoryAccessPolicy | null;
   logger?: (message: string) => void;
 }
@@ -61,6 +64,7 @@ export async function runVerificationPreflight(
       input.framework,
       input.allowTargetExecution,
       input.executionContext,
+      input.sandboxHarness,
     );
     log(input, `[EXEC] ${executionProbe.tool}: ${executionProbe.status}${executionProbe.reason ? ` (${executionProbe.reason})` : ''}`);
 
@@ -76,6 +80,7 @@ export async function runVerificationPreflight(
         allRepoFiles: input.allRepoFiles,
         allowTargetExecution: input.allowTargetExecution,
         executionContext: input.executionContext,
+        sandboxHarness: input.sandboxHarness,
         accessPolicy: input.accessPolicy,
       },
     );

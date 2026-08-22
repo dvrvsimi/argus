@@ -1,9 +1,17 @@
 import { mkdir, mkdtemp, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { runInvariantExecutionProbes, selectExecutableInvariantProbePlans } from '../../src/verify/execution.js';
+import {
+  isProofGradeSandboxBinding,
+  classifyProbeFailure,
+  runInvariantExecutionProbes,
+  selectExecutableInvariantProbePlans,
+  verifyInvariantProbeExecution,
+  type ExecutionProbeResult,
+  type SandboxExecutionHarness,
+} from '../../src/verify/execution.js';
 import type { ProtocolMatch } from '../../src/context/protocol-context.js';
 import type { InvariantProbePlan } from '../../src/invariants/probe-planner.js';
 import type { InvariantTarget } from '../../src/invariants/targets.js';
@@ -11,6 +19,7 @@ import { createTargetExecutionContext } from '../../src/utils/execution-context.
 import { planInvariantProbes } from '../../src/invariants/probe-planner.js';
 import { buildRepositoryAccessPolicy } from '../../src/context/repository-access-policy.js';
 import { SecretValue } from '../../src/utils/secrets.js';
+import type { TargetSandboxBackend, TargetSandboxResult } from '../../src/inspection/target-sandbox.js';
 
 const target: InvariantTarget = {
   id: 'protocol-reward-conservation-1',
@@ -25,6 +34,42 @@ const target: InvariantTarget = {
   expectedProbeType: 'invariant',
   breakSignals: ['accounting-drift'],
 };
+
+it('accepts hash-bound macOS system files whose inode exceeds the safe-integer range', () => {
+  const hash = 'a'.repeat(64);
+  const roots = ['target', 'harness', 'build', 'scratch', 'evidence'] as const;
+  expect(isProofGradeSandboxBinding({
+    expectedTargetSha256: hash,
+    targetHashBefore: hash,
+    targetHashAfter: hash,
+    expectedHarnessSha256: hash,
+    harnessHashBefore: hash,
+    harnessHashAfter: hash,
+    executableSha256: hash,
+    invocationSha256: hash,
+    environmentSha256: hash,
+    profileSha256: hash,
+    expectedToolchain: [
+      { path: '/tool/forge', sha256: hash },
+      { path: '/tool/solc', sha256: hash },
+    ],
+    rootManifest: roots.map((role, index) => ({
+      role,
+      path: `/root/${role}`,
+      dev: 1,
+      ino: index === 0 ? Number.MAX_SAFE_INTEGER + 2 : index + 1,
+    })),
+    toolchainManifest: [
+      { path: '/tool/forge', sha256: hash, dev: 1, ino: 2 },
+      { path: '/tool/solc', sha256: hash, dev: 1, ino: 3 },
+    ],
+    profileDependencyManifest: [
+      { path: '/System/profile.sb', sha256: hash, dev: 1, ino: Number.MAX_SAFE_INTEGER + 2 },
+    ],
+    evidence: [{ path: '/evidence/stdout', media: 'stdout', sha256: hash, bytes: 1 }],
+    diagnostic: 'complete',
+  })).toBe(true);
+});
 
 function match(command: string[]): ProtocolMatch {
   return {
@@ -55,6 +100,89 @@ function match(command: string[]): ProtocolMatch {
 }
 
 describe('invariant execution probes', () => {
+  it('classifies a successful Forge process that selected no tests as no work', () => {
+    expect(classifyProbeFailure({
+      status: 'passed',
+      stdout: 'No tests found in project!',
+      stderr: '',
+    })).toBe('no-test-work');
+  });
+
+  it('fails a bound Forge probe when the sandbox reports that no tests were selected', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-empty-target-'));
+    const harnessRoot = await mkdtemp(join(tmpdir(), 'argus-probe-empty-harness-'));
+    await mkdir(join(repo, 'test'), { recursive: true });
+    await writeFile(join(repo, 'test', 'Synthetic.t.sol'), 'contract SyntheticTest {}\n');
+    const policy = buildRepositoryAccessPolicy(repo, {
+      primaryFiles: ['contracts/Synthetic.sol'],
+      evidenceFiles: ['test/Synthetic.t.sol'],
+      excludedFiles: [],
+      declaration: {
+        source: 'test', kind: 'caller-globs', platform: 'unknown',
+        includes: [], excludes: [], authoritative: true,
+      },
+      diagnostics: [],
+    }, new Set());
+    const hash = 'a'.repeat(64);
+    const backendRun = vi.fn<TargetSandboxBackend['run']>(async (request): Promise<TargetSandboxResult> => ({
+      status: 'ok', code: 0, signal: null,
+      stdout: 'No tests found in project!', stderr: '',
+      stdoutBytes: 26, stderrBytes: 0,
+      stdoutTruncated: false, stderrTruncated: false, durationMs: 1,
+      sandboxed: true, evidence: [{ path: `${request.evidenceRoot}/stdout`, media: 'stdout', sha256: hash, bytes: 26 }],
+      targetHashBefore: hash, targetHashAfter: hash,
+      harnessHashBefore: hash, harnessHashAfter: hash,
+      executableSha256: hash, profileSha256: hash,
+      invocationSha256: hash, environmentSha256: hash,
+      rootManifest: [
+        { role: 'target', path: request.targetRoot, dev: 1, ino: 1 },
+        { role: 'harness', path: request.harnessRoot, dev: 1, ino: 2 },
+        { role: 'build', path: request.buildRoot, dev: 1, ino: 3 },
+        { role: 'scratch', path: request.scratchRoot, dev: 1, ino: 4 },
+        { role: 'evidence', path: request.evidenceRoot, dev: 1, ino: 5 },
+      ],
+      toolchainManifest: [], profileDependencyManifest: [], diagnostic: 'complete',
+    }));
+    const executionContext = await createTargetExecutionContext(process.env, {
+      sandboxBackend: { platform: 'darwin-sandbox-exec', run: backendRun },
+    });
+    const identity = { expectedSha256: hash, verifySha256: async () => hash };
+    const sandboxHarness: SandboxExecutionHarness = {
+      targetRoot: repo,
+      targetIdentity: identity,
+      harnessRoot,
+      harnessIdentity: identity,
+      foundry: {
+        forgePath: '/tool/forge', forgeSha256: hash,
+        compilerPath: '/tool/solc', compilerSha256: hash,
+      },
+      createRunRoots: async () => {
+        const root = await mkdtemp(join(tmpdir(), 'argus-probe-empty-run-'));
+        const buildRoot = join(root, 'build');
+        const scratchRoot = join(root, 'scratch');
+        const evidenceRoot = join(root, 'evidence');
+        await Promise.all([buildRoot, scratchRoot, evidenceRoot].map((path) => mkdir(path)));
+        return { buildRoot, scratchRoot, evidenceRoot };
+      },
+    };
+    const profile = match(['forge', 'test', '--match-path', 'test/Synthetic.t.sol']);
+
+    try {
+      const run = await runInvariantExecutionProbes(repo, 'evm', [target], profile, {
+        allowTargetExecution: true,
+        executionContext,
+        sandboxHarness,
+        accessPolicy: policy,
+      });
+      const result = run.results.find((item) => item.plan.kind === 'profile-provided');
+      expect(result).toMatchObject({ status: 'failed', failureKind: 'no-test-work' });
+      expect(result?.reason).toContain('no invariant work executed');
+      expect(backendRun).toHaveBeenCalled();
+    } finally {
+      await executionContext.dispose();
+    }
+  });
+
   it('keeps broad scoped profile commands non-executable and binds exact test paths', async () => {
     const repo = await mkdtemp(join(tmpdir(), 'argus-probe-scoped-'));
     await mkdir(join(repo, 'test'), { recursive: true });
@@ -106,7 +234,7 @@ describe('invariant execution probes', () => {
     expect(run.executionSkippedReason).toContain('target execution disabled');
   });
 
-  it('removes provider secrets from explicitly enabled target commands', async () => {
+  it('refuses explicitly enabled target commands without a bound sandbox request', async () => {
     const repo = await mkdtemp(join(tmpdir(), 'argus-probe-env-'));
     const previous = process.env.OPENAI_API_KEY;
     process.env.OPENAI_API_KEY = 'must-not-reach-target';
@@ -118,15 +246,15 @@ describe('invariant execution probes', () => {
         match([process.execPath, '-e', 'console.log(process.env.OPENAI_API_KEY || "redacted")']),
         { allowTargetExecution: true },
       );
-      expect(run.results[0]?.stdout).toContain('redacted');
-      expect(run.results[0]?.stdout).not.toContain('must-not-reach-target');
+      expect(run.results).toHaveLength(0);
+      expect(run.executionSkippedReason).toContain('sandbox backend unavailable');
     } finally {
       if (previous === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = previous;
     }
   });
 
-  it('uses the audit-scoped scratch directory for unknown profile commands', async () => {
+  it('does not treat an environment-only execution context as a sandbox binding', async () => {
     const repo = await mkdtemp(join(tmpdir(), 'argus-probe-scratch-'));
     const executionContext = await createTargetExecutionContext();
     try {
@@ -141,15 +269,33 @@ describe('invariant execution probes', () => {
         ]),
         { allowTargetExecution: true, executionContext },
       );
-      expect(run.results[0]?.stdout.trim()).toBe(
-        [executionContext.tempDir, executionContext.tempDir, executionContext.tempDir].join('|'),
-      );
+      expect(run.results).toHaveLength(0);
+      expect(run.executionSkippedReason).toContain('sandbox backend unavailable');
     } finally {
       await executionContext.dispose();
     }
   });
 
-  it('redacts audit-scoped secrets before probe output leaves the execution boundary', async () => {
+  it('does not call an injected backend when the broker/harness binding is absent', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-unbound-backend-'));
+    const backendRun = vi.fn<TargetSandboxBackend['run']>();
+    const executionContext = await createTargetExecutionContext(process.env, {
+      sandboxBackend: { platform: 'darwin-sandbox-exec', run: backendRun },
+    });
+    try {
+      const run = await runInvariantExecutionProbes(
+        repo, 'evm', [target], match(['forge', 'test', '--match-path', 'test/Synthetic.t.sol']),
+        { allowTargetExecution: true, executionContext },
+      );
+      expect(run.results).toHaveLength(0);
+      expect(run.executionSkippedReason).toContain('broker-bound target identity');
+      expect(backendRun).not.toHaveBeenCalled();
+    } finally {
+      await executionContext.dispose();
+    }
+  });
+
+  it('does not execute a secret-bearing command without a bound sandbox request', async () => {
     const repo = await mkdtemp(join(tmpdir(), 'argus-probe-redaction-'));
     const executionContext = await createTargetExecutionContext();
     const rpcUrl = 'https://rpc.example/v3/private-key';
@@ -164,8 +310,8 @@ describe('invariant execution probes', () => {
         match([process.execPath, '-e', `console.log(${JSON.stringify(rpcUrl)})`]),
         { allowTargetExecution: true, executionContext },
       );
-      expect(run.results[0]?.stdout).toContain('[redacted]');
-      expect(run.results[0]?.stdout).not.toContain('private-key');
+      expect(run.results).toHaveLength(0);
+      expect(run.executionSkippedReason).toContain('sandbox backend unavailable');
     } finally {
       await executionContext.dispose();
     }
@@ -202,7 +348,7 @@ describe('invariant execution probes', () => {
     expect(selected.map((item) => item.id)).toEqual(['profile-solvency-3']);
   });
 
-  it('runs profile-selected probes and maps them back to invariant targets', async () => {
+  it('plans profile-selected probes but does not run them without sandbox bindings', async () => {
     const repo = await mkdtemp(join(tmpdir(), 'argus-probe-'));
     const run = await runInvariantExecutionProbes(
       repo,
@@ -214,13 +360,11 @@ describe('invariant execution probes', () => {
 
     const { results } = run;
     expect(run.plans.some((plan) => plan.kind === 'profile-provided')).toBe(true);
-    expect(results).toHaveLength(1);
-    expect(results[0].status).toBe('passed');
-    expect(results[0].stdout).toContain('reward invariant ok');
-    expect(results[0].targetIds).toContain(target.id);
+    expect(results).toHaveLength(0);
+    expect(run.executionSkippedReason).toContain('sandbox backend unavailable');
   });
 
-  it('records failing invariant probes as failed evidence without throwing', async () => {
+  it('does not manufacture failing evidence when execution is unbound', async () => {
     const repo = await mkdtemp(join(tmpdir(), 'argus-probe-'));
     const { results } = await runInvariantExecutionProbes(
       repo,
@@ -230,9 +374,7 @@ describe('invariant execution probes', () => {
       { allowTargetExecution: true },
     );
 
-    expect(results).toHaveLength(1);
-    expect(results[0].status).toBe('failed');
-    expect(results[0].verification.verdict).toBe('diagnostic');
+    expect(results).toHaveLength(0);
   });
 
   it('requires an explicit test/assertion/binding contract before a red test becomes proof', async () => {
@@ -253,9 +395,12 @@ describe('invariant execution probes', () => {
     const run = await runInvariantExecutionProbes(repo, 'evm', [target], proofMatch, {
       allowTargetExecution: true,
     });
-
-    expect(run.results[0].failureKind).toBe('proof-failure');
-    expect(run.results[0].verification).toMatchObject({
+    const plan = run.plans.find((item) => item.kind === 'profile-provided')!;
+    const verification = verifyInvariantProbeExecution(plan, {
+      tool: 'forge', command: plan.command, status: 'failed', failureKind: 'proof-failure', durationMs: 1,
+      stdout: 'test_reward_conservation ARGUS_ASSERT_SOLVENCY assertion failed', stderr: '',
+    } satisfies ExecutionProbeResult);
+    expect(verification).toMatchObject({
       proofCapable: true,
       identityVerified: true,
       verdict: 'claim-supported',
@@ -280,7 +425,12 @@ describe('invariant execution probes', () => {
     const run = await runInvariantExecutionProbes(repo, 'evm', [target], proofMatch, {
       allowTargetExecution: true,
     });
-    expect(run.results[0].verification).toMatchObject({
+    const plan = run.plans.find((item) => item.kind === 'profile-provided')!;
+    const verification = verifyInvariantProbeExecution(plan, {
+      tool: 'forge', command: plan.command, status: 'failed', failureKind: 'proof-failure', durationMs: 1,
+      stdout: 'test_reward_conservation_extra NOT_ARGUS_ASSERT_SOLVENCY assertion failed', stderr: '',
+    } satisfies ExecutionProbeResult);
+    expect(verification).toMatchObject({
       proofCapable: true,
       identityVerified: false,
       verdict: 'identity-mismatch',

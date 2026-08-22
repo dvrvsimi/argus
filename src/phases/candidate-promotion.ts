@@ -1,6 +1,8 @@
 import type { CandidateV2 } from '../agents/coordinator.js';
+import type { CallGraph } from '../context/deterministic.js';
 import type { AuditContext, FileContent, FindingV2 } from '../types/index.js';
 import { detectSourceNotLoadedSelfAck, runSourceReadGate } from '../verify/source-read-gate.js';
+import { validateSourcePremises } from '../verify/source-premises.js';
 import {
   claimFingerprintsMatch,
   claimFingerprintForFinding,
@@ -97,7 +99,7 @@ export function isPromotableCandidate(candidate: CandidateV2): boolean {
   if (!isImplementationFile(candidate.file)) return false;
   if (isTestLikePath(candidate.file)) return false;
   if (dependsOnMockOrPlaceholderEvidence(candidate)) return false;
-  if (candidate.auditRediscoveryMatch || candidate.notABugRuleMatch) return false;
+  if (candidate.auditRediscoveryMatch) return false;
   if (!['unproven', 'needs-poc', 'needs-context'].includes(candidate.status)) return false;
   if (!['critical', 'high', 'medium'].includes(candidate.severityGuess ?? '')) return false;
   if (!candidate.lines && !candidate.function) return false;
@@ -198,6 +200,12 @@ function promoteCandidateToFinding(
     // its canonical claim id so evidence records (claimHash binding) and the
     // report join back to canonical_claims.
     ...(claim ? { claimId: claim.claimId } : {}),
+    ...(candidate.impactAsset ? {
+      affectedAsset: {
+        name: candidate.impactAsset,
+        chain: context.profile.chain,
+      },
+    } : {}),
     // Roadmap §1.3: provenance resolved at the promotion gate propagates
     // onto the finding so reportability can always be traced back to the
     // scoped corpus role + content hash of the cited file.
@@ -252,6 +260,8 @@ function findingPromotionPathKey(finding: FindingV2): string {
 
 export interface CandidatePromotionResult {
   promoted: FindingV2[];
+  /** Deterministic pre-promotion rejections that were historically log-only. */
+  prePromotionRejections: CandidatePromotionRejection[];
   /**
    * Candidates (promotable or not) whose cited file resolves to the
    * EVIDENCE corpus under a scoped policy. Visible, never promotable —
@@ -283,6 +293,17 @@ export interface CandidatePromotionResult {
   withheldPathCollisionCandidates: CandidateV2[];
 }
 
+export interface CandidatePromotionRejection {
+  candidate: CandidateV2;
+  code:
+    | 'source-self-acknowledged-unread'
+    | 'source-guard-refutation'
+    | 'source-premise-missing'
+    | 'source-premise-contradicted'
+    | 'source-premise-unresolved';
+  reason: string;
+}
+
 export function promoteHighEvidenceCandidates(
   claims: CanonicalDiscoveryClaim[],
   existingFindings: FindingV2[],
@@ -302,6 +323,7 @@ export function promoteHighEvidenceCandidates(
   // deployment-status checks. Catching it here also keeps the candidate
   // ledger honest — self-admitted dead leads no longer inflate the count.
   const droppedBySelfAck: Array<{ candidate: CandidateV2; quote: string }> = [];
+  const prePromotionRejections: CandidatePromotionRejection[] = [];
   const fileContentMap = new Map<string, string>(files.map((f) => [f.path, f.content]));
   // Roadmap §Phase 4 (rework): claims arrive ALREADY canonical with their
   // SourceEvidenceStatus resolved through the PR-1 policy/provenance layer
@@ -342,29 +364,82 @@ export function promoteHighEvidenceCandidates(
       outOfScopeCandidates.push(candidate);
       continue;
     }
+    // Scoped production audits require machine-checkable source premises.
+    // Legacy whole-repo/unit fixtures without provenance remain compatible,
+    // but a resolved scoped candidate cannot promote on prose alone.
+    if (candidate.provenance) {
+      if (!candidate.sourcePremises?.length) {
+        candidate.status = 'needs-context';
+        candidate.promotionReason = 'Scoped candidate has no machine-checkable source premise.';
+        needsContextCandidates.push(candidate);
+        prePromotionRejections.push({
+          candidate,
+          code: 'source-premise-missing',
+          reason: candidate.promotionReason,
+        });
+        continue;
+      }
+      const premiseValidation = validateSourcePremises(
+        candidate.sourcePremises,
+        fileContentMap,
+        context.deterministic?.callGraph as CallGraph | undefined,
+        new Map([[candidate.provenance.path, candidate.provenance.contentHash]]),
+      );
+      candidate.sourcePremiseValidation = premiseValidation;
+      if (premiseValidation.verdict === 'contradicted') {
+        candidate.status = 'falsified';
+        candidate.promotionReason = premiseValidation.results
+          .filter((result) => result.verdict === 'contradicted')
+          .map((result) => result.reason)
+          .join('; ');
+        prePromotionRejections.push({
+          candidate,
+          code: 'source-premise-contradicted',
+          reason: candidate.promotionReason,
+        });
+        continue;
+      }
+      if (premiseValidation.verdict === 'unresolved' || premiseValidation.verdict === 'stale') {
+        candidate.status = 'needs-context';
+        candidate.promotionReason = premiseValidation.results
+          .filter((result) => result.verdict === 'unresolved' || result.verdict === 'stale')
+          .map((result) => result.reason)
+          .join('; ');
+        needsContextCandidates.push(candidate);
+        prePromotionRejections.push({
+          candidate,
+          code: 'source-premise-unresolved',
+          reason: candidate.promotionReason,
+        });
+        continue;
+      }
+    }
     // KNOWN-RISK GATES consult the CLAIM-LEVEL reduction (release-blocker
     // fix), not just the representative: a merged-out contributor's
-    // authoritative notABug/audit-rediscovery match blocks auto-promotion of
-    // the whole claim (roadmap: historical/public rediscovery and
-    // authoritative notABug matches cannot auto-promote when ANY contributor
-    // matches). Blocked claims stay visible with a reason — never silently
-    // dropped.
-    if (candidate.auditRediscoveryMatch || candidate.notABugRuleMatch) {
-      candidate.promotionReason = candidate.auditRediscoveryMatch
-        ? `Not promoted: audit-rediscovery match (${candidate.auditRediscoveryMatch.matchedClass}) — known-risk candidates cannot auto-promote.`
-        : `Not promoted: authoritative not-a-bug rule match (${candidate.notABugRuleMatch?.ruleId}) — known-risk candidates cannot auto-promote.`;
+    // Published rediscoveries remain blocked. A prose/typed not-a-bug match
+    // is context only for material candidates: it must survive the source
+    // premise gate above and proceed to the source-backed falsifier.
+    if (candidate.auditRediscoveryMatch) {
+      candidate.promotionReason =
+        `Not promoted: audit-rediscovery match (${candidate.auditRediscoveryMatch.matchedClass}) — known-risk candidates cannot auto-promote.`;
       continue;
     }
-    if (claim.policy.anyAuthoritativeKnownRisk) {
+    if (claim.policy.knownRiskKinds.includes('audit-rediscovery')) {
       candidate.promotionReason =
         `Withheld: claim-level known risk — contributor(s) ${claim.policy.knownRiskContributorIds.join(', ')} ` +
-        `matched ${claim.policy.knownRiskKinds.join('/')} (roadmap: a known-risk contributor blocks claim auto-promotion).`;
+        `matched audit-rediscovery (a published-root-cause contributor blocks claim auto-promotion).`;
       continue;
     }
     if (!isPromotableCandidate(candidate)) continue;
     const selfAckQuote = detectSourceNotLoadedSelfAck(candidateClaimText(candidate));
     if (selfAckQuote) {
       droppedBySelfAck.push({ candidate, quote: selfAckQuote });
+      candidate.promotionReason = `Rejected before promotion: source text was self-acknowledged as unread (${selfAckQuote}).`;
+      prePromotionRejections.push({
+        candidate,
+        code: 'source-self-acknowledged-unread',
+        reason: candidate.promotionReason,
+      });
       continue;
     }
     const exactKey = claimPromotionPathKey(claim);
@@ -516,9 +591,15 @@ export function promoteHighEvidenceCandidates(
       );
     }
     if (sourceReadFailure) {
+      candidate.promotionReason = sourceReadFailure.reportabilityBlocker ?? 'source-read deterministic refutation';
       droppedByFileBoundGate.push({
         candidate,
-        blocker: sourceReadFailure.reportabilityBlocker ?? 'source-read deterministic refutation',
+        blocker: candidate.promotionReason,
+      });
+      prePromotionRejections.push({
+        candidate,
+        code: 'source-guard-refutation',
+        reason: candidate.promotionReason,
       });
       continue;
     }
@@ -541,5 +622,12 @@ export function promoteHighEvidenceCandidates(
     );
   }
 
-  return { promoted, evidenceOnlyCandidates, outOfScopeCandidates, needsContextCandidates, withheldPathCollisionCandidates };
+  return {
+    promoted,
+    prePromotionRejections,
+    evidenceOnlyCandidates,
+    outOfScopeCandidates,
+    needsContextCandidates,
+    withheldPathCollisionCandidates,
+  };
 }

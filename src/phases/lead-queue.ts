@@ -6,7 +6,7 @@ import {
 } from '../context/relational/call-resolution.js';
 import type { InvariantTarget, InvariantProbeType } from '../invariants/targets.js';
 import type { ClaimPolicyReduction } from './canonical-claims.js';
-import type { AuditContext, RelationalGraph, RelationalNode } from '../types/index.js';
+import type { AuditContext, FindingV2, RelationalGraph, RelationalNode } from '../types/index.js';
 import { envPositiveInt } from '../utils/env.js';
 
 export type LeadSource =
@@ -84,6 +84,27 @@ export interface LeadQueueEntry {
   discoveryScore?: number;
   scoreBreakdown?: Record<string, number>;
   sourceRef?: Record<string, unknown>;
+}
+
+/** Synchronize durable candidate leads after the promotion gate decides. */
+export function synchronizePromotedLeadLifecycle(
+  entries: LeadQueueEntry[],
+  promotedFindings: readonly FindingV2[],
+): void {
+  const promotedClaimIds = new Set(
+    promotedFindings.map((finding) => finding.claimId).filter((id): id is string => Boolean(id)),
+  );
+  const promotedCandidateIds = new Set(
+    promotedFindings.map((finding) => finding.originalFindingId).filter((id): id is string => Boolean(id)),
+  );
+  for (const entry of entries) {
+    if ((entry.claimId && promotedClaimIds.has(entry.claimId)) ||
+        (entry.source === 'hunter-candidate' &&
+          typeof entry.sourceRef?.candidateId === 'string' &&
+          promotedCandidateIds.has(entry.sourceRef.candidateId))) {
+      entry.lifecycle = 'promoted';
+    }
+  }
 }
 
 function slugify(value: string): string {
@@ -625,6 +646,7 @@ function fromCandidate(candidate: CandidateV2, claimId?: string, claimPolicy?: C
     claimId,
     proofObligations: candidateObligations(candidate, claimPolicy),
     sourceRef: {
+      candidateId: candidate.id,
       hunter: candidate.hunter,
       round: candidate.round,
       batch: candidate.batch,

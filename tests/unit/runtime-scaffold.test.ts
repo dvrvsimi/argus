@@ -5,11 +5,13 @@ import { join } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  acquisitionGroupRootFor,
   blackboardsDir,
   ensureRuntimeScaffold,
   manualRunDir,
   memoryDir,
   reportsDir,
+  vulnerableReposDir,
 } from '../../src/runtime/paths.js';
 
 describe('runtime scaffold', () => {
@@ -32,5 +34,15 @@ describe('runtime scaffold', () => {
     expect(existsSync(memoryDir())).toBe(true);
     expect(existsSync(blackboardsDir())).toBe(true);
     expect(existsSync(manualRunDir())).toBe(true);
+    expect(vulnerableReposDir()).not.toContain(runtimeRoot);
+    expect(vulnerableReposDir()).toMatch(/\/test\/vulnerable-repos$/u);
+  });
+
+  it('derives only the first acquisition-group boundary while preserving child targets', () => {
+    const root = vulnerableReposDir();
+    expect(acquisitionGroupRootFor(join(root, 'Arc'), root)).toBe(join(root, 'Arc'));
+    expect(acquisitionGroupRootFor(join(root, 'Arc', 'arc-node'), root)).toBe(join(root, 'Arc'));
+    expect(acquisitionGroupRootFor(root, root)).toBeUndefined();
+    expect(acquisitionGroupRootFor(join(root, '..', 'outside'), root)).toBeUndefined();
   });
 });

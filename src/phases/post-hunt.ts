@@ -33,8 +33,8 @@ import type { Tracer } from '../trace/tracer.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import { isPolicyReadAllowed } from '../context/repository-access-policy.js';
-import type { MemoryStore } from '../memory/store.js';
 import type { CallGraph } from '../context/deterministic.js';
+import type { SandboxExecutionHarness } from '../verify/execution.js';
 import type {
   ChainType,
   FileContent,
@@ -201,7 +201,6 @@ export interface ExecutePostHuntInput {
   invariantTargets: InvariantTarget[];
   protocolMatch?: ProtocolMatch | null;
   surfaceContext: SurfaceContext;
-  memoryStore: MemoryStore;
   immunefiUrl?: string;
   callGraph?: CallGraph;
   relationalGraph?: RelationalGraph;
@@ -226,6 +225,8 @@ export interface ExecutePostHuntInput {
   allowTargetExecution?: boolean;
   /** Audit-scoped execution context (roadmap §3.1) for probe/PoC subprocesses. */
   executionContext?: TargetExecutionContext;
+  /** Full target/harness/toolchain binding for sandboxed build and test probes. */
+  sandboxHarness?: SandboxExecutionHarness;
   /** Scoped repository access policy + loaded evidence corpus (roadmap §1.3). */
   accessPolicy?: RepositoryAccessPolicy | null;
   evidenceFiles?: FileContent[];
@@ -276,6 +277,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     allRepoFiles: verificationFilesForPolicy(input.allRepoFiles, input.accessPolicy),
     allowTargetExecution: input.allowTargetExecution,
     executionContext: input.executionContext,
+    sandboxHarness: input.sandboxHarness,
     accessPolicy: input.accessPolicy,
     logger: input.logger,
   });
@@ -299,7 +301,6 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     invariantProbePlans: invariantProbeResults.plans,
     materializedProbeSet,
     surfaceContext: input.surfaceContext,
-    memoryStore: input.memoryStore,
     immunefiUrl: input.immunefiUrl,
     relationalGraph: input.relationalGraph,
     accessPolicy: input.accessPolicy,

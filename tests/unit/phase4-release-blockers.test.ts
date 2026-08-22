@@ -311,7 +311,7 @@ describe('claimId propagation (blocker 3)', () => {
 // ─── Blocker 4: claim-level policy reductions ───────────────────────────────
 
 describe('claim-level policy reductions (blocker 4)', () => {
-  it('a losing contribution\'s authoritative notABugRuleMatch blocks claim promotion', () => {
+  it('a losing contribution\'s notABugRuleMatch is retained as context without blocking material source-backed review', () => {
     const representative = candidate({ id: 'hunter_r1_b0_CAND-REP' });
     const loser = candidate({
       id: 'hunter_r2_b0_CAND-LOSER',
@@ -339,8 +339,8 @@ describe('claim-level policy reductions (blocker 4)', () => {
     expect(claim.policy.conflictingSeverity).toBe(true);
 
     const result = promoteHighEvidenceCandidates(claims, [], context, files);
-    expect(result.promoted).toHaveLength(0);
-    expect(representative.promotionReason).toContain('claim-level known risk');
+    expect(result.promoted).toHaveLength(1);
+    expect(claim.policy.knownRiskKinds).toContain('not-a-bug-rule');
   });
 
   it('claim-level known risk annotates the lead and excludes it from probe targets', () => {

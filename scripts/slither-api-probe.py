@@ -213,9 +213,9 @@ def _run_probe(fixture_path: str) -> ProbeReport:
         solc_version=_solc_version(),
     )
     try:
-        slither = Slither(fixture_path)
+        slither = Slither(fixture_path, solc=os.environ.get("SOLC_PATH"))
     except Exception as e:  # noqa: BLE001
-        report.fatal = f"slither compilation failed: {e}"
+        report.fatal = f"slither compilation failed: {e}\n{traceback.format_exc(limit=8)}"
         return report
 
     probe = next(
@@ -482,6 +482,12 @@ def main(argv: list[str]) -> int:
         fixture_path = os.path.join(tmpdir, "Probe.sol")
         with open(fixture_path, "w", encoding="utf-8") as f:
             f.write(FIXTURE)
+        # Give crytic-compile an explicit offline project root. Without this,
+        # its Foundry platform probe asserts on a standalone temp file before
+        # it can honor the pinned compiler path.
+        with open(os.path.join(tmpdir, "foundry.toml"), "w", encoding="utf-8") as f:
+            compiler = os.environ.get("SOLC_PATH", "solc").replace('"', '')
+            f.write(f'[profile.default]\nsrc = "."\noffline = true\nauto_detect_solc = false\nsolc = "{compiler}"\n')
         try:
             report = _run_probe(fixture_path)
         except Exception:  # noqa: BLE001

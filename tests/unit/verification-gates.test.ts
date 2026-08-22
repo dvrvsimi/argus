@@ -1,10 +1,12 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
-import { delimiter, join } from 'path';
 import { describe, expect, it } from 'vitest';
 import type { CallGraph } from '../../src/context/deterministic.js';
 import type { AuditContext, FindingV2 } from '../../src/types/index.js';
-import { canAutoDisproveNotABug, isProofBackedInvariantFailure, matchesNotABug } from '../../src/verify/falsifier.js';
+import {
+  canAutoDisproveNotABug,
+  isProofBackedInvariantFailure,
+  matchesNotABug,
+  proseNotABugRequiresSourceBackedReview,
+} from '../../src/verify/falsifier.js';
 import { selectRelevantInvariantProbeResults } from '../../src/verify/falsifier.js';
 import { classifyProbeFailure, runRepositoryExecutionProbe } from '../../src/verify/execution.js';
 import { runStaticFindingChecks } from '../../src/verify/static-checks.js';
@@ -65,6 +67,20 @@ describe('verification gates', () => {
 
     expect(result?.status).toBe('failed-validation');
     expect(result?.attempts[0].evidence).toContain('lacks exploit path');
+  });
+
+  it('accepts concrete permissionless reachability phrased as any address', () => {
+    const concrete = finding({
+      description: 'Any address can call withdraw and reach the token transfer.',
+      brokenAssumption: 'The caller must have a recorded balance before assets are transferred.',
+    });
+    const result = runStaticFindingChecks(
+      concrete,
+      { fileContentMap: new Map([['Vault.sol', concrete.codeSnippet]]) },
+      'trace',
+    );
+
+    expect(result).toBeNull();
   });
 
   it('emits deterministic taint/value-flow path-hint evidence from call graph data', () => {
@@ -194,6 +210,30 @@ describe('verification gates', () => {
         exploitScenario: ['Attacker drains user funds.'],
       }),
       rule,
+    )).toBe(false);
+  });
+
+  it('routes material prose not-a-bug matches through source-backed falsification', () => {
+    const rule = 'Authorized operators may update validator configuration by design.';
+    expect(proseNotABugRequiresSourceBackedReview(
+      finding({
+        severity: 'medium',
+        description: 'An unprivileged caller can bypass the operator check and corrupt validator voting power.',
+        exploitScenario: ['Caller bypasses the role check.', 'Validator voting power is corrupted.'],
+      }),
+      rule,
+    )).toBe(true);
+    const lowRule = 'Dust deposits below the minimum share threshold are accepted design noise.';
+    expect(proseNotABugRequiresSourceBackedReview(
+      finding({
+        severity: 'low',
+        description: lowRule,
+        brokenAssumption: '',
+        codeSnippet: '',
+        exploitScenario: [],
+        hunterExploitPath: undefined,
+      }),
+      lowRule,
     )).toBe(false);
   });
 
@@ -327,46 +367,13 @@ describe('verification gates', () => {
     })).toBe('proof-failure');
   });
 
-  it('retries Foundry repository probes with --via-ir on stack-too-deep compiler failures', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'argus-forge-via-ir-'));
-    const repo = join(root, 'repo');
-    const bin = join(root, 'bin');
-    const oldPath = process.env.PATH;
+  it('refuses repository probes without a broker-bound sandbox harness', async () => {
+    const result = await runRepositoryExecutionProbe('/synthetic/repo', 'evm', 'foundry', true);
 
-    try {
-      mkdirSync(repo);
-      mkdirSync(bin);
-      writeFileSync(join(repo, 'foundry.toml'), '[profile.default]\nsrc = "src"\n');
-      const forgePath = join(bin, 'forge');
-      writeFileSync(
-        forgePath,
-        [
-          '#!/usr/bin/env bash',
-          'for arg in "$@"; do',
-          '  if [ "$arg" = "--via-ir" ]; then',
-          '    echo "via-ir compile ok"',
-          '    exit 0',
-          '  fi',
-          'done',
-          'echo "Error: Compiler run failed: Stack too deep. Try compiling with --via-ir" >&2',
-          'exit 1',
-          '',
-        ].join('\n'),
-      );
-      chmodSync(forgePath, 0o755);
-      process.env.PATH = `${bin}${delimiter}${oldPath ?? ''}`;
-
-      const result = await runRepositoryExecutionProbe(repo, 'evm', 'foundry', true);
-
-      expect(result.status).toBe('passed');
-      expect(result.failureKind).toBe('none');
-      expect(result.command).toEqual(['forge', 'build', '--via-ir']);
-      expect(result.reason).toContain('retried with --via-ir');
-      expect(result.stdout).toContain('via-ir compile ok');
-    } finally {
-      process.env.PATH = oldPath;
-      rmSync(root, { recursive: true, force: true });
-    }
+    expect(result.status).toBe('skipped');
+    expect(result.failureKind).toBe('none');
+    expect(result.command).toEqual([]);
+    expect(result.reason).toContain('sandbox backend unavailable');
   });
 
   it('ranks deployment/config evidence ahead of generic docs and unrelated json', () => {

@@ -53,6 +53,18 @@ function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
   };
 }
 
+describe('structured affected-asset binding', () => {
+  it('invalidates proof when the structured affected asset changes', () => {
+    const original = finding({ affectedAsset: { name: 'Vault Share', identifier: 'share:VAULT' } });
+    const binding = bindingForFinding(original);
+    expect(isBindingFresh(binding, original)).toBe(true);
+    expect(isBindingFresh(binding, {
+      ...original,
+      affectedAsset: { name: 'Reserve Token', identifier: 'token:RESERVE' },
+    })).toBe(false);
+  });
+});
+
 function falsification(overrides: Partial<FalsificationResult> = {}): FalsificationResult {
   return {
     finding_id: 'F-ledger',
@@ -158,6 +170,28 @@ function probe(overrides: Partial<InvariantExecutionProbeResult> = {}): Invarian
       observedAssertions: ['ARGUS_ASSERT_SOLVENCY'],
       verdict: 'claim-supported',
       reason: 'explicit fixture binding',
+    },
+    sandboxBinding: {
+      expectedTargetSha256: '1'.repeat(64),
+      targetHashBefore: '1'.repeat(64), targetHashAfter: '1'.repeat(64),
+      expectedHarnessSha256: '2'.repeat(64),
+      harnessHashBefore: '2'.repeat(64), harnessHashAfter: '2'.repeat(64),
+      executableSha256: '3'.repeat(64), invocationSha256: '4'.repeat(64),
+      environmentSha256: '5'.repeat(64), profileSha256: '6'.repeat(64),
+      expectedToolchain: [
+        { path: '/synthetic/forge', sha256: '7'.repeat(64) },
+        { path: '/synthetic/solc', sha256: 'a'.repeat(64) },
+      ],
+      rootManifest: (['target', 'harness', 'build', 'scratch', 'evidence'] as const).map((role, index) => ({
+        role, path: `/synthetic/${role}`, dev: 1, ino: index + 1,
+      })),
+      toolchainManifest: [
+        { path: '/synthetic/forge', sha256: '7'.repeat(64), dev: 1, ino: 7 },
+        { path: '/synthetic/solc', sha256: 'a'.repeat(64), dev: 1, ino: 8 },
+      ],
+      profileDependencyManifest: [{ path: '/synthetic/dyld.sb', sha256: '8'.repeat(64), dev: 1, ino: 8 }],
+      evidence: [{ path: '/synthetic/evidence/stdout.bin', media: 'stdout', sha256: '9'.repeat(64), bytes: 32 }],
+      diagnostic: 'sandbox-process-failed',
     },
     ...overrides,
   };
@@ -499,6 +533,68 @@ describe('evidence ledger: attempt recording per producer', () => {
     expect(record.proofLevel).toBe('invariant');
     if (record.result.disposition === 'proved') {
       expect(record.result.artifact.kind).toBe('invariant-violation');
+      expect(record.result.binding.harnessHash).toBe('2'.repeat(64));
+      expect(record.result.artifact.harnessHash).toBe('2'.repeat(64));
+      const refs = record.result.artifact.evidenceRefs ?? [];
+      expect(refs.map((ref) => ref.kind)).toEqual(expect.arrayContaining([
+        'probe-output', 'probe-identity', 'sandbox-target', 'sandbox-harness',
+        'sandbox-executable', 'sandbox-invocation', 'sandbox-environment',
+        'sandbox-profile', 'sandbox-expected-toolchain', 'sandbox-toolchain',
+        'sandbox-profile-dependency', 'sandbox-stdout',
+      ]));
+      expect(refs.every((ref) => typeof ref.hash === 'string' && /^[a-f0-9]{64}$/u.test(ref.hash))).toBe(true);
+      expect(refs.every((ref) => ref.path === undefined && ref.note === undefined)).toBe(true);
+    }
+  });
+
+  it('keeps missing or malformed sandbox bindings diagnostic and unbound', () => {
+    const valid = probe();
+    const cases: InvariantExecutionProbeResult[] = [
+      { ...valid, sandboxBinding: undefined },
+      {
+        ...valid,
+        sandboxBinding: { ...valid.sandboxBinding!, targetHashAfter: 'b'.repeat(64) },
+      },
+      {
+        ...valid,
+        sandboxBinding: { ...valid.sandboxBinding!, harnessHashAfter: 'b'.repeat(64) },
+      },
+      {
+        ...valid,
+        sandboxBinding: { ...valid.sandboxBinding!, invocationSha256: 'not-a-sha256' },
+      },
+      {
+        ...valid,
+        sandboxBinding: { ...valid.sandboxBinding!, environmentSha256: 'not-a-sha256' },
+      },
+      {
+        ...valid,
+        sandboxBinding: { ...valid.sandboxBinding!, profileSha256: 'not-a-sha256' },
+      },
+      {
+        ...valid,
+        sandboxBinding: {
+          ...valid.sandboxBinding!,
+          expectedToolchain: [
+            { path: '/synthetic/forge', sha256: 'f'.repeat(64) },
+            { path: '/synthetic/solc', sha256: 'a'.repeat(64) },
+          ],
+        },
+      },
+    ];
+
+    for (const invalid of cases) {
+      const record = invariantProbeAttemptRecord(finding(), invalid);
+      expect(record.result.disposition).toBe('inconclusive');
+      expect(record.proofLevel).toBe('none');
+      if (record.result.disposition === 'inconclusive') {
+        expect(record.result.code).toBe('unbound-evidence');
+        expect(record.result.reason).toContain('sandbox execution binding is missing or invalid');
+        expect(record.result.diagnostics).toEqual([
+          expect.objectContaining({ kind: 'sandbox-binding-invalid', hash: expect.stringMatching(/^[a-f0-9]{64}$/u) }),
+        ]);
+        expect(record.result.binding?.harnessHash).not.toBe('2'.repeat(64));
+      }
     }
   });
 
@@ -759,6 +855,12 @@ describe('evidence ledger: stale bindings', () => {
 
     const changedProbe = probe({
       command: ['forge', 'test', '--match-test', 'testInvariantV2'],
+      sandboxBinding: {
+        ...probe().sandboxBinding!,
+        expectedHarnessSha256: 'c'.repeat(64),
+        harnessHashBefore: 'c'.repeat(64),
+        harnessHashAfter: 'c'.repeat(64),
+      },
       verification: {
         proofCapable: true,
         identityVerified: true,

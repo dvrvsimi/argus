@@ -113,6 +113,13 @@ export interface ModelCallOptions {
   /** Strict structured output contract for providers that support JSON schemas. */
   outputSchema?: Record<string, unknown>;
 
+  /**
+   * Named prompt components used only to build content-free provenance
+   * manifests. Provider adapters receive these labels but must never transmit
+   * them separately or persist their plaintext in telemetry.
+   */
+  promptComponents?: Readonly<Record<string, string>>;
+
   // ─── Provider-Specific Options (passed through, ignored if unsupported) ────
 
   /** Resume token/session ID for providers that support conversational reuse. */
@@ -121,6 +128,15 @@ export interface ModelCallOptions {
   maxBudgetUsd?: number;
   /** Provider-specific MCP server configurations. */
   mcpServers?: Record<string, unknown>;
+
+  /** Abort the logical call and any active provider transport. */
+  signal?: AbortSignal;
+
+  /**
+   * Runner-injected accounting context. Adapters use this only to expose
+   * their real transport boundary; callers should not populate it directly.
+   */
+  providerRequestContext?: ProviderRequestContext;
 }
 
 // ─── Model Call Result ──────────────────────────────────────────────────────
@@ -156,6 +172,41 @@ export interface ModelCallResult {
   providerStatus?: string | null;
   /** Provider-specific execution diagnostics. */
   diagnostics?: Record<string, unknown> | null;
+}
+
+export type ProviderRequestVisibility =
+  | 'direct'
+  | 'opaque-sdk-session'
+  | 'opaque-cli-session'
+  | 'unobserved-adapter-session';
+
+/** One adapter-observable provider request nested under a runner attempt. */
+export interface ProviderRequestRecord {
+  requestId: string;
+  callId: string;
+  attemptId: string;
+  routeReason: string;
+  operation: string;
+  visibility: ProviderRequestVisibility;
+  /** Provider request/session identifier when the transport exposes one. */
+  providerRequestId?: string;
+  startedAt: string;
+  durationMs: number;
+  outcome: 'completed' | 'failed' | 'cancelled';
+  usage?: ModelCallResult['usage'];
+  costUsd?: number;
+  /** Sanitized and bounded transport failure summary. */
+  error?: string;
+  /** Why exact wire-request cardinality is unavailable. */
+  opacityReason?: string;
+}
+
+export interface ProviderRequestContext {
+  callId: string;
+  attemptId: string;
+  routeReason: string;
+  promptManifestId: string;
+  record(request: ProviderRequestRecord): void;
 }
 
 // ─── Provider Interface ─────────────────────────────────────────────────────
@@ -267,4 +318,8 @@ export interface RouterConfig {
   retryBaseDelayMs?: number;
   /** Upper bound for exponential backoff / Retry-After delays. Default: 60 seconds. */
   retryMaxDelayMs?: number;
+  /** Total elapsed-time budget for same-provider retry waits. Default: 180 seconds. */
+  retryMaxElapsedMs?: number;
+  /** Symmetric jitter fraction applied to exponential delays. Default: 0.2. */
+  retryJitterRatio?: number;
 }

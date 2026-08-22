@@ -58,7 +58,12 @@ import type {
   FindingV2,
   ProofLevel,
 } from '../types/index.js';
-import { classifyProbeFailure, type InvariantExecutionProbeResult } from './execution.js';
+import {
+  classifyProbeFailure,
+  isProofGradeSandboxBinding,
+  type InvariantExecutionProbeResult,
+  type SandboxExecutionBinding,
+} from './execution.js';
 
 /**
  * Read normalized finding state without keeping a second decision path alive.
@@ -299,13 +304,9 @@ function sha256(value: string): string {
  * canonical_claims, and a binding recorded against one claim cannot
  * silently validate a finding re-attached to a different claim.
  *
- * Actor/asset coverage (review fix M1): FindingV2 carries no structured
- * actor/asset fields, so the fingerprint's actorKey/assetKey stay undefined
- * (compatible-with-anything for candidate matching). The claim hash still
- * covers what IS available: the attacker-control shape from the hunter's
- * structured exploit path stands in for the actor dimension. Affected ASSET
- * remains uncovered — no finding field carries it; extending this requires a
- * real asset field on FindingV2, not a heuristic.
+ * Actor/asset coverage: the attacker-control shape stands in for the actor
+ * dimension. The optional structured affectedAsset identity covers the asset
+ * dimension while legacy findings remain valid without it.
  */
 export function claimHashForFinding(finding: FindingV2): string {
   const fingerprint = claimFingerprintForFinding(finding);
@@ -322,6 +323,7 @@ export function claimHashForFinding(finding: FindingV2): string {
     rootCause: fingerprint.rootCauseKey ?? null,
     actor: fingerprint.actorKey ?? finding.hunterExploitPath?.attackerControlAtSink ?? null,
     asset: fingerprint.assetKey ?? null,
+    affectedAsset: finding.affectedAsset ?? null,
     entryPoint: finding.hunterExploitPath?.entryPoint ?? null,
     sinkOperation: finding.hunterExploitPath?.sinkOperation ?? null,
   }));
@@ -679,13 +681,15 @@ export function invariantProbeAttemptRecord(
     Boolean(finding.claimId && planBinding.claimIds.includes(finding.claimId)) ||
     planBinding.targetFiles.includes(finding.file) ||
     Boolean(finding.invariantTargetId && planBinding.targetIds.includes(finding.invariantTargetId));
-  const proofBacked = probe.verification?.verdict === 'claim-supported';
-  const harnessIdentity = sha256(JSON.stringify({
-    planId: probe.plan.id,
-    command: probe.command,
-    expectedTests: planBinding.expectedTests,
-    assertionIds: planBinding.assertionIds,
-  }));
+  const verificationBacked = probe.verification?.verdict === 'claim-supported';
+  const sandboxBinding = isProofGradeSandboxBinding(probe.sandboxBinding)
+    ? probe.sandboxBinding
+    : undefined;
+  const sandboxProofBacked = sandboxBinding !== undefined;
+  const proofBacked = verificationBacked && sandboxProofBacked;
+  // An unvalidated harness hash is not an identity. Only a fully proof-grade
+  // sandbox binding may participate in the claim binding or proof artifact.
+  const harnessIdentity = sandboxBinding?.harnessHashAfter;
   const binding = bindingForFinding(finding, harnessIdentity);
   const base = {
     id: nextRecordId(finding.id, 'invariant-probe'),
@@ -710,13 +714,14 @@ export function invariantProbeAttemptRecord(
           // invariant identity — without these the artifact is not a verdict.
           observation: probeOutput || `probe ${probe.name} exited ${probe.status}`,
           assertion: probe.verification?.observedAssertions.join(', ') ?? '',
-          harnessHash: harnessIdentity,
+          harnessHash: harnessIdentity!,
           evidenceRefs: [
-            { kind: 'probe-output', note: probeOutput },
-            {
-              kind: 'probe-identity',
-              note: `tests=${probe.verification?.observedTests.join(', ') ?? ''}; assertions=${probe.verification?.observedAssertions.join(', ') ?? ''}`,
-            },
+            { kind: 'probe-output', hash: sha256(probeOutput) },
+            { kind: 'probe-identity', hash: sha256(JSON.stringify({
+              tests: probe.verification?.observedTests ?? [],
+              assertions: probe.verification?.observedAssertions ?? [],
+            })) },
+            ...sandboxEvidenceRefs(sandboxBinding!),
           ],
         },
       },
@@ -727,7 +732,7 @@ export function invariantProbeAttemptRecord(
   const stageCode: { stage: AttemptStage; code: InconclusiveCode } =
     probe.status === 'passed'
       ? { stage: 'execution', code: 'proof-pending' }
-      : proofBacked
+      : verificationBacked
         ? { stage: 'execution', code: 'unbound-evidence' }
         : failureKind === 'compile-error'
           ? { stage: 'compile', code: 'compile-error' }
@@ -735,7 +740,7 @@ export function invariantProbeAttemptRecord(
             ? { stage: 'execution', code: 'timeout' }
             : failureKind === 'tool-missing'
               ? { stage: 'compile', code: 'tool-missing' }
-              : failureKind === 'setup-error' || failureKind === 'dependency-error'
+              : failureKind === 'setup-error' || failureKind === 'dependency-error' || failureKind === 'no-test-work'
                 ? { stage: 'compile', code: 'setup-failure' }
                 : { stage: 'execution', code: 'unknown' };
 
@@ -750,10 +755,33 @@ export function invariantProbeAttemptRecord(
       code: stageCode.code,
       reason: probe.status === 'passed'
         ? `Invariant probe passed (${probe.name}) — limited negative evidence only`
+        : verificationBacked && !sandboxProofBacked
+          ? `Invariant probe ${probe.name} has claim-supporting output but its sandbox execution binding is missing or invalid`
         : `Invariant probe ${probe.name} ${probe.status}: ${probe.reason ?? failureKind}`,
       binding,
+      ...(!sandboxProofBacked
+        ? { diagnostics: [{
+            kind: 'sandbox-binding-invalid',
+            hash: sha256(JSON.stringify({ present: Boolean(probe.sandboxBinding) })),
+          }] }
+        : {}),
     },
   };
+}
+
+function sandboxEvidenceRefs(binding: SandboxExecutionBinding): ArtifactRef[] {
+  return [
+    { kind: 'sandbox-target', hash: binding.targetHashAfter },
+    { kind: 'sandbox-harness', hash: binding.harnessHashAfter },
+    { kind: 'sandbox-executable', hash: binding.executableSha256 },
+    { kind: 'sandbox-invocation', hash: binding.invocationSha256 },
+    { kind: 'sandbox-environment', hash: binding.environmentSha256 },
+    { kind: 'sandbox-profile', hash: binding.profileSha256 },
+    ...binding.expectedToolchain.map((entry) => ({ kind: 'sandbox-expected-toolchain', hash: entry.sha256 })),
+    ...binding.toolchainManifest.map((entry) => ({ kind: 'sandbox-toolchain', hash: entry.sha256 })),
+    ...binding.profileDependencyManifest.map((entry) => ({ kind: 'sandbox-profile-dependency', hash: entry.sha256 })),
+    ...binding.evidence.map((entry) => ({ kind: `sandbox-${entry.media}`, hash: entry.sha256 })),
+  ];
 }
 
 /** Record a reportability-only policy decision without rewriting technical truth. */
@@ -1352,6 +1380,9 @@ export function applyDerivedState(
     : {};
   return {
     ...finding,
+    ...(falsification?.auditedSnapshotStatus
+      ? { auditedSnapshotStatus: falsification.auditedSnapshotStatus }
+      : {}),
     ...deploymentFields,
     proofAttempts: [...attempts],
     excluded: derived.excluded,

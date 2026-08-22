@@ -66,6 +66,9 @@ export function mapMcpAuditArgsToOptions(args: {
   meta_hunter_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
   falsifier_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
   validator_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+  refusal_fallback?: boolean;
+  provider_fallback?: boolean;
+  max_attempts_per_provider?: number;
   model?: string;
   recon_model?: string;
   hunter_model?: string;
@@ -81,6 +84,7 @@ export function mapMcpAuditArgsToOptions(args: {
   recon_narrow?: boolean;
   slot_graph_refresh?: boolean;
   execute_target?: boolean;
+  execution_manifest?: string;
   scope_file?: string;
   immunefi_url?: string;
   rpc_url?: string;
@@ -111,19 +115,34 @@ export function mapMcpAuditArgsToOptions(args: {
     || args.chain_id !== undefined
     || args.poc_work_dir !== undefined
     || args.poc_addresses !== undefined;
-  if (hasPocOption && (!args.rpc_url || args.fork_block === undefined || args.chain_id === undefined)) {
-    throw new Error('rpc_url, fork_block, and chain_id are required together for PoC generation');
+  if (hasPocOption) {
+    throw new Error('PoC execution is unavailable until Forge/fork subprocesses use a separately authorized sandbox runner');
   }
-  if (args.fork_block !== undefined && (!Number.isSafeInteger(args.fork_block) || args.fork_block < 0)) {
-    throw new Error('fork_block must be a non-negative safe integer');
+  if (args.execute_target === true && !args.execution_manifest) {
+    throw new Error('execution_manifest is required when execute_target is true');
   }
-  if (args.chain_id !== undefined && (!Number.isSafeInteger(args.chain_id) || args.chain_id <= 0)) {
-    throw new Error('chain_id must be a positive safe integer');
+  if (args.execution_manifest && args.execute_target !== true) {
+    throw new Error('execution_manifest requires execute_target=true');
   }
+  if (args.max_attempts_per_provider !== undefined &&
+      (!Number.isSafeInteger(args.max_attempts_per_provider) || args.max_attempts_per_provider <= 0)) {
+    throw new Error('max_attempts_per_provider must be a positive safe integer');
+  }
+
+  const hasRoutingOptions = Object.keys(providerOverrides).length > 0 ||
+    args.refusal_fallback !== undefined || args.provider_fallback !== undefined ||
+    args.max_attempts_per_provider !== undefined;
 
   return {
     provider: args.provider,
-    providerRouting: Object.keys(providerOverrides).length > 0 ? { providerOverrides } : undefined,
+    providerRouting: hasRoutingOptions ? {
+      ...(Object.keys(providerOverrides).length > 0 ? { providerOverrides } : {}),
+      ...(args.refusal_fallback !== undefined ? { refusalFallback: args.refusal_fallback } : {}),
+      ...(args.provider_fallback !== undefined ? { providerFallback: args.provider_fallback } : {}),
+      ...(args.max_attempts_per_provider !== undefined
+        ? { maxAttemptsPerProvider: args.max_attempts_per_provider }
+        : {}),
+    } : undefined,
     modelOverrides: Object.keys(modelOverrides).length > 0 ? modelOverrides : undefined,
     preferredChain: args.chain,
     scope: args.scope,
@@ -133,17 +152,11 @@ export function mapMcpAuditArgsToOptions(args: {
     reconNarrow: args.recon_narrow,
     slotGraphRefresh: args.slot_graph_refresh,
     allowTargetExecution: args.execute_target,
+    targetExecutionManifestPath: args.execute_target && args.execution_manifest
+      ? resolve(args.execution_manifest)
+      : undefined,
     scopeFile: args.scope_file ? resolve(args.scope_file) : undefined,
     immunefiUrl: args.immunefi_url,
-    ...(hasPocOption ? {
-      poc: {
-        rpcUrl: args.rpc_url!,
-        blockNumber: args.fork_block!,
-        chainId: args.chain_id!,
-        addresses: args.poc_addresses ?? {},
-        ...(args.poc_work_dir ? { workDir: resolve(args.poc_work_dir) } : {}),
-      },
-    } : {}),
   };
 }
 
@@ -175,6 +188,9 @@ const auditCodebaseSchema = {
     meta_hunter_provider: providerOverrideSchema('meta-hunters'),
     falsifier_provider: providerOverrideSchema('falsification'),
     validator_provider: providerOverrideSchema('validation'),
+    refusal_fallback: { type: 'boolean', description: 'Allow an audit-scoped fallback after a typed provider refusal.' },
+    provider_fallback: { type: 'boolean', description: 'Allow audit-scoped fallback to a different provider after terminal failure.' },
+    max_attempts_per_provider: { type: 'integer', minimum: 1, description: 'Maximum runner-visible attempts per provider and logical call.' },
     model: { type: 'string', description: 'Model override for every task role.' },
     recon_model: { type: 'string', description: 'Model override for recon.' },
     hunter_model: { type: 'string', description: 'Model override for standard hunters.' },
@@ -206,17 +222,18 @@ const auditCodebaseSchema = {
     memory: { type: 'boolean', description: 'Store this run in local post-run history; stored history never affects audit decisions.' },
     recon_narrow: { type: 'boolean', description: 'Allow recon to reduce the primary hunt set.' },
     slot_graph_refresh: { type: 'boolean', description: 'Force fresh slot-graph extraction.' },
-    execute_target: { type: 'boolean', description: 'Run target build/tests and compiler-backed analyzers; enable only for trusted or externally sandboxed clones.' },
+    execute_target: { type: 'boolean', description: 'Run hash-bound Foundry build/tests in the native sandbox; requires execution_manifest.' },
+    execution_manifest: { type: 'string', description: 'Operator-authored JSON sealing the target, independent harness, and exact toolchain.' },
     scope_file: { type: 'string', description: 'Explicit scope.txt-compatible file.' },
     immunefi_url: { type: 'string', description: 'Immunefi bounty URL used to acquire and enforce scope.' },
-    rpc_url: { type: 'string', description: 'EVM RPC URL for executable Foundry PoCs.' },
-    fork_block: { type: 'integer', minimum: 0, description: 'Fork block for executable Foundry PoCs.' },
-    chain_id: { type: 'integer', minimum: 1, description: 'EVM chain ID for executable Foundry PoCs.' },
-    poc_work_dir: { type: 'string', description: 'Optional generated PoC working directory.' },
+    rpc_url: { type: 'string', description: 'Reserved PoC option; currently rejected because the PoC sandbox runner is unavailable.' },
+    fork_block: { type: 'integer', minimum: 0, description: 'Reserved PoC option; currently rejected because the PoC sandbox runner is unavailable.' },
+    chain_id: { type: 'integer', minimum: 1, description: 'Reserved PoC option; currently rejected because the PoC sandbox runner is unavailable.' },
+    poc_work_dir: { type: 'string', description: 'Reserved PoC workspace option; execution currently fails closed until a sandboxed PoC runner is available.' },
     poc_addresses: {
       type: 'object',
       additionalProperties: { type: 'string' },
-      description: 'Optional symbolic-name to deployed-address mapping for PoC templates.',
+      description: 'Reserved PoC option; currently rejected because the PoC sandbox runner is unavailable.',
     },
   },
   required: ['path'],
@@ -255,6 +272,9 @@ Progress phases:
     meta_hunter_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
     falsifier_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
     validator_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
+    refusal_fallback?: boolean;
+    provider_fallback?: boolean;
+    max_attempts_per_provider?: number;
     model?: string;
     recon_model?: string;
     hunter_model?: string;
@@ -270,6 +290,7 @@ Progress phases:
     recon_narrow?: boolean;
     slot_graph_refresh?: boolean;
     execute_target?: boolean;
+    execution_manifest?: string;
     scope_file?: string;
     immunefi_url?: string;
     rpc_url?: string;

@@ -18,9 +18,42 @@
  *   await tracer.flush('reports/stargate-v2.trace.json');
  */
 
+import { createHash } from 'node:crypto';
 import { writeFile } from 'fs/promises';
 import type { Span, SpanType } from './spans.js';
 import { createSpan, endSpan as finalizeSpan } from './spans.js';
+import { sanitizeProviderMessage } from '../providers/outcomes.js';
+
+const TRACE_SENSITIVE_KEY =
+  /(token|secret|password|credential|authorization|cookie|api[-_]?key|access[-_]?key)/i;
+const TRACE_ERROR_KEY = /(error|exception|failure|diagnostic|stderr|stack|message)/i;
+
+function sanitizeTraceValue(value: unknown, errorContext: boolean, depth = 0): unknown {
+  if (typeof value === 'string') return errorContext ? sanitizeProviderMessage(value) : value;
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (depth >= 4) return errorContext ? '[truncated]' : value;
+  if (Array.isArray(value)) {
+    return value.map((entry) => sanitizeTraceValue(entry, errorContext, depth + 1));
+  }
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
+      key,
+      TRACE_SENSITIVE_KEY.test(key)
+        ? '[redacted]'
+        : sanitizeTraceValue(entry, errorContext || TRACE_ERROR_KEY.test(key), depth + 1),
+    ]));
+  }
+  return errorContext ? sanitizeProviderMessage(value) : value;
+}
+
+function sanitizeTraceAttributes(attributes: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(attributes).map(([key, value]) => [
+    key,
+    TRACE_SENSITIVE_KEY.test(key)
+      ? '[redacted]'
+      : sanitizeTraceValue(value, TRACE_ERROR_KEY.test(key)),
+  ]));
+}
 
 /**
  * Single source of truth for trace/report content truncation policy.
@@ -49,8 +82,16 @@ export function preserveForTrace(text: string | undefined | null): string {
   return text;
 }
 
+export interface RawTraceArtifactReference {
+  artifactId: string;
+  sha256: string;
+  bytes: number;
+  mediaType: string;
+}
+
 export class Tracer {
   private spans: Map<string, Span> = new Map();
+  private rawArtifacts: Map<string, { reference: RawTraceArtifactReference; content: string }> = new Map();
   private rootId: string | null = null;
   private traceId: string | null = null;
 
@@ -116,6 +157,25 @@ export class Tracer {
   }
 
   /**
+   * Move target/provider prose out of queryable trace attributes. The trace
+   * receives only this content-addressed reference; the raw bytes are written
+   * to the separately published raw-output artifact at flush time.
+   */
+  captureRawArtifact(content: string, mediaType = 'application/json'): RawTraceArtifactReference {
+    const sha256 = createHash('sha256').update(content, 'utf8').digest('hex');
+    const reference = {
+      artifactId: `sha256:${sha256}`,
+      sha256,
+      bytes: Buffer.byteLength(content, 'utf8'),
+      mediaType,
+    };
+    if (!this.rawArtifacts.has(reference.artifactId)) {
+      this.rawArtifacts.set(reference.artifactId, { reference, content });
+    }
+    return reference;
+  }
+
+  /**
    * End a span, recording its duration and optional attributes.
    * Replaces the map entry (no mutation of existing Span object).
    * No-ops if span already ended (prevents duration overwrite).
@@ -132,7 +192,7 @@ export class Tracer {
       return;
     }
 
-    this.spans.set(id, finalizeSpan(span, attributes));
+    this.spans.set(id, finalizeSpan(span, attributes ? sanitizeTraceAttributes(attributes) : undefined));
   }
 
   /**
@@ -145,7 +205,7 @@ export class Tracer {
 
     this.spans.set(id, {
       ...span,
-      attributes: { ...span.attributes, ...attributes },
+      attributes: { ...span.attributes, ...sanitizeTraceAttributes(attributes) },
     });
   }
 
@@ -254,7 +314,7 @@ export class Tracer {
    *
    * Clears internal state after write — Tracer is single-use per audit.
    */
-  async flush(outputPath: string, clearAfterWrite = true): Promise<void> {
+  async flush(outputPath: string, clearAfterWrite = true, rawOutputPath?: string): Promise<void> {
     const orphans = this.findOrphans();
 
     const trace: Record<string, unknown> = {
@@ -275,7 +335,18 @@ export class Tracer {
 
     await writeFile(outputPath, JSON.stringify(trace, null, 2), 'utf-8');
 
+    if (rawOutputPath) {
+      await this.flushRawArtifacts(rawOutputPath);
+    }
+
     if (clearAfterWrite) this.clear();
+  }
+
+  async flushRawArtifacts(outputPath: string): Promise<void> {
+    const artifacts = [...this.rawArtifacts.values()]
+      .sort((a, b) => a.reference.artifactId.localeCompare(b.reference.artifactId))
+      .map(({ reference, content }) => ({ ...reference, content }));
+    await writeFile(outputPath, JSON.stringify({ version: '1.0', artifacts }, null, 2), 'utf-8');
   }
 
   /**
@@ -285,6 +356,7 @@ export class Tracer {
    */
   clear(): void {
     this.spans.clear();
+    this.rawArtifacts.clear();
     this.rootId = null;
     this.traceId = null;
   }

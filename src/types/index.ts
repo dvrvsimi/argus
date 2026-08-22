@@ -751,7 +751,7 @@ export interface CodebaseProfile {
 // V2 Extensions
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// ─── Reasoning Chain (Phase 4) ───────────────────────────────────────────────
+// ─── Reasoning Chain ─────────────────────────────────────────────────────────
 // VulAgent (2025): structured hypotheses with triggering conditions
 // reduce FP by 36%. No numeric confidence — LLMs are poorly calibrated
 // (Kadavath et al., 2022).
@@ -775,7 +775,7 @@ export interface ReasoningChain {
   resolution_reason: string;
 }
 
-// ─── Falsification Result (Phase 3) ──────────────────────────────────────────
+// ─── Falsification Result ─────────────────────────────────────────────────────
 // GPTScan (ICSE 2024): falsification framing reduces FP by ~66%.
 
 export type FalsificationMethod =
@@ -827,20 +827,36 @@ export type FalsificationStatus =
 /**
  * Where does the cited code path live, relative to the deployed bytecode?
  *
- * - `deployed`: cited file is in the scope-loaded source set (treated as a
- *   proxy for the deployed bytecode). Immediately exploitable, highest
- *   submission priority.
- * - `local-only`: cited file exists in the local repo / `main` branch but
- *   NOT in the scope-loaded set — typically because the bug is in
- *   upcoming-but-unshipped code (F1-class). A real bug pending the next
- *   contract upgrade; preserve, do not drop.
- * - `both`: in both scope-loaded set AND deployed source. Same priority
- *   as `deployed`. (Second-pass implementation — currently equivalent to
- *   `deployed` until Blockscout pre-fetch lands.)
- * - `unknown`: couldn't verify either way — no deployed source available,
- *   no in-scope address mapped.
+ * - `deployed`: explicit deployed-source verification matched the cited path.
+ * - `local-only`: explicit verification showed the audited/repository source
+ *   differs from the deployed source.
+ * - `both`: the cited audited snapshot and verified deployed source match.
+ * - `unknown`: no deployed-source identity was supplied or verification was
+ *   insufficient. Audit-snapshot inclusion alone never implies deployment.
  */
 export type DeploymentStatus = 'deployed' | 'local-only' | 'both' | 'unknown';
+
+/** Whether the cited source belongs to the immutable snapshot selected for this audit. */
+export type AuditedSnapshotStatus = 'included' | 'repository-only' | 'unknown';
+
+/** Explicit comparison between audited source and a pinned deployed target. */
+export interface DeploymentVerification {
+  status: 'verified-match' | 'verified-mismatch';
+  evidence: string;
+  chainId?: number;
+  address?: string;
+  blockNumber?: number;
+  codeHash?: string;
+}
+
+/** Structured identity for the value, authority, or protocol state affected by a claim. */
+export interface AffectedAssetIdentity {
+  name: string;
+  kind?: 'native-asset' | 'token' | 'share' | 'liability' | 'authority' | 'protocol-state' | 'other';
+  chain?: ChainType;
+  address?: string;
+  identifier?: string;
+}
 
 export type ProofLevel =
   | 'none'
@@ -871,6 +887,10 @@ export interface FalsificationResult {
   deploymentStatus?: DeploymentStatus;
   /** Short string explaining how deploymentStatus was determined. Mirrored from the finding. */
   deploymentEvidence?: string;
+  /** Pinned deployed-source/code comparison, when independently acquired. */
+  deploymentVerification?: DeploymentVerification;
+  /** Snapshot inclusion is independent from deployed-code verification. */
+  auditedSnapshotStatus?: AuditedSnapshotStatus;
   /**
    * Set only when status === 'unassessed' (roadmap §2.4): why the falsifier
    * produced no verdict — the provider refused the defensive-review prompt
@@ -910,11 +930,11 @@ export interface FindingV2 extends Finding {
   audit_id: string;
   /** Which hunter perspective discovered it. */
   perspective: string;
-  /** Hypothesis reasoning chain (Phase 4). */
+  /** Hypothesis reasoning chain. */
   reasoning?: ReasoningChain;
-  /** Falsification result (Phase 3). */
+  /** Falsification result. */
   falsification?: FalsificationResult;
-  /** Verdict status from Phase 2 (populated after human review). */
+  /** Verdict status populated after human review. */
   verdict_status?: import('../feedback/verdicts.js').VerdictStatus;
   /** How many independent hunters/rounds reported this same finding. Set during dedup. */
   corroborationCount?: number;
@@ -949,6 +969,8 @@ export interface FindingV2 extends Finding {
    * claimHashForFinding) back to canonical_claims in the report.
    */
   claimId?: string;
+  /** Optional structured affected-asset identity; legacy findings remain valid without it. */
+  affectedAsset?: AffectedAssetIdentity;
   /** Falsification lifecycle state independent from bounty/reportability policy. */
   proofStatus?: FalsificationStatus;
   /** Strongest proof class attached to this finding. */
@@ -960,10 +982,9 @@ export interface FindingV2 extends Finding {
   /** Coverage gaps relevant to this finding's proof state. */
   coverageWarnings?: string[];
   /**
-   * Where does the cited code path live, relative to the deployed bytecode?
-   * Set by the falsifier's static checks. `local-only` flags F1-class
-   * findings (real bug on `main`, pending the next contract upgrade) so they
-   * are preserved instead of being conflated with generic needs-context.
+   * Where the cited code path lives relative to deployed code, based only on
+   * explicit deployment identity evidence. Snapshot membership is recorded
+   * separately in auditedSnapshotStatus.
    */
   deploymentStatus?: DeploymentStatus;
   /**
@@ -972,6 +993,10 @@ export interface FindingV2 extends Finding {
    * outside pre-loaded scope set — likely pre-deployment regression").
    */
   deploymentEvidence?: string;
+  /** Whether this file was part of the audited snapshot, separate from deployment identity. */
+  auditedSnapshotStatus?: AuditedSnapshotStatus;
+  /** Pinned deployed-source/code comparison, when independently acquired. */
+  deploymentVerification?: DeploymentVerification;
   /**
    * Source provenance of the cited file (roadmap §1.3). Present only when
    * the audit ran under a scoped repository access policy AND the cited
@@ -1044,7 +1069,7 @@ export interface AuditContext {
   evidenceFiles?: Array<{ path: string; content: string; chars: number; evidenceClass?: EvidenceClass }>;
   /** Concatenated source code (kept for backward compat / report gen). */
   sourceCode: string;
-  /** Recon profile from Phase 1. */
+  /** Recon profile. */
   profile: CodebaseProfile;
   /** Full protocol match from knowledge base — fed byte-for-byte into buildPathHunterPreamble(). */
   protocolMatch: import('../context/protocol-context.js').ProtocolMatch | null;
@@ -1146,7 +1171,8 @@ export interface AuditContext {
   };
   /**
    * Pre-computed slot-graph context (Tier 2 static analysis).
-   * Populated only when ARGUS_SLOT_GRAPH_HUNT=1 and slither succeeded.
+   * Populated only when target execution is explicitly enabled, slot-graph
+   * analysis is not disabled, and the compiler-backed extractor succeeds.
    * Consumed by the slot-graph hunter (see src/static-analysis/).
    */
   slotGraphContext?: import('../static-analysis/slot-graph-types.js').SlotGraphContext;

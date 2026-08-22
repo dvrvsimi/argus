@@ -3,7 +3,6 @@ import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
-import type { MemoryStore } from '../memory/store.js';
 import type { FileContent, FindingV2, RelationalGraph, SurfaceContext } from '../types/index.js';
 import type { FalsificationContext } from '../verify/falsifier.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from '../verify/execution.js';
@@ -30,7 +29,6 @@ export interface BuildFalsificationContextInput {
   invariantProbePlans?: InvariantProbePlan[];
   materializedProbeSet?: MaterializedProbeSet | null;
   surfaceContext?: SurfaceContext;
-  memoryStore: MemoryStore;
   /**
    * Pre-computed relational graph (call/storage/trust map). Used by the
    * chain-hunter citation validator to reject findings that cite graph
@@ -108,10 +106,6 @@ export async function buildFalsificationContext(
       : undefined,
   };
 
-  // Historical stores are deliberately not queried here. The field remains
-  // on the input for API compatibility while callers migrate; audit history
-  // is storage-only and cannot influence falsification prompts or outcomes.
-  void input.memoryStore;
   return {
     context,
     genericLessons: 0,

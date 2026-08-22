@@ -1,0 +1,566 @@
+{
+  "id": "arc",
+  "displayName": "Arc core — permissioned validator lifecycle, protocol configuration, denylist, system precompiles, and CallFrom multicall",
+  "type": "consensus-validator",
+  "immunefiSlug": null,
+  "_provenance": "Pre-deployment profile built 2026-08-20 and claim-corpus review completed 2026-08-21 against the sealed Arc snapshot at commit 90d71dcb6e38c485b7f057fc42f45bff7bbc248f. Production manifest dc182629abf1cfad415ff36510d607665f3dda2799a7f5166de4cfa8d01aa5bd contains 19 Solidity files; exact OpenZeppelin dependency closure fa894626b92b42b49f612538730892b075b96d3fd6022154323572aef4b5a4de contains 19 files. The source compiles twice under pinned solc 0.8.29 with identical artifact aggregate 983d3cb0769785c2b207147030a8084db13161e5418d97fcf19f3d001721755f. Sourced claim inputs are the same snapshot's README.md, CHANGELOG.md, BREAKING_CHANGES.md, ADR-0003, and ADR-0004. The repository states that audits are ongoing but contains no public third-party audit report, so no claim is attributed to an unavailable audit. Release-disclosed fixes and draft ADR design intent are kept distinct and carry explicit audit treatment. No target tests, deployment data, chain state, prior Argus reports, or cross-run memory was used. Canonical-upstream and deployed-runtime reconciliation remain open.",
+  "bountyMeta": {
+    "status": "verified-public-2026-08-22",
+    "platform": "HackerOne",
+    "program": "https://hackerone.com/circle-bbp?type=team",
+    "inScopeContracts": ["https://github.com/circlefin/arc-node"],
+    "scopeRule": "The public HackerOne structured scope marks the official circlefin/arc-node source repository eligible for submission and bounty through critical severity. This profile still covers only the sealed Arc core production source; deployment addresses, live role assignments, precompile implementations, genesis values, and deployed bytecode identity are not established and must not be inferred.",
+    "chains": ["arc-evm-unknown-deployment"]
+  },
+  "programContext": {
+    "platform": "HackerOne",
+    "programUrl": "https://hackerone.com/circle-bbp?type=team",
+    "acquiredAt": "2026-08-22",
+    "asset": {
+      "identifier": "https://github.com/circlefin/arc-node",
+      "assetType": "SOURCE_CODE",
+      "eligibleForSubmission": true,
+      "eligibleForBounty": true,
+      "maxSeverity": "critical"
+    },
+    "attackerModel": [
+      "An external unprivileged party may operate a crafted local node or send crafted transactions or protocol messages to an otherwise unmodified local Arc node.",
+      "A privileged-only action is not sufficient unless the candidate establishes an unprivileged privilege bypass, stale-role path, confused-deputy path, or invariant-breaking transition permitted by the program."
+    ],
+    "validationBoundary": [
+      "Executable confirmation is local-only against an otherwise unmodified Arc node or an independently authored bound harness.",
+      "Arc Public Testnet, production endpoints, other operators' nodes, real assets, credentials, persistence, and service degradation are outside the validation boundary."
+    ],
+    "policySources": [
+      {
+        "kind": "asset-scope",
+        "reference": "test/vulnerable-repos/Arc/arc-bounty-evidence/hackerone-circle-bbp-public-graphql-2026-08-22.json",
+        "priority": 1,
+        "appliesTo": "Structured eligibility, bounty availability, asset type, and maximum severity for the official arc-node repository.",
+        "sha256": "0994b6fbcc0a3a1fe4c28106642859b6f7f9f24882e9f493ebaee6c5af296dc6"
+      },
+      {
+        "kind": "campaign-policy",
+        "reference": "https://www.arc.io/blog/open-sourcing-arc-run-your-own-arc-node-and-bug-bounty-program",
+        "priority": 2,
+        "appliesTo": "Arc source-code campaign attacker model, local-node requirement, Public Testnet prohibition, and reproduction expectations."
+      },
+      {
+        "kind": "program-policy",
+        "reference": "https://hackerone.com/circle-bbp?type=team",
+        "priority": 3,
+        "appliesTo": "General Circle submission, safe-testing, duplication, and disclosure rules."
+      }
+    ],
+    "conflictRule": "Apply asset-specific structured scope first, then Arc campaign-specific policy, then the general Circle program policy. A conflict never broadens testing authorization and must remain needs-policy-context instead of being silently resolved or used for automatic suppression.",
+    "behaviorClaimPrecedence": "pinned-source"
+  },
+  "fingerprint": {
+    "deps": ["openzeppelin-contracts-upgradeable", "openzeppelin-contracts"],
+    "dirs": ["validator-manager", "protocol-config", "call-from", "batch", "memo", "pq"],
+    "symbols": ["registerValidator", "activateValidator", "updateValidatorVotingPower", "getActiveValidatorSet", "updateConsensusParams", "updateBlockGasLimit", "denylist", "callFrom", "aggregate3", "verifySlhDsaSha2128s"],
+    "testKeywords": ["ValidatorRegistry", "PermissionedValidatorManager", "ProtocolConfig", "Multicall3From", "Denylist"]
+  },
+  "trustModel": "Arc core is a permissioned EVM system surface. ValidatorRegisterer actors may register validators; configured Controller actors map to a registration id and voting-power limit and may activate, remove, or update their validator through PermissionedValidatorManager; the manager owns ValidatorRegistry, while the manager owner controls controller/registerer configuration, pausing, and registry ownership transfer. ProtocolConfig has a separate owner/controller/pauser hierarchy. Denylist has owner-managed denylisters and protects its current owner from being denylisted. AdminUpgradeableProxy has an immutable admin that may upgrade implementation or change the ERC-1967 admin slot. System behavior also crosses fixed precompile boundaries for CallFrom, post-quantum verification, native-coin/system accounting, and memo sender attribution. Unprivileged reachability, genesis wiring, actual role holders, proxy initialization atomicity, precompile semantics, block-builder validation, and deployed identities are unknown until Step 5 or a fresh authorized local fixture establishes them. Privileged behavior alone is not a reportable external-attacker issue, but a privilege bypass, stale-role path, confused-deputy path, invariant-breaking role composition, or unsafe initialization transition remains eligible.",
+  "invariants": [
+    "I1 Validator identity uniqueness: a public key maps to at most one live registration, registration ids are nonzero and monotonic, and removal clears the key-to-registration association before reuse.",
+    "I2 Validator state machine: only registered validators may activate; removed or unknown registrations cannot activate, update, or remove again; active-set membership agrees with ValidatorStatus.",
+    "I3 Active-set liveness: removing an active positive-power validator or reducing its power to zero must not leave zero active validators with positive voting power.",
+    "I4 Controller binding: each configured controller maps to exactly one nonzero registration id and one voting-power limit; only that controller can mutate that registration through the manager.",
+    "I5 Voting-power bound: a controller-requested voting power never exceeds its configured limit, including after registration, removal/reconfiguration, ownership transfer, pause/unpause, or upgrade transitions.",
+    "I6 Registry authority: only the current ValidatorRegistry owner can mutate validator state; ownership transfer between registry and manager preserves a single intended authority and cannot strand or expose mutation rights.",
+    "I7 Pause consistency: every security-sensitive validator and protocol-configuration mutation intended to halt during an incident is gated by the corresponding paused state, while pause administration remains reachable by the intended pauser/owner.",
+    "I8 Protocol-configuration validity: fee alpha and inverse elasticity stay within their declared percentage scales, k-rate stays within its bound, minimum base fee does not exceed maximum, block gas limit is positive, and every consensus timeout remains positive.",
+    "I9 Partial configuration updates preserve the untouched portion of the same configuration struct and cannot bypass the validation required by the full update path.",
+    "I10 Denylist integrity: only an active denylister changes membership, zero-address role assignment is rejected, and the current owner cannot become denylisted through any batch ordering or ownership transition.",
+    "I11 Role lifecycle integrity: add/configure, remove, ownership-transfer, pause, and upgrade sequences cannot leave a stale actor authorized or make the intended administrative recovery path unreachable.",
+    "I12 CallFrom identity integrity: the precompile-derived caller and target observed by the callee match the authorized execution context; nested and batched calls cannot spoof an unrelated sender.",
+    "I13 Multicall result integrity: strict aggregate variants revert on failed subcalls; allow-failure variants preserve each subcall's success bit and return data without converting a failed call into success.",
+    "I14 Precompile ABI integrity: CallFrom, PQ verification, memo attribution, and other system precompile calls use the expected address, calldata, return-data, and failure semantics across simulation, tracing, transaction admission, and block execution.",
+    "I15 Upgrade and initialization integrity: implementation constructors disable direct initialization, each proxy initialization occurs exactly once with nonzero authorities, and upgrades preserve namespaced storage and role invariants."
+  ],
+  "historicalExploitClasses": [],
+  "notABug": [
+    "A behavior reachable only by the correctly authorized owner, controller, pauser, validator-registerer, denylister, registry owner, or proxy admin is a trust assumption until an unprivileged path, privilege escalation, stale-role condition, or invariant-breaking role composition is demonstrated.",
+    "A revert that enforces validator status, public-key format, positive active-set liveness, voting-power limits, pause state, or protocol-configuration bounds is a defensive control, not a finding by itself.",
+    "An allow-failure multicall returning success=false with preserved revert data is expected behavior; promotion requires a mismatch between the requested failure policy and the observed result.",
+    "Static disagreement with a fixed precompile address or ABI is not executable evidence until the local node/runtime implementation or deployed runtime identity is bound.",
+    "A hypothetical genesis or deployment misconfiguration remains needs-context until the actual initialization inputs or a representative authorized fixture is established.",
+    "Gas-cost or unbounded-loop observations require an attacker-controlled growth path and concrete impact on another user, validator set, or protocol operation; self-inflicted caller cost alone is not reportable.",
+    "Model reasoning and source-pattern observations are candidate evidence only; no claim becomes locally reproduced without fresh source, harness, toolchain, invocation, and assertion identity binding."
+  ],
+  "priorAuditCorpus": {
+    "status": "not-publicly-released",
+    "asOf": "2026-08-21",
+    "limitation": "The sealed repository says Arc is undergoing audits but contains no third-party audit report or finding register. Do not infer that no audit findings exist, do not invent their contents, and do not apply an audit-rediscovery gate from generic vulnerability classes. Release notes and ADRs below are separate first-party evidence classes.",
+    "sourcesChecked": [
+      {
+        "reference": "test/vulnerable-repos/Arc/arc-node/README.md @ 90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+        "result": "States alpha/testnet status and that audits are ongoing; does not publish report identities or findings."
+      },
+      {
+        "reference": "sealed path inventory for test/vulnerable-repos/Arc/arc-node @ 90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+        "result": "No audit PDF, audit report directory, or third-party finding register is present."
+      }
+    ]
+  },
+  "knownIssueClaims": [
+    {
+      "id": "ARC-KI-001",
+      "title": "Pending pre-finalization block disclosure through incomplete RPC filtering",
+      "claim": "Permissionless RPC callers could reach proposed pre-finalization block content through case-variant pending tags, uncovered block-content methods, or object-style block parameters before the filter was completed.",
+      "status": "fixed",
+      "fixedIn": "v0.7.3",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v073","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.3"},
+      "affectedSurfaces": ["execution-rpc", "pending-block-privacy"],
+      "applicability": "Node-runtime disclosure outside the current 19-file Solidity manifest. Activate only when the RPC/runtime corpus is separately bound.",
+      "auditTreatment": "Exact re-discovery is known/fixed; test alternate RPC encodings and newly added block-content methods for filter incompleteness rather than suppressing variants.",
+      "regressionChecks": ["Enumerate every RPC parameter grammar that selects pending state", "Compare public and privileged RPC namespaces", "Verify filtering precedes method-specific decoding"]
+    },
+    {
+      "id": "ARC-KI-002",
+      "title": "Stale proposal stream could block live proposals",
+      "claim": "A stale consensus proposal stream could interfere with a current live proposal until the proposal-stream handling was corrected.",
+      "status": "fixed",
+      "fixedIn": "v0.7.2",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v072","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.2"},
+      "affectedSurfaces": ["consensus", "proposal-stream", "liveness"],
+      "applicability": "Consensus runtime outside the current Solidity manifest.",
+      "auditTreatment": "Use as a break-the-fix seed for stream identity, cancellation, restream, and round-transition handling; do not classify all proposal stalls as this issue.",
+      "regressionChecks": ["Race stale and current proposal streams", "Change round and height while a stream is in flight", "Confirm stale cancellation cannot evict or backpressure the live stream"]
+    },
+    {
+      "id": "ARC-KI-003",
+      "title": "SELFDESTRUCT beneficiary cold-state handling",
+      "claim": "Cold account state was not preserved correctly while evaluating the SELFDESTRUCT beneficiary check before the v0.7.2 fix.",
+      "status": "fixed",
+      "fixedIn": "v0.7.2",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v072","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.2"},
+      "affectedSurfaces": ["execution", "state-journal", "selfdestruct", "gas-accounting"],
+      "applicability": "Execution runtime outside the current Solidity manifest.",
+      "auditTreatment": "Regression seed for warm/cold state and journal rollback; an exact old path is fixed, but neighboring opcodes and nested-call variants remain eligible.",
+      "regressionChecks": ["Compare warm and cold beneficiary paths", "Nest SELFDESTRUCT under reverted calls", "Assert state and gas parity after rollback"]
+    },
+    {
+      "id": "ARC-KI-004",
+      "title": "Precompile storage I/O occurred before gas charging",
+      "claim": "Precompile helpers performed storage I/O before charging gas until ordering was corrected.",
+      "status": "fixed",
+      "fixedIn": "v0.7.2",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v072","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.2"},
+      "affectedSurfaces": ["precompiles", "storage", "gas-accounting"],
+      "applicability": "Runtime half of the Solidity-precompile boundary; requires the bound node corpus.",
+      "auditTreatment": "Check every precompile branch for charge-before-effect, out-of-gas rollback, and consistent early-revert penalties.",
+      "regressionChecks": ["Force out-of-gas before and after each storage access", "Compare read, write, and validation-revert branches", "Assert no state survives a rejected or exhausted call"]
+    },
+    {
+      "id": "ARC-KI-005",
+      "title": "Blocklist read failure did not fail closed",
+      "claim": "The SELFDESTRUCT/blocklist path required an explicit fix so a blocklist read failure fails closed.",
+      "status": "fixed",
+      "fixedIn": "v0.7.2",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v072","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.2"},
+      "affectedSurfaces": ["denylist", "blocklist", "native-value", "selfdestruct"],
+      "applicability": "Runtime enforcement outside the current Solidity manifest but directly relevant to denylist composition.",
+      "auditTreatment": "Treat storage/read errors as adversarial fault inputs and verify every blocklist consumer fails closed consistently.",
+      "regressionChecks": ["Inject missing/corrupt read results", "Compare transfer, SELFDESTRUCT, authorization-list, and precompile consumers", "Verify error mapping cannot become allow"]
+    },
+    {
+      "id": "ARC-KI-006",
+      "title": "CREATE2 initCode double hashing with non-zero value",
+      "claim": "CREATE2 with non-zero value could double-hash initCode before the v0.7.1 correction.",
+      "status": "fixed",
+      "fixedIn": "v0.7.1",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v071","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.1"},
+      "affectedSurfaces": ["execution", "create2", "native-value"],
+      "applicability": "Execution runtime outside the current Solidity manifest.",
+      "auditTreatment": "Exact non-zero-value double hash is fixed; differential-test all CREATE2 value, revert, and precompile-address boundaries against EVM reference behavior.",
+      "regressionChecks": ["Compare zero and non-zero value address derivation", "Cross-check initCode hash against a reference EVM", "Exercise reverted and nested creation"]
+    },
+    {
+      "id": "ARC-KI-007",
+      "title": "Consensus stream eviction by colluding validators",
+      "claim": "Colluding validators could evict a consensus stream before the v0.7.0 hardening.",
+      "status": "fixed",
+      "fixedIn": "v0.7.0",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["consensus", "networking", "validator-adversary", "liveness"],
+      "applicability": "Consensus runtime outside the current Solidity manifest.",
+      "auditTreatment": "Seed Byzantine multi-peer scheduling tests; do not generalize the fixed eviction mechanism to all peer-induced liveness candidates.",
+      "regressionChecks": ["Coordinate peer identities and stream churn", "Vary round/height and reconnection timing", "Prove honest live streams retain bounded progress"]
+    },
+    {
+      "id": "ARC-KI-008",
+      "title": "Proposal round metadata lost across assembly and restream",
+      "claim": "Consensus fixes were required to propagate pol_round as valid_round and preserve round/valid_round when restreaming blocks by hash.",
+      "status": "fixed",
+      "fixedIn": "v0.7.0",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["consensus", "proposal-assembly", "restream", "round-state"],
+      "applicability": "Consensus runtime outside the current Solidity manifest.",
+      "auditTreatment": "Trace round metadata end to end and mutate cache/restream paths; exact omissions are known/fixed.",
+      "regressionChecks": ["Compare fresh assembly with hash-based restream", "Exercise non-default valid rounds", "Assert certificate and proposal metadata agree"]
+    },
+    {
+      "id": "ARC-KI-009",
+      "title": "Certificate validator-set height off-by-one",
+      "claim": "Certificate information previously fetched the validator set at the wrong height; the fix uses certificate_height minus one.",
+      "status": "fixed",
+      "fixedIn": "v0.7.0",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["consensus", "certificates", "validator-set-transition"],
+      "applicability": "Runtime consumer of validator state; requires the consensus corpus and transition fixtures.",
+      "auditTreatment": "Use as a boundary seed at validator-set changes; exact height selection is fixed, adjacent epoch/fork/genesis transitions remain eligible.",
+      "regressionChecks": ["Change validator sets at adjacent heights", "Verify genesis and first post-change certificates", "Compare signing set, voting power, and certificate lookup height"]
+    },
+    {
+      "id": "ARC-KI-010",
+      "title": "Unbounded repeated protobuf fields",
+      "claim": "Repeated protobuf fields required explicit bounds to prevent unbounded allocation.",
+      "status": "fixed",
+      "fixedIn": "v0.7.0",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["consensus", "network-decoding", "resource-exhaustion"],
+      "applicability": "Consensus/network runtime outside the current Solidity manifest.",
+      "auditTreatment": "Inventory every repeated/length-delimited field and prove bounds occur before allocation; exact fields already covered by the release fix are rediscoveries.",
+      "regressionChecks": ["Generate boundary and oversized lengths", "Check nested and compressed messages", "Measure allocation before rejection"]
+    },
+    {
+      "id": "ARC-KI-011",
+      "title": "Unchecked total voting-power arithmetic",
+      "claim": "Consensus total_voting_power required checked arithmetic to prevent overflow behavior.",
+      "status": "fixed",
+      "fixedIn": "v0.7.0",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["consensus", "validator-set", "voting-power", "arithmetic"],
+      "applicability": "Runtime consumer adjacent to the Solidity validator registry; requires both sides bound for composition claims.",
+      "auditTreatment": "Exact unchecked sum is fixed; continue checking conversions, threshold calculations, and manager-to-runtime width/domain mismatches.",
+      "regressionChecks": ["Exercise maximum validator count and power", "Trace integer widths across Solidity/Rust/serialization", "Check quorum rounding at overflow-adjacent values"]
+    },
+    {
+      "id": "ARC-KI-012",
+      "title": "CallFrom gas, strict-decoding, and rollback defects",
+      "claim": "The v0.7.0 release fixed multiple CallFrom/precompile execution defects: missing cold-access charge, incomplete static-context/completion gas consumption, non-strict ABI decoding, missing EIP-2200 sentry/new-account surcharge, and child state surviving a rejected subcall.",
+      "status": "fixed",
+      "fixedIn": "v0.7.0",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["callfrom", "precompiles", "gas-accounting", "abi-decoding", "state-journal"],
+      "applicability": "Direct runtime half of I12-I14; unavailable to the contract-only proof lane until the pinned node runtime is injected.",
+      "auditTreatment": "Treat the grouped release fixes as a regression matrix, not as proof that all CallFrom semantics are safe. Exact fixed branches are rediscoveries; new call-depth, delegation, revert, or fork variants remain eligible.",
+      "regressionChecks": ["Cross product warm/cold, static/non-static, success/revert, strict/trailing ABI bytes, and nested depth", "Assert gas and child-state rollback against a reference EVM", "Repeat at every activated hardfork boundary"]
+    },
+    {
+      "id": "ARC-KI-013",
+      "title": "EIP-7702 delegation and denylist authority gaps",
+      "claim": "CallFrom target loading and authorization-list validation required fixes to resolve EIP-7702 delegation and check authorization authorities against the denylist.",
+      "status": "fixed",
+      "fixedIn": "v0.7.0",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["callfrom", "eip-7702", "denylist", "authorization"],
+      "applicability": "Runtime composition adjacent to Denylist.sol and Multicall3From.sol; requires node execution binding.",
+      "auditTreatment": "Exact missing checks are fixed; test transitive delegation, authority/target disagreement, revocation, and nested CallFrom variants.",
+      "regressionChecks": ["Separate transaction authority, delegated code address, effective caller, and target", "Denylist each identity independently", "Exercise nested and reverted delegation paths"]
+    },
+    {
+      "id": "ARC-KI-014",
+      "title": "Cumulative payload gas accounting overflow",
+      "claim": "Payload builder cumulative gas accounting required checked arithmetic.",
+      "status": "fixed",
+      "fixedIn": "v0.7.0",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["payload-builder", "gas-accounting", "arithmetic"],
+      "applicability": "Execution runtime outside the current Solidity manifest.",
+      "auditTreatment": "Exact unchecked accumulator is fixed; inspect alternative totals, conversions, and admission-versus-payload accounting domains.",
+      "regressionChecks": ["Accumulate near integer limits", "Compare transaction, blob, precompile, and system-operation gas", "Assert admission and payload totals use identical domains"]
+    },
+    {
+      "id": "ARC-KI-015",
+      "title": "Multicall3From propagated precompile reverts",
+      "claim": "The contracts release fixed Multicall3From so it captures precompile reverts instead of propagating them across allow-failure paths.",
+      "status": "fixed",
+      "fixedIn": "v0.7.0",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["multicall3from", "callfrom", "failure-semantics", "contracts"],
+      "applicability": "Directly relevant to the sealed Solidity manifest and I13; the runtime precompile is still required for executable confirmation.",
+      "auditTreatment": "Exact unconditional propagation is fixed. Verify every strict/lenient variant preserves the requested failure policy, success bit, return bytes, and state rollback.",
+      "regressionChecks": ["Cross every aggregate variant with precompile revert and returned failure", "Use malformed and empty revert data", "Nest allow-failure and strict batches"]
+    }
+  ],
+  "intendedDesignClaims": [
+    {
+      "id": "ARC-ID-001",
+      "title": "Alpha testnet software with audits still in progress",
+      "claim": "The pinned project README describes Arc as alpha software on testnet and says audits are ongoing.",
+      "status": "accepted",
+      "source": {"kind":"project-documentation","reference":"README.md","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f"},
+      "affectedSurfaces": ["deployment", "proof-ceiling", "audit-corpus"],
+      "applicability": "Global context for this snapshot.",
+      "auditTreatment": "Do not infer production deployment or completed-audit coverage. Findings remain pre-deployment/static unless a fresh bound runtime fixture supplies stronger evidence.",
+      "verifyAgainst": ["deployedVsRepo", "priorAuditCorpus", "execution manifest"]
+    },
+    {
+      "id": "ARC-ID-002",
+      "title": "Permissioned validator administration",
+      "claim": "Validator registration and controller-driven lifecycle operations are intentionally role-gated; privileged mutation by the configured role is part of the trust model.",
+      "status": "accepted",
+      "source": {"kind":"source-code","reference":"contracts/src/validator-manager/PermissionedValidatorManager.sol and roles/*.sol","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f"},
+      "affectedSurfaces": ["validator-lifecycle", "access-control"],
+      "applicability": "Sealed contract scope.",
+      "auditTreatment": "A correctly authorized action alone is not a finding; stale authority, role bypass, confused-deputy composition, bound violation, or unrecoverable lifecycle state remains eligible.",
+      "verifyAgainst": ["I1-I7", "role-to-function matrix", "fresh lifecycle fixture"]
+    },
+    {
+      "id": "ARC-ID-003",
+      "title": "Governance-tunable block and fee configuration",
+      "claim": "ProtocolConfig is intended to let governance change gas-limit, fee, and consensus parameters that the node consumes, with chain-spec bounds and fallback behavior providing a second validation layer.",
+      "status": "draft",
+      "source": {"kind":"architecture-decision-record","reference":"docs/adr/0003-governance-configuration-and-validation.md","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","date":"2026-05-12"},
+      "affectedSurfaces": ["protocol-config", "governance", "payload-validation"],
+      "applicability": "ADR status is Draft and the current audit lacks the bound node consumer.",
+      "auditTreatment": "Treat governance tunability as intended, but do not assume the proposed receiver checks or fallback rules are implemented. Divergence between contract, chainspec, proposer, and receiver is a priority candidate.",
+      "verifyAgainst": ["ProtocolConfig setters", "chainspec bounds", "proposer flow", "stateless header validation", "stateful pre-execution validation"]
+    },
+    {
+      "id": "ARC-ID-004",
+      "title": "EMA-based next-block base fee carried through header extra data",
+      "claim": "Arc intends one EMA-based base-fee algorithm, governance-tunable bounded parameters, persistent next-block fee state, and a header extra-data commitment checked after execution.",
+      "status": "draft",
+      "source": {"kind":"architecture-decision-record","reference":"docs/adr/0004-base-fee-validation.md","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","date":"2026-05-12"},
+      "affectedSurfaces": ["base-fee", "system-accounting", "header-validation", "protocol-config"],
+      "applicability": "Draft ADR. The snapshot changelog notes later documentation correction, including removal of an unimplemented proportional check.",
+      "auditTreatment": "Do not reject a candidate merely because the ADR describes a guard. Verify the implemented fork-specific calculation, bounds, persistence, extra-data encoding, and validation on both proposer and receiver.",
+      "verifyAgainst": ["v0.7.3 ADR correction note", "fee calculation implementation", "SystemAccounting", "header extra_data decoder", "fork activation"]
+    },
+    {
+      "id": "ARC-ID-005",
+      "title": "Proposer-supplied fee recipient is authoritative",
+      "claim": "The v0.7.0 contracts release removed rewardBeneficiary from ProtocolConfig because the validator-provided beneficiary is intended to be authoritative; validator mode requires a nonzero suggested fee recipient.",
+      "status": "accepted",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070 and BREAKING_CHANGES.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["validator", "fee-recipient", "payload-builder", "protocol-config"],
+      "applicability": "Node/contract composition; runtime corpus required for full verification.",
+      "auditTreatment": "Do not report proposer selection itself as unauthorized. Eligible failures include identity confusion, missing startup enforcement, recipient substitution, or disagreement between proposed and executed beneficiary.",
+      "verifyAgainst": ["validator CLI validation", "payload beneficiary assignment", "fee accounting", "contract field removal"]
+    },
+    {
+      "id": "ARC-ID-006",
+      "title": "Pending transactions are hidden by default but exposure is operator-configurable",
+      "claim": "Public nodes hide pending transactions by default; operators may explicitly opt into exposure, and --public-api narrows externally exposed namespaces.",
+      "status": "accepted",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070 and BREAKING_CHANGES.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["rpc", "pending-transactions", "operator-configuration"],
+      "applicability": "Node runtime outside current contract manifest.",
+      "auditTreatment": "Explicit operator opt-in is intended configuration, not a bypass. A reportable issue requires exposure contrary to the selected policy or an incomplete filter such as ARC-KI-001.",
+      "verifyAgainst": ["CLI defaults", "public-api namespace enforcement", "RPC filter grammar"]
+    },
+    {
+      "id": "ARC-ID-007",
+      "title": "Non-voting full-node mode is the default",
+      "claim": "Consensus nodes participate in signing and voting only when --validator is explicitly set; without it they intentionally run as non-voting full nodes.",
+      "status": "accepted",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070 and BREAKING_CHANGES.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["consensus", "validator-mode", "operator-configuration"],
+      "applicability": "Node runtime outside current contract manifest.",
+      "auditTreatment": "A node not voting without the flag is intended. Eligible issues require flag/config disagreement, unsafe role transition, or a validator silently entering non-voting mode despite valid configuration.",
+      "verifyAgainst": ["CLI parsing", "startup validation", "signing provider activation", "status endpoint"]
+    },
+    {
+      "id": "ARC-ID-008",
+      "title": "Precompile addresses are reserved in genesis",
+      "claim": "Arc intends EIP-3541-style non-deployable prefixes at Arc precompile addresses in genesis so ordinary EOAs/contracts cannot be deployed over system precompiles.",
+      "status": "accepted",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v070","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.0"},
+      "affectedSurfaces": ["precompiles", "genesis", "address-reservation"],
+      "applicability": "Requires bound genesis and node execution; Solidity constants alone do not establish it.",
+      "auditTreatment": "Do not assume reservation from the facade. Verify every network genesis and fork transition; address occupation, omission, or divergent code identity remains eligible.",
+      "verifyAgainst": ["genesis allocations", "EIP-3541 enforcement", "Precompiles.sol constants", "deployed code hashes"]
+    },
+    {
+      "id": "ARC-ID-009",
+      "title": "Allow-failure multicall preserves per-call failure",
+      "claim": "Allow-failure Multicall3From variants are intended to return a false success bit and revert bytes for a failed subcall, while strict variants revert the aggregate.",
+      "status": "accepted",
+      "source": {"kind":"source-code","reference":"contracts/src/batch/Multicall3From.sol","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f"},
+      "affectedSurfaces": ["multicall3from", "callfrom", "failure-semantics"],
+      "applicability": "Contract intent is visible; runtime behavior still depends on the CallFrom precompile.",
+      "auditTreatment": "The expected false result is not a finding. Failure-bit inversion, state leakage, caller confusion, malformed-data acceptance, or strict/lenient divergence remains eligible.",
+      "verifyAgainst": ["I12-I14", "ARC-KI-015", "bound CallFrom fixture"]
+    },
+    {
+      "id": "ARC-ID-010",
+      "title": "Zero8 precompile delegatecall penalty is dormant",
+      "claim": "The v0.7.3 code includes a dormant Zero8 rule that applies a uniform 200-gas early-revert penalty to rejected delegatecall into stateful Arc precompiles, and the changelog says Zero8 is not scheduled on a public chain.",
+      "status": "accepted",
+      "source": {"kind":"release-changelog","reference":"CHANGELOG.md#v073","pinnedRevision":"90d71dcb6e38c485b7f057fc42f45bff7bbc248f","release":"v0.7.3"},
+      "affectedSurfaces": ["precompiles", "delegatecall", "gas-accounting", "fork-activation"],
+      "applicability": "Dormant code path; deployment and fork schedule are not established by the contract manifest.",
+      "auditTreatment": "Do not describe dormant behavior as live. Audit both pre-activation and activated semantics, and verify schedule/chain binding before assigning runtime impact.",
+      "verifyAgainst": ["chainspec fork schedule", "delegatecall authorization", "early-revert gas accounting", "deployed chain identity"]
+    }
+  ],
+  "auditorHeuristics": [
+    "Build a role-to-function matrix for owner, proxy admin, pauser, protocol controller, validator controller, validator registerer, denylister, registry owner, and precompile-mediated caller; trace grant, use, revoke, and recovery for every role.",
+    "Treat PermissionedValidatorManager and ValidatorRegistry as one state machine: trace each manager entry through the registry mutation and compare manager-side controller bindings with registry-side status and active-set storage.",
+    "Explore sequences, not isolated calls: register→activate→power-zero→remove→re-register; configure-controller→remove→reconfigure; pause→role-change→unpause; registry ownership transfer→acceptance→manager mutation.",
+    "Compare full configuration setters with partial setters field by field; a partial setter must preserve every untouched value and enforce every invariant relevant to the changed field.",
+    "Check batch boundaries at lengths 0, 1, duplicates, protected identities, mixed valid/invalid entries, and revert position; distinguish atomic revert from partial state change.",
+    "For CallFrom and Multicall3From, trace EOA, contract, nested multicall, self-call, failed target, malformed return data, and simulation/trace/transaction execution contexts separately.",
+    "Do not assume the Solidity precompile facade defines runtime truth; bind the node implementation and compare ABI, caller identity, gas, return-data, and failure semantics before promotion.",
+    "Treat proxy constructors, implementation constructors, initializer modifiers, admin fallback behavior, and ERC-7201 storage locations as one upgrade surface.",
+    "Search for cross-component invariant breaks where each local guard passes: controller limit versus registry total, denylist owner protection versus ownership transfer, and pause state versus ownership/upgrade actions.",
+    "Quantify liveness and resource findings using realistic validator and batch cardinalities; distinguish consensus halt, administrative recovery delay, and caller-only revert.",
+    "Require a fresh local executable path for every supported candidate and then run a separate mitigation/blocker search before severity or reportability classification."
+  ],
+  "entryPoints": [
+    "PermissionedValidatorManager::initialize",
+    "PermissionedValidatorManager::registerValidator",
+    "PermissionedValidatorManager::activateValidator",
+    "PermissionedValidatorManager::removeValidator",
+    "PermissionedValidatorManager::updateValidatorVotingPower",
+    "PermissionedValidatorManager::transferRegistryOwner",
+    "PermissionedValidatorManager::acceptRegistryOwnership",
+    "ValidatorRegistry::registerValidator",
+    "ValidatorRegistry::activateValidator",
+    "ValidatorRegistry::removeValidator",
+    "ValidatorRegistry::updateValidatorVotingPower",
+    "ProtocolConfig::updateFeeParams",
+    "ProtocolConfig::updateConsensusParams",
+    "ProtocolConfig::updateBlockGasLimit",
+    "ProtocolConfig::updateTimeoutProposeMs",
+    "Denylist::denylist",
+    "Denylist::unDenylist",
+    "Denylist::addDenylister",
+    "Denylist::removeDenylister",
+    "Multicall3From::aggregate",
+    "Multicall3From::aggregate3",
+    "Multicall3From::tryAggregate",
+    "Multicall3From::tryBlockAndAggregate",
+    "Memo::memo",
+    "AdminUpgradeableProxy::upgradeTo",
+    "AdminUpgradeableProxy::upgradeToAndCall",
+    "AdminUpgradeableProxy::changeAdmin"
+  ],
+  "aggressiveSearchAreas": [
+    {"file":"contracts/src/validator-manager/PermissionedValidatorManager.sol","surface":"validator-lifecycle","evidenceClass":"implementation","functions":["initialize","registerValidator","activateValidator","removeValidator","updateValidatorVotingPower","transferRegistryOwner","acceptRegistryOwnership"],"searchPatterns":["onlyValidatorRegisterer","onlyController","whenNotPaused","registrationOf","votingPowerLimitOf","REGISTRY"],"vulnerabilities":["manager/registry authority mismatch","controller-to-registration confused deputy","voting-power limit bypass","pause coverage gap","registry ownership handoff gap","initializer or zero-authority error"]},
+    {"file":"contracts/src/validator-manager/ValidatorRegistry.sol","surface":"validator-lifecycle","evidenceClass":"implementation","functions":["registerValidator","activateValidator","removeValidator","updateValidatorVotingPower","getActiveValidatorSet","_countActiveValidatorsWithPositiveVotingPower"],"searchPatterns":["_registeredPublicKeys","_activeValidatorRegistrations","_nextRegistrationId","InvalidValidatorSet","ED25519_PUBLIC_KEY_LENGTH"],"vulnerabilities":["duplicate or reusable public-key identity","invalid validator state transition","active-set/status divergence","last-positive-validator liveness failure","registration-id or enumeration boundary"]},
+    {"file":"contracts/src/validator-manager/roles/Controller.sol","surface":"validator-authorization","evidenceClass":"implementation","functions":["configureController","removeController","updateVotingPowerLimit","_onlyController"],"searchPatterns":["registrationOf","votingPowerLimitOf","RegistrationIdIsZero","ControllerAlreadyConfigured"],"vulnerabilities":["stale controller binding","registration remap","limit/state desynchronization","removed controller retaining authority"]},
+    {"file":"contracts/src/validator-manager/roles/ValidatorRegisterer.sol","surface":"validator-authorization","evidenceClass":"implementation","functions":["addValidatorRegisterer","removeValidatorRegisterer","_onlyValidatorRegisterer"],"searchPatterns":["validatorRegisterers","onlyOwner"],"vulnerabilities":["stale registerer authorization","zero-address role","remove/add lifecycle inconsistency"]},
+    {"file":"contracts/src/protocol-config/ProtocolConfig.sol","surface":"protocol-configuration","evidenceClass":"implementation","functions":["updateFeeParams","updateConsensusParams","updateBlockGasLimit","updateTimeoutProposeMs"],"searchPatterns":["InvalidAlpha","InvalidKRate","InvalidBaseFeeRange","InvalidBlockGasLimit","InvalidInverseElasticityMultiplier","InvalidTimeout"],"vulnerabilities":["full-versus-partial setter invariant drift","percentage scale or boundary error","zero timeout/gas liveness failure","field overwrite or stale-field preservation error","pause coverage gap"]},
+    {"file":"contracts/src/protocol-config/roles/Controller.sol","surface":"protocol-authorization","evidenceClass":"implementation","functions":["updateController","_onlyController"],"searchPatterns":["controller","onlyOwner","ZeroControllerAddress"],"vulnerabilities":["stale protocol controller","owner/controller transition gap","zero-address or recovery failure"]},
+    {"file":"contracts/src/common/roles/Pausable.sol","surface":"incident-control","evidenceClass":"implementation","functions":["updatePauser","pause","unpause","_whenNotPaused","_onlyPauser"],"searchPatterns":["pauser","paused","onlyOwner","ContractPaused"],"vulnerabilities":["incomplete pause coverage","stale pauser","unrecoverable paused state","cross-module storage collision"]},
+    {"file":"contracts/src/Denylist.sol","surface":"denylist","evidenceClass":"implementation","functions":["initialize","denylist","unDenylist","addDenylister","removeDenylister"],"searchPatterns":["CannotDenylistOwner","denylisters","denylisted","onlyOwner"],"vulnerabilities":["protected-owner bypass through batch ordering or ownership transition","stale denylister","duplicate/mixed batch atomicity","zero-address or initialization gap"]},
+    {"file":"contracts/src/batch/Multicall3From.sol","surface":"callfrom-execution","evidenceClass":"implementation","functions":["aggregate","aggregate3","tryAggregate","tryBlockAndAggregate","_callFrom"],"searchPatterns":["allowFailure","requireSuccess","CALL_FROM","abi.decode","returnData"],"vulnerabilities":["caller identity spoofing","nested batch context confusion","failure-bit inversion","malformed precompile return-data handling","strict/lenient variant divergence","reentrant cross-call composition"]},
+    {"file":"contracts/src/call-from/ICallFrom.sol","surface":"callfrom-execution","evidenceClass":"abi","functions":["callFrom"],"searchPatterns":["from","to","input"],"vulnerabilities":["Solidity/runtime ABI drift","sender/target swap","return-value interpretation mismatch"]},
+    {"file":"contracts/src/memo/Memo.sol","surface":"memo-attribution","evidenceClass":"implementation","functions":["memo"],"searchPatterns":["CALL_FROM","memoIndex","MemoFailed"],"vulnerabilities":["memo sender misattribution","index sequencing mismatch","failed callback/precompile state inconsistency"]},
+    {"file":"contracts/src/pq/IPQ.sol","surface":"post-quantum-verification","evidenceClass":"abi","functions":["verifySlhDsaSha2128s"],"searchPatterns":["signature","message","publicKey"],"vulnerabilities":["fail-open verification result","length/encoding ambiguity","Solidity/runtime ABI mismatch","resource exhaustion"]},
+    {"file":"contracts/src/proxy/AdminUpgradeableProxy.sol","surface":"upgradeability","evidenceClass":"implementation","functions":["upgradeTo","upgradeToAndCall","changeAdmin","implementation","admin"],"searchPatterns":["onlyAdmin","ERC1967Utils","immutable"],"vulnerabilities":["admin-slot versus immutable-admin divergence","fallback/admin confusion","non-atomic upgrade initialization","storage-layout corruption","administrative lockout"]},
+    {"file":"contracts/src/Precompiles.sol","surface":"system-boundary","evidenceClass":"implementation","functions":[],"searchPatterns":["NATIVE_COIN_AUTHORITY","NATIVE_COIN_CONTROL","SYSTEM_ACCOUNTING","CALL_FROM","PQ"],"vulnerabilities":["address drift from node implementation","wrong precompile selected","deployment/network mismatch"]}
+  ],
+  "criticalFlows": [
+    {"name":"Validator registration and activation","surface":"validator-lifecycle","path":"ValidatorRegisterer actor → PermissionedValidatorManager.registerValidator → ValidatorRegistry.registerValidator → Controller actor → PermissionedValidatorManager.activateValidator → ValidatorRegistry.activateValidator","check":"Public-key uniqueness, nonzero registration identity, controller binding, status transition, active-set membership, and pause/authority gates agree end to end."},
+    {"name":"Validator voting-power change","surface":"validator-lifecycle","path":"Configured controller → PermissionedValidatorManager.updateValidatorVotingPower → controller registration/limit lookup → ValidatorRegistry.updateValidatorVotingPower → positive-active count","check":"Requested power is within the current controller limit and a positive-to-zero transition cannot eliminate the last positive active validator."},
+    {"name":"Validator removal and reuse","surface":"validator-lifecycle","path":"Configured controller → manager.removeValidator → registry.removeValidator → active-set deletion + public-key mapping deletion → later registration","check":"Removal enforces liveness, clears every identity/index consistently, and later reuse cannot alias an existing or stale registration."},
+    {"name":"Registry ownership handoff","surface":"validator-authorization","path":"Manager owner → transferRegistryOwner → pending registry owner → acceptRegistryOwnership → later manager mutation","check":"The intended manager/registry authority is preserved or intentionally transferred; no pending/accepted state creates exposed mutation or unrecoverable management."},
+    {"name":"Controller lifecycle","surface":"validator-authorization","path":"Manager owner → configureController(registration, limit) → controller mutations → updateVotingPowerLimit/removeController/reconfigure","check":"Registration and limit remain paired, removal revokes authority immediately, and reconfiguration cannot inherit stale registration or power."},
+    {"name":"Protocol configuration","surface":"protocol-configuration","path":"Protocol owner configures controller/pauser → controller calls full or partial setter → ProtocolConfig storage → node consumes fee/consensus values","check":"Authorization, pause state, numeric bounds, untouched fields, and node-side interpretation agree across initialization and every update path."},
+    {"name":"Denylist lifecycle","surface":"denylist","path":"Owner initializes/adds denylister → denylister applies/removes batch membership → ownership transfers → later denylist operation","check":"Only current roles mutate membership; protected owner and zero-address properties survive batching and ownership transitions; revocation is immediate."},
+    {"name":"CallFrom multicall","surface":"callfrom-execution","path":"Caller → Multicall3From aggregate variant → CALL_FROM precompile → target call → success/revert bytes → per-call result or aggregate revert","check":"Caller/target identity, call order, failure policy, return data, and reentrant/nested context match the selected aggregate variant."},
+    {"name":"Memo attribution","surface":"memo-attribution","path":"Caller → Memo.memo → CALL_FROM-mediated attribution/callback → index progression and event/error result","check":"The memo is attributed to the intended caller, index sequencing is stable, and failed execution cannot produce contradictory state or events."},
+    {"name":"Proxy deployment and upgrade","surface":"upgradeability","path":"Proxy construction + initialization → immutable admin/ERC-1967 admin → upgradeToAndCall → namespaced implementation storage → role-controlled operation","check":"Initialization is atomic and single-use, admin sources agree, upgrades preserve all role/config/registry namespaces, and recovery remains possible."},
+    {"name":"Transaction admission to block execution","surface":"system-boundary","path":"RPC/simulation or transaction admission → CallFrom/PQ/system precompile validation → payload construction → block validation/execution","check":"The same input, caller identity, ABI, bounds, and validity result are enforced at every boundary; no accepted transaction becomes invalid only during block execution or vice versa."}
+  ],
+  "specificChecks": [
+    {"surface":"validator-lifecycle","evidenceClass":"implementation","check":"Construct the complete validator transition table for Unknown, Registered, Active, and Removed/absent states; verify every mutation's accepted and rejected predecessor states."},
+    {"surface":"validator-lifecycle","evidenceClass":"implementation","check":"Exercise active-set cardinalities 0, 1, and N with voting powers 0 and positive; prove removal and positive-to-zero updates preserve the last-positive-validator invariant."},
+    {"surface":"validator-lifecycle","evidenceClass":"implementation","check":"Register, activate, remove, and re-register the same public key; assert mapping, enumerable set, status, and registration id remain consistent."},
+    {"surface":"validator-authorization","evidenceClass":"implementation","check":"Interleave configureController, updateVotingPowerLimit, removeController, and reconfigureController around validator mutations; test for stale registration or stale limit reuse."},
+    {"surface":"validator-authorization","evidenceClass":"implementation","check":"Transfer registry ownership to a synthetic actor, inspect pending/accepted phases, and verify precisely which manager operations remain possible at each phase."},
+    {"surface":"protocol-configuration","evidenceClass":"implementation","check":"Boundary-test every fee and consensus parameter at zero, maximum, maximum+1, and mutually dependent min/max values."},
+    {"surface":"protocol-configuration","evidenceClass":"implementation","check":"For each partial setter, snapshot the full struct before and after and assert that only the intended field changed and the full invariant set remains valid."},
+    {"surface":"protocol-configuration","evidenceClass":"config","check":"Compare source-side validation with the pinned genesis/runtime configuration once supplied; classify every mismatch as deployment context, unreachable value, or executable candidate."},
+    {"surface":"incident-control","evidenceClass":"implementation","check":"Enumerate every external state mutation in PermissionedValidatorManager and ProtocolConfig and prove whether the intended pause guard is present; separately inspect ownership/role recovery while paused."},
+    {"surface":"denylist","evidenceClass":"implementation","check":"Test empty, singleton, duplicate, owner-containing, zero-address, and mixed valid/invalid batches; verify revert atomicity and event/state agreement."},
+    {"surface":"denylist","evidenceClass":"implementation","check":"Interleave ownership transfer/acceptance with denylist and denylister-role changes; verify both old and new owner protection and revocation timing."},
+    {"surface":"callfrom-execution","evidenceClass":"implementation","check":"Compare aggregate, aggregate3, tryAggregate, blockAndAggregate, and tryBlockAndAggregate on identical success/failure sequences; assert strict and lenient policies exactly."},
+    {"surface":"callfrom-execution","evidenceClass":"implementation","check":"Test nested Multicall3From, self-target, contract caller, EOA caller, malformed precompile return bytes, and target revert data with caller/target identity assertions."},
+    {"surface":"callfrom-execution","evidenceClass":"implementation","check":"Bind simulation, tracing, and transaction execution to the same runtime fixture and compare caller identity, success status, return bytes, events, and state transition."},
+    {"surface":"system-boundary","evidenceClass":"abi","check":"Diff the Solidity precompile addresses and ABI signatures against the local node implementation before treating any CallFrom, PQ, memo, or accounting result as proof."},
+    {"surface":"post-quantum-verification","evidenceClass":"abi","check":"Exercise valid, invalid, truncated, oversized, and non-canonical signature/message/public-key encodings and assert explicit fail-closed behavior under bounded resources."},
+    {"surface":"upgradeability","evidenceClass":"implementation","check":"Verify constructor initializer locks, proxy initialization atomicity, upgradeToAndCall behavior, and role/storage preservation with a fresh synthetic deployment."},
+    {"surface":"upgradeability","evidenceClass":"implementation","check":"Compare immutable proxy admin behavior with the mutable ERC-1967 admin slot before and after changeAdmin; test fallback visibility and administrative recovery."},
+    {"surface":"resource-bounds","evidenceClass":"implementation","check":"Measure batch and active-set enumeration behavior at realistic upper bounds and determine whether growth is attacker-controlled, privileged, or operationally bounded."},
+    {"surface":"system-boundary","evidenceClass":"implementation","check":"Build a differential local test where admission and payload/block validation consume identical synthetic inputs; any disagreement must be traced to a concrete boundary and runtime identity."}
+  ],
+  "criticalBugPatterns": [
+    {"pattern":"Validator-manager/registry state-machine divergence","whyCritical":"The manager authorizes by controller mapping while the registry authorizes mutations by ownership and tracks status, active-set membership, public-key uniqueness, and liveness separately. A sequence accepted by one layer but inconsistent in the other can corrupt validator authority or halt consensus.","attackerGoal":"Use an authorized-looking manager call sequence or stale controller binding to mutate the wrong registration, reuse identity, or violate active-set liveness.","mustTrace":["controller registrationOf and votingPowerLimitOf","manager call into registry","registry status and public-key mapping","active-validator enumerable set","positive voting-power count"],"invariantsToBreak":["I1","I2","I3","I4","I5","I6"],"skepticalChecks":["Is the caller unprivileged or only a correctly trusted role?","Does a registry revert eliminate the sequence?","Does the behavior reproduce on an unmodified fresh fixture?","Is consensus impact concrete rather than administrative inconvenience?"]},
+    {"pattern":"Last-positive-validator liveness break","whyCritical":"Consensus availability depends on retaining at least one active validator with positive voting power. Removal and power updates are separate paths and must enforce the same cardinality invariant.","attackerGoal":"Reach an accepted transition that leaves no active positive-power validator or creates a registry/consumer disagreement about that set.","mustTrace":["removeValidator","updateValidatorVotingPower","_countActiveValidatorsWithPositiveVotingPower","active set consumer"],"invariantsToBreak":["I3"],"skepticalChecks":["Is the zero-validator bootstrap state intentionally permitted?","Does the failing transition revert atomically?","What downstream component consumes the set?"]},
+    {"pattern":"Full/partial protocol-configuration validation drift","whyCritical":"Consensus and fee parameters are written both as whole structs and by partial setters. Divergent validation or field preservation can admit a state the full setter rejects and propagate it into block production/validation.","attackerGoal":"Use a partial update or boundary value to create an invalid runtime configuration while satisfying local authorization.","mustTrace":["updateFeeParams","updateConsensusParams","updateBlockGasLimit","updateTimeoutProposeMs","node-side config consumer"],"invariantsToBreak":["I8","I9"],"skepticalChecks":["Is the caller only a trusted controller?","Is the alleged invalid value actually consumed?","Do genesis and runtime validators intentionally differ?"]},
+    {"pattern":"Denylist protected-identity and role-lifecycle bypass","whyCritical":"Denylist mutation is batched, owner protection is state-dependent, and denylister authority changes over time. Ordering across ownership and role transitions can expose a protected identity or retain stale mutation authority.","attackerGoal":"Cause a protected or unintended account to remain denylisted, or mutate membership after role revocation.","mustTrace":["initialize","denylist/unDenylist batch loop","add/removeDenylister","Ownable2Step transfer/accept"],"invariantsToBreak":["I10","I11"],"skepticalChecks":["Does batch revert atomically?","Which address is owner at the exact call?","Is denylisting zero address meaningful downstream?"]},
+    {"pattern":"CallFrom identity confusion across nested multicall","whyCritical":"Multicall delegates each logical subcall through a privileged runtime precompile that supplies a sender identity. Nested batches, contract callers, simulation, and transaction execution can disagree about the effective caller or target.","attackerGoal":"Make a callee observe an identity that did not authorize the call, or preserve an outer identity across an unauthorized nested dispatch.","mustTrace":["Multicall3From public aggregate variant","_callFrom","ICallFrom.callFrom ABI","runtime precompile implementation","callee authorization"],"invariantsToBreak":["I12","I14"],"skepticalChecks":["Is the precompile callable only in an intended context?","Does the runtime overwrite user-supplied from?","Do simulation and consensus execution use identical rules?"]},
+    {"pattern":"Multicall failure-policy or return-data confusion","whyCritical":"Strict and allow-failure variants share an internal dispatch path but expose different guarantees. Incorrect decoding or propagation can turn a failed security-sensitive subcall into apparent success or create partial execution assumptions.","attackerGoal":"Exploit a mismatch between success flags, revert behavior, return data, and state effects across a composed batch.","mustTrace":["aggregate","aggregate3","tryAggregate","tryBlockAndAggregate","_tryBlockAndAggregate","_callFrom"],"invariantsToBreak":["I13","I14"],"skepticalChecks":["Did the subcall state revert?","Was failure explicitly allowed?","Is malformed return data rejected rather than decoded ambiguously?"]},
+    {"pattern":"Admission/payload validation split","whyCritical":"A transaction accepted by RPC or mempool admission but rejected during payload or block validation can create liveness, censorship, or proposer/validator divergence; the reverse can bypass intended admission policy.","attackerGoal":"Supply one input whose validity differs between simulation/admission and consensus execution.","mustTrace":["transaction decoder","admission checks","payload construction","block validation","precompile execution"],"invariantsToBreak":["I14"],"skepticalChecks":["Are both paths bound to the same node version and configuration?","Is the difference intentional policy rather than consensus validity?","Can an unprivileged sender reach it at practical cost?"]},
+    {"pattern":"Proxy initialization/admin/storage divergence","whyCritical":"Upgradeable contracts combine implementation initializer locks, proxy-time initialization, immutable/mutable admin concepts, and multiple ERC-7201 namespaces. Drift can expose takeover, lockout, or silent state reinterpretation.","attackerGoal":"Initialize an uninitialized proxy, reach an upgrade path without intended authority, or corrupt role/configuration state across an upgrade.","mustTrace":["implementation constructor","initializer","proxy constructor","onlyAdmin","changeAdmin","upgradeToAndCall","all storage location constants"],"invariantsToBreak":["I6","I7","I10","I11","I15"],"skepticalChecks":["Was deployment atomic?","Does the deployed implementation match the source?","Is admin-only behavior merely trusted authority?","Does a storage collision exist in compiler layout, not just naming?"]},
+    {"pattern":"Precompile facade/runtime ABI drift","whyCritical":"The Solidity interfaces and fixed addresses are only one half of a system contract. A node implementation that decodes, authenticates, charges, or returns differently can invalidate every local Solidity assumption.","attackerGoal":"Use an encoding, address, or failure edge that the facade accepts but the runtime interprets differently, or vice versa.","mustTrace":["Precompiles constants","Solidity interface selector and tuple layout","node precompile registration","runtime decoder","return/revert encoding"],"invariantsToBreak":["I12","I14"],"skepticalChecks":["Is the node implementation in the authorized corpus?","Is the mismatch version-specific?","Does a local differential test reproduce it?"]},
+    {"pattern":"Pausability and recovery composition gap","whyCritical":"Pausable is inherited into multiple modules while ownership, role mutation, registry ownership, and upgrades may remain callable. Incident controls must halt the intended mutations without preventing authorized recovery.","attackerGoal":"Continue a sensitive mutation while paused, or force a paused state from which intended administrators cannot recover.","mustTrace":["every external mutator","whenNotPaused","onlyPauser","updatePauser","ownership transfer","upgrade and registry ownership paths"],"invariantsToBreak":["I7","I11"],"skepticalChecks":["Is the unpaused action intentionally a recovery path?","Can an unprivileged caller trigger it?","Is the impact on consensus/configuration concrete?"]}
+  ],
+  "hunterAssignments": [
+    {"hunter":"access-control","goal":"Trace the complete multi-role lifecycle and find unprivileged, stale-role, confused-deputy, or recovery failures across manager, registry, config, denylist, pause, and proxy surfaces.","playbookInputs":["I4","I6","I7","I10","I11","I15"]},
+    {"hunter":"accounting-invariants","goal":"Treat validator registration, status, active-set membership, voting power, controller limits, and configuration structs as coupled ledgers/state machines.","playbookInputs":["I1","I2","I3","I4","I5","I8","I9"]},
+    {"hunter":"chain-hunter","goal":"Compose cross-contract and runtime paths through manager→registry, controller→configuration→node consumer, multicall→CallFrom→callee, and transaction admission→payload validation.","playbookInputs":["criticalFlows","compositeAttackProfile.compositeChains"]},
+    {"hunter":"precision-boundaries","goal":"Probe fee percentages, inverse elasticity, k-rate, gas limit, consensus timeout boundaries, voting-power limits, cardinality, and registration-id transitions.","playbookInputs":["I3","I5","I8","I9"]},
+    {"hunter":"proxy-upgrade","goal":"Analyze initialization atomicity, immutable versus ERC-1967 admin behavior, upgrade authorization, and namespaced storage preservation.","playbookInputs":["I6","I7","I10","I11","I15"]},
+    {"hunter":"reentrancy","goal":"Analyze callback and nested-dispatch behavior around Multicall3From/CallFrom and any upgrade-time external execution, with caller identity and state effects tracked across re-entry.","playbookInputs":["I12","I13","I14"]},
+    {"hunter":"slot-graph","goal":"Prioritize cross-function writes/reads on validator, controller, denylist, pause, protocol-config, ownership, and proxy-admin storage; bind logical profile slots to extractor-emitted ids before relying on ranking.","playbookInputs":["compositeAttackProfile"]},
+    {"hunter":"adversarial","goal":"Construct multi-step failure candidates that cross role, pause, ownership, registry, proxy, configuration, and precompile boundaries; require attacker reachability and concrete protocol impact.","playbookInputs":["criticalBugPatterns","specificChecks"]}
+  ],
+  "memoryInjectionHints": [
+    "This is a source-derived pre-deployment profile. Do not treat deployment addresses, live roles, genesis configuration, node precompile behavior, latest upstream, or bounty exclusions as known.",
+    "The five Step 4 lanes are seeds, not the hunt boundary. Expand through every aggressiveSearchArea, criticalFlow, criticalBugPattern, and mechanically discovered cross-function/cross-contract path.",
+    "Do not inject prior reports or cross-run memories. Use current-run typed state and the sealed source/harness identities only.",
+    "Privileged behavior is not automatically reportable; preserve candidates that show bypass, stale authority, confused deputy, invariant-breaking composition, or unprivileged reachability.",
+    "CallFrom and precompile candidates remain needs-context until the corresponding node/runtime implementation is acquired and bound in Step 5."
+  ],
+  "_compositeAttackProfile_provenance": "Authored from sealed Solidity structure only. Logical ERC-7201 storage fields are named below, but Arc slot-graph extraction has not yet bound them to extractor-emitted slot ids; therefore the profile uses function dispatchers and declarative chains immediately, while slot-weight claims remain conservative until the fresh slot-graph stage verifies exact ids.",
+  "compositeAttackProfile": {
+    "valueBearingSlots": [],
+    "falsePositiveSlots": ["Denylist::DENYLIST_STORAGE_LOCATION","Pausable::PAUSABLE_STORAGE_LOCATION","ProtocolConfig::PROTOCOL_CONFIG_STORAGE_LOCATION","Controller::PROTOCOL_CONFIG_CONTROLLER_STORAGE_LOCATION","ValidatorRegistry::VALIDATOR_REGISTRY_STORAGE_LOCATION","Controller::CONTROLLER_STORAGE_LOCATION","ValidatorRegisterer::VALIDATOR_REGISTERER_STORAGE_LOCATION"],
+    "transientLockSlots": [],
+    "callbackInterfaceMethods": ["callFrom"],
+    "dispatcherFunctions": ["Multicall3From::aggregate","Multicall3From::aggregate3","Multicall3From::tryAggregate","Multicall3From::tryBlockAndAggregate","PermissionedValidatorManager::registerValidator","PermissionedValidatorManager::activateValidator","PermissionedValidatorManager::removeValidator","PermissionedValidatorManager::updateValidatorVotingPower"],
+    "snapshotBoundFunctions": ["ValidatorRegistry::registerValidator","ValidatorRegistry::activateValidator","ValidatorRegistry::removeValidator","ValidatorRegistry::updateValidatorVotingPower","ProtocolConfig::updateFeeParams","ProtocolConfig::updateConsensusParams"],
+    "highLeverageInvariants": [],
+    "compositeChains": [
+      {"id":"arc-chain-validator-registration","description":"A registerer opens a validator identity in the manager, which delegates storage mutation to the registry; a controller later activates and changes power using a separately stored controller→registration binding.","dispatchers":["PermissionedValidatorManager::registerValidator","PermissionedValidatorManager::activateValidator","PermissionedValidatorManager::updateValidatorVotingPower"],"levers":["Controller::configureController","Controller::removeController","Controller::updateVotingPowerLimit"],"crossContractSlots":["ValidatorRegistryStorage::_validatorsByRegistrationId","ValidatorRegistryStorage::_registeredPublicKeys","ValidatorRegistryStorage::_activeValidatorRegistrations","ControllerStorage::registrationOf","ControllerStorage::votingPowerLimitOf"],"breaksInvariant":"I1/I2/I4/I5: public-key, status, active-set, controller binding, and power limit must describe one validator identity."},
+      {"id":"arc-chain-validator-liveness","description":"Controller-driven removal or power reduction crosses manager authorization and registry active-set accounting, creating a composite liveness boundary.","dispatchers":["PermissionedValidatorManager::removeValidator","PermissionedValidatorManager::updateValidatorVotingPower"],"levers":["Controller::configureController","Controller::updateVotingPowerLimit"],"crossContractSlots":["ValidatorRegistryStorage::_validatorsByRegistrationId","ValidatorRegistryStorage::_activeValidatorRegistrations","ControllerStorage::registrationOf"],"breaksInvariant":"I3: at least one active validator retains positive voting power after an accepted destructive transition."},
+      {"id":"arc-chain-registry-ownership","description":"Manager ownership initiates and accepts registry ownership changes; manager mutation functions depend on the registry recognizing the manager as owner.","dispatchers":["PermissionedValidatorManager::transferRegistryOwner","PermissionedValidatorManager::acceptRegistryOwnership"],"levers":["PermissionedValidatorManager::registerValidator","PermissionedValidatorManager::activateValidator","PermissionedValidatorManager::removeValidator"],"crossContractSlots":["OwnableStorage::_owner","Ownable2StepStorage::_pendingOwner","ValidatorRegistryStorage::_validatorsByRegistrationId"],"breaksInvariant":"I6/I11: registry mutation authority remains singular, intended, and recoverable through every ownership-transfer phase."},
+      {"id":"arc-chain-protocol-config-runtime","description":"A protocol controller writes bounded Solidity configuration that the node later consumes for fee and consensus behavior; partial setters and runtime decoding are the seam.","dispatchers":["ProtocolConfig::updateFeeParams","ProtocolConfig::updateConsensusParams","ProtocolConfig::updateBlockGasLimit","ProtocolConfig::updateTimeoutProposeMs"],"levers":["Controller::updateController","Pausable::pause","Pausable::unpause"],"crossContractSlots":["ProtocolConfigStorage::feeParams","ProtocolConfigStorage::consensusParams","ProtocolConfigControllerStorage::controller","PausableStorage::paused"],"breaksInvariant":"I7/I8/I9/I14: authorization, pause, bounds, field preservation, and runtime interpretation agree."},
+      {"id":"arc-chain-denylist-ownership","description":"Owner-managed denylister roles mutate batched membership while two-step ownership changes the protected identity.","dispatchers":["Denylist::denylist","Denylist::unDenylist"],"levers":["Denylist::addDenylister","Denylist::removeDenylister","Ownable2StepUpgradeable::transferOwnership","Ownable2StepUpgradeable::acceptOwnership"],"crossContractSlots":["DenylistStorage::denylisted","DenylistStorage::denylisters","OwnableStorage::_owner","Ownable2StepStorage::_pendingOwner"],"breaksInvariant":"I10/I11: only current denylisters mutate membership and the current owner remains protected throughout role/ownership transitions."},
+      {"id":"arc-chain-callfrom-multicall","description":"A public aggregate dispatcher submits caller/target/input to the CallFrom precompile and reinterprets runtime success and return bytes under strict or allow-failure policies.","dispatchers":["Multicall3From::aggregate","Multicall3From::aggregate3","Multicall3From::tryAggregate","Multicall3From::tryBlockAndAggregate"],"levers":["ICallFrom::callFrom"],"crossContractSlots":["RuntimeContext::effectiveCaller","RuntimeContext::callDepth","TargetState::calleeStorage"],"breaksInvariant":"I12/I13/I14: effective caller, target, failure status, return data, and state effects match the selected execution policy."},
+      {"id":"arc-chain-admission-consensus","description":"The same transaction/precompile input crosses RPC or mempool admission, payload construction, and consensus block execution/validation.","dispatchers":["RuntimeAdmission::validateTransaction","RuntimePayload::buildPayload","RuntimeConsensus::validateBlock"],"levers":["ICallFrom::callFrom","IPQ::verifySlhDsaSha2128s"],"crossContractSlots":["RuntimeConfig::feeParams","RuntimeConfig::consensusParams","RuntimeContext::effectiveCaller"],"breaksInvariant":"I14: identical input and bound runtime configuration produce identical validity and execution semantics at every consensus boundary."}
+    ]
+  },
+  "deployedVsRepo": {
+    "status": "not-checked",
+    "required": ["canonical upstream identity","deployment chain and addresses","proxy implementation/admin slots","runtime bytecode hashes","live role assignments","genesis/runtime configuration","node precompile implementation and registration","release/toolchain identity"],
+    "rule": "Do not silently substitute current upstream or a live deployment for the sealed audited snapshot. Record each identity independently and bind any runtime test to chain, block, address, and code hash."
+  },
+  "eligibleFrontier": {
+    "status": "source-derived-unverified",
+    "leads": [
+      "Composite manager/registry/controller state-machine divergence that passes local authorization but violates identity, power, status, or liveness invariants.",
+      "Full-versus-partial protocol configuration validation drift with concrete node-consumer impact.",
+      "CallFrom effective-caller or failure-semantics divergence across nested multicall, simulation, tracing, admission, and block execution.",
+      "Denylist protected-identity or stale-denylister behavior across batch and ownership transitions.",
+      "Initialization, proxy-admin, registry-ownership, pause, or ERC-7201 storage composition failure reproducible on a fresh local deployment.",
+      "Solidity precompile facade versus node implementation ABI/address/failure mismatch after the runtime corpus is acquired and sealed."
+    ]
+  },
+  "executableProbes": [
+    {"name":"Arc validator lifecycle state machine","command":["forge","test","--match-contract","ArcValidatorLifecycle"],"reason":"Exercise I1-I6 across manager, controller roles, and registry with fresh synthetic identities.","surfaces":["validator-lifecycle","validator-authorization"],"invariantKeywords":["public-key uniqueness","validator status","active set","voting power","controller binding"],"expectedTests":["test_validatorLifecycle_stateMachine","test_validatorLifecycle_lastPositiveValidator","test_validatorLifecycle_controllerRevocation"],"assertionIds":["ARC-I1-IDENTITY","ARC-I2-STATUS","ARC-I3-LIVENESS","ARC-I4-CONTROLLER","ARC-I5-POWER","ARC-I6-REGISTRY-OWNER"],"proofPolarity":"failure-proves-violation","targetIds":["arc@90d71dcb6e38c485b7f057fc42f45bff7bbc248f"],"claimIds":["ARC-S4-04"],"targetFiles":["contracts/src/validator-manager/PermissionedValidatorManager.sol","contracts/src/validator-manager/ValidatorRegistry.sol","contracts/src/validator-manager/roles/Controller.sol","contracts/src/validator-manager/roles/ValidatorRegisterer.sol"]},
+    {"name":"Arc protocol configuration parity","command":["forge","test","--match-contract","ArcProtocolConfigParity"],"reason":"Compare full and partial setters at numeric boundaries and preserve untouched fields under I7-I9.","surfaces":["protocol-configuration","incident-control"],"invariantKeywords":["fee bounds","consensus timeout","partial setter","pause"],"expectedTests":["test_protocolConfig_boundaries","test_protocolConfig_partialSetterParity","test_protocolConfig_pauseCoverage"],"assertionIds":["ARC-I7-PAUSE","ARC-I8-CONFIG-BOUNDS","ARC-I9-PARTIAL-PARITY"],"proofPolarity":"failure-proves-violation","targetIds":["arc@90d71dcb6e38c485b7f057fc42f45bff7bbc248f"],"claimIds":["ARC-S4-03"],"targetFiles":["contracts/src/protocol-config/ProtocolConfig.sol","contracts/src/protocol-config/roles/Controller.sol","contracts/src/common/roles/Pausable.sol"]},
+    {"name":"Arc denylist role and owner lifecycle","command":["forge","test","--match-contract","ArcDenylistLifecycle"],"reason":"Exercise batched membership and role/ownership transitions under I10-I11.","surfaces":["denylist"],"invariantKeywords":["protected owner","denylister revocation","batch atomicity"],"expectedTests":["test_denylist_batchAtomicity","test_denylist_ownerTransition","test_denylist_denylisterRevocation"],"assertionIds":["ARC-I10-DENYLIST","ARC-I11-ROLE-LIFECYCLE"],"proofPolarity":"failure-proves-violation","targetIds":["arc@90d71dcb6e38c485b7f057fc42f45bff7bbc248f"],"claimIds":["ARC-S4-02"],"targetFiles":["contracts/src/Denylist.sol"]},
+    {"name":"Arc CallFrom multicall semantics","command":["forge","test","--match-contract","ArcCallFromSemantics"],"reason":"Compare caller identity, nested execution, strict/lenient failure policy, and return bytes under I12-I14.","surfaces":["callfrom-execution","system-boundary"],"invariantKeywords":["effective caller","nested multicall","failure bit","return data","precompile ABI"],"expectedTests":["test_callFrom_effectiveCaller","test_callFrom_nestedBatch","test_multicall_failurePolicies","test_callFrom_malformedReturnData"],"assertionIds":["ARC-I12-CALLER","ARC-I13-MULTICALL","ARC-I14-PRECOMPILE"],"proofPolarity":"diagnostic-only","targetIds":["arc@90d71dcb6e38c485b7f057fc42f45bff7bbc248f"],"claimIds":["ARC-S4-05"],"targetFiles":["contracts/src/batch/Multicall3From.sol","contracts/src/call-from/ICallFrom.sol","contracts/src/Precompiles.sol"]},
+    {"name":"Arc upgrade and initialization integrity","command":["forge","test","--match-contract","ArcUpgradeInitialization"],"reason":"Verify initializer locks, proxy admin behavior, registry ownership, and storage preservation under I15.","surfaces":["upgradeability","validator-authorization","incident-control"],"invariantKeywords":["initializer","proxy admin","upgrade","storage namespace","ownership"],"expectedTests":["test_upgrade_initializationAtomicity","test_upgrade_adminConsistency","test_upgrade_storagePreservation"],"assertionIds":["ARC-I15-INIT","ARC-I15-ADMIN","ARC-I15-STORAGE"],"proofPolarity":"failure-proves-violation","targetIds":["arc@90d71dcb6e38c485b7f057fc42f45bff7bbc248f"],"targetFiles":["contracts/src/proxy/AdminUpgradeableProxy.sol","contracts/src/validator-manager/PermissionedValidatorManager.sol","contracts/src/protocol-config/ProtocolConfig.sol","contracts/src/Denylist.sol"]},
+    {"name":"Arc admission versus payload differential","command":["node","./arc-runtime-differential.mjs"],"reason":"Compare identical synthetic CallFrom/PQ/config inputs across admission, simulation, payload construction, and block validation under a bound node fixture.","surfaces":["system-boundary"],"invariantKeywords":["admission","payload","block validation","precompile","runtime identity"],"expectedTests":["arc-admission-payload-parity"],"assertionIds":["ARC-I14-ADMISSION-PAYLOAD"],"proofPolarity":"diagnostic-only","targetIds":["arc@90d71dcb6e38c485b7f057fc42f45bff7bbc248f"],"claimIds":["ARC-S4-01"],"targetFiles":["contracts/src/Precompiles.sol","contracts/src/call-from/ICallFrom.sol","contracts/src/pq/IPQ.sol"]}
+  ]
+}

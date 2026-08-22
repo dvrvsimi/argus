@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   isValidArtifact,
   loadSlotGraph,
+  loadSlotGraphMultiTree,
   staticProbeTimeoutMs,
 } from '../../src/static-analysis/slot-graph-loader.js';
 import { createTargetExecutionContext } from '../../src/utils/execution-context.js';
@@ -105,6 +106,39 @@ describe('isValidArtifact', () => {
 // ─── loadSlotGraph: failure paths only (no real slither in CI) ─────────────
 
 describe('loadSlotGraph — failure surfaces', () => {
+  it('rejects a sandbox-repudiated extractor result even when exit code and JSON are successful', async () => {
+    const repoPath = resolve(TMP_ROOT, 'sandbox-drift-repo');
+    await mkdir(repoPath, { recursive: true });
+    const artifact = {
+      schemaVersion: '2.0', generatedAt: '2026-01-01T00:00:00Z', repoPath,
+      scopeGlobs: [], slitherVersion: 'synthetic', slots: [], writes: [], reads: [], pairs: [], diagnostics: [],
+    };
+    const sandboxInvoker = async (request: { command: string }) => {
+      const stdout = request.command.includes('slither')
+        ? '0.11.5\n'
+        : request.command.includes('solc')
+          ? 'Version: 0.8.29\n'
+          : JSON.stringify(artifact);
+      const isExtractor = !request.command.includes('slither') && !request.command.includes('solc');
+      return {
+        status: isExtractor ? 'failed' as const : 'ok' as const,
+        code: 0, signal: null, stdout, stderr: '',
+        stdoutBytes: Buffer.byteLength(stdout), stderrBytes: 0,
+        stdoutTruncated: false, stderrTruncated: false, durationMs: 1,
+        ...(isExtractor ? { error: 'target identity changed during execution' } : {}),
+      };
+    };
+    const outcome = await loadSlotGraph({
+      repoPath, pythonBin: '/pinned/python', skipApiProbe: true, forceRefresh: true,
+      sandboxInvoker,
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.failure.reason).toBe('extractor-failed');
+      expect(outcome.failure.detail).toContain('identity changed');
+    }
+  });
+
   it('returns extractor-failed when python is not on PATH', async () => {
     const repoPath = resolve(TMP_ROOT, 'fake-repo');
     await mkdir(repoPath, { recursive: true });
@@ -400,6 +434,50 @@ describe('loadSlotGraph cache persistence', () => {
 // ─── scopeFiles option: written to a sidecar, passed via --scope-file ──────
 
 describe('loadSlotGraph scopeFiles wiring', () => {
+  it('keeps sealed analyzer identity in every multi-tree cache domain', async () => {
+    const repoPath = resolve(TMP_ROOT, 'multi-tree-identity');
+    for (const tree of ['tree-a', 'tree-b']) {
+      await mkdir(resolve(repoPath, tree, 'src'), { recursive: true });
+      await writeFile(resolve(repoPath, tree, 'foundry.toml'), '[profile.default]\nsrc = "src"\n');
+      await writeFile(resolve(repoPath, tree, 'src/A.sol'), `contract ${tree === 'tree-a' ? 'A' : 'B'} {}`);
+    }
+    let extractorCalls = 0;
+    const sandboxInvoker = async ({ command, args }: { command: string; args: readonly string[] }) => {
+      if (command.includes('slither') || (args[0] === '-m' && args[1] === 'slither')) return {
+        status: 'ok' as const, code: 0, signal: null, stdout: '0.11.5\n', stderr: '',
+        stdoutBytes: 7, stderrBytes: 0, stdoutTruncated: false, stderrTruncated: false, durationMs: 1,
+      };
+      if (command.includes('solc')) return {
+        status: 'ok' as const, code: 0, signal: null, stdout: 'Version: 0.8.29\n', stderr: '',
+        stdoutBytes: 16, stderrBytes: 0, stdoutTruncated: false, stderrTruncated: false, durationMs: 1,
+      };
+      extractorCalls += 1;
+      const stdout = JSON.stringify({
+        schemaVersion: '2.0', generatedAt: '2026-01-01T00:00:00Z', repoPath,
+        scopeGlobs: [], slitherVersion: 'synthetic', slots: [], writes: [], reads: [], pairs: [], diagnostics: [],
+      });
+      return {
+        status: 'ok' as const, code: 0, signal: null, stdout, stderr: '',
+        stdoutBytes: Buffer.byteLength(stdout), stderrBytes: 0,
+        stdoutTruncated: false, stderrTruncated: false, durationMs: 1,
+      };
+    };
+    const base = {
+      repoPath,
+      scopeFiles: ['tree-a/src/A.sol', 'tree-b/src/A.sol'],
+      pythonBin: '/pinned/python',
+      skipApiProbe: true,
+      sandboxInvoker,
+      cacheDir: resolve(TMP_ROOT, 'multi-tree-cache'),
+    } as const;
+    await loadSlotGraphMultiTree({ ...base, sandboxIdentity: 'runtime-A' });
+    expect(extractorCalls).toBe(2);
+    await loadSlotGraphMultiTree({ ...base, sandboxIdentity: 'runtime-A' });
+    expect(extractorCalls).toBe(2);
+    await loadSlotGraphMultiTree({ ...base, sandboxIdentity: 'runtime-B' });
+    expect(extractorCalls).toBe(4);
+  });
+
   it('rejects scope files that escape the repository instead of widening the extraction', async () => {
     const repoPath = resolve(TMP_ROOT, 'scope-traversal-repo');
     await mkdir(repoPath, { recursive: true });

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  defaultKimiModelForRole,
   inferKimiSurface,
   kimiRoleCeiling,
   loadKimiConfig,
@@ -29,6 +30,12 @@ import {
 import { extractProviderFailure } from '../../src/providers/outcomes.js';
 import { ProviderCallRunner } from '../../src/providers/runner.js';
 import { ModelRouter } from '../../src/providers/router.js';
+import {
+  AttemptLedger,
+  clearAttemptLedger,
+  setAttemptLedger,
+  summarizeAttemptLedger,
+} from '../../src/providers/attempt-ledger.js';
 import type {
   CallIntent,
   ModelCallOptions,
@@ -114,7 +121,7 @@ describe('Kimi configuration', () => {
     expect(loadKimiConfig('hunter', source)).toMatchObject({
       surface: 'kimi-code',
       baseUrl: 'https://api.kimi.com/coding/v1',
-      model: 'k3',
+      model: 'k3-256k',
     });
   });
 
@@ -125,6 +132,21 @@ describe('Kimi configuration', () => {
       model: 'k3',
       maxCompletionTokens: 32_768,
     });
+  });
+
+  it('uses k3-256k for smaller Kimi Code lanes and k3 for deep lanes', () => {
+    const source = env({ KIMI_CODE_API_KEY: 'membership-key' });
+    expect(defaultKimiModelForRole('recon', source)).toBe('k3-256k');
+    expect(defaultKimiModelForRole('hunter', source)).toBe('k3-256k');
+    expect(defaultKimiModelForRole('validator', source)).toBe('k3-256k');
+    expect(defaultKimiModelForRole('meta_hunter', source)).toBe('k3');
+    expect(defaultKimiModelForRole('falsifier', source)).toBe('k3');
+  });
+
+  it('keeps the sole Open Platform model for every lane', () => {
+    const source = env({ MOONSHOT_API_KEY: 'platform-key' });
+    expect(defaultKimiModelForRole('recon', source)).toBe('kimi-k3');
+    expect(defaultKimiModelForRole('meta_hunter', source)).toBe('kimi-k3');
   });
 
   it('prefers the membership surface when both credentials are present', () => {
@@ -309,6 +331,66 @@ describe('Kimi error, effort, cost, and loop guards', () => {
 });
 
 describe('Kimi provider transport', () => {
+  it('records each physical Kimi turn beneath one runner attempt', async () => {
+    const tool: ToolDefinition = {
+      name: 'Inspect',
+      description: 'inspect a synthetic fixture',
+      inputSchema: { type: 'object' },
+      effect: 'read-only',
+      handler: async () => ({ content: [{ type: 'text', text: 'bounded evidence' }] }),
+    };
+    const { client } = streamingClient([
+      stream([{
+        id: 'kimi-turn-1',
+        choices: [{ delta: { tool_calls: [{
+          index: 0,
+          id: 'call-1',
+          function: { name: 'Inspect', arguments: '{}' },
+        }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 10, completion_tokens: 2 },
+      }]),
+      stream([{
+        id: 'kimi-turn-2',
+        choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 12, completion_tokens: 3 },
+      }]),
+    ]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const router = new ModelRouter({ defaultProvider: 'kimi', maxAttemptsPerProvider: 1 });
+    router.register(provider);
+    const callIntent: CallIntent = {
+      role: 'hunter',
+      providerMode: 'strict',
+      requestedProvider: 'kimi',
+      requestedModel: 'kimi-k3',
+      modelSource: 'explicit',
+      requirements: {},
+      sideEffectClass: 'none',
+    };
+    const ledger = new AttemptLedger();
+    setAttemptLedger(ledger);
+    try {
+      const run = await new ProviderCallRunner(router).run(callIntent, options({ tools: [tool] }));
+
+      expect(run.kind).toBe('completed');
+      expect(run.attempts).toHaveLength(1);
+      expect(run.attempts[0].requests).toHaveLength(2);
+      expect(run.attempts[0].requests?.map((request) => request.providerRequestId))
+        .toEqual(['kimi-turn-1', 'kimi-turn-2']);
+      expect(run.attempts[0].requests?.every((request) =>
+        request.attemptId === run.attempts[0].attemptId)).toBe(true);
+      expect(new Set(run.attempts[0].requests?.map((request) => request.callId))).toHaveLength(1);
+      expect(summarizeAttemptLedger(ledger)).toMatchObject({
+        requests: 2,
+        directRequests: 2,
+        completedRequests: 2,
+        opaqueSessions: 0,
+      });
+    } finally {
+      clearAttemptLedger();
+    }
+  });
+
   it('reassembles interleaved streamed tools and preserves thinking only in chat history', async () => {
     const tool: ToolDefinition = {
       name: 'Inspect',

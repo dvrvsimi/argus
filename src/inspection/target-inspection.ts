@@ -15,13 +15,15 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
 const SUMMARY_VERSION = 1;
 const DEFAULT_MAX_READ_BYTES = 256 * 1024;
+const ABSOLUTE_MAX_READ_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_EXCERPT_BYTES = 64 * 1024;
-const DEFAULT_MAX_ENTRIES = 1_000;
+const DEFAULT_MAX_ENTRIES = 10_000;
 const MAX_PATTERN_BYTES = 4 * 1024;
 const MAX_HANDLE_BYTES = 256;
-const MAX_QUARANTINED_STREAM_BYTES = 64 * 1024;
+const MAX_QUARANTINED_STREAM_BYTES = 4 * 1024 * 1024;
 const MANDATORY_EXCLUDED_PREFIXES = [
   '.git', 'node_modules', 'target', 'out', 'cache', 'coverage',
+  'dist', 'build', 'generated', 'artifacts',
   'reports', 'manual-run', '.argus-runtime', 'data/memory',
 ] as const;
 
@@ -74,6 +76,10 @@ export interface EvidenceReadResult {
   truncated: boolean;
 }
 
+export type InspectionSourceReadResult =
+  | { status: 'ok'; relativePath: string; sourceHash: string; bytes: number; content: string }
+  | { status: Exclude<InspectionStatus, 'ok'>; relativePath?: string };
+
 export interface InspectionSummary {
   schemaVersion: typeof SUMMARY_VERSION;
   status: InspectionStatus;
@@ -99,7 +105,7 @@ export interface InspectionSummary {
 
 export type InspectionRequest =
   | { operation: 'metadata'; rootId: string }
-  | { operation: 'enumerate'; rootId: string; relativeDir: string; maxEntries?: number }
+  | { operation: 'enumerate'; rootId: string; relativeDir: string; recursive?: boolean; maxEntries?: number }
   | { operation: 'read'; rootId: string; relativePath: string; startLine?: number; lineLimit?: number; maxBytes?: number }
   | { operation: 'search'; rootId: string; files: string[]; pattern: string; caseInsensitive?: boolean; maxMatches?: number }
   | { operation: 'check'; rootId: string; check: InspectionCheck };
@@ -143,8 +149,79 @@ interface StoredEvidence {
   handle: InspectionEvidenceHandle;
 }
 
+type GitMetadataRead =
+  | { status: 'ok'; bytes: Buffer; totalBytes: number; sha256: string }
+  | { status: 'missing' | 'too_large' | 'failed' | 'stale' };
+
 function hashBytes(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function parseGitObjectId(bytes: Uint8Array): string | null {
+  const value = Buffer.from(bytes).toString('ascii').trim();
+  return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value) ? value : null;
+}
+
+function parseGitHeadReference(bytes: Uint8Array): string | null {
+  const value = Buffer.from(bytes).toString('utf8').trim();
+  if (!value.startsWith('ref: ')) return null;
+  const reference = value.slice(5);
+  if (
+    !reference.startsWith('refs/') ||
+    reference.length > 1_024 ||
+    reference.includes('..') ||
+    reference.includes('@{') ||
+    [...reference].some((character) =>
+      character.codePointAt(0)! <= 0x20 || '~^:?*[\\'.includes(character)) ||
+    reference.endsWith('.') ||
+    reference.endsWith('/') ||
+    reference.split('/').some((segment) => !segment || segment.startsWith('.'))
+  ) return null;
+  return reference;
+}
+
+function parsePackedReference(bytes: Uint8Array, reference: string): string | null {
+  let match: string | null = null;
+  for (const line of Buffer.from(bytes).toString('utf8').split('\n')) {
+    if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+    const separator = line.indexOf(' ');
+    if (separator < 0 || line.slice(separator + 1) !== reference) continue;
+    const objectId = line.slice(0, separator);
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(objectId) || match !== null) return null;
+    match = objectId;
+  }
+  return match;
+}
+
+async function boundedGitMetadataFile(
+  gitRoot: string,
+  relativePath: string,
+  maxBytes: number,
+): Promise<GitMetadataRead> {
+  const normalized = normalizeRelative(relativePath);
+  if (!normalized || normalized !== relativePath) return { status: 'failed' };
+  const candidate = resolve(gitRoot, ...normalized.split('/'));
+  try {
+    const resolvedCandidate = await realpath(candidate);
+    // Git metadata files are required to be ordinary in-tree paths. Refuse
+    // symlink indirection even when it happens to resolve inside `.git`.
+    if (resolvedCandidate !== candidate || !isContained(resolvedCandidate, gitRoot)) {
+      return { status: 'failed' };
+    }
+    const loaded = await boundedFileBytes(resolvedCandidate, maxBytes);
+    if (typeof loaded === 'string') {
+      return { status: loaded === 'too_large' ? 'too_large' : loaded === 'stale' ? 'stale' : 'failed' };
+    }
+    return {
+      status: 'ok',
+      bytes: loaded.bytes,
+      totalBytes: loaded.totalBytes,
+      sha256: hashBytes(loaded.bytes),
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' };
+    return { status: 'failed' };
+  }
 }
 
 function safeLimit(value: number | undefined, fallback: number, maximum: number): number {
@@ -220,7 +297,10 @@ function rejected(operation: InspectionRequest['operation'], rootId?: string, re
   return { schemaVersion: SUMMARY_VERSION, status: 'rejected', operation, rootId, relativePath: relativePath ? displayPath(relativePath) : undefined };
 }
 
-async function boundedFileBytes(path: string, maxBytes: number): Promise<{ bytes: Buffer; totalBytes: number } | InspectionStatus> {
+async function boundedFileBytes(
+  path: string,
+  maxBytes: number,
+): Promise<{ bytes: Buffer; totalBytes: number } | Exclude<InspectionStatus, 'ok'>> {
   const fileStats = await stat(path);
   if (!fileStats.isFile()) return 'failed';
   if (fileStats.size > maxBytes) return 'too_large';
@@ -268,7 +348,7 @@ export class TargetInspectionBroker {
       ...MANDATORY_EXCLUDED_PREFIXES,
       ...(policy.excludedPrefixes ?? []),
     ].map((prefix) => prefix.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '').toLowerCase()).filter(Boolean))];
-    this.maxReadBytes = safeLimit(policy.maxReadBytes, DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_READ_BYTES);
+    this.maxReadBytes = safeLimit(policy.maxReadBytes, DEFAULT_MAX_READ_BYTES, ABSOLUTE_MAX_READ_BYTES);
     this.maxExcerptBytes = safeLimit(policy.maxExcerptBytes, DEFAULT_MAX_EXCERPT_BYTES, DEFAULT_MAX_EXCERPT_BYTES);
     this.maxEntries = safeLimit(policy.maxEntries, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_ENTRIES);
     this.quarantineDirPromise = undefined;
@@ -281,6 +361,27 @@ export class TargetInspectionBroker {
       case 'read': return this.inspectRead(request);
       case 'search': return this.inspectSearch(request);
       case 'check': return this.inspectCheck(request);
+    }
+  }
+
+  /** Raw UTF-8 source for deterministic pipeline consumers, still identity- and byte-bounded. */
+  async readSource(rootId: string, requestedPath: string, maxBytes?: number): Promise<InspectionSourceReadResult> {
+    const root = await this.root(rootId);
+    const relativePath = root ? await this.relativePath(root, requestedPath) : null;
+    if (!root || !relativePath) return { status: 'rejected' };
+    const limit = safeLimit(maxBytes, this.maxReadBytes, this.maxReadBytes);
+    try {
+      const loaded = await boundedFileBytes(join(root.realPath, ...relativePath.split('/')), limit);
+      if (typeof loaded === 'string') return { status: loaded, relativePath: displayPath(relativePath) };
+      return {
+        status: 'ok',
+        relativePath: displayPath(relativePath),
+        sourceHash: hashBytes(loaded.bytes),
+        bytes: loaded.totalBytes,
+        content: loaded.bytes.toString('utf8'),
+      };
+    } catch {
+      return { status: 'failed', relativePath: displayPath(relativePath) };
     }
   }
 
@@ -385,12 +486,18 @@ export class TargetInspectionBroker {
   private async bindRoot(definition: InspectionRoot): Promise<ResolvedRoot | null> {
     try {
       const realPath = await realpath(definition.path);
+      const identity = await stat(realPath);
+      if (!identity.isDirectory()) return null;
       for (const forbiddenRoot of this.forbiddenRoots) {
         const canonicalForbiddenRoot = await realpath(forbiddenRoot).catch(() => forbiddenRoot);
         if (realPath === canonicalForbiddenRoot) return null;
+        const forbiddenIdentity = await stat(canonicalForbiddenRoot).catch(() => null);
+        if (
+          forbiddenIdentity?.isDirectory() &&
+          forbiddenIdentity.dev === identity.dev &&
+          forbiddenIdentity.ino === identity.ino
+        ) return null;
       }
-      const identity = await stat(realPath);
-      if (!identity.isDirectory()) return null;
       return { definition, realPath, dev: identity.dev, ino: identity.ino };
     } catch {
       return null;
@@ -398,13 +505,18 @@ export class TargetInspectionBroker {
   }
 
   private async relativePath(root: ResolvedRoot, value: string, allowDirectory = false): Promise<string | null> {
-    const normalized = normalizeRelative(value);
+    const normalizedInput = value.trim().replaceAll('\\', '/').replace(/\/+$/u, '') || '.';
+    const normalized = allowDirectory && normalizedInput === '.'
+      ? '.'
+      : normalizeRelative(value);
     if (!normalized || (!allowDirectory && normalized === '.')) return null;
     if (basename(normalized).toLowerCase() === 'agents.md') return null;
     if (isExcluded(normalized, this.excludedPrefixes)) return null;
     const allowedDirectories = root.definition.allowedDirectories;
     if (!isAllowedRelativePath(normalized, allowedDirectories)) return null;
-    const candidate = resolve(root.realPath, ...normalized.split('/'));
+    const candidate = normalized === '.'
+      ? root.realPath
+      : resolve(root.realPath, ...normalized.split('/'));
     let resolvedCandidate: string;
     try {
       resolvedCandidate = await realpath(candidate);
@@ -412,11 +524,14 @@ export class TargetInspectionBroker {
       return null;
     }
     if (!isContained(resolvedCandidate, root.realPath)) return null;
-    const canonicalRelative = relative(root.realPath, resolvedCandidate).split(sep).join('/');
-    if (!canonicalRelative ||
-      basename(canonicalRelative).toLowerCase() === 'agents.md' ||
-      isExcluded(canonicalRelative, this.excludedPrefixes) ||
-      !isAllowedRelativePath(canonicalRelative, allowedDirectories)) return null;
+    const canonicalRelative = relative(root.realPath, resolvedCandidate).split(sep).join('/') || '.';
+    if (
+      canonicalRelative !== '.' && (
+        basename(canonicalRelative).toLowerCase() === 'agents.md' ||
+        isExcluded(canonicalRelative, this.excludedPrefixes)
+      )
+    ) return null;
+    if (!isAllowedRelativePath(canonicalRelative, allowedDirectories)) return null;
     return canonicalRelative;
   }
 
@@ -441,11 +556,83 @@ export class TargetInspectionBroker {
       const directoryPath = join(root.realPath, ...relativeDir.split('/'));
       const beforeStats = await stat(directoryPath);
       const beforeRealPath = await realpath(directoryPath);
-      const entries = (await readdir(directoryPath, { withFileTypes: true }))
-        .filter((entry) => entry.name.toLowerCase() !== 'agents.md')
-        .filter((entry) => !isExcluded(`${relativeDir}/${entry.name}`, this.excludedPrefixes))
-        .map((entry) => sanitizedToken(entry.name))
-        .sort();
+      const entries: string[] = [];
+      let traversalOverflowed = false;
+      if (request.recursive) {
+        const pending = [relativeDir];
+        let visitedDirectories = 0;
+        while (pending.length > 0 && entries.length <= limit) {
+          visitedDirectories += 1;
+          if (visitedDirectories > limit) {
+            traversalOverflowed = true;
+            break;
+          }
+          const currentRelative = pending.shift()!;
+          const currentPath = currentRelative === '.'
+            ? root.realPath
+            : join(root.realPath, ...currentRelative.split('/'));
+          const currentBefore = await stat(currentPath);
+          const currentBeforeRealPath = await realpath(currentPath);
+          const canonicalCurrentRelative = relative(root.realPath, currentBeforeRealPath).split(sep).join('/') || '.';
+          if (
+            !currentBefore.isDirectory() ||
+            !isContained(currentBeforeRealPath, root.realPath) ||
+            canonicalCurrentRelative !== currentRelative
+          ) {
+            return {
+              schemaVersion: SUMMARY_VERSION,
+              status: 'stale',
+              operation: request.operation,
+              rootId: request.rootId,
+              relativePath: displayPath(relativeDir),
+              omitted: { reason: 'source_changed' },
+            };
+          }
+          const children = (await readdir(currentPath, { withFileTypes: true }))
+            .sort((a, b) => a.name.localeCompare(b.name));
+          for (const entry of children) {
+            if (entry.isSymbolicLink() || entry.name.toLowerCase() === 'agents.md') continue;
+            const childRelative = currentRelative === '.'
+              ? entry.name
+              : `${currentRelative}/${entry.name}`;
+            if (
+              isExcluded(childRelative, this.excludedPrefixes) ||
+              !isAllowedRelativePath(childRelative, root.definition.allowedDirectories)
+            ) continue;
+            if (entry.isDirectory()) {
+              pending.push(childRelative);
+            } else if (entry.isFile()) {
+              entries.push(sanitizedToken(childRelative, 4_096));
+              if (entries.length > limit) break;
+            }
+          }
+          const currentAfter = await stat(currentPath);
+          const currentAfterRealPath = await realpath(currentPath);
+          if (
+            currentBefore.dev !== currentAfter.dev ||
+            currentBefore.ino !== currentAfter.ino ||
+            currentBefore.mtimeMs !== currentAfter.mtimeMs ||
+            currentBeforeRealPath !== currentAfterRealPath
+          ) {
+            return {
+              schemaVersion: SUMMARY_VERSION,
+              status: 'stale',
+              operation: request.operation,
+              rootId: request.rootId,
+              relativePath: displayPath(relativeDir),
+              omitted: { reason: 'source_changed' },
+            };
+          }
+        }
+        entries.sort();
+      } else {
+        entries.push(...(await readdir(directoryPath, { withFileTypes: true }))
+          .filter((entry) => !entry.isSymbolicLink())
+          .filter((entry) => entry.name.toLowerCase() !== 'agents.md')
+          .filter((entry) => !isExcluded(`${relativeDir}/${entry.name}`, this.excludedPrefixes))
+          .map((entry) => sanitizedToken(entry.name))
+          .sort());
+      }
       const afterStats = await stat(directoryPath);
       const afterRealPath = await realpath(directoryPath);
       if (
@@ -465,6 +652,7 @@ export class TargetInspectionBroker {
         };
       }
       const visible = entries.slice(0, limit);
+      const overflowed = traversalOverflowed || entries.length > visible.length;
       return {
         schemaVersion: SUMMARY_VERSION,
         status: 'ok',
@@ -473,8 +661,8 @@ export class TargetInspectionBroker {
         relativePath: displayPath(relativeDir),
         entries: visible,
         entryCount: entries.length,
-        ...(entries.length > visible.length
-          ? { omitted: { reason: 'entry_limit' as const, entries: entries.length - visible.length } }
+        ...(overflowed
+          ? { omitted: { reason: 'entry_limit' as const, entries: Math.max(entries.length - visible.length, 1) } }
           : {}),
       };
     } catch {
@@ -588,11 +776,11 @@ export class TargetInspectionBroker {
   private async inspectCheck(request: Extract<InspectionRequest, { operation: 'check' }>): Promise<InspectionSummary> {
     const root = await this.root(request.rootId);
     if (!root) return rejected(request.operation, request.rootId);
+    if (request.check === 'git-head') return this.inspectGitHead(request, root);
     if (!this.commandRunner) {
       return { ...rejected(request.operation, request.rootId), status: 'sandbox-unavailable', omitted: { reason: 'sandbox_required' } };
     }
-    const commands: Record<InspectionCheck, { command: string; args: string[] }> = {
-      'git-head': { command: 'git', args: ['rev-parse', 'HEAD'] },
+    const commands: Record<Exclude<InspectionCheck, 'git-head'>, { command: string; args: string[] }> = {
       'git-status': { command: 'git', args: ['status', '--porcelain=v1'] },
       'forge-version': { command: 'forge', args: ['--version'] },
     };
@@ -627,6 +815,14 @@ export class TargetInspectionBroker {
     if (!result.sandboxed) {
       return { ...rejected(request.operation, request.rootId), status: 'sandbox-unavailable', evidence, omitted: { reason: 'sandbox_required', evidence } };
     }
+    if (result.stdoutTruncated || result.stderrTruncated || evidence.some((handle) => handle.truncated)) {
+      return {
+        ...rejected(request.operation, request.rootId),
+        status: 'failed',
+        evidence,
+        diagnostics: ['sandbox-output-incomplete'],
+      };
+    }
     const facts: InspectionFact[] = [{ kind: 'diagnostic', value: `status=${result.status}` }];
     if (request.check === 'git-status') facts.push({ kind: 'metadata', value: `clean=${result.stdoutBytes === 0}` });
     return {
@@ -638,6 +834,120 @@ export class TargetInspectionBroker {
       evidence,
       diagnostics: result.stderrBytes > 0 ? ['stderr-captured'] : [],
     };
+  }
+
+  private async inspectGitHead(
+    request: Extract<InspectionRequest, { operation: 'check' }>,
+    root: ResolvedRoot,
+  ): Promise<InspectionSummary> {
+    try {
+      const gitRoot = await realpath(join(root.realPath, '.git'));
+      const gitStats = await stat(gitRoot);
+      if (!gitStats.isDirectory() || !isContained(gitRoot, root.realPath)) {
+        return { ...rejected(request.operation, request.rootId), status: 'unsupported', diagnostics: ['git-directory-required'] };
+      }
+
+      const headBefore = await boundedGitMetadataFile(gitRoot, 'HEAD', 1_024);
+      if (headBefore.status !== 'ok') {
+        return {
+          ...rejected(request.operation, request.rootId),
+          status: headBefore.status === 'too_large' ? 'too_large' : headBefore.status === 'stale' ? 'stale' : 'failed',
+          diagnostics: ['git-head-unreadable'],
+        };
+      }
+
+      const detachedObjectId = parseGitObjectId(headBefore.bytes);
+      const reference = detachedObjectId ? null : parseGitHeadReference(headBefore.bytes);
+      if (!detachedObjectId && !reference) {
+        return { ...rejected(request.operation, request.rootId), status: 'failed', diagnostics: ['git-head-malformed'] };
+      }
+
+      let objectId = detachedObjectId;
+      let resolution: 'detached' | 'loose-ref' | 'packed-ref' = 'detached';
+      let selectedPath = 'HEAD';
+      let selectedRead: GitMetadataRead = headBefore;
+
+      if (reference) {
+        const loose = await boundedGitMetadataFile(gitRoot, reference, 256);
+        if (loose.status === 'ok') {
+          objectId = parseGitObjectId(loose.bytes);
+          resolution = 'loose-ref';
+          selectedPath = reference;
+          selectedRead = loose;
+        } else if (loose.status === 'missing') {
+          const packed = await boundedGitMetadataFile(gitRoot, 'packed-refs', this.maxReadBytes);
+          if (packed.status !== 'ok') {
+            return {
+              ...rejected(request.operation, request.rootId),
+              status: packed.status === 'too_large' ? 'too_large' : packed.status === 'stale' ? 'stale' : 'failed',
+              diagnostics: ['git-reference-unresolved'],
+            };
+          }
+          objectId = parsePackedReference(packed.bytes, reference);
+          resolution = 'packed-ref';
+          selectedPath = 'packed-refs';
+          selectedRead = packed;
+        } else {
+          return {
+            ...rejected(request.operation, request.rootId),
+            status: loose.status === 'too_large' ? 'too_large' : loose.status === 'stale' ? 'stale' : 'failed',
+            diagnostics: ['git-reference-unreadable'],
+          };
+        }
+      }
+
+      if (!objectId || selectedRead.status !== 'ok') {
+        return { ...rejected(request.operation, request.rootId), status: 'failed', diagnostics: ['git-reference-malformed'] };
+      }
+
+      const [headAfter, selectedAfter, rootAfter] = await Promise.all([
+        boundedGitMetadataFile(gitRoot, 'HEAD', 1_024),
+        selectedPath === 'HEAD'
+          ? Promise.resolve(headBefore)
+          : boundedGitMetadataFile(gitRoot, selectedPath, selectedPath === 'packed-refs' ? this.maxReadBytes : 256),
+        this.root(request.rootId),
+      ]);
+      const gitStatsAfter = await stat(gitRoot);
+      if (
+        !rootAfter ||
+        headAfter.status !== 'ok' ||
+        selectedAfter.status !== 'ok' ||
+        headAfter.sha256 !== headBefore.sha256 ||
+        selectedAfter.sha256 !== selectedRead.sha256 ||
+        gitStatsAfter.dev !== gitStats.dev ||
+        gitStatsAfter.ino !== gitStats.ino
+      ) {
+        return {
+          ...rejected(request.operation, request.rootId),
+          status: 'stale',
+          diagnostics: ['git-metadata-changed'],
+          omitted: { reason: 'source_changed' },
+        };
+      }
+
+      const sourceHashes: Record<string, string> = {
+        '.git/HEAD': headBefore.sha256,
+        ...(selectedPath === 'HEAD' ? {} : { [`.git/${selectedPath}`]: selectedRead.sha256 }),
+      };
+      const aggregate = Object.entries(sourceHashes)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([path, sha256]) => `${path}\0${sha256}`)
+        .join('\n');
+      return {
+        schemaVersion: SUMMARY_VERSION,
+        status: 'ok',
+        operation: request.operation,
+        rootId: request.rootId,
+        sourceHash: hashBytes(Buffer.from(aggregate, 'utf8')),
+        sourceHashes,
+        facts: [
+          { kind: 'metadata', value: `commit=${objectId}` },
+          { kind: 'metadata', value: `resolution=${resolution}` },
+        ],
+      };
+    } catch {
+      return { ...rejected(request.operation, request.rootId), status: 'failed', diagnostics: ['git-directory-unreadable'] };
+    }
   }
 
   private async quarantineResult(

@@ -84,10 +84,133 @@ const executableProbeSchema = z
   })
   .passthrough();
 
+const specificCheckSchema = z.union([
+  z.string(),
+  z.object({
+    check: z.string(),
+    surface: z.string().optional(),
+    evidenceClass: z.enum(['implementation', 'abi', 'subgraph', 'config', 'docs', 'tests', 'audit-history']).optional(),
+  }).passthrough(),
+]);
+
+const hunterAssignmentSchema = z.object({
+  hunter: z.string().min(1),
+  goal: z.string().min(1).optional(),
+  focus: z.string().min(1).optional(),
+  playbookInputs: stringList.optional(),
+  passes: stringList.optional(),
+}).passthrough().superRefine((assignment, ctx) => {
+  if (!assignment.goal && !assignment.focus) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['goal'],
+      message: 'hunter assignment requires goal or legacy focus',
+    });
+  }
+});
+
+const compositeChainSchema = z.object({
+  id: z.string().min(1),
+  description: z.string().min(1),
+  dispatchers: stringList,
+  levers: stringList,
+  crossContractSlots: stringList,
+  breaksInvariant: z.string().min(1),
+}).passthrough();
+
+const compositeAttackProfileSchema = z.object({
+  valueBearingSlots: z.array(z.string()).optional(),
+  falsePositiveSlots: z.array(z.string()).optional(),
+  callbackInterfaceMethods: z.array(z.string()).optional(),
+  dispatcherFunctions: z.array(z.string()).optional(),
+  snapshotBoundFunctions: z.array(z.string()).optional(),
+  transientLockSlots: z.array(z.string()).optional(),
+  highLeverageInvariants: z.array(z.object({ slot: z.string(), field: z.string().optional(), claim: z.string() }).passthrough()).optional(),
+  compositeChains: z.array(compositeChainSchema).optional(),
+  ranking: z.object({
+    bonuses: z.record(z.string(), z.number()).optional(),
+    penalties: z.record(z.string(), z.number()).optional(),
+  }).passthrough().optional(),
+}).passthrough();
+
 /** Typed notABug rule — only the load-bearing fields are required (the rest are free-shape). */
 const notABugRuleSchema = z
   .object({ id: z.string(), appliesTo: z.unknown(), verdict: z.string().optional() })
   .passthrough();
+
+const claimSourceSchema = z.object({
+  kind: z.enum([
+    'audit-report',
+    'release-changelog',
+    'architecture-decision-record',
+    'security-advisory',
+    'project-documentation',
+    'source-code',
+  ]),
+  reference: z.string().min(1),
+  pinnedRevision: z.string().min(1).optional(),
+  release: z.string().min(1).optional(),
+  date: z.string().min(1).optional(),
+}).passthrough();
+
+const knownIssueClaimSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  claim: z.string().min(1),
+  status: z.enum(['fixed', 'acknowledged', 'open', 'unknown']),
+  source: claimSourceSchema,
+  affectedSurfaces: z.array(z.string().min(1)).min(1),
+  auditTreatment: z.string().min(1),
+  fixedIn: z.string().min(1).optional(),
+  applicability: z.string().min(1).optional(),
+  regressionChecks: z.array(z.string().min(1)).optional(),
+}).passthrough();
+
+const intendedDesignClaimSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  claim: z.string().min(1),
+  status: z.enum(['accepted', 'draft', 'superseded', 'unknown']),
+  source: claimSourceSchema,
+  affectedSurfaces: z.array(z.string().min(1)).min(1),
+  auditTreatment: z.string().min(1),
+  applicability: z.string().min(1).optional(),
+  verifyAgainst: z.array(z.string().min(1)).optional(),
+}).passthrough();
+
+const priorAuditCorpusSchema = z.object({
+  status: z.enum(['available', 'partial', 'not-publicly-released', 'unknown']),
+  asOf: z.string().min(1),
+  limitation: z.string().min(1),
+  sourcesChecked: z.array(z.object({
+    reference: z.string().min(1),
+    result: z.string().min(1),
+  }).passthrough()),
+}).passthrough();
+
+const programContextSchema = z.object({
+  platform: z.string().min(1),
+  programUrl: z.string().url(),
+  acquiredAt: z.string().min(1),
+  asset: z.object({
+    identifier: z.string().min(1),
+    assetType: z.string().min(1),
+    eligibleForSubmission: z.boolean(),
+    eligibleForBounty: z.boolean(),
+    maxSeverity: z.enum(['none', 'low', 'medium', 'high', 'critical']),
+  }).strict(),
+  attackerModel: z.array(z.string().min(1)).min(1),
+  validationBoundary: z.array(z.string().min(1)).min(1),
+  policySources: z.array(z.object({
+    kind: z.enum(['asset-scope', 'campaign-policy', 'program-policy']),
+    reference: z.string().min(1),
+    priority: z.number().int().positive(),
+    appliesTo: z.string().min(1),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  }).strict()).min(1),
+  conflictRule: z.string().min(1),
+  behaviorClaimPrecedence: z.literal('pinned-source'),
+}).strict();
 
 export const ProtocolEntrySchema = z
   .object({
@@ -111,6 +234,13 @@ export const ProtocolEntrySchema = z
     criticalBugPatterns: z.array(criticalBugPatternSchema).optional(),
     executableProbes: z.array(executableProbeSchema).optional(),
     notABugRules: z.array(notABugRuleSchema).optional(),
+    priorAuditCorpus: priorAuditCorpusSchema.optional(),
+    programContext: programContextSchema.optional(),
+    knownIssueClaims: z.array(knownIssueClaimSchema).optional(),
+    intendedDesignClaims: z.array(intendedDesignClaimSchema).optional(),
+    specificChecks: z.array(specificCheckSchema).optional(),
+    hunterAssignments: z.array(hunterAssignmentSchema).optional(),
+    compositeAttackProfile: compositeAttackProfileSchema.optional(),
   })
   .passthrough();
 

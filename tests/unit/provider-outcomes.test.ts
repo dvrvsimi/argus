@@ -494,7 +494,7 @@ describe('ProviderCallRunner state machine', () => {
     expect(run.outcome.attempts[0].failure?.kind).toBe('policy_refusal');
   });
 
-  it('cancelled attempts are never retried or replayed elsewhere', async () => {
+  it('does not mistake a provider-internal AbortError string for caller cancellation', async () => {
     const anthropic = mockProvider('anthropic', async () => {
       throw new Error('AbortError: aborted by caller');
     });
@@ -506,10 +506,28 @@ describe('ProviderCallRunner state machine', () => {
       callIntent({ providerMode: 'auto', requestedProvider: undefined }),
       callOptions(),
     );
+    expect(run.outcome.kind).toBe('completed');
+    expect(run.outcome.attempts).toHaveLength(2);
+    expect(run.outcome.attempts[0].failure?.kind).toBe('provider_internal');
+    expect(run.outcome.attempts[1].outcome).toBe('completed');
+  });
+
+  it('treats an aborted caller signal as terminal cancellation', async () => {
+    const controller = new AbortController();
+    const anthropic = mockProvider('anthropic', async () => {
+      controller.abort();
+      throw Object.assign(new Error('transport stopped'), { name: 'AbortError' });
+    });
+    const openai = mockProvider('openai', async () => okResult());
+    const runner = new ProviderCallRunner(
+      makeRouter([anthropic, openai], { maxAttemptsPerProvider: 3 }),
+    );
+    const run = await runner.runForResult(
+      callIntent({ providerMode: 'auto', requestedProvider: undefined }),
+      callOptions({ signal: controller.signal }),
+    );
     expect(run.outcome.kind).toBe('failed');
-    if (run.outcome.kind === 'failed') {
-      expect(run.outcome.failure.kind).toBe('cancelled');
-    }
+    if (run.outcome.kind === 'failed') expect(run.outcome.failure.kind).toBe('cancelled');
     expect(run.outcome.attempts).toHaveLength(1);
     expect(run.outcome.attempts[0].outcome).toBe('cancelled');
   });

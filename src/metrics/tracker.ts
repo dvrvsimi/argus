@@ -14,6 +14,7 @@ import type { HunterRunResult } from '../agents/coordinator.js';
 import type { ProviderExecutionSummary } from '../providers/attempt-ledger.js';
 import type { DiscoveryRecallSummaryV2 } from '../phases/discovery-recall.js';
 import type { AuditCoverageSummary } from '../report/schema-v3.js';
+import type { SourceBundleIdentity } from '../context/source-provenance.js';
 
 // ─── Audit Metrics ───────────────────────────────────────────────────────────
 
@@ -52,6 +53,7 @@ export interface AuditMetrics {
 
   /** Same explicit coverage state emitted in report v3. */
   coverage?: AuditCoverageSummary;
+  source_bundle_identity?: SourceBundleIdentity;
 
   /** Cumulative verdict stats (across all audits). */
   verdicts?: VerdictStats;
@@ -82,6 +84,7 @@ export async function buildAuditMetrics(
   providerExecution?: ProviderExecutionSummary,
   discoveryRecallV2?: DiscoveryRecallSummaryV2,
   coverage?: AuditCoverageSummary,
+  sourceBundleIdentity?: SourceBundleIdentity,
 ): Promise<AuditMetrics> {
   const verdicts = verdictStore ? await verdictStore.getStats() : undefined;
   const traceSummary = tracer.getSummary();
@@ -110,6 +113,7 @@ export async function buildAuditMetrics(
     provider_execution: providerExecution,
     discovery_recall_v2: discoveryRecallV2,
     coverage,
+    source_bundle_identity: sourceBundleIdentity,
     breaker_demoted: breaker?.getDemotedTypes() ?? [],
   };
 }

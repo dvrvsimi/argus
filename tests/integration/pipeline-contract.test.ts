@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -14,6 +15,12 @@ import { analyzeArithmeticBoundaryFacts } from '../../src/static-analysis/arithm
 import { Tracer } from '../../src/trace/tracer.js';
 import type { FileContent, FindingV2 } from '../../src/types/index.js';
 import { createTargetExecutionContext } from '../../src/utils/execution-context.js';
+import type {
+  TargetSandboxBackend,
+  TargetSandboxRequest,
+  TargetSandboxResult,
+} from '../../src/inspection/target-sandbox.js';
+import type { SandboxExecutionHarness } from '../../src/verify/execution.js';
 import {
   finalizeFalsificationOutcome,
   invariantProbeAttemptRecord,
@@ -53,6 +60,7 @@ describe('deterministic pipeline contract: scope to report', () => {
     await writeFile(join(repo, 'test/Arithmetic.t.sol'), testSource);
     await writeFile(join(repo, 'foundry.toml'), '[profile.default]\nsrc = "src"\ntest = "test"\n');
     const fakeForge = join(bin, 'forge');
+    const fakeCompiler = join(bin, 'solc');
     await writeFile(fakeForge, [
       '#!/bin/sh',
       'if [ "$1" = "build" ]; then echo "build complete"; exit 0; fi',
@@ -60,6 +68,8 @@ describe('deterministic pipeline contract: scope to report', () => {
       'exit 1',
     ].join('\n'));
     await chmod(fakeForge, 0o755);
+    await writeFile(fakeCompiler, '#!/bin/sh\nexit 0\n');
+    await chmod(fakeCompiler, 0o755);
     process.env.PATH = `${bin}:${previousPath ?? ''}`;
     process.env.ARGUS_RUNTIME_ROOT = runtimeRoot;
 
@@ -112,14 +122,81 @@ describe('deterministic pipeline contract: scope to report', () => {
       genericEntry: null, confidence: 1, matchReason: 'fixture', relevantExploits: [],
       overflowChecksEnabled: null, readmeSnippet: '',
     };
-    const executionContext = await createTargetExecutionContext();
+    const harnessRoot = join(root, 'argus-harness');
+    await mkdir(join(harnessRoot, 'src'), { recursive: true });
+    await mkdir(join(harnessRoot, 'test'), { recursive: true });
+    await writeFile(join(harnessRoot, 'src/Adapter.sol'), source);
+    await writeFile(join(harnessRoot, 'test/Arithmetic.t.sol'), testSource);
+    await writeFile(join(harnessRoot, 'foundry.toml'), '[profile.default]\nsrc = "src"\ntest = "test"\n');
+    const targetHash = createHash('sha256').update('target\0').update(source).update(testSource).digest('hex');
+    const harnessHash = createHash('sha256').update('harness\0').update(source).update(testSource).digest('hex');
+    const resultFor = (request: TargetSandboxRequest): TargetSandboxResult => {
+      const test = request.args[0] === 'test';
+      const stdout = test
+        ? 'test_zero_capacity ARGUS_ASSERT_ZERO_CAPACITY assertion failed\n'
+        : 'build complete\n';
+      return {
+        sandboxed: true,
+        status: test ? 'failed' : 'ok', code: test ? 1 : 0, signal: null,
+        stdout,
+        stderr: '', stdoutBytes: test ? 71 : 15, stderrBytes: 0,
+        stdoutTruncated: false, stderrTruncated: false, durationMs: 1,
+        targetHashBefore: targetHash, targetHashAfter: targetHash,
+        harnessHashBefore: harnessHash, harnessHashAfter: harnessHash,
+        executableSha256: '1'.repeat(64), profileSha256: '2'.repeat(64),
+        invocationSha256: '3'.repeat(64), environmentSha256: '4'.repeat(64),
+        rootManifest: (['target', 'harness', 'build', 'scratch', 'evidence'] as const).map((role, index) => ({
+          role,
+          path: role === 'target' ? request.targetRoot : role === 'harness' ? request.harnessRoot :
+            role === 'build' ? request.buildRoot : role === 'scratch' ? request.scratchRoot : request.evidenceRoot,
+          dev: 1, ino: index + 1,
+        })),
+        toolchainManifest: [
+          { path: fakeForge, sha256: '5'.repeat(64), dev: 1, ino: 6 },
+          { path: fakeCompiler, sha256: '6'.repeat(64), dev: 1, ino: 7 },
+        ],
+        profileDependencyManifest: [{ path: '/synthetic/dyld-support.sb', sha256: '7'.repeat(64), dev: 1, ino: 8 }],
+        evidence: [{
+          path: join(request.evidenceRoot, 'stdout.bin'), media: 'stdout',
+          sha256: createHash('sha256').update(stdout).digest('hex'), bytes: Buffer.byteLength(stdout),
+        }],
+        diagnostic: test ? 'sandbox-process-failed' : 'complete',
+      };
+    };
+    const sandboxRequests: TargetSandboxRequest[] = [];
+    const sandboxBackend: TargetSandboxBackend = {
+      platform: 'darwin-sandbox-exec',
+      run: async (request) => {
+        sandboxRequests.push(request);
+        return resultFor(request);
+      },
+    };
+    const executionContext = await createTargetExecutionContext(process.env, { sandboxBackend });
+    const sandboxHarness: SandboxExecutionHarness = {
+      targetRoot: repo,
+      targetIdentity: { expectedSha256: targetHash, verifySha256: async () => targetHash },
+      harnessRoot,
+      harnessIdentity: { expectedSha256: harnessHash, verifySha256: async () => harnessHash },
+      foundry: {
+        forgePath: fakeForge, forgeSha256: '5'.repeat(64),
+        compilerPath: fakeCompiler, compilerSha256: '6'.repeat(64),
+      },
+      async createRunRoots() {
+        const runRoot = await mkdtemp(join(root, 'sandbox-run-'));
+        const buildRoot = join(runRoot, 'build');
+        const scratchRoot = join(runRoot, 'scratch');
+        const evidenceRoot = join(runRoot, 'evidence');
+        await Promise.all([buildRoot, scratchRoot, evidenceRoot].map((path) => mkdir(path, { mode: 0o700 })));
+        return { buildRoot, scratchRoot, evidenceRoot };
+      },
+    };
     let preflight;
     try {
       preflight = await runVerificationPreflight({
         auditId: 'pipeline-contract', repoPath: repo, chain: 'evm',
         invariantTargets: [target], protocolMatch, files,
         allRepoFiles: files.map((file) => file.path), allowTargetExecution: true,
-        executionContext, accessPolicy: policy,
+        executionContext, sandboxHarness, accessPolicy: policy,
         generatedProbeOutputDir: join(root, 'generated-probes'),
       });
     } finally {
@@ -127,6 +204,16 @@ describe('deterministic pipeline contract: scope to report', () => {
     }
     expect(preflight.executionProbe.status).toBe('passed');
     expect(preflight.invariantProbeRun.results).toHaveLength(1);
+    expect(sandboxRequests).toHaveLength(2);
+    expect(sandboxRequests.map((request) => request.args[0])).toEqual(['build', 'test']);
+    expect(sandboxRequests.every((request) =>
+      request.command === fakeForge &&
+      request.targetRoot === repo &&
+      request.harnessRoot === harnessRoot &&
+      request.args.includes('--offline') &&
+      request.args.includes(fakeCompiler)
+    )).toBe(true);
+    expect(sandboxRequests[0].buildRoot).not.toBe(sandboxRequests[1].buildRoot);
     const [probe] = preflight.invariantProbeRun.results;
     expect(probe.verification.verdict).toBe('claim-supported');
 
@@ -158,7 +245,18 @@ describe('deterministic pipeline contract: scope to report', () => {
     expect(coverage.status).toBe('complete');
     const jsonReport = buildAuditReportV3({
       auditId: 'pipeline-contract', target: repo, timestamp: '2026-08-17T00:00:00.000Z',
-      scopeResolution: scope, coverage, findings: [reducedFinding],
+      scopeResolution: {
+        source: scope.declaration.source,
+        platform: scope.declaration.platform,
+        explicit: true,
+        declaration_kind: scope.declaration.kind,
+        in_scope: scope.primaryFiles,
+        out_of_scope: scope.excludedFiles,
+        evidence_files: scope.evidenceFiles,
+        diagnostics: scope.diagnostics,
+      },
+      coverage,
+      findings: [reducedFinding],
       body: { arithmeticFacts: [arithmeticFact] },
     });
     const tracer = new Tracer();
@@ -174,7 +272,12 @@ describe('deterministic pipeline contract: scope to report', () => {
     expect(persisted).toMatchObject({
       schemaVersion: '3.0', coverageStatus: 'complete', audit_id: 'pipeline-contract',
     });
-    expect(persisted.scopeResolution.primaryFiles).toEqual(['src/Adapter.sol']);
+    expect(persisted.scopeResolution.in_scope).toEqual(['src/Adapter.sol']);
     expect(persisted.proofLedger[0].attemptIds).toEqual(reducedFinding.proofAttempts?.map((attempt) => attempt.id));
+    const persistedAttempt = persisted.proofLedger[0].attempts[0];
+    expect(persistedAttempt.result.binding.harnessHash).toBe(harnessHash);
+    expect(persistedAttempt.result.artifact.evidenceRefs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'sandbox-stdout', hash: expect.stringMatching(/^[a-f0-9]{64}$/u) }),
+    ]));
   });
 });

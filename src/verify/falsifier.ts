@@ -1,5 +1,5 @@
 /**
- * Phase 3: Execution-based falsification.
+ * Execution-based falsification.
  *
  * GPTScan (ICSE 2024): asking "can I prove this is NOT exploitable?"
  * instead of "is this valid?" reduces false positives by ~66%.
@@ -32,7 +32,7 @@ import type { RepositoryAccessPolicy } from '../context/repository-access-policy
 import { resolveCandidateProvenance } from '../context/source-provenance.js';
 import { preserveForTrace, type Tracer } from '../trace/tracer.js';
 import { envPositiveInt } from '../utils/env.js';
-import type { DeploymentStatus, FindingV2, FalsificationResult, FalsificationAttempt, ProofLevel } from '../types/index.js';
+import type { AuditedSnapshotStatus, DeploymentStatus, FindingV2, FalsificationResult, FalsificationAttempt, ProofLevel } from '../types/index.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import { buildValidatorContextBlock } from '../context/hunter-preamble.js';
@@ -678,9 +678,8 @@ export function isResurrectablePendingStatus(status: ValidatorLikeResult['status
 }
 
 /**
- * Tag the falsification result with deployment status. For `local-only`
- * findings (cited file exists in the local repo but NOT in the pre-loaded
- * scope set — the F1-class pre-deployment regression case), promote any
+ * Tag the falsification result with deployment status. For a verified
+ * `local-only` finding, promote any
  * surviving non-confirmed status to `pre-deployment-regression` so the
  * finding has a dedicated bucket in the report instead of being conflated
  * with generic `needs-context`. Does NOT touch `confirmed` (proof
@@ -691,12 +690,14 @@ function applyDeploymentStatusToResult(
   parsed: ValidatorLikeResult,
   deploymentStatus: DeploymentStatus,
   deploymentEvidence: string,
+  auditedSnapshotStatus: AuditedSnapshotStatus,
 ): ValidatorLikeResult {
   if (deploymentStatus !== 'local-only') {
     return {
       ...parsed,
       deploymentStatus,
       deploymentEvidence,
+      auditedSnapshotStatus,
     };
   }
 
@@ -715,6 +716,7 @@ function applyDeploymentStatusToResult(
       ...parsed,
       deploymentStatus,
       deploymentEvidence,
+      auditedSnapshotStatus,
     };
   }
 
@@ -724,8 +726,9 @@ function applyDeploymentStatusToResult(
     survived: true,
     deploymentStatus,
     deploymentEvidence,
+    auditedSnapshotStatus,
     reportabilityBlocker: parsed.reportabilityBlocker ??
-      'Cited code path is on the `main` branch but not in the pre-loaded scope (treated as pre-deployment surface). Real bug pending the next contract upgrade — preserve and re-evaluate after deployment.',
+      'Cited audited source was verified as different from deployed source. Preserve as a pre-deployment regression and re-evaluate after deployment.',
     attempts: [
       ...parsed.attempts,
       {
@@ -882,6 +885,16 @@ export function canAutoDisproveNotABug(finding: FindingV2, matchedRule: string):
   return canAutoDisproveNotABugCore(finding.severity, textForDeploymentChecks(finding), matchedRule);
 }
 
+/** Material/high-impact prose matches require full source-backed review. */
+export function proseNotABugRequiresSourceBackedReview(
+  finding: FindingV2,
+  matchedRule: string,
+): boolean {
+  return containsAny(textForDeploymentChecks(finding), MATERIAL_IMPACT_TERMS) ||
+    finding.severity === 'critical' || finding.severity === 'high' ||
+    !canAutoDisproveNotABugCore(finding.severity, textForDeploymentChecks(finding), matchedRule);
+}
+
 // ─── Falsification Runner ────────────────────────────────────────────────────
 
 /**
@@ -967,6 +980,7 @@ export async function falsifyFinding(
       ...staticFailure,
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
+      auditedSnapshotStatus: deployment.auditedSnapshotStatus,
     };
     tracer.endSpan(spanId, {
       finding_id: finding.id,
@@ -1011,6 +1025,7 @@ export async function falsifyFinding(
       ...citationFailure,
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
+      auditedSnapshotStatus: deployment.auditedSnapshotStatus,
     };
     tracer.endSpan(spanId, {
       finding_id: finding.id,
@@ -1054,6 +1069,7 @@ export async function falsifyFinding(
       ...sourceReadFailure,
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
+      auditedSnapshotStatus: deployment.auditedSnapshotStatus,
     };
     tracer.endSpan(spanId, {
       finding_id: finding.id,
@@ -1175,6 +1191,7 @@ export async function falsifyFinding(
       proofLevel: 'static',
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
+      auditedSnapshotStatus: deployment.auditedSnapshotStatus,
       reportabilityBlocker:
         `AUDIT-REDISCOVERY: this finding pattern is in the protocol's public record (historicalExploitClasses on profile '${protocolEntry?.id ?? 'unknown'}'). Re-discoveries of disclosed exploits are aggregated into the informational section and never auto-promoted to a confirmed bug. Matched class: ${preserveForTrace(historicalMatch.class)}`,
       attempts: [{
@@ -1264,6 +1281,7 @@ export async function falsifyFinding(
       proofLevel: 'static',
       deploymentStatus: deployment.status,
       deploymentEvidence: deployment.evidence,
+      auditedSnapshotStatus: deployment.auditedSnapshotStatus,
       reportabilityBlocker: `EXCLUDED-NOTABUG: ${preserveForTrace(ruleRef)}`,
       attempts: [{
         method: 'invariant_check',
@@ -1285,15 +1303,15 @@ export async function falsifyFinding(
     ? `[typed-rule:${activeTypedMatch.rule.id}] ${activeTypedMatch.rule.killReason}`
     : matchedProseRule;
   if (matchedRule) {
-    const materialImpact = containsAny(textForDeploymentChecks(finding), MATERIAL_IMPACT_TERMS);
-    const highImpact = finding.severity === 'critical' || finding.severity === 'high';
-
     // AUTHORITATIVE DOCUMENTED-DESIGN BYPASS: if the matched rule cites
     // public documentation (protocol docs, audit README, Immunefi exclusion,
     // architecture blog) AND the match is TIGHT (strong phrase or token
     // overlap), auto-reject even at high severity. A "high-impact" framing
     // does not get to override the protocol team's documented intent.
-    if (citesAuthoritativeDocumentation(matchedRule)) {
+    if (
+      citesAuthoritativeDocumentation(matchedRule) &&
+      !proseNotABugRequiresSourceBackedReview(finding, matchedRule)
+    ) {
       const exploitScenario = Array.isArray(finding.exploitScenario)
         ? finding.exploitScenario.join(' ')
         : typeof finding.exploitScenario === 'string'
@@ -1335,63 +1353,44 @@ export async function falsifyFinding(
       }
     }
 
-    if (materialImpact || highImpact || !canAutoDisproveNotABugCore(finding.severity, textForDeploymentChecks(finding), matchedRule)) {
-      const result: FalsificationResult = {
-        finding_id: finding.id,
-        trace_id: spanId,
-        survived: true,
-        status: highImpact ? 'needs-context' : 'triage',
-        proofLevel: 'static',
-        reportabilityBlocker: `Matches protocol not_a_bug guidance but material-impact or high-severity claims require context/proof before dismissal: ${preserveForTrace(matchedRule)}`,
-        attempts: [{
-          method: 'invariant_check',
-          description: `Protocol not_a_bug rule is treated as context, not disproval: ${preserveForTrace(matchedRule)}`,
-          result: 'inconclusive',
-          evidence: 'Known design guidance matched, but proof-first mode preserves this finding for manual review unless concrete negative evidence rules it out.',
-        }],
-      };
+    const requiresSourceBackedReview = proseNotABugRequiresSourceBackedReview(finding, matchedRule);
+    if (!requiresSourceBackedReview) {
       tracer.endSpan(spanId, {
         finding_id: finding.id,
-        survived: true,
-        status: result.status,
-        method: 'not_a_bug_context_downgrade',
+        survived: false,
+        method: 'not_a_bug_pre_filter',
         matched_rule: preserveForTrace(matchedRule),
       });
-      return attachProvenance(finalizeFalsificationOutcome({ ...finding }, result));
+      return attachProvenance(finalizeFalsificationOutcome({
+        ...finding,
+        reasoning: finding.reasoning
+          ? {
+              ...finding.reasoning,
+              evidence_against: [
+                ...finding.reasoning.evidence_against,
+                `Matches curated not_a_bug rule: "${preserveForTrace(matchedRule)}"`,
+              ],
+              resolution: 'rejected_by_falsifier',
+              resolution_reason: `Matches protocol library not_a_bug rule`,
+            }
+          : undefined,
+      }, {
+        finding_id: finding.id,
+        trace_id: spanId,
+        survived: false,
+        status: 'disproved',
+        proofLevel: 'static',
+        attempts: [{
+          method: 'invariant_check',
+          description: `Matches protocol not_a_bug rule: ${preserveForTrace(matchedRule)}`,
+          result: 'disproved',
+          evidence: `Protocol library not_a_bug rule match. This pattern is by design.`,
+        }],
+      }));
     }
-
-    tracer.endSpan(spanId, {
-      finding_id: finding.id,
-      survived: false,
-      method: 'not_a_bug_pre_filter',
-      matched_rule: preserveForTrace(matchedRule),
-    });
-    return attachProvenance(finalizeFalsificationOutcome({
-      ...finding,
-      reasoning: finding.reasoning
-        ? {
-            ...finding.reasoning,
-            evidence_against: [
-              ...finding.reasoning.evidence_against,
-              `Matches curated not_a_bug rule: "${preserveForTrace(matchedRule)}"`,
-            ],
-            resolution: 'rejected_by_falsifier',
-            resolution_reason: `Matches protocol library not_a_bug rule`,
-          }
-        : undefined,
-    }, {
-      finding_id: finding.id,
-      trace_id: spanId,
-      survived: false,
-      status: 'disproved',
-      proofLevel: 'static',
-      attempts: [{
-        method: 'invariant_check',
-        description: `Matches protocol not_a_bug rule: ${preserveForTrace(matchedRule)}`,
-        result: 'disproved',
-        evidence: `Protocol library not_a_bug rule match. This pattern is by design.`,
-      }],
-    }));
+    // Fuzzy prose is context, not adjudication. Material or higher-impact
+    // claims continue into the full source-backed falsifier rather than
+    // being parked in triage before the provider sees the relevant file.
   }
 
   const deploymentDisproval = buildDeploymentContextDisproval(finding, ctx);
@@ -1508,7 +1507,12 @@ export async function falsifyFinding(
     // Apply deployment-status tagging LAST so the final status reflects the
     // (potentially promoted) pre-deployment-regression bucket for local-only
     // findings while preserving proof-class semantics for confirmed paths.
-    const parsed = applyDeploymentStatusToResult(parsedAfterProofGate, deployment.status, deployment.evidence);
+    const parsed = applyDeploymentStatusToResult(
+      parsedAfterProofGate,
+      deployment.status,
+      deployment.evidence,
+      deployment.auditedSnapshotStatus,
+    );
     const validatedSeverity = mapValidatedSeverity(parsed.validatedSeverity);
 
     tracer.endSpan(spanId, {

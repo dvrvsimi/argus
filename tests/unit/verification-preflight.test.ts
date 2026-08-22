@@ -64,7 +64,7 @@ describe('verification preflight phase', () => {
     return dir;
   }
 
-  it('runs repository and invariant probes and returns structured preflight evidence', async () => {
+  it('plans probes but refuses execution without a fully bound sandbox request', async () => {
     const repo = await tempDir('argus-verification-preflight-');
     const messages: string[] = [];
 
@@ -79,11 +79,12 @@ describe('verification preflight phase', () => {
     });
 
     expect(result.executionProbe.status).toBe('skipped');
-    expect(result.invariantProbeRun.results).toHaveLength(1);
-    expect(result.invariantProbeRun.results[0].status).toBe('passed');
+    expect(result.executionProbe.reason).toContain('sandbox backend unavailable');
+    expect(result.invariantProbeRun.results).toHaveLength(0);
+    expect(result.invariantProbeRun.executionSkippedReason).toContain('sandbox backend unavailable');
     expect(result.materializedProbeSet).toBeNull();
     expect(messages.some((message) => message.includes('Running bounded repository execution probe'))).toBe(true);
-    expect(messages.some((message) => message.includes('passed'))).toBe(true);
+    expect(messages.some((message) => message.includes('sandbox backend unavailable'))).toBe(true);
   });
 
   it('materializes non-executable recipe probes into the requested output dir', async () => {

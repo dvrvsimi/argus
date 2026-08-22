@@ -14,7 +14,7 @@
  * validator). Pattern hunters receive their output contract via the JSON
  * schema instead of this module.
  */
-import type { ProtocolMatch, SpecificCheckEntry } from './protocol-context.js';
+import type { ProtocolMatch, ProtocolProgramContext, SpecificCheckEntry } from './protocol-context.js';
 import { coerceStringArray } from '../utils/coerce.js';
 import type { CallGraph } from './deterministic.js';
 import type { VulnerabilityHypothesis } from './semantic-detector.js';
@@ -137,6 +137,75 @@ ${references.map((reference, i) => {
 ${indent}</research_context>`;
 }
 
+function renderPriorAuditCorpusBlock(
+  corpus: NonNullable<ProtocolMatch['entry']['priorAuditCorpus']>,
+  indent = '  ',
+): string {
+  return `${indent}<prior_audit_corpus status="${esc(corpus.status)}" as_of="${esc(corpus.asOf)}">
+${indent}  <limitation>${esc(corpus.limitation)}</limitation>
+${corpus.sourcesChecked.map((source) =>
+    `${indent}  <source reference="${esc(source.reference)}">${esc(source.result)}</source>`
+  ).join('\n')}
+${indent}</prior_audit_corpus>`;
+}
+
+function renderKnownIssueClaimsBlock(
+  claims: NonNullable<ProtocolMatch['entry']['knownIssueClaims']>,
+  indent = '  ',
+): string {
+  if (claims.length === 0) return '';
+  return `${indent}<known_issue_claims>
+${claims.map((claim) => `${indent}  <claim id="${esc(claim.id)}" status="${esc(claim.status)}">
+${indent}    <title>${esc(claim.title)}</title>
+${indent}    <claim_text>${esc(claim.claim)}</claim_text>
+${indent}    <source kind="${esc(claim.source.kind)}" release="${esc(claim.source.release)}" pinned_revision="${esc(claim.source.pinnedRevision)}">${esc(claim.source.reference)}</source>
+${indent}    <affected_surfaces>${claim.affectedSurfaces.map(esc).join(' | ')}</affected_surfaces>
+${indent}    <applicability>${esc(claim.applicability)}</applicability>
+${indent}    <audit_treatment>${esc(claim.auditTreatment)}</audit_treatment>
+${claim.regressionChecks?.length
+    ? `${indent}    <regression_checks>${claim.regressionChecks.map(esc).join(' | ')}</regression_checks>\n`
+    : ''}${indent}  </claim>`).join('\n')}
+${indent}</known_issue_claims>`;
+}
+
+function renderIntendedDesignClaimsBlock(
+  claims: NonNullable<ProtocolMatch['entry']['intendedDesignClaims']>,
+  indent = '  ',
+): string {
+  if (claims.length === 0) return '';
+  return `${indent}<intended_design_claims>
+${claims.map((claim) => `${indent}  <claim id="${esc(claim.id)}" status="${esc(claim.status)}">
+${indent}    <title>${esc(claim.title)}</title>
+${indent}    <claim_text>${esc(claim.claim)}</claim_text>
+${indent}    <source kind="${esc(claim.source.kind)}" release="${esc(claim.source.release)}" pinned_revision="${esc(claim.source.pinnedRevision)}">${esc(claim.source.reference)}</source>
+${indent}    <affected_surfaces>${claim.affectedSurfaces.map(esc).join(' | ')}</affected_surfaces>
+${indent}    <applicability>${esc(claim.applicability)}</applicability>
+${indent}    <audit_treatment>${esc(claim.auditTreatment)}</audit_treatment>
+${claim.verifyAgainst?.length
+    ? `${indent}    <verify_against>${claim.verifyAgainst.map(esc).join(' | ')}</verify_against>\n`
+    : ''}${indent}  </claim>`).join('\n')}
+${indent}</intended_design_claims>`;
+}
+
+/**
+ * Shared claim context for every hunter lane. The full path-hunter preamble is
+ * not used by ordinary pattern hunters, so claim provenance must be injected
+ * through the common hunter payload rather than hidden in that specialized
+ * preamble.
+ */
+export function buildProtocolClaimContextBlock(match: ProtocolMatch): string {
+  const e = match.entry;
+  const parts: string[] = [];
+  if (e.programContext) parts.push(renderProgramContextBlock(e.programContext, '  '));
+  if (e.priorAuditCorpus) parts.push(renderPriorAuditCorpusBlock(e.priorAuditCorpus, '  '));
+  if (e.knownIssueClaims?.length) parts.push(renderKnownIssueClaimsBlock(e.knownIssueClaims, '  '));
+  if (e.intendedDesignClaims?.length) parts.push(renderIntendedDesignClaimsBlock(e.intendedDesignClaims, '  '));
+  if (parts.length === 0) return '';
+  return `<protocol_claim_context note="Known issues require exact applicability; design intent requires verification. Missing audit material is a coverage limitation, never evidence of absence.">
+${parts.join('\n')}
+</protocol_claim_context>`;
+}
+
 /**
  * <vulnerability_hypotheses> — Specific attack patterns to test, derived from
  * semantic-vulnerability graph traversal.  Uses CausalLink.relevantHunterClasses
@@ -234,31 +303,6 @@ ${esc(e.trustModel)}
 ${renderItems(e.invariants, '    ')}
   </invariants>
 
-  <excluded_attack_classes>
-    <!-- HARD CATEGORICAL EXCLUSIONS — these are derived from the bounty
-         program's PUBLISHED out-of-scope list (Immunefi
-         customOutOfScopeInformation). DO NOT REPORT findings whose
-         attack CLASS falls into any category below, REGARDLESS of how
-         novel the specific mechanism feels. The program will not pay,
-         and the falsifier will auto-reject them.
-
-         Common excluded classes (the runtime extractor reads the
-         program's actual text — these are the most common):
-         - FRONTRUN / BACKRUN / SANDWICH (mempool ordering attacks)
-         - TOKEN-PRICE-IMPACT attacks (anything operating only through
-           secondary-market token price discovery / manipulation)
-         - SOCIAL ENGINEERING / MITM / VICTIM-MACHINE-ACCESS
-         - THIRD-PARTY SERVICE misconfigurations
-         - BEST-PRACTICE critiques
-         - TESTNET assets
-         - PURE DENIAL-OF-SERVICE without fund-loss
-
-         Before reporting, ask: would this finding be classified under any
-         of the above? If yes, SUPPRESS — it cannot pay. If you're unsure,
-         err toward suppression and write the killed-hypothesis as a note
-         in your tool reasoning instead. -->
-  </excluded_attack_classes>
-
   <not_a_bug>
     <!-- SINGLE SOURCE OF TRUTH: this is the consolidated list of documented
          design decisions, known issues, intended behavior, prior disclosures,
@@ -266,15 +310,10 @@ ${renderItems(e.invariants, '    ')}
          grounded in the protocol team's public docs, audit READMEs, and
          Immunefi exclusions.
 
-         AUTO-REJECT RULE: do NOT report any candidate whose mechanism,
-         broken assumption, or exploit scenario matches an entry below. The
-         rejection is by MECHANISM, not by phrasing — a novel surface or
-         re-worded title does not bypass the rule.
-
-         If you believe a candidate is a TRUE variant (different attacker,
-         different impact, different unprivileged path), state the deviation
-         from the matching not_a_bug entry EXPLICITLY in the finding body.
-         Otherwise, suppress the candidate before it leaves your output. -->
+         Treat prose entries as skeptical context, not standalone evidence.
+         Suppress only when source establishes the same mechanism, attacker,
+         impact, and applicability. Otherwise state the deviation explicitly
+         so the falsifier can test it. -->
 ${renderItems(notABug, '    ')}
   </not_a_bug>
 
@@ -941,17 +980,10 @@ ${esc(e.trustModel)}
          / intended-behavior / trivial-workaround claims for this protocol,
          grounded in the team's public docs and Immunefi exclusions.
 
-         VALIDATOR AUTO-REJECT RULE: if a hunter finding matches any entry
-         here by MECHANISM (not just by phrasing), you MUST return
-         verdict=false-positive AND set libraryExclusionApplied to the
-         matching rule text so the orchestrator can surface it in the
-         "Library Exclusions" section of the report.
-
-         A finding that re-phrases a known-design class with novel wording
-         but the same underlying mechanism still matches. Only let a finding
-         survive if it explicitly identifies the deviation (different
-         attacker, different impact, different unprivileged path) from the
-         closest not_a_bug entry. -->
+         Prose overlap is not an automatic false-positive verdict. Verify the
+         same mechanism, attacker, impact, applicability, and source control.
+         Explicit high-confidence typed kill rules are handled before this
+         model call; these entries guide source-backed review. -->
 ${renderItems(notABug, '    ')}
   </not_a_bug>`;
 
@@ -972,6 +1004,38 @@ ${renderItems(notABug, '    ')}
 ${renderItems(genericNotABug, '    ')}
   </generic_not_a_bug>`;
     }
+  }
+
+  if (e.priorAuditCorpus) {
+    contextBlock += `
+
+  <!-- Bounds the validator's prior-audit assumptions. Missing public reports
+       are a coverage limitation and must never be interpreted as no issues. -->
+${renderPriorAuditCorpusBlock(e.priorAuditCorpus)}`;
+  }
+
+  if (e.programContext) {
+    contextBlock += `
+
+  <!-- Program rules constrain authorization and reportability. They do not
+       turn a model hypothesis into evidence and never authorize live access. -->
+${renderProgramContextBlock(e.programContext)}`;
+  }
+
+  if (e.knownIssueClaims && e.knownIssueClaims.length > 0) {
+    contextBlock += `
+
+  <!-- Apply exact disclosed-issue context without suppressing a materially
+       different variant. Check applicability and the stated treatment. -->
+${renderKnownIssueClaimsBlock(e.knownIssueClaims)}`;
+  }
+
+  if (e.intendedDesignClaims && e.intendedDesignClaims.length > 0) {
+    contextBlock += `
+
+  <!-- Draft or runtime-unbound design claims are hypotheses to verify, not
+       automatic false-positive rules. -->
+${renderIntendedDesignClaimsBlock(e.intendedDesignClaims)}`;
   }
 
   if (runtimeHeuristics.length > 0) {
@@ -1033,12 +1097,6 @@ interface DeploymentMap {
   unverified: DeploymentMapEntry[];
 }
 
-interface BountyContext {
-  platform: string;
-  scopeAssets?: string[];
-  exclusions?: string[];
-}
-
 /** Build XML block for deployment map — tells validator which contracts are deployed vs dead code. */
 export function buildDeploymentMapBlock(dm: DeploymentMap): string {
   if (!dm) return '';
@@ -1081,30 +1139,27 @@ export function buildDeploymentMapBlock(dm: DeploymentMap): string {
   return block;
 }
 
-/** Build XML block for bounty context — tells validator about platform exclusion rules. */
-export function buildBountyContextBlock(bounty: BountyContext): string {
-  if (!bounty) return '';
-
-  let block = `<bounty_context platform="${esc(bounty.platform)}">\n`;
-
-  if (bounty.scopeAssets && bounty.scopeAssets.length > 0) {
-    block += '  <scope_assets>\n';
-    for (const asset of bounty.scopeAssets) {
-      block += `    <asset>${esc(asset)}</asset>\n`;
-    }
-    block += '  </scope_assets>\n';
-  }
-
-  if (bounty.exclusions && bounty.exclusions.length > 0) {
-    block += '  <exclusions>\n';
-    for (const rule of bounty.exclusions) {
-      block += `    <rule>${esc(rule)}</rule>\n`;
-    }
-    block += '  </exclusions>\n';
-  }
-
-  block += '</bounty_context>';
-  return block;
+/** Render only typed, source-pinned program facts. Never infer exclusions. */
+export function renderProgramContextBlock(context: ProtocolProgramContext, indent = ''): string {
+  const itemList = (name: string, values: string[]): string =>
+    `${indent}  <${name}>\n${values.map((value) => `${indent}    <item>${esc(value)}</item>`).join('\n')}\n${indent}  </${name}>`;
+  const sources = context.policySources
+    .slice()
+    .sort((a, b) => a.priority - b.priority)
+    .map((source) => `${indent}    <source kind="${esc(source.kind)}" priority="${source.priority}"${source.sha256 ? ` sha256="${esc(source.sha256)}"` : ''} applies_to="${esc(source.appliesTo)}">${esc(source.reference)}</source>`)
+    .join('\n');
+  return `${indent}<program_context platform="${esc(context.platform)}" acquired_at="${esc(context.acquiredAt)}">
+${indent}  <program_url>${esc(context.programUrl)}</program_url>
+${indent}  <asset identifier="${esc(context.asset.identifier)}" type="${esc(context.asset.assetType)}" eligible_submission="${context.asset.eligibleForSubmission}" eligible_bounty="${context.asset.eligibleForBounty}" max_severity="${context.asset.maxSeverity}"/>
+${itemList('attacker_model', context.attackerModel)}
+${itemList('validation_boundary', context.validationBoundary)}
+${indent}  <policy_sources>
+${sources}
+${indent}  </policy_sources>
+${indent}  <conflict_rule>${esc(context.conflictRule)}</conflict_rule>
+${indent}  <behavior_claim_precedence>${context.behaviorClaimPrecedence}</behavior_claim_precedence>
+${indent}  <interpretation>Program context constrains authorization and reportability. It is not source evidence, cannot broaden execution permission, and cannot override behavior in the pinned source. Policy conflicts remain needs-policy-context; profile/source behavior conflicts must be resolved from sealed source evidence or remain needs-context.</interpretation>
+${indent}</program_context>`;
 }
 
 // ─── Call-Graph & Path Hunter Support ─────────────────────────────────────────

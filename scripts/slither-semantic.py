@@ -833,7 +833,10 @@ def load_scope_file(path: str | None, repo_path: str) -> set[str]:
         normalized = posix_path(item)
         if not normalized or "\0" in normalized or os.path.isabs(normalized):
             raise ValueError(f"--scope-file entry must be repo-relative: {item!r}")
-        candidate = os.path.realpath(os.path.join(repo_abs, normalized))
+        # Lexical containment is intentional here: a sealed analyzer project
+        # may contain manifest-verified symlinks into the immutable target.
+        # The broker/sandbox validates those links before this script runs.
+        candidate = os.path.abspath(os.path.join(repo_abs, normalized))
         try:
             inside = os.path.commonpath([repo_abs, candidate]) == repo_abs
         except ValueError:
@@ -863,7 +866,7 @@ def main() -> int:
     scope_globs = [posix_path(pattern) for pattern in args.scope_glob or []]
 
     try:
-        slither = Slither(repo_path)
+        slither = Slither(repo_path, solc=os.environ.get("SOLC_PATH"))
     except Exception as compile_error:  # noqa: BLE001
         print(
             json.dumps(

@@ -23,7 +23,7 @@ import { join, resolve } from 'path';
 import {
   getRouter,
   getGlobalRouterSnapshot,
-  defaultKimiModel,
+  defaultKimiModelForRole,
   AnthropicProvider,
   ProviderCallRunner,
   errorFromFailure,
@@ -276,8 +276,7 @@ function getModelOverride(role: ModelRole): string | undefined {
 }
 
 function kimiDefaultModelForRole(role: ModelRole): string {
-  void role;
-  return defaultKimiModel();
+  return defaultKimiModelForRole(role);
 }
 
 /**
@@ -371,8 +370,12 @@ export interface AgentCallOptions {
   maxBudgetUsd?: number;
   /** Strict structured output contract for providers that support JSON schemas. */
   outputSchema?: Record<string, unknown>;
+  /** Named prompt sections used to produce hash-only provenance telemetry. */
+  promptComponents?: Readonly<Record<string, string>>;
   /** Progress callback for long-running provider calls. */
   onProgress?: (phase: string, progress: number, message?: string) => void;
+  /** Cancel the logical call, active transport, or pending runner retry. */
+  signal?: AbortSignal;
 }
 
 function hasInteractiveTooling(options: AgentCallOptions): boolean {
@@ -519,7 +522,9 @@ export async function agentCall(
     maxBudgetUsd: options.maxBudgetUsd,
     mcpServers: options.mcpServers,
     outputSchema: options.outputSchema,
+    promptComponents: options.promptComponents,
     onProgress: options.onProgress,
+    signal: options.signal,
   };
 
   // Roadmap §2.2: execute through the runner (strict anthropic intent, using
@@ -732,7 +737,9 @@ export async function agentCallRouted(
     maxBudgetUsd: options.maxBudgetUsd,
     mcpServers: options.mcpServers,
     outputSchema: options.outputSchema,
+    promptComponents: options.promptComponents,
     onProgress: options.onProgress,
+    signal: options.signal,
   };
 
   // Roadmap §2.2/§2.3: execute through the runner. An explicitly configured

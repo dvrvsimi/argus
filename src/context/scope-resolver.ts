@@ -25,6 +25,7 @@ import { constants, existsSync, realpathSync, statSync } from 'fs';
 import { lstat, open, realpath, stat } from 'fs/promises';
 import { isAbsolute, posix, relative, resolve, win32 } from 'path';
 import { glob } from 'glob';
+import { minimatch } from 'minimatch';
 
 // ─── Types (roadmap §1.1) ────────────────────────────────────────────────────
 
@@ -467,7 +468,7 @@ function hasGlobMagic(pattern: string): boolean {
 export async function resolveScopeDeclaration(
   repoPath: string,
   declaration: ScopeDeclaration,
-  opts: { callerExcludes?: Iterable<string> } = {},
+  opts: { callerExcludes?: Iterable<string>; availableFiles?: ReadonlySet<string> } = {},
 ): Promise<ResolvedScope> {
   const diagnostics: ScopePatternDiagnostic[] = [];
 
@@ -504,18 +505,24 @@ export async function resolveScopeDeclaration(
 
       let matches: string[];
       if (hasGlobMagic(pattern)) {
-        const globbed = await glob(pattern, {
-          cwd: repoPath,
-          nodir: true,
-          dot: false,
-          ignore: ignoreGlobsForPattern(pattern, declaration.kind),
-          posix: true,
-        });
-        // Re-validate every match: realpath containment rejects symlink escapes.
-        matches = globbed.filter((m) => !isRuntimeArtifactPath(m) && isContainedRegularFile(repoPath, m));
-      } else if (isContainedRegularFile(repoPath, pattern)) {
+        if (opts.availableFiles) {
+          matches = [...opts.availableFiles].filter((candidate) =>
+            !isRuntimeArtifactPath(candidate) && minimatch(candidate, pattern, { dot: false }),
+          );
+        } else {
+          const globbed = await glob(pattern, {
+            cwd: repoPath,
+            nodir: true,
+            dot: false,
+            ignore: ignoreGlobsForPattern(pattern, declaration.kind),
+            posix: true,
+          });
+          // Re-validate every match: realpath containment rejects symlink escapes.
+          matches = globbed.filter((m) => !isRuntimeArtifactPath(m) && isContainedRegularFile(repoPath, m));
+        }
+      } else if (opts.availableFiles?.has(pattern) || (!opts.availableFiles && isContainedRegularFile(repoPath, pattern))) {
         matches = [pattern];
-      } else if (existsSync(resolve(repoPath, pattern))) {
+      } else if (!opts.availableFiles && existsSync(resolve(repoPath, pattern))) {
         // Exists lexically but fails realpath containment / regular-file check.
         diagnostics.push({
           pattern: rawPattern,

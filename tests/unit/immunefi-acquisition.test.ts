@@ -1,12 +1,47 @@
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'fs/promises';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { basename, join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   normalizeAcquisitionRelativePath,
-  prepareImmunefiCodebase,
+  prepareImmunefiCodebase as prepareImmunefiCodebaseImpl,
 } from '../../src/acquisition/immunefi.js';
+import { acquiredCodeDir } from '../../src/runtime/paths.js';
+import { TargetInspectionBroker } from '../../src/inspection/target-inspection.js';
+
+const syntheticAcquisitionRoots: string[] = [];
+
+async function prepareImmunefiCodebase(
+  ...args: Parameters<typeof prepareImmunefiCodebaseImpl>
+): ReturnType<typeof prepareImmunefiCodebaseImpl> {
+  const syntheticRoot = process.env.ARGUS_RUNTIME_ROOT;
+  if (!syntheticRoot) throw new Error('Synthetic acquisition test requires an isolated runtime identity');
+  const syntheticAuditId = `synthetic-${basename(syntheticRoot)}-${args[2]}`;
+  syntheticAcquisitionRoots.push(acquiredCodeDir(syntheticAuditId));
+  const broker = new TargetInspectionBroker({
+    auditId: syntheticAuditId,
+    roots: [{ id: 'repo', path: args[1], role: 'target', allowedDirectories: ['.'] }],
+    maxReadBytes: 4 * 1024 * 1024,
+  });
+  const inventory = await broker.inspect({
+    operation: 'enumerate',
+    rootId: 'repo',
+    relativeDir: '.',
+    recursive: true,
+  });
+  if (inventory.status !== 'ok' || inventory.omitted) throw new Error('synthetic sealed inventory failed');
+  return prepareImmunefiCodebaseImpl(
+    args[0], args[1], syntheticAuditId, args[3],
+    {
+      files: inventory.entries ?? [],
+      async readText(path, maxBytes) {
+        const result = await broker.readSource('repo', path, maxBytes);
+        return result.status === 'ok' ? result.content : null;
+      },
+    },
+  );
+}
 
 function jsonResponse(body: unknown) {
   return {
@@ -23,6 +58,9 @@ describe('immunefi acquisition', () => {
     if (fetchMock) vi.unstubAllGlobals();
     delete process.env.ARGUS_RUNTIME_ROOT;
     if (runtimeRoot) await rm(runtimeRoot, { recursive: true, force: true });
+    for (const root of syntheticAcquisitionRoots.splice(0)) {
+      await rm(root, { recursive: true, force: true });
+    }
     runtimeRoot = undefined;
     fetchMock = undefined;
   });
@@ -72,6 +110,12 @@ describe('immunefi acquisition', () => {
     expect(result.resolvedAssets).toHaveLength(2);
     expect(result.detectedScope.inScope).toContain('contracts/Foo.sol');
     expect(result.detectedScope.inScope).toContain('contracts/Bar.sol');
+    const localIndex = JSON.parse(await readFile(
+      join(result.manifestPath, '..', 'acquisition-index.json'),
+      'utf-8',
+    )) as { suppliedRepositoryPath?: string; entries: Array<{ materializedPath: string | null }> };
+    expect(localIndex.suppliedRepositoryPath).toBe(repo);
+    expect(localIndex.entries[0]?.materializedPath).toBeNull();
   });
 
   it('ignores the mirror-only Primacy of Impact pseudo asset', async () => {
@@ -97,6 +141,30 @@ describe('immunefi acquisition', () => {
     expect(result.mode).toBe('local-only');
     expect(result.resolvedAssets).toHaveLength(1);
     expect(result.resolvedAssets[0]?.assetName).toBe('Foo.sol');
+  });
+
+  it('uses only the supplied sealed inventory for pre-materialization local matching', async () => {
+    const repo = await setupTempRepo('argus-immunefi-sealed-');
+    await mkdir(join(repo, 'contracts'), { recursive: true });
+    await writeFile(join(repo, 'contracts', 'Hidden.sol'), 'contract Hidden {}', 'utf-8');
+    installFetchMock(async () => jsonResponse({
+      id: 'demo',
+      project: 'Demo',
+      assets: [{ type: 'smart_contract', description: 'Hidden.sol' }],
+    }));
+    const syntheticAuditId = `synthetic-${basename(runtimeRoot!)}-sealed-hidden`;
+    syntheticAcquisitionRoots.push(acquiredCodeDir(syntheticAuditId));
+    const readText = vi.fn(async () => null);
+
+    await expect(prepareImmunefiCodebaseImpl(
+      'https://immunefi.com/bug-bounty/demo/scope/',
+      repo,
+      syntheticAuditId,
+      undefined,
+      { files: [], readText },
+    )).rejects.toThrow(/could not be resolved/i);
+
+    expect(readText).not.toHaveBeenCalled();
   });
 
   it('builds a hybrid corpus from local files plus verified explorer source', async () => {
@@ -144,11 +212,21 @@ describe('immunefi acquisition', () => {
 
     expect(result.mode).toBe('hybrid');
     expect(result.effectiveRepoPath).not.toBe(repo);
+    expect(result.effectiveRepoPath).toContain(join('test', 'vulnerable-repos', 'immunefi'));
+    expect(result.effectiveRepoPath).toMatch(/audit-hybrid\/corpus$/u);
+    expect(result.effectiveRepoPath).not.toContain(join('reports', 'acquired-code'));
     expect(result.detectedScope.inScope).toContain('contracts/Foo.sol');
     const remoteSol = result.detectedScope.inScope.find((path) => path.startsWith('remote/') && path.endsWith('.sol'));
     expect(remoteSol).toBeDefined();
     const remoteContent = await readFile(join(result.effectiveRepoPath, remoteSol!), 'utf-8');
     expect(remoteContent).toContain('contract Bar');
+    const acquisitionIndex = JSON.parse(await readFile(
+      join(result.effectiveRepoPath, '..', 'acquisition-index.json'),
+      'utf-8',
+    )) as { acquisitionRoot: string; entries: Array<{ canonicalUrl: string; materializedPath: string | null }> };
+    expect(acquisitionIndex.acquisitionRoot).toMatch(/audit-hybrid$/u);
+    expect(acquisitionIndex.entries.every((entry) => entry.canonicalUrl.startsWith('https://'))).toBe(true);
+    expect(acquisitionIndex.entries.every((entry) => entry.materializedPath === 'corpus')).toBe(true);
   });
 
   it('fails closed on partial local coverage for a multi-name asset without remote recovery', async () => {

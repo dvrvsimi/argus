@@ -1,15 +1,35 @@
-import { existsSync, readdirSync, statSync } from 'fs';
-import { basename, join, relative } from 'path';
+import { basename, join } from 'node:path';
 import type { ChainType, FileContent, Framework } from '../types/index.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import { planInvariantProbes, type InvariantProbePlan } from '../invariants/probe-planner.js';
 import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
-import { sanitizedTargetEnv, sanitizedTargetEnvFor } from '../utils/child-env.js';
 import { foundryInvocationConfigError } from '../utils/foundry-config-guard.js';
-import { runTargetProcess } from '../utils/subprocess.js';
-import type { TargetExecutionContext, TargetRunner } from '../utils/execution-context.js';
+import type { TargetExecutionContext } from '../utils/execution-context.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
+import type {
+  TargetIdentityBinding,
+  TargetSandboxResult,
+} from '../inspection/target-sandbox.js';
+
+export interface SandboxExecutionBinding {
+  expectedTargetSha256: string;
+  targetHashBefore: string;
+  targetHashAfter: string;
+  expectedHarnessSha256: string;
+  harnessHashBefore: string;
+  harnessHashAfter: string;
+  executableSha256: string;
+  invocationSha256: string;
+  environmentSha256: string;
+  profileSha256: string;
+  expectedToolchain: ReadonlyArray<{ path: string; sha256: string }>;
+  rootManifest: TargetSandboxResult['rootManifest'];
+  toolchainManifest: TargetSandboxResult['toolchainManifest'];
+  profileDependencyManifest: TargetSandboxResult['profileDependencyManifest'];
+  evidence: TargetSandboxResult['evidence'];
+  diagnostic: TargetSandboxResult['diagnostic'];
+}
 
 export interface ExecutionProbeResult {
   tool: 'forge' | 'cargo' | 'anchor' | 'npm' | 'npx' | 'command' | 'none';
@@ -20,10 +40,12 @@ export interface ExecutionProbeResult {
   stdout: string;
   stderr: string;
   reason?: string;
+  sandboxBinding?: SandboxExecutionBinding;
 }
 
 export type ProbeFailureKind =
   | 'none'
+  | 'no-test-work'
   | 'proof-failure'
   | 'compile-error'
   | 'setup-error'
@@ -57,7 +79,28 @@ export interface RunInvariantExecutionProbeOptions {
   allowTargetExecution?: boolean;
   /** Audit-scoped execution context (roadmap §3.1); probes run with per-audit home/scratch. */
   executionContext?: TargetExecutionContext;
+  sandboxHarness?: SandboxExecutionHarness;
   accessPolicy?: RepositoryAccessPolicy | null;
+}
+
+export interface SandboxExecutionHarness {
+  targetRoot: string;
+  targetIdentity: TargetIdentityBinding;
+  /** Independently Argus-authored immutable harness; never a copied target build tree. */
+  harnessRoot: string;
+  harnessIdentity: TargetIdentityBinding;
+  foundry: {
+    forgePath: string;
+    forgeSha256: string;
+    compilerPath: string;
+    compilerSha256: string;
+  };
+  /** Must return new, empty, mutually disjoint roots for every physical call. */
+  createRunRoots(): Promise<{
+    buildRoot: string;
+    scratchRoot: string;
+    evidenceRoot: string;
+  }>;
 }
 
 export interface InvariantExecutionProbeRun {
@@ -67,17 +110,6 @@ export interface InvariantExecutionProbeRun {
 }
 
 const DEFAULT_MAX_INVARIANT_PROBES = 8;
-
-const NESTED_HARNESS_IGNORE_DIRS = new Set([
-  '.git',
-  'node_modules',
-  'lib',
-  'out',
-  'artifacts',
-  'cache',
-  'broadcast',
-  'coverage',
-]);
 
 const PROBE_RISK_TERMS: Array<[RegExp, number]> = [
   [/\b(drain|theft|steal|loss|lost|under[- ]?backed|unbacked|insolv\w*|over[- ]?credit\w*)\b/i, 45],
@@ -114,91 +146,6 @@ function probeText(plan: InvariantProbePlan): string {
     plan.recipe?.breakSignals.join(' ') ?? '',
     plan.recipe?.assertions.join(' ') ?? '',
   ].join(' ');
-}
-
-function isForgeBuildCommand(command: string, args: string[]): boolean {
-  return basename(command).toLowerCase().replace(/\.exe$/, '') === 'forge' && args[0] === 'build';
-}
-
-function isForgeCommand(command: string): boolean {
-  return basename(command).toLowerCase().replace(/\.exe$/, '') === 'forge';
-}
-
-function findNestedHarnessRoots(
-  repoPath: string,
-  names: string[],
-  maxDepth = 3,
-): string[] {
-  const roots: Array<{ path: string; depth: number; priority: number }> = [];
-  const visit = (dir: string, depth: number): void => {
-    if (depth > maxDepth) return;
-    if (names.some((name) => existsSync(join(dir, name)))) {
-      const rel = relative(repoPath, dir);
-      const lower = rel.toLowerCase();
-      roots.push({
-        path: dir,
-        depth,
-        priority:
-          /\bdeployed\b/.test(lower) ? 0 :
-            /\bsrc\b|\bcontracts\b/.test(lower) ? 1 :
-              2,
-      });
-      return;
-    }
-
-    let entries: string[];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (NESTED_HARNESS_IGNORE_DIRS.has(entry)) continue;
-      const child = join(dir, entry);
-      try {
-        if (statSync(child).isDirectory()) visit(child, depth + 1);
-      } catch {
-        // Ignore disappearing or unreadable children during bounded discovery.
-      }
-    }
-  };
-
-  visit(repoPath, 0);
-  return roots
-    .sort((a, b) =>
-      a.depth - b.depth ||
-      a.priority - b.priority ||
-      a.path.localeCompare(b.path),
-    )
-    .map((root) => root.path);
-}
-
-async function runCommandAtNestedRoot(
-  repoPath: string,
-  roots: string[],
-  command: string,
-  args: string[],
-  timeoutMs: number,
-  executionContext?: TargetExecutionContext,
-): Promise<ExecutionProbeResult | null> {
-  const root = roots[0];
-  if (!root || root === repoPath) return null;
-  const result = await runCommand(command, args, root, timeoutMs, executionContext);
-  const rel = relative(repoPath, root) || '.';
-  return {
-    ...result,
-    reason: result.reason
-      ? `nested harness root=${rel}; ${result.reason}`
-      : `nested harness root=${rel}`,
-  };
-}
-
-function hasViaIrArg(args: string[]): boolean {
-  return args.includes('--via-ir') || args.includes('--via_ir');
-}
-
-function isStackTooDeepCompileFailure(text: string): boolean {
-  return /\bstack too deep\b/i.test(text) && /\bvia-ir\b|\bviaIR\b/i.test(text);
 }
 
 function scoreInvariantProbePlan(plan: InvariantProbePlan): number {
@@ -238,139 +185,154 @@ export function selectExecutableInvariantProbePlans(
     .map((item) => item.plan);
 }
 
-function runnerForCommand(command: string): TargetRunner | null {
-  if (command === 'forge') return 'foundry';
-  if (command === 'anchor') return 'anchor';
-  if (command === 'npm' || command === 'npx') return 'npm';
-  if (command === 'cargo') return 'cargo';
-  return null;
+const CONTROLLED_FOUNDRY_OPTIONS = new Set([
+  '--offline', '--root', '--out', '--cache-path', '--use',
+]);
+
+function skippedBoundExecution(reason: string, command: string[] = []): ExecutionProbeResult {
+  return {
+    tool: command.length > 0 ? 'forge' : 'none', command, status: 'skipped', failureKind: 'none',
+    durationMs: 0, stdout: '', stderr: '', reason,
+  };
 }
 
-/**
- * Environment for a target-provided probe command. With an audit execution
- * context the command runs with the per-audit home/scratch and runner-specific
- * tool-home redirection (roadmap §3.1/§3.2); without one it falls back to the
- * allowlisted environment with the shared isolated home.
- */
-function targetEnvForCommand(
-  command: string,
-  executionContext?: TargetExecutionContext,
-): NodeJS.ProcessEnv {
-  const runner = runnerForCommand(command);
-  if (!executionContext) {
-    return runner ? sanitizedTargetEnvFor(runner) : sanitizedTargetEnv();
-  }
-  // Unknown executables (profile-provided probe commands) still get the
-  // per-audit home and scratch dirs, just no runner-specific redirections.
-  if (runner) return executionContext.envFor(runner);
-  const env = sanitizedTargetEnv({}, process.env, executionContext.homeDir);
-  env.TMPDIR = executionContext.tempDir;
-  env.TMP = executionContext.tempDir;
-  env.TEMP = executionContext.tempDir;
-  return env;
+function sandboxBindingFromResult(result: TargetSandboxResult, harness: SandboxExecutionHarness): SandboxExecutionBinding {
+  return {
+    expectedTargetSha256: harness.targetIdentity.expectedSha256,
+    targetHashBefore: result.targetHashBefore,
+    targetHashAfter: result.targetHashAfter,
+    expectedHarnessSha256: harness.harnessIdentity.expectedSha256,
+    harnessHashBefore: result.harnessHashBefore,
+    harnessHashAfter: result.harnessHashAfter,
+    executableSha256: result.executableSha256,
+    invocationSha256: result.invocationSha256,
+    environmentSha256: result.environmentSha256,
+    profileSha256: result.profileSha256,
+    expectedToolchain: [
+      { path: harness.foundry.forgePath, sha256: harness.foundry.forgeSha256 },
+      { path: harness.foundry.compilerPath, sha256: harness.foundry.compilerSha256 },
+    ],
+    rootManifest: result.rootManifest,
+    toolchainManifest: result.toolchainManifest,
+    profileDependencyManifest: result.profileDependencyManifest,
+    evidence: result.evidence,
+    diagnostic: result.diagnostic,
+  };
 }
 
-/**
- * Run a target-provided probe command under roadmap §3.3 constraints:
- * absolute executable resolution, argument arrays (no shell), startup and
- * hard deadlines, bounded output tails with byte counts, and process-group
- * kill on deadline — all inside runTargetProcess.
- */
-async function runCommand(
-  command: string,
-  args: string[],
-  cwd: string,
+const SHA256_HEX = /^[a-f0-9]{64}$/u;
+
+export function isProofGradeSandboxBinding(binding: SandboxExecutionBinding | undefined): binding is SandboxExecutionBinding {
+  if (!binding) return false;
+  if (
+    !SHA256_HEX.test(binding.expectedTargetSha256) ||
+    binding.targetHashBefore !== binding.expectedTargetSha256 || binding.targetHashAfter !== binding.expectedTargetSha256 ||
+    !SHA256_HEX.test(binding.expectedHarnessSha256) ||
+    binding.harnessHashBefore !== binding.expectedHarnessSha256 || binding.harnessHashAfter !== binding.expectedHarnessSha256 ||
+    ![binding.executableSha256, binding.invocationSha256, binding.environmentSha256, binding.profileSha256].every((hash) => SHA256_HEX.test(hash))
+  ) return false;
+  if (!['complete', 'sandbox-process-failed'].includes(binding.diagnostic)) return false;
+  const roles = new Set(binding.rootManifest.map((entry) => entry.role));
+  if (
+    binding.rootManifest.length !== 5 || roles.size !== 5 ||
+    !['target', 'harness', 'build', 'scratch', 'evidence'].every((role) => roles.has(role as SandboxExecutionBinding['rootManifest'][number]['role'])) ||
+    new Set(binding.rootManifest.map((entry) => entry.path)).size !== binding.rootManifest.length ||
+    !binding.rootManifest.every((entry) => entry.path.startsWith('/') && Number.isInteger(entry.dev) && entry.dev > 0 && Number.isInteger(entry.ino) && entry.ino > 0)
+  ) return false;
+  // macOS may expose APFS/system-volume inode values above Number.MAX_SAFE_INTEGER.
+  // The path and file hash remain the authoritative file identity; dev/ino are
+  // additional same-process drift signals and only need to be positive integers.
+  const identitiesValid = (entries: ReadonlyArray<{ sha256: string; dev: number; ino: number }>): boolean =>
+    entries.length > 0 && entries.every((entry) => SHA256_HEX.test(entry.sha256) &&
+      Number.isInteger(entry.dev) && entry.dev > 0 && Number.isInteger(entry.ino) && entry.ino > 0);
+  if (
+    binding.expectedToolchain.length !== 2 ||
+    !binding.expectedToolchain.every((expected) => SHA256_HEX.test(expected.sha256) &&
+      binding.toolchainManifest.some((actual) => actual.path === expected.path && actual.sha256 === expected.sha256)) ||
+    binding.toolchainManifest.length < 2 || !identitiesValid(binding.toolchainManifest) || !identitiesValid(binding.profileDependencyManifest)
+  ) return false;
+  return binding.evidence.length > 0 && binding.evidence.every((item) => SHA256_HEX.test(item.sha256) && item.bytes > 0);
+}
+
+async function runBoundFoundry(
+  requestedArgs: string[],
   timeoutMs: number,
-  executionContext?: TargetExecutionContext,
+  executionContext: TargetExecutionContext,
+  harness: SandboxExecutionHarness,
 ): Promise<ExecutionProbeResult> {
-  // Malicious-config guard (same class as the PoC workDir guard): `forge
-  // build` in the TARGET repo honors that repo's foundry.toml, which can
-  // enable ffi, grant fs_permissions, or select a path-based (target-shipped)
-  // solc binary. Refuse before executing. Covers the repo root, nested
-  // harness roots, and profile-provided invariant probe commands alike.
-  if (isForgeCommand(command)) {
-    const configError = foundryInvocationConfigError(cwd, args);
-    if (configError) {
+  if (!executionContext.sandboxAvailable) {
+    return skippedBoundExecution('sandbox backend unavailable; refusing a direct target-process fallback');
+  }
+  if (requestedArgs.length === 0 || !['build', 'test'].includes(requestedArgs[0] ?? '')) {
+    return skippedBoundExecution('only bound Foundry build/test invocations are supported');
+  }
+  if (requestedArgs.some((arg) => CONTROLLED_FOUNDRY_OPTIONS.has(arg.split('=', 1)[0] ?? arg))) {
+    return skippedBoundExecution('probe attempted to override a sandbox-controlled Foundry path or offline option');
+  }
+
+  const roots = await harness.createRunRoots();
+  const args = [
+    ...requestedArgs,
+    '--offline',
+    '--root', harness.harnessRoot,
+    '--out', join(roots.buildRoot, 'out'),
+    '--cache-path', join(roots.buildRoot, 'cache'),
+    '--use', harness.foundry.compilerPath,
+  ];
+  const configError = foundryInvocationConfigError(harness.harnessRoot, args);
+  if (configError) return skippedBoundExecution(configError, [harness.foundry.forgePath, ...args]);
+
+  const result = await executionContext.run({
+    runner: 'foundry', command: harness.foundry.forgePath, args,
+    targetRoot: harness.targetRoot, harnessRoot: harness.harnessRoot,
+    buildRoot: roots.buildRoot, scratchRoot: roots.scratchRoot, evidenceRoot: roots.evidenceRoot,
+    cwd: harness.harnessRoot, timeoutMs,
+    targetIdentity: harness.targetIdentity, harnessIdentity: harness.harnessIdentity,
+  });
+  const redact = (text: string): string => executionContext.redact(text);
+  const output = {
+    tool: 'forge' as const,
+    command: [harness.foundry.forgePath, ...args],
+    durationMs: result.durationMs,
+    stdout: redact(truncate(result.stdout)),
+    stderr: redact(truncate(result.stderr)),
+    sandboxBinding: sandboxBindingFromResult(result, harness),
+  };
+  if (result.status === 'ok') {
+    const failureKind = requestedArgs[0] === 'test'
+      ? classifyProbeFailure({ ...output, status: 'passed' })
+      : 'none';
+    if (failureKind === 'no-test-work') {
       return {
-        tool: 'forge',
-        command: [command, ...args],
-        status: 'skipped',
-        failureKind: 'none',
-        durationMs: 0,
-        stdout: '',
-        stderr: '',
-        reason: configError,
+        ...output,
+        status: 'failed',
+        failureKind,
+        reason: 'sandboxed Foundry invocation selected no tests; no invariant work executed',
       };
     }
-  }
-  const result = await runTargetProcess({
-    command,
-    args,
-    cwd,
-    env: targetEnvForCommand(command, executionContext),
-    timeoutMs,
-  });
-  // runTargetProcess redacts secrets explicitly supplied to it. The selected
-  // fork/RPC secret is registered by the audit-scoped execution context, so
-  // apply that context's redactor at this single result boundary before any
-  // output can reach traces, prompts, evidence records, or reports.
-  const redact = (text: string): string => executionContext?.redact(text) ?? text;
-  const output = {
-    tool: command === 'forge'
-      ? 'forge' as const
-      : command === 'anchor'
-        ? 'anchor' as const
-        : command === 'npm'
-          ? 'npm' as const
-          : command === 'npx'
-            ? 'npx' as const
-            : command === 'cargo'
-              ? 'cargo' as const
-              : 'command' as const,
-    command: [command, ...args],
-    durationMs: result.durationMs,
-    stdout: redact(truncate(result.stdout)) + (result.stdoutTruncated ? `\n[${result.stdoutBytes} stdout bytes total; tail retained]` : ''),
-    stderr: redact(truncate(result.stderr)) + (result.stderrTruncated ? `\n[${result.stderrBytes} stderr bytes total; tail retained]` : ''),
-  };
-
-  if (result.status === 'ok') {
     return { ...output, status: 'passed', failureKind: 'none' };
   }
-
-  if (result.status === 'spawn-error') {
-    return { ...output, status: 'tool-missing', failureKind: 'tool-missing', reason: redact(result.error ?? `${command} not found on PATH`) };
-  }
   if (result.status === 'timeout' || result.status === 'startup-timeout') {
-    return { ...output, status: 'timeout', failureKind: 'timeout', reason: `${command} exceeded ${timeoutMs / 1000}s timeout` };
+    return { ...output, status: 'timeout', failureKind: 'timeout', reason: 'sandboxed Foundry invocation timed out' };
   }
-  const combinedOutput = [result.stdout, result.stderr, result.error].filter(Boolean).join('\n');
-  if (
-    isForgeBuildCommand(command, args) &&
-    !hasViaIrArg(args) &&
-    isStackTooDeepCompileFailure(combinedOutput)
-  ) {
-    const retry = await runCommand(command, [...args, '--via-ir'], cwd, timeoutMs, executionContext);
-    return {
-      ...retry,
-      reason: retry.reason
-        ? `retried with --via-ir after stack-too-deep compile failure; ${retry.reason}`
-        : 'retried with --via-ir after stack-too-deep compile failure',
-    };
-  }
-  const reason = redact(
-    result.error ??
-    `${command} exited with code ${result.code ?? 'null'}${result.signal ? ` signal ${result.signal}` : ''}`,
-  );
-  const failed = { ...output, status: 'failed' as const, reason };
+  const failed = {
+    ...output,
+    status: 'failed' as const,
+    reason: redact(result.error ?? `sandboxed Foundry invocation failed (${result.diagnostic})`),
+  };
   return { ...failed, failureKind: classifyProbeFailure(failed) };
 }
 
 export function classifyProbeFailure(result: Pick<ExecutionProbeResult, 'status' | 'stdout' | 'stderr' | 'reason'>): ProbeFailureKind {
+  const output = [result.stdout, result.stderr, result.reason].filter(Boolean).join('\n').toLowerCase();
+  // Forge exits zero when a filter selects no tests. That is successful
+  // process execution but zero verification work, so it must never be
+  // represented as a passing probe.
+  if (/\bno tests found(?: in project)?!?\b/i.test(output)) return 'no-test-work';
   if (result.status === 'passed' || result.status === 'skipped') return 'none';
   if (result.status === 'timeout') return 'timeout';
   if (result.status === 'tool-missing') return 'tool-missing';
 
-  const output = [result.stdout, result.stderr, result.reason].filter(Boolean).join('\n').toLowerCase();
   if (/\b(cannot find module|module not found|enoent|not found on path|missing dependency|failed to resolve|could not resolve|package .* not found|no such file or directory)\b/i.test(output)) {
     return 'dependency-error';
   }
@@ -498,7 +460,7 @@ export async function runInvariantExecutionProbes(
     return {
       plans,
       results: [],
-      executionSkippedReason: 'target execution disabled; pass --execute-target only for trusted/sandboxed clones',
+      executionSkippedReason: 'target execution disabled; pass --execute-target with a sealed execution manifest',
     };
   }
 
@@ -506,32 +468,43 @@ export async function runInvariantExecutionProbes(
     return { plans, results: [], executionSkippedReason: 'ARGUS_INVARIANT_PROBES=false' };
   }
 
-  const timeoutMs = envPositiveInt('ARGUS_INVARIANT_PROBE_TIMEOUT_MS') ?? 120_000;
-  const executablePlans = selectExecutableInvariantProbePlans(plans, maxProbes);
+  if (!options.executionContext || !options.sandboxHarness) {
+    return {
+      plans,
+      results: [],
+      executionSkippedReason: options.executionContext?.sandboxAvailable
+        ? 'sandbox execution requires a broker-bound target identity and an independently authored immutable harness'
+        : 'sandbox backend unavailable; refusing a direct target-process fallback',
+    };
+  }
 
+  const timeoutMs = envPositiveInt('ARGUS_INVARIANT_PROBE_TIMEOUT_MS') ?? 120_000;
   const results: InvariantExecutionProbeResult[] = [];
-  for (const plan of executablePlans) {
+  for (const plan of selectExecutableInvariantProbePlans(plans, maxProbes)) {
     const [command, ...args] = plan.command;
-    const result = await runCommand(command, args, repoPath, plan.timeoutMs ?? timeoutMs, options.executionContext);
+    const result = basename(command).toLowerCase() === 'forge'
+      ? await runBoundFoundry(args, plan.timeoutMs ?? timeoutMs, options.executionContext, options.sandboxHarness)
+      : skippedBoundExecution('only fully bound Foundry probe plans have passed the native sandbox gate', plan.command);
     results.push({
       ...result,
       name: plan.id,
-      reason: plan.reason,
+      reason: result.reason ? `${plan.reason}; ${result.reason}` : plan.reason,
       targetIds: plan.targetIds,
       plan,
       verification: verifyInvariantProbeExecution(plan, result),
     });
   }
-
   return { plans, results };
+
 }
 
 export async function runRepositoryExecutionProbe(
-  repoPath: string,
+  _repoPath: string,
   chain: ChainType,
-  framework?: Framework | string | null,
+  _framework?: Framework | string | null,
   allowTargetExecution?: boolean,
   executionContext?: TargetExecutionContext,
+  sandboxHarness?: SandboxExecutionHarness,
 ): Promise<ExecutionProbeResult> {
   if (!targetExecutionAllowed(allowTargetExecution)) {
     return {
@@ -542,7 +515,7 @@ export async function runRepositoryExecutionProbe(
       durationMs: 0,
       stdout: '',
       stderr: '',
-      reason: 'target execution disabled; pass --execute-target only for trusted/sandboxed clones',
+      reason: 'target execution disabled; pass --execute-target with a sealed execution manifest',
     };
   }
   if (process.env.ARGUS_EXECUTION_PROBES === 'false') {
@@ -558,66 +531,17 @@ export async function runRepositoryExecutionProbe(
     };
   }
 
+  if (!executionContext || !sandboxHarness) {
+    return skippedBoundExecution(executionContext?.sandboxAvailable
+      ? 'sandbox execution requires a broker-bound target identity and an independently authored immutable harness'
+      : 'sandbox backend unavailable; refusing a direct target-process fallback');
+  }
+  if (chain !== 'evm') {
+    return skippedBoundExecution('only Foundry has passed the native build-capable sandbox gate');
+  }
   const timeoutMs = envPositiveInt('ARGUS_EXECUTION_PROBE_TIMEOUT_MS') ?? 120_000;
-  const hasFoundry = existsSync(join(repoPath, 'foundry.toml')) || existsSync(join(repoPath, 'remappings.txt'));
-  const hasHardhat = existsSync(join(repoPath, 'hardhat.config.ts')) || existsSync(join(repoPath, 'hardhat.config.js'));
-  const hasCargo = existsSync(join(repoPath, 'Cargo.toml'));
-  const hasAnchor = existsSync(join(repoPath, 'Anchor.toml'));
-  const nestedFoundryRoots = hasFoundry ? [] : findNestedHarnessRoots(repoPath, ['foundry.toml', 'remappings.txt']);
-  const nestedHardhatRoots = hasHardhat ? [] : findNestedHarnessRoots(repoPath, ['hardhat.config.ts', 'hardhat.config.js']);
-  const nestedAnchorRoots = hasAnchor ? [] : findNestedHarnessRoots(repoPath, ['Anchor.toml']);
-  const nestedCargoRoots = hasCargo ? [] : findNestedHarnessRoots(repoPath, ['Cargo.toml']);
+  return runBoundFoundry(['build'], timeoutMs, executionContext, sandboxHarness);
 
-  if (chain === 'evm' && hasHardhat && framework === 'hardhat') {
-    return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs, executionContext);
-  }
-
-  if (chain === 'evm' && hasFoundry) {
-    return runCommand('forge', ['build'], repoPath, timeoutMs, executionContext);
-  }
-
-  if (chain === 'evm' && nestedFoundryRoots.length > 0) {
-    const result = await runCommandAtNestedRoot(repoPath, nestedFoundryRoots, 'forge', ['build'], timeoutMs, executionContext);
-    if (result) return result;
-  }
-
-  if (chain === 'evm' && hasHardhat) {
-    return runCommand('npx', ['hardhat', 'compile'], repoPath, timeoutMs, executionContext);
-  }
-
-  if (chain === 'evm' && nestedHardhatRoots.length > 0) {
-    const result = await runCommandAtNestedRoot(repoPath, nestedHardhatRoots, 'npx', ['hardhat', 'compile'], timeoutMs, executionContext);
-    if (result) return result;
-  }
-
-  if (chain === 'solana' && hasAnchor) {
-    return runCommand('anchor', ['build'], repoPath, timeoutMs, executionContext);
-  }
-
-  if (chain === 'solana' && nestedAnchorRoots.length > 0) {
-    const result = await runCommandAtNestedRoot(repoPath, nestedAnchorRoots, 'anchor', ['build'], timeoutMs, executionContext);
-    if (result) return result;
-  }
-
-  if ((chain === 'solana' || chain === 'stellar') && hasCargo) {
-    return runCommand('cargo', ['test', '--no-run'], repoPath, timeoutMs, executionContext);
-  }
-
-  if ((chain === 'solana' || chain === 'stellar') && nestedCargoRoots.length > 0) {
-    const result = await runCommandAtNestedRoot(repoPath, nestedCargoRoots, 'cargo', ['test', '--no-run'], timeoutMs, executionContext);
-    if (result) return result;
-  }
-
-  return {
-    tool: 'none',
-    command: [],
-    status: 'skipped',
-    failureKind: 'none',
-    durationMs: 0,
-    stdout: '',
-    stderr: '',
-    reason: 'no supported execution harness detected',
-  };
 }
 
 export function formatExecutionProbeEvidence(result: ExecutionProbeResult): string {

@@ -8,12 +8,14 @@ import { reportsDir, runtimePath } from '../runtime/paths.js';
 import type { Tracer } from '../trace/tracer.js';
 import { writeFileAtomically } from '../utils/atomic-file.js';
 import { effectiveFindingExcluded, effectiveFindingStatus } from '../verify/evidence-ledger.js';
+import { AUDIT_REPORT_SCHEMA_VERSION, parseAuditReportV3 } from './schema-v3.js';
 
 export interface AuditOutputPaths {
   markdownPath: string;
   jsonPath: string;
   tracePath: string;
   metricsPath: string;
+  rawProviderOutputPath: string;
 }
 
 export interface WriteAuditOutputInput {
@@ -31,6 +33,7 @@ export interface RegisteredAuditArtifacts {
   jsonPath: string;
   tracePath: string;
   metricsPath: string;
+  rawProviderOutputPath?: string;
   updatedAt: string;
 }
 
@@ -41,6 +44,15 @@ interface PersistedAuditReport {
   findings_by_status?: {
     confirmed?: string[];
   };
+}
+
+function parsePersistedAuditReport(raw: string): PersistedAuditReport {
+  const value = JSON.parse(raw) as unknown;
+  if (value && typeof value === 'object' &&
+      (value as { schemaVersion?: unknown }).schemaVersion === AUDIT_REPORT_SCHEMA_VERSION) {
+    return parseAuditReportV3(value) as unknown as PersistedAuditReport;
+  }
+  return value as PersistedAuditReport;
 }
 
 export interface PersistedAuditRecord {
@@ -61,6 +73,7 @@ function registryEntriesDir(): string {
 }
 
 function stripKnownSuffix(path: string): string {
+  if (/\.raw-provider-output\.json$/iu.test(path)) return path.slice(0, -'.raw-provider-output.json'.length);
   if (/\.crash-trace\.json$/iu.test(path)) return path.slice(0, -'.crash-trace.json'.length);
   if (/\.trace\.json$/iu.test(path)) return path.slice(0, -'.trace.json'.length);
   if (/\.metrics\.json$/iu.test(path)) return path.slice(0, -'.metrics.json'.length);
@@ -68,7 +81,7 @@ function stripKnownSuffix(path: string): string {
 }
 
 function isReportJson(name: string): boolean {
-  return name.endsWith('.json') && !name.endsWith('.trace.json') && !name.endsWith('.metrics.json');
+  return name.endsWith('.json') && !name.endsWith('.trace.json') && !name.endsWith('.metrics.json') && !name.endsWith('.raw-provider-output.json');
 }
 
 function isRegisteredAuditArtifacts(entry: unknown): entry is RegisteredAuditArtifacts {
@@ -122,6 +135,7 @@ function dedupeEntries(entries: RegisteredAuditArtifacts[]): RegisteredAuditArti
       jsonPath: resolve(entry.jsonPath),
       tracePath: resolve(entry.tracePath),
       metricsPath: resolve(entry.metricsPath),
+      ...(entry.rawProviderOutputPath ? { rawProviderOutputPath: resolve(entry.rawProviderOutputPath) } : {}),
     });
   }
   return [...byJsonPath.values()].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
@@ -134,6 +148,7 @@ export async function registerAuditArtifacts(entry: Omit<RegisteredAuditArtifact
     jsonPath: resolve(entry.jsonPath),
     tracePath: resolve(entry.tracePath),
     metricsPath: resolve(entry.metricsPath),
+    ...(entry.rawProviderOutputPath ? { rawProviderOutputPath: resolve(entry.rawProviderOutputPath) } : {}),
     updatedAt: new Date().toISOString(),
   };
   const directory = registryEntriesDir();
@@ -156,6 +171,7 @@ export function planAuditOutputPaths(auditId: string, outputPath?: string): Audi
       jsonPath: markdownPath.replace(/\.md$/i, '.json'),
       tracePath: markdownPath.replace(/\.md$/i, '.trace.json'),
       metricsPath: markdownPath.replace(/\.md$/i, '.metrics.json'),
+      rawProviderOutputPath: markdownPath.replace(/\.md$/i, '.raw-provider-output.json'),
     };
   }
 
@@ -165,24 +181,30 @@ export function planAuditOutputPaths(auditId: string, outputPath?: string): Audi
   const markdownPath = lower.endsWith('.md') || lower.endsWith('.markdown')
     ? resolved
     : `${base}.md`;
-  const jsonPath = lower.endsWith('.json') && !lower.endsWith('.trace.json') && !lower.endsWith('.metrics.json')
+  const jsonPath = lower.endsWith('.json') && !lower.endsWith('.trace.json') && !lower.endsWith('.metrics.json') && !lower.endsWith('.raw-provider-output.json')
     ? resolved
     : `${base}.json`;
   const tracePath = `${base}.trace.json`;
   const metricsPath = `${base}.metrics.json`;
+  const rawProviderOutputPath = `${base}.raw-provider-output.json`;
 
-  const uniquePaths = new Set([markdownPath, jsonPath, tracePath, metricsPath]);
-  if (uniquePaths.size !== 4) {
+  const uniquePaths = new Set([markdownPath, jsonPath, tracePath, metricsPath, rawProviderOutputPath]);
+  if (uniquePaths.size !== 5) {
     throw new Error(`Output path collision for ${outputPath}; choose a distinct report base path`);
   }
 
-  return { markdownPath, jsonPath, tracePath, metricsPath };
+  return { markdownPath, jsonPath, tracePath, metricsPath, rawProviderOutputPath };
 }
 
 /** Derive a crash-only trace sibling without ever reusing the caller's path. */
 export function planAuditCrashTracePath(auditId: string, outputPath?: string): string {
   if (!outputPath) return join(reportsDir(), `${auditId}-crash-trace.json`);
   return `${stripKnownSuffix(resolve(outputPath))}.crash-trace.json`;
+}
+
+export function planAuditCrashRawProviderOutputPath(auditId: string, outputPath?: string): string {
+  if (!outputPath) return join(reportsDir(), `${auditId}-crash-raw-provider-output.json`);
+  return `${stripKnownSuffix(resolve(outputPath))}.crash-raw-provider-output.json`;
 }
 
 interface StagedArtifact {
@@ -197,7 +219,7 @@ async function cleanPaths(paths: Iterable<string>): Promise<void> {
 
 export async function writeAuditOutputs(input: WriteAuditOutputInput): Promise<AuditOutputPaths> {
   const planned = planAuditOutputPaths(input.auditId, input.outputPath);
-  const { markdownPath, jsonPath, tracePath, metricsPath } = planned;
+  const { markdownPath, jsonPath, tracePath, metricsPath, rawProviderOutputPath } = planned;
   const outputDir = resolve(dirname(markdownPath));
   if (!existsSync(outputDir)) {
     await mkdir(outputDir, { recursive: true });
@@ -209,18 +231,26 @@ export async function writeAuditOutputs(input: WriteAuditOutputInput): Promise<A
     jsonPath,
     tracePath,
     metricsPath,
+    rawProviderOutputPath,
   ].map((destination) => ({
     destination,
     staged: `${destination}.${nonce}.stage`,
     backup: `${destination}.${nonce}.backup`,
   }));
-  const [markdownArtifact, jsonArtifact, traceArtifact, metricsArtifact] = stagedArtifacts;
+  const [markdownArtifact, jsonArtifact, traceArtifact, metricsArtifact, rawProviderOutputArtifact] = stagedArtifacts;
 
   try {
     // Prepare every artifact completely before publishing any destination.
     await writeFileAtomically(markdownArtifact.staged, input.markdown);
     await writeFileAtomically(jsonArtifact.staged, JSON.stringify(input.jsonReport, null, 2));
     await input.tracer.flush(traceArtifact.staged, false);
+    if (typeof input.tracer.flushRawArtifacts === 'function') {
+      await input.tracer.flushRawArtifacts(rawProviderOutputArtifact.staged);
+    } else {
+      // Backward-compatible synthetic tracer fixtures still publish a
+      // complete five-artifact set without gaining access to raw content.
+      await writeFileAtomically(rawProviderOutputArtifact.staged, JSON.stringify({ version: '1.0', artifacts: [] }, null, 2));
+    }
     await writeFileAtomically(metricsArtifact.staged, JSON.stringify(input.metrics, null, 2));
   } catch (error) {
     await cleanPaths(stagedArtifacts.map((artifact) => artifact.staged));
@@ -242,13 +272,14 @@ export async function writeAuditOutputs(input: WriteAuditOutputInput): Promise<A
     }
 
     // Registry publication is the commit marker. Consumers never discover a
-    // partially published set because this happens only after all four files.
+    // partially published set because this happens only after all five files.
     await registerAuditArtifacts({
       auditId: input.auditId,
       markdownPath,
       jsonPath,
       tracePath,
       metricsPath,
+      rawProviderOutputPath,
     });
   } catch (error) {
     const rollbackErrors: unknown[] = [];
@@ -301,7 +332,7 @@ export async function listPersistedAuditIds(): Promise<string[]> {
   const ids: string[] = [];
   for (const jsonPath of await listKnownReportJsonPaths()) {
     try {
-      const parsed = JSON.parse(await readFile(jsonPath, 'utf-8')) as PersistedAuditReport;
+      const parsed = parsePersistedAuditReport(await readFile(jsonPath, 'utf-8'));
       if (typeof parsed.audit_id === 'string') ids.push(parsed.audit_id);
     } catch {
       // Ignore malformed historical reports.
@@ -318,7 +349,7 @@ export async function getPersistedAuditReport(auditId: string): Promise<Persiste
 
   for (const jsonPath of await listKnownReportJsonPaths()) {
     try {
-      const parsed = JSON.parse(await readFile(jsonPath, 'utf-8')) as PersistedAuditReport;
+      const parsed = parsePersistedAuditReport(await readFile(jsonPath, 'utf-8'));
       if (parsed.audit_id !== auditId || !Array.isArray(parsed.findings)) continue;
 
       const confirmedIds = new Set(parsed.findings_by_status?.confirmed ?? []);

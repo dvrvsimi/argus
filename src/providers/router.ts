@@ -28,6 +28,8 @@ const DEFAULT_CONFIG: RouterConfig = {
   maxAttemptsPerProvider: 4,
   retryBaseDelayMs: 5_000,
   retryMaxDelayMs: 60_000,
+  retryMaxElapsedMs: 180_000,
+  retryJitterRatio: 0.2,
   providerOverrides: {
     // Example: use OpenAI for falsifier to burn free credits
     // falsifier: 'openai',
@@ -225,6 +227,8 @@ function configSignature(config: Partial<RouterConfig> | undefined): string {
     maxAttemptsPerProvider: config.maxAttemptsPerProvider ?? null,
     retryBaseDelayMs: config.retryBaseDelayMs ?? null,
     retryMaxDelayMs: config.retryMaxDelayMs ?? null,
+    retryMaxElapsedMs: config.retryMaxElapsedMs ?? null,
+    retryJitterRatio: config.retryJitterRatio ?? null,
   });
 }
 

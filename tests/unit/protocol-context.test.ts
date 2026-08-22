@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest';
 
 import { loadExploitCatalog, loadProtocols, matchProtocol } from '../../src/context/protocol-context.js';
+import {
+  buildPathHunterPreamble,
+  buildProtocolClaimContextBlock,
+  buildValidatorContextBlock,
+} from '../../src/context/hunter-preamble.js';
+import {
+  buildHunterPayload,
+  buildProfileHunterAssignmentSegment,
+} from '../../src/agents/coordinator-prompts.js';
 import type { DeterministicContext } from '../../src/context/deterministic.js';
+import type { AuditContext } from '../../src/types/index.js';
 
 describe('protocol context library', () => {
   it('ships a minimal tracked fallback library for clean checkouts', async () => {
@@ -61,5 +71,121 @@ describe('protocol context library', () => {
     expect(match.confidence).toBeGreaterThan(0.5);
     expect(match.entry.criticalFlows?.some((flow) => flow.name.includes('EB root'))).toBe(true);
     expect(match.entry.notABug.some((rule) => rule.includes('Permissionless 1 wei deposits'))).toBe(true);
+  });
+
+  it('loads and fingerprint-matches the Arc profile with attack-path context intact', async () => {
+    const ctx: DeterministicContext = {
+      protocolHints: [],
+      dependencies: ['openzeppelin-contracts-upgradeable', 'openzeppelin-contracts'],
+      topLevelDirs: ['validator-manager', 'protocol-config', 'call-from', 'batch'],
+      structs: ['ValidatorRegistryStorage', 'ControllerStorage', 'ProtocolConfigStorage'],
+      functions: [
+        'registerValidator',
+        'activateValidator',
+        'updateValidatorVotingPower',
+        'getActiveValidatorSet',
+        'updateConsensusParams',
+        'updateBlockGasLimit',
+        'denylist',
+        'callFrom',
+        'aggregate3',
+      ],
+      testKeywords: [],
+      buildFlags: { overflowChecks: null },
+      readmeSnippet: '',
+      callGraph: { edges: [], stateAccesses: [], functions: [], guards: [] },
+      detectedSemantics: [],
+    };
+
+    const match = await matchProtocol(ctx);
+
+    expect(match.entry.id).toBe('arc');
+    expect(match.confidence).toBeGreaterThan(0.5);
+    expect(match.entry.aggressiveSearchAreas?.length).toBeGreaterThanOrEqual(12);
+    expect(match.entry.criticalFlows?.length).toBeGreaterThanOrEqual(10);
+    expect(match.entry.criticalBugPatterns?.length).toBeGreaterThanOrEqual(10);
+    expect(match.entry.executableProbes?.length).toBeGreaterThanOrEqual(6);
+    expect(match.entry.compositeAttackProfile?.compositeChains?.length).toBeGreaterThanOrEqual(7);
+    expect(match.entry.priorAuditCorpus?.status).toBe('not-publicly-released');
+    expect(match.entry.knownIssueClaims?.length).toBeGreaterThanOrEqual(15);
+    expect(match.entry.intendedDesignClaims?.length).toBeGreaterThanOrEqual(10);
+    expect(match.entry.programContext?.asset).toMatchObject({
+      identifier: 'https://github.com/circlefin/arc-node',
+      eligibleForSubmission: true,
+      eligibleForBounty: true,
+      maxSeverity: 'critical',
+    });
+    // Generic attack ideas are not evidence of prior disclosure and must not
+    // feed the deterministic audit-rediscovery promotion blocker.
+    expect(match.entry.historicalExploitClasses).toEqual([]);
+
+    const preamble = buildPathHunterPreamble(
+      match,
+      ctx.callGraph,
+      [],
+      [],
+      [],
+      [],
+      'evm',
+    );
+    expect(preamble).toContain('<attack_surfaces>');
+    expect(preamble).toContain('<critical_flows>');
+    expect(preamble).toContain('<critical_bug_patterns>');
+    expect(preamble).toContain('Validator-manager/registry state-machine divergence');
+    expect(preamble).not.toContain('<excluded_attack_classes>');
+    expect(preamble).not.toContain('[object Object]');
+
+    const allHunterClaims = buildProtocolClaimContextBlock(match);
+    expect(allHunterClaims).toContain('<prior_audit_corpus status="not-publicly-released"');
+    expect(allHunterClaims).toContain('<program_context platform="HackerOne"');
+    expect(allHunterClaims).toContain('eligible_submission="true"');
+    expect(allHunterClaims).toContain('conflicts remain needs-policy-context');
+    expect(allHunterClaims).toContain('<known_issue_claims>');
+    expect(allHunterClaims).toContain('ARC-KI-015');
+    expect(allHunterClaims).toContain('<intended_design_claims>');
+    expect(allHunterClaims).toContain('ARC-ID-004');
+
+    const ordinaryHunterPayload = buildHunterPayload(
+      '',
+      {
+        protocolMatch: match,
+        recon: { chain: 'evm', framework: 'foundry', language: 'solidity', programs: [] },
+        profile: { chain: 'evm', language: 'solidity' },
+      } as unknown as AuditContext,
+      'access-control',
+      'contract Synthetic {}',
+    );
+    expect(ordinaryHunterPayload.cacheablePrefix).toContain('<protocol_claim_context');
+    expect(ordinaryHunterPayload.cacheablePrefix).toContain('ARC-KI-015');
+    expect(ordinaryHunterPayload.cacheablePrefix).toContain('ARC-ID-004');
+    expect(ordinaryHunterPayload.cacheablePrefix).toContain('<program_context platform="HackerOne"');
+
+    const validatorContext = buildValidatorContextBlock(match);
+    expect(validatorContext).toContain('<known_issue_claims>');
+    expect(validatorContext).toContain('<intended_design_claims>');
+    expect(validatorContext).toContain('Draft or runtime-unbound design claims');
+    expect(validatorContext).toContain('<program_context platform="HackerOne"');
+
+    const assignment = buildProfileHunterAssignmentSegment('access-control', match);
+    expect(assignment).toContain('<profile_hunter_assignment>');
+    expect(assignment).toContain('complete multi-role lifecycle');
+  });
+
+  it('does not match Arc from an OpenZeppelin-upgradeable substring plus generic denylist/multicall signals', async () => {
+    const ctx: DeterministicContext = {
+      protocolHints: [],
+      dependencies: ['openzeppelin-contracts-upgradeable'],
+      topLevelDirs: ['batch'],
+      structs: [],
+      functions: ['denylist', 'multicall'],
+      testKeywords: [],
+      buildFlags: { overflowChecks: null },
+      readmeSnippet: '',
+      callGraph: { edges: [], stateAccesses: [], functions: [], guards: [] },
+      detectedSemantics: [],
+    };
+
+    const match = await matchProtocol(ctx);
+    expect(match.entry.id).not.toBe('arc');
   });
 });

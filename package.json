@@ -15,6 +15,7 @@
     "dev": "tsx watch src/cli.ts",
     "test": "vitest run --config vitest.config.ts",
     "test:prompts": "vitest run --config vitest.config.ts tests/unit/provider-prompt-and-schema.test.ts",
+    "compare:arms": "node --import tsx scripts/compare-audit-arms.ts",
     "lint": "eslint src tests",
     "typecheck": "tsc --noEmit && tsc --project tsconfig.tests.json"
   },

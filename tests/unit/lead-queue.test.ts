@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CandidateV2 } from '../../src/agents/coordinator.js';
-import { buildLeadQueue, leadQueueToInvariantTargets } from '../../src/phases/lead-queue.js';
-import type { AuditContext, RelationalGraph } from '../../src/types/index.js';
+import { buildLeadQueue, leadQueueToInvariantTargets, synchronizePromotedLeadLifecycle } from '../../src/phases/lead-queue.js';
+import type { AuditContext, FindingV2, RelationalGraph } from '../../src/types/index.js';
 
 function candidate(overrides: Partial<CandidateV2> = {}): CandidateV2 {
   return {
@@ -39,6 +39,15 @@ describe('lead queue', () => {
     expect(queue[0].lifecycle).toBe('needs-proof');
     expect(queue[0].proofObligations.map((item) => item.kind)).toContain('value-movement');
     expect(queue[0].proofObligations.map((item) => item.kind)).toContain('invariant-break');
+  });
+
+  it('synchronizes candidate leads after their canonical claim promotes', () => {
+    const claimIds = new Map([['CAND-LEAD-1', 'claim-synthetic']]);
+    const queue = buildLeadQueue({} as AuditContext, [candidate()], claimIds);
+    synchronizePromotedLeadLifecycle(queue, [{
+      claimId: 'claim-synthetic', originalFindingId: 'CAND-LEAD-1',
+    } as FindingV2]);
+    expect(queue[0].lifecycle).toBe('promoted');
   });
 
   it('keeps known-risk candidates as annotations instead of dropping them', () => {

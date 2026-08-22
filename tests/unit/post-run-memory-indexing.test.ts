@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { runPostRunMemoryIndexing } from '../../src/memory/post-run-indexing.js';
+import { createPostRunMemoryWriter } from '../../src/memory/store.js';
 import type { VerdictStore } from '../../src/feedback/store.js';
 
 const candidate = {
@@ -33,6 +34,14 @@ function blackboard() {
 }
 
 describe('post-run memory indexing', () => {
+  it('exposes a storage-only capability with no retrieval or policy surface', () => {
+    const writer = createPostRunMemoryWriter(false);
+    expect(Object.keys(writer)).toEqual(['syncFromReports']);
+    expect('retrieveForHunt' in writer).toBe(false);
+    expect('retrieveForFalsification' in writer).toBe(false);
+    expect('derivePolicy' in writer).toBe(false);
+    expect(Object.isFrozen(writer)).toBe(true);
+  });
   it('skips every store when indexing is disabled', async () => {
     const updateBlackboardFromAudit = vi.fn();
     const syncFromReports = vi.fn();

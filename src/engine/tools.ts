@@ -11,6 +11,7 @@
 import { createSdkMcpServer, type SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { ToolDefinition, ToolResult } from '../providers/types.js';
+import type { SourcePremise } from '../verify/source-premises.js';
 
 // Re-export the config type for use in sdk-client.ts
 export type McpSdkServerConfig = ReturnType<typeof createSdkMcpServer>;
@@ -223,10 +224,21 @@ const CandidateSchemaShape = {
     .string()
     .optional()
     .describe('Known-report, prior-audit, or scope-overlap risk that must be distinguished'),
+  sourcePremises: z.array(z.object({
+    kind: z.enum(['source-span', 'guard-presence', 'modifier-presence', 'declaration-value', 'call-edge', 'state-access']),
+    file: z.string(),
+    line: z.number().int().positive(),
+    endLine: z.number().int().positive(),
+    subject: z.string(),
+    expectation: z.enum(['present', 'absent', 'equals', 'read', 'write']),
+    expectedValue: z.string().optional(),
+    snippet: z.string().optional(),
+  })).optional().describe('Machine-checkable source facts. Required for promotion in a scoped audit.'),
 } as const;
 
 export const CandidateSchema = z.object(CandidateSchemaShape);
 export type RawCandidate = z.infer<typeof CandidateSchema>;
+export type { SourcePremise };
 
 // ─── Hypothesis Rejection Schema ────────────────────────────────────────────
 

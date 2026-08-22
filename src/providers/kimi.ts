@@ -10,7 +10,7 @@ import {
   type ProviderFailure,
 } from './outcomes.js';
 import {
-  defaultKimiModel,
+  defaultKimiModelForRole,
   inferKimiSurface,
   KIMI_SURFACE_DEFAULTS,
   kimiLane,
@@ -29,7 +29,10 @@ import {
 } from './kimi-errors.js';
 import {
   joinCacheableUserPrompt,
+  linkAbortSignal,
   normalizeJsonSchemaForOpenAI,
+  observeProviderRequest,
+  providerCorrelationAttributes,
 } from './transport-helpers.js';
 import type {
   EffortLevel,
@@ -561,8 +564,7 @@ export class KimiProvider implements ModelProvider {
   }
 
   defaultModelForRole(role: ProviderRole): string {
-    void role;
-    return defaultKimiModel();
+    return defaultKimiModelForRole(role);
   }
 
   effectiveEffort(_model: string, requested: EffortLevel): EffortLevel {
@@ -570,6 +572,10 @@ export class KimiProvider implements ModelProvider {
   }
 
   classifyError(err: unknown, model: string): ProviderFailure {
+    if (err !== null && typeof err === 'object' &&
+      (err as { name?: unknown }).name === 'AbortError') {
+      return classifyProviderError(err, 'kimi', model);
+    }
     const classified = classifyKimiError(err);
     const byKind: Record<typeof classified.kind, Pick<ProviderFailure, 'kind' | 'retryableSameProvider' | 'fallbackEligible'>> = {
       content_filter: { kind: 'content_filter', retryableSameProvider: false, fallbackEligible: true },
@@ -637,6 +643,7 @@ export class KimiProvider implements ModelProvider {
       }
       if (spanId && tracer) {
         tracer.endSpan(spanId, {
+          ...providerCorrelationAttributes(options),
           model: options.model,
           provider: 'kimi',
           surface: config.surface,
@@ -669,6 +676,7 @@ export class KimiProvider implements ModelProvider {
       }
       if (spanId && tracer) {
         tracer.endSpan(spanId, {
+          ...providerCorrelationAttributes(options),
           provider: 'kimi',
           surface: config?.surface ?? null,
           lane,
@@ -725,6 +733,7 @@ export class KimiProvider implements ModelProvider {
   ): Promise<ModelCallResult> {
     const startMs = Date.now();
     const controller = new AbortController();
+    const unlinkExternalAbort = linkAbortSignal(controller, options.signal);
     let absoluteTimedOut = false;
     let absoluteTimer: ReturnType<typeof setTimeout> | undefined;
     const absoluteDeadline = new Promise<never>((_resolve, reject) => {
@@ -845,24 +854,55 @@ export class KimiProvider implements ModelProvider {
 
         let accumulator: KimiStreamAccumulator;
         try {
-          accumulator = await Promise.race([
-            (async () => {
-              const client = await this.getClient(config);
-              requestsDispatched++;
-              const response = await client.chat.completions.create(requestBody, {
-                signal: controller.signal,
-              });
-              return config.streaming
-                ? await accumulateKimiStream(
-                    response as AsyncIterable<unknown>,
-                    config.idleTimeoutMs,
-                    controller,
-                  )
-                : responseAccumulator(response);
-            })(),
-            absoluteDeadline,
-          ]);
+          accumulator = await observeProviderRequest(
+            options,
+            {
+              operation: config.streaming
+                ? 'chat.completions.create.stream'
+                : 'chat.completions.create',
+              visibility: 'direct',
+            },
+            () => Promise.race([
+              (async () => {
+                const client = await this.getClient(config);
+                requestsDispatched++;
+                const response = await client.chat.completions.create(requestBody, {
+                  signal: controller.signal,
+                });
+                return config.streaming
+                  ? await accumulateKimiStream(
+                      response as AsyncIterable<unknown>,
+                      config.idleTimeoutMs,
+                      controller,
+                    )
+                  : responseAccumulator(response);
+              })(),
+              absoluteDeadline,
+            ]),
+            (value) => ({
+              providerRequestId: value.completionId ?? undefined,
+              ...(value.usage
+                ? {
+                    usage: {
+                      input_tokens: value.usage.promptTokens,
+                      output_tokens: value.usage.completionTokens,
+                      ...(value.usage.cachedTokens > 0
+                        ? { cache_read_input_tokens: value.usage.cachedTokens }
+                        : {}),
+                    },
+                    costUsd: estimateKimiCost(config.surface, {
+                      prompt: value.usage.promptTokens,
+                      completion: value.usage.completionTokens,
+                      cached: value.usage.cachedTokens,
+                    }),
+                  }
+                : {}),
+            }),
+          );
         } catch (rawError) {
+          if (options.signal?.aborted) {
+            throw Object.assign(new Error('Kimi request aborted by caller'), { name: 'AbortError' });
+          }
           if (absoluteTimedOut) {
             throw new KimiProviderError(
               'network',
@@ -1007,6 +1047,7 @@ export class KimiProvider implements ModelProvider {
       return buildResult();
     } finally {
       if (absoluteTimer) clearTimeout(absoluteTimer);
+      unlinkExternalAbort();
     }
   }
 }

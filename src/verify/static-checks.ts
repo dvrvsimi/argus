@@ -9,6 +9,8 @@ import {
 } from '../context/repository-access-policy.js';
 import { isExplicitScopeKind } from '../context/scope-resolver.js';
 import type {
+  AuditedSnapshotStatus,
+  DeploymentVerification,
   DeploymentStatus,
   FalsificationResult,
   FindingV2,
@@ -22,7 +24,6 @@ const PLACEHOLDER_PATTERNS = [
   /\bsome value\b/i,
   /\bany value\b/i,
   /\bsome address\b/i,
-  /\bany address\b/i,
   /\bsome user\b/i,
   /\bsome token\b/i,
   /\bX amount\b/i,
@@ -110,33 +111,15 @@ function collectStrings(value: unknown, out: string[], depth = 0): void {
 
 export interface DeploymentStatusResult {
   status: DeploymentStatus;
+  auditedSnapshotStatus: AuditedSnapshotStatus;
   evidence: string;
 }
 
 /**
- * First-pass deployment status detector. Uses the pre-loaded scope set
- * (`fileContentMap`) as a proxy for the deployed bytecode surface:
- *
- *   - file in fileContentMap → `deployed` (was selected for the scoped
- *     audit, so we treat it as part of the deployed surface)
- *   - file on disk but NOT in fileContentMap → `local-only` (the file
- *     exists in the local repo / `main` branch but is outside the
- *     pre-loaded scope — typical for upcoming-but-unshipped code; this
- *     is the F1-class pre-deployment regression case). Under a SCOPED
- *     access policy this applies only to primary-scoped files;
- *     evidence-only / undeclared citations are `unknown` (scope risk),
- *     never `local-only`.
- *   - file neither in map nor on disk under repoPath → `unknown` (we
- *     can't make a deployment claim; the static gate will reject for
- *     other reasons, but this keeps the deployment tag honest)
- *   - no repoPath supplied (legacy callers / fixtures) → `unknown`
- *
- * Second-pass (TODO, see manual-run notes): at scope-detection time,
- * fetch deployed source for each in-scope address via Blockscout, build
- * a `{address → {file_path → contents}}` registry, and compare the
- * cited file's normalized contents against the deployed copy to
- * distinguish `deployed` vs `both` vs `local-only` with bytecode-level
- * accuracy.
+ * Deployment identity is independent from audit-snapshot inclusion. Loaded
+ * source proves only that Argus audited those bytes. A deployed-code status
+ * is emitted only from an explicit verified comparison; absent that evidence
+ * the deployment status fails honestly to `unknown`.
  */
 export function detectDeploymentStatus(
   finding: FindingV2,
@@ -151,44 +134,52 @@ export function detectDeploymentStatus(
      * never be laundered through the pre-deployment-regression bucket.
      */
     accessPolicy?: RepositoryAccessPolicy | null;
+    deploymentVerification?: DeploymentVerification;
   },
 ): DeploymentStatusResult {
-  if (ctx.fileContentMap.has(finding.file)) {
-    return {
-      status: 'deployed',
-      evidence: `file is in pre-loaded scope set (treated as deployed surface): ${finding.file}`,
-    };
-  }
+  let auditedSnapshotStatus: AuditedSnapshotStatus = ctx.fileContentMap.has(finding.file)
+    ? 'included'
+    : 'unknown';
+  let snapshotEvidence = auditedSnapshotStatus === 'included'
+    ? `file is included in the audited source snapshot: ${finding.file}`
+    : '';
   if (ctx.accessPolicy?.scoped) {
     const cls = classifyPolicyPath(ctx.accessPolicy, finding.file);
     if (cls !== 'primary') {
       return {
         status: 'unknown',
+        auditedSnapshotStatus,
         evidence: `cited file is ${cls === 'evidence' ? 'supporting-evidence only' : `outside the declared audit scope (${cls})`} — not part of the reportable primary surface (file: ${finding.file})`,
       };
     }
-    // Primary-scoped but not pre-loaded (recon narrowing / transitive
-    // import follow): the legitimate F1-class pre-deployment case.
-    if (ctx.repoPath && fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
-      return {
-        status: 'local-only',
-        evidence: `primary-scoped file exists on disk outside pre-loaded scope set — likely pre-deployment regression (file: ${finding.file})`,
-      };
+    if (auditedSnapshotStatus !== 'included' && ctx.repoPath && fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
+      auditedSnapshotStatus = 'repository-only';
+      snapshotEvidence = `primary-scoped file exists in the repository but was not included in the audited snapshot: ${finding.file}`;
     }
+  } else if (auditedSnapshotStatus !== 'included' && ctx.repoPath && fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
+    auditedSnapshotStatus = 'repository-only';
+    snapshotEvidence = `file exists in the repository but was not included in the audited snapshot: ${finding.file}`;
+  }
+
+  const verification = ctx.deploymentVerification ?? finding.deploymentVerification;
+  if (verification?.status === 'verified-match') {
     return {
-      status: 'unknown',
-      evidence: `primary-scoped file not pre-loaded and not present on disk under repoPath: ${finding.file}`,
+      status: auditedSnapshotStatus === 'included' ? 'both' : 'deployed',
+      auditedSnapshotStatus,
+      evidence: `${snapshotEvidence || `audit snapshot membership is unknown: ${finding.file}`}; deployed source verified as matching (${verification.evidence})`,
     };
   }
-  if (ctx.repoPath && fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
+  if (verification?.status === 'verified-mismatch' && auditedSnapshotStatus !== 'unknown') {
     return {
       status: 'local-only',
-      evidence: `file exists on disk outside pre-loaded scope set — likely pre-deployment regression (file: ${finding.file})`,
+      auditedSnapshotStatus,
+      evidence: `${snapshotEvidence}; deployed source verified as different (${verification.evidence})`,
     };
   }
   return {
     status: 'unknown',
-    evidence: `could not determine deployment status: file not in pre-loaded scope set and ${ctx.repoPath ? 'not present on disk under repoPath' : 'no repoPath supplied'}`,
+    auditedSnapshotStatus,
+    evidence: `${snapshotEvidence || `audit snapshot membership could not be determined for ${finding.file}`}; deployed source identity was not verified`,
   };
 }
 
@@ -344,7 +335,11 @@ export function runStaticFindingChecks(
   if (!finding.codeSnippet || finding.codeSnippet.trim().length < 8) {
     reasons.push('finding is missing a concrete code snippet');
   } else if (content && !content.includes(finding.codeSnippet.trim())) {
-    warnings.push('code snippet is not an exact substring of the loaded file');
+    if (finding.provenance) {
+      reasons.push('code snippet is not an exact substring of the sealed loaded file');
+    } else {
+      warnings.push('code snippet is not an exact substring of the loaded file (legacy unbound finding)');
+    }
   }
 
   if (!finding.brokenAssumption || finding.brokenAssumption.trim().length < 10) {

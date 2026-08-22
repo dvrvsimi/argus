@@ -13,6 +13,7 @@
 
 import { dirname, join } from 'path';
 import { glob } from 'glob';
+import { minimatch } from 'minimatch';
 import {
   resolveScopeDeclaration,
   readContainedTextFile,
@@ -26,6 +27,18 @@ export type { ScopePlatform } from './scope-resolver.js';
 
 const MAX_SCOPE_DECLARATION_BYTES = 1024 * 1024;
 const MAX_CONTRACT_DISCOVERY_BYTES = 4 * 1024 * 1024;
+
+export interface SealedScopeInventory {
+  files: readonly string[];
+  readText(path: string, maxBytes: number): Promise<string | null>;
+}
+
+function inventoryMatches(inventory: SealedScopeInventory, pattern: string): string[] {
+  return inventory.files.filter((file) =>
+    !SCOPE_IGNORE.some((ignored) => minimatch(file, ignored, { dot: true })) &&
+    minimatch(file, pattern, { dot: false }),
+  );
+}
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -1031,9 +1044,16 @@ const SCOPE_IGNORE = [
   '**/deployments/**',
   '**/deployments-zk/**',
   '**/script/**',
+  '**/scripts/**',
   '**/deploy/**',
   '**/test/**',
+  '**/tests/**',
+  '**/spec/**',
+  '**/specs/**',
   '**/mocks/**',
+  '**/mock/**',
+  '**/fixtures/**',
+  '**/fixture/**',
   // Compiled output / flattened artifact / build-cache directories.
   // These hold copies of source — never the canonical source itself.
   '**/build/**',
@@ -1195,6 +1215,7 @@ function relatedByFamily(candidateName: string, unmatchedName: string): boolean 
 export async function expandArtifactBackedScope(
   initialPaths: string[],
   repoPath: string,
+  inventory?: SealedScopeInventory,
 ): Promise<string[]> {
   const expanded = new Set(initialPaths);
 
@@ -1217,7 +1238,9 @@ export async function expandArtifactBackedScope(
         `${baseDir}/package.json`,
       ];
       for (const pattern of siblingPatterns) {
-        const matches = await glob(pattern, { cwd: repoPath, ignore: SCOPE_IGNORE });
+        const matches = inventory
+          ? inventoryMatches(inventory, pattern)
+          : await glob(pattern, { cwd: repoPath, ignore: SCOPE_IGNORE });
         for (const m of matches) expanded.add(m);
       }
       continue;
@@ -1241,7 +1264,9 @@ export async function expandArtifactBackedScope(
         `${baseDir}/package.json`,
       ];
       for (const pattern of siblingPatterns) {
-        const matches = await glob(pattern, { cwd: repoPath, ignore: SCOPE_IGNORE });
+        const matches = inventory
+          ? inventoryMatches(inventory, pattern)
+          : await glob(pattern, { cwd: repoPath, ignore: SCOPE_IGNORE });
         for (const m of matches) expanded.add(m);
       }
     }
@@ -1258,14 +1283,15 @@ export async function expandArtifactBackedScope(
  */
 export async function matchContractNamesToFiles(
   contractNames: string[],
-  repoPath: string
+  repoPath: string,
+  inventory?: SealedScopeInventory,
 ): Promise<string[]> {
   const matches: string[] = [];
   console.log(`[SCOPE] Matching ${contractNames.length} contract names against repo: ${repoPath}`);
 
   for (const name of contractNames) {
     // Try exact filename match
-    const exactMatches = await glob(`**/${name}.sol`, {
+    const exactMatches = inventory ? inventoryMatches(inventory, `**/${name}.sol`) : await glob(`**/${name}.sol`, {
       cwd: repoPath,
       ignore: SCOPE_IGNORE,
     });
@@ -1280,7 +1306,7 @@ export async function matchContractNamesToFiles(
     // Try proxy wrapper prefix stripping (Proxy__LightBridge -> LightBridge)
     const unproxiedName = stripProxyPrefix(name);
     if (unproxiedName) {
-      const unproxiedMatches = await glob(`**/${unproxiedName}.sol`, {
+      const unproxiedMatches = inventory ? inventoryMatches(inventory, `**/${unproxiedName}.sol`) : await glob(`**/${unproxiedName}.sol`, {
         cwd: repoPath,
         ignore: SCOPE_IGNORE,
       });
@@ -1295,7 +1321,7 @@ export async function matchContractNamesToFiles(
     // Try stripping deployment suffix (FeeLibV1ETH → FeeLibV1)
     const baseName = stripDeploymentSuffix(name);
     if (baseName) {
-      const baseMatches = await glob(`**/${baseName}.sol`, {
+      const baseMatches = inventory ? inventoryMatches(inventory, `**/${baseName}.sol`) : await glob(`**/${baseName}.sol`, {
         cwd: repoPath,
         ignore: SCOPE_IGNORE,
       });
@@ -1314,8 +1340,8 @@ export async function matchContractNamesToFiles(
     let abiSelected = false;
     for (const candidateName of abiCandidates) {
       const abiMatches = [
-        ...await glob(`**/abis/${candidateName}.json`, { cwd: repoPath, ignore: SCOPE_IGNORE }),
-        ...await glob(`**/${candidateName}.abi.json`, { cwd: repoPath, ignore: SCOPE_IGNORE }),
+        ...(inventory ? inventoryMatches(inventory, `**/abis/${candidateName}.json`) : await glob(`**/abis/${candidateName}.json`, { cwd: repoPath, ignore: SCOPE_IGNORE })),
+        ...(inventory ? inventoryMatches(inventory, `**/${candidateName}.abi.json`) : await glob(`**/${candidateName}.abi.json`, { cwd: repoPath, ignore: SCOPE_IGNORE })),
       ];
       if (abiMatches.length > 0) {
         const selected = preferSourcePath(abiMatches);
@@ -1332,18 +1358,20 @@ export async function matchContractNamesToFiles(
 
     // Try finding contract declaration in source files
     try {
-      const allSolFiles = await glob('**/*.sol', {
+      const allSolFiles = inventory ? inventoryMatches(inventory, '**/*.sol') : await glob('**/*.sol', {
         cwd: repoPath,
         ignore: SCOPE_IGNORE,
       });
 
       for (const file of allSolFiles) {
-        const source = await readContainedTextFile(repoPath, file, {
-          maxBytes: MAX_CONTRACT_DISCOVERY_BYTES,
-          allowContainedSymlinks: true,
-        });
-        if (!source.ok) continue;
-        if (new RegExp(`\\bcontract\\s+${name}\\s*[{\\s]`).test(source.content)) {
+        const sourceContent = inventory
+          ? await inventory.readText(file, MAX_CONTRACT_DISCOVERY_BYTES)
+          : await readContainedTextFile(repoPath, file, {
+              maxBytes: MAX_CONTRACT_DISCOVERY_BYTES,
+              allowContainedSymlinks: true,
+            }).then((source) => source.ok ? source.content : null);
+        if (!sourceContent) continue;
+        if (new RegExp(`\\bcontract\\s+${name}\\s*[{\\s]`).test(sourceContent)) {
           console.log(`[SCOPE]   ${name} → ${file} (declaration)`);
           matches.push(file);
           break;
@@ -1361,6 +1389,7 @@ export async function completeScopedContractFamilies(
   contractNames: string[],
   matchedFiles: string[],
   repoPath: string,
+  inventory?: SealedScopeInventory,
 ): Promise<string[]> {
   const matched = new Set(matchedFiles);
   const matchedStems = new Set(
@@ -1383,7 +1412,7 @@ export async function completeScopedContractFamilies(
   );
 
   for (const directory of directories) {
-    const siblingCandidates = await glob(`${directory}/*.sol`, {
+    const siblingCandidates = inventory ? inventoryMatches(inventory, `${directory}/*.sol`) : await glob(`${directory}/*.sol`, {
       cwd: repoPath,
       ignore: SCOPE_IGNORE,
     });
@@ -1445,12 +1474,13 @@ export function formatScopeForRecon(scope: DetectedScope): string {
  */
 export async function createImmunefiScope(
   immunefiUrl: string,
-  repoPath: string
+  repoPath: string,
+  inventory?: SealedScopeInventory,
 ): Promise<DetectedScope> {
   const contractNames = await fetchImmunefiScope(immunefiUrl);
-  const matchedFiles = await matchContractNamesToFiles(contractNames, repoPath);
-  const completedFiles = await completeScopedContractFamilies(contractNames, matchedFiles, repoPath);
-  const files = await expandArtifactBackedScope(completedFiles, repoPath);
+  const matchedFiles = await matchContractNamesToFiles(contractNames, repoPath, inventory);
+  const completedFiles = await completeScopedContractFamilies(contractNames, matchedFiles, repoPath, inventory);
+  const files = await expandArtifactBackedScope(completedFiles, repoPath, inventory);
   const declaration: ScopeDeclaration = {
     source: immunefiUrl,
     kind: 'immunefi',
@@ -1459,7 +1489,9 @@ export async function createImmunefiScope(
     excludes: [],
     authoritative: true,
   };
-  const resolved = await resolveScopeDeclaration(repoPath, declaration);
+  const resolved = await resolveScopeDeclaration(repoPath, declaration, {
+    availableFiles: inventory ? new Set(inventory.files) : undefined,
+  });
 
   return {
     platform: 'immunefi',

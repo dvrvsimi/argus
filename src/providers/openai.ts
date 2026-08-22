@@ -28,7 +28,10 @@ import type {
 } from './types.js';
 import {
   joinCacheableUserPrompt,
+  linkAbortSignal,
   normalizeJsonSchemaForOpenAI,
+  observeProviderRequest,
+  providerCorrelationAttributes,
 } from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
 import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
@@ -126,8 +129,10 @@ async function withAbortableTimeout<T>(
   start: (signal: AbortSignal) => Promise<T>,
   ms: number,
   label: string,
+  externalSignal?: AbortSignal,
 ): Promise<T> {
   const controller = new AbortController();
+  const unlink = linkAbortSignal(controller, externalSignal);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await new Promise<T>((resolve, reject) => {
@@ -139,6 +144,7 @@ async function withAbortableTimeout<T>(
     });
   } finally {
     if (timer) clearTimeout(timer);
+    unlink();
   }
 }
 
@@ -237,6 +243,7 @@ export class OpenAIProvider implements ModelProvider {
 
       if (spanId && tracer) {
         tracer.endSpan(spanId, {
+          ...providerCorrelationAttributes(options),
           model: options.model,
           provider: 'openai',
           effort: options.effort,
@@ -259,7 +266,10 @@ export class OpenAIProvider implements ModelProvider {
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       if (spanId && tracer) {
-        tracer.endSpan(spanId, { error: errorMsg });
+        tracer.endSpan(spanId, {
+          ...providerCorrelationAttributes(options),
+          error: errorMsg,
+        });
       }
       // Roadmap §2.1: thrown errors carry the typed classification.
       throw attachProviderFailure(err, this.classifyError(err, options.model));
@@ -400,10 +410,27 @@ export class OpenAIProvider implements ModelProvider {
       if (!client.responses?.create) {
         throw new Error('client.responses.create is unavailable');
       }
-      const response: ResponsesCreateResponse = await withAbortableTimeout(
-        (signal) => client.responses.create(requestBody, { signal }) as Promise<ResponsesCreateResponse>,
-        PER_CALL_TIMEOUT_MS,
-        `openai_responses_${options.callName}_turn${turn}`,
+      const response: ResponsesCreateResponse = await observeProviderRequest(
+        options,
+        { operation: 'responses.create', visibility: 'direct' },
+        () => withAbortableTimeout(
+          (signal) => client.responses.create(requestBody, { signal }) as Promise<ResponsesCreateResponse>,
+          PER_CALL_TIMEOUT_MS,
+          `openai_responses_${options.callName}_turn${turn}`,
+          options.signal,
+        ),
+        (value) => ({
+          providerRequestId: value.id,
+          usage: {
+            input_tokens: value.usage?.input_tokens ?? 0,
+            output_tokens: value.usage?.output_tokens ?? 0,
+          },
+          costUsd: estimateCost(
+            options.model,
+            value.usage?.input_tokens ?? 0,
+            value.usage?.output_tokens ?? 0,
+          ),
+        }),
       ).catch((err: unknown) => {
         // A tool handler in an earlier turn may have committed an effect;
         // the runner must not replay this call after that point.
@@ -568,10 +595,27 @@ export class OpenAIProvider implements ModelProvider {
       // One request for this turn, with no adapter retry. The enclosing
       // multi-turn call is still one runner attempt pending continuation work.
       const client = await this.getClient();
-      const response: ChatCompletionResponse = await withAbortableTimeout(
-        (signal) => client.chat.completions.create(requestBody, { signal }) as Promise<ChatCompletionResponse>,
-        PER_CALL_TIMEOUT_MS,
-        `openai_${options.callName}_turn${turn}`,
+      const response: ChatCompletionResponse = await observeProviderRequest(
+        options,
+        { operation: 'chat.completions.create', visibility: 'direct' },
+        () => withAbortableTimeout(
+          (signal) => client.chat.completions.create(requestBody, { signal }) as Promise<ChatCompletionResponse>,
+          PER_CALL_TIMEOUT_MS,
+          `openai_${options.callName}_turn${turn}`,
+          options.signal,
+        ),
+        (value) => ({
+          providerRequestId: value.id,
+          usage: {
+            input_tokens: value.usage?.prompt_tokens ?? 0,
+            output_tokens: value.usage?.completion_tokens ?? 0,
+          },
+          costUsd: estimateCost(
+            options.model,
+            value.usage?.prompt_tokens ?? 0,
+            value.usage?.completion_tokens ?? 0,
+          ),
+        }),
       ).catch((err: unknown) => {
         // A tool handler in an earlier turn may have committed an effect;
         // the runner must not replay this call after that point.

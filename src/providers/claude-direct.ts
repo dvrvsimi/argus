@@ -45,7 +45,12 @@ import type {
 } from './types.js';
 import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
 import type { Tracer } from '../trace/tracer.js';
-import { normalizeSchemaForCodex } from './transport-helpers.js';
+import {
+  linkAbortSignal,
+  normalizeSchemaForCodex,
+  observeProviderRequest,
+  providerCorrelationAttributes,
+} from './transport-helpers.js';
 import {
   attachProviderFailure,
   classifyErrorKind,
@@ -98,8 +103,10 @@ async function withAbortableTimeout<T>(
   start: (signal: AbortSignal) => Promise<T>,
   ms: number,
   label: string,
+  externalSignal?: AbortSignal,
 ): Promise<T> {
   const controller = new AbortController();
+  const unlink = linkAbortSignal(controller, externalSignal);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await new Promise<T>((resolve, reject) => {
@@ -111,6 +118,7 @@ async function withAbortableTimeout<T>(
     });
   } finally {
     if (timer) clearTimeout(timer);
+    unlink();
   }
 }
 
@@ -373,6 +381,7 @@ export class ClaudeDirectProvider implements ModelProvider {
 
       if (spanId && tracer) {
         tracer.endSpan(spanId, {
+          ...providerCorrelationAttributes(options),
           model: options.model,
           provider: 'claude-direct',
           effort: options.effort,
@@ -395,7 +404,10 @@ export class ClaudeDirectProvider implements ModelProvider {
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       if (spanId && tracer) {
-        tracer.endSpan(spanId, { error: errorMsg });
+        tracer.endSpan(spanId, {
+          ...providerCorrelationAttributes(options),
+          error: errorMsg,
+        });
       }
       // Roadmap §2.1: thrown errors carry the typed classification.
       throw attachProviderFailure(err, this.classifyError(err, options.model));
@@ -622,10 +634,35 @@ export class ClaudeDirectProvider implements ModelProvider {
         ...(Object.keys(outputConfig).length > 0 ? { output_config: outputConfig } : {}),
       };
 
-      const response = await withAbortableTimeout(
-        (signal) => this.client.messages.create(request, { signal }),
-        PER_CALL_TIMEOUT_MS,
-        `claude_direct_${options.callName}_turn${turn}`,
+      const response = await observeProviderRequest(
+        options,
+        { operation: 'messages.create', visibility: 'direct' },
+        () => withAbortableTimeout(
+          (signal) => this.client.messages.create(request, { signal }),
+          PER_CALL_TIMEOUT_MS,
+          `claude_direct_${options.callName}_turn${turn}`,
+          options.signal,
+        ),
+        (value) => ({
+          providerRequestId: value.id,
+          usage: {
+            input_tokens: totalUsageInputTokens(value.usage),
+            output_tokens: value.usage.output_tokens,
+            ...('cache_creation_input_tokens' in value.usage &&
+              typeof value.usage.cache_creation_input_tokens === 'number'
+              ? { cache_creation_input_tokens: value.usage.cache_creation_input_tokens }
+              : {}),
+            ...('cache_read_input_tokens' in value.usage &&
+              typeof value.usage.cache_read_input_tokens === 'number'
+              ? { cache_read_input_tokens: value.usage.cache_read_input_tokens }
+              : {}),
+          },
+          costUsd: estimateCost(
+            options.model,
+            totalUsageInputTokens(value.usage),
+            value.usage.output_tokens,
+          ),
+        }),
       ).catch((error) => {
         throw allToolCalls.length > 0 ? markToolEffectsCommitted(error) : error;
       });

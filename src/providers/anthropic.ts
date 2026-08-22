@@ -20,7 +20,12 @@ import type {
   ModelCallResult,
   ToolCallRecord,
 } from './types.js';
-import { joinCacheableUserPrompt } from './transport-helpers.js';
+import {
+  joinCacheableUserPrompt,
+  linkAbortSignal,
+  observeProviderRequest,
+  providerCorrelationAttributes,
+} from './transport-helpers.js';
 import { createScopedFileTools } from '../utils/file-tools.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { Tracer } from '../trace/tracer.js';
@@ -647,12 +652,27 @@ export class AnthropicProvider implements ModelProvider {
       }
     };
 
-    // Single adapter attempt with no hidden retry. ProviderCallRunner owns
-    // retry/fallback; SDK-internal multi-turn accounting remains the explicit
-    // migration target documented in AGENTS.md.
+    // The Agent SDK exposes one query/session boundary but not each internal
+    // API request. Account for that boundary explicitly as opaque instead of
+    // pretending a multi-turn session is one known wire request.
     const abortController = new AbortController();
+    const unlinkExternalAbort = linkAbortSignal(abortController, options.signal);
     try {
-      await consumeResult(abortController);
+      await observeProviderRequest(
+        options,
+        {
+          operation: 'claude-agent-sdk.query',
+          visibility: 'opaque-sdk-session',
+          opacityReason:
+            'Claude Agent SDK does not expose per-wire request lifecycle callbacks',
+        },
+        () => consumeResult(abortController),
+        () => ({
+          providerRequestId: sessionId ?? undefined,
+          usage,
+          costUsd,
+        }),
+      );
       if (
         textParts.join('').trim().length === 0 &&
         toolCalls.length === 0 &&
@@ -663,16 +683,22 @@ export class AnthropicProvider implements ModelProvider {
     } catch (err) {
       const errorMsg = errorMessage(err);
       if (spanId && tracer) {
-        tracer.endSpan(spanId, { error: errorMsg });
+        tracer.endSpan(spanId, {
+          ...providerCorrelationAttributes(options),
+          error: errorMsg,
+        });
       }
       // Roadmap §2.1: thrown errors carry the typed classification.
       throw attachProviderFailure(err, this.classifyError(err, options.model));
+    } finally {
+      unlinkExternalAbort();
     }
 
     const durationMs = Date.now() - startMs;
 
     if (spanId && tracer) {
       tracer.endSpan(spanId, {
+        ...providerCorrelationAttributes(options),
         model: options.model,
         effort: options.effort,
         requested_effort: options.effort,

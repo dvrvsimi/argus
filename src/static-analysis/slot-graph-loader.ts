@@ -32,13 +32,30 @@ import { extractSolidityImportSpecifiers } from '../context/source-imports.js';
 import { writeFileAtomically } from '../utils/atomic-file.js';
 import { sanitizedTargetEnvFor } from '../utils/child-env.js';
 import { envPositiveInt } from '../utils/env.js';
-import { runTargetProcess } from '../utils/subprocess.js';
+import { runTargetProcess, type TargetProcessResult } from '../utils/subprocess.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
 
 const SCRIPT_REL_PATH = 'scripts/slither-slot-graph.py';
 const PROBE_REL_PATH = 'scripts/slither-api-probe.py';
 const DEFAULT_STATIC_PROBE_TIMEOUT_MS = 10_000;
 const MAX_CACHE_SOURCE_BYTES = 4 * 1024 * 1024;
+
+export type SandboxedProcessInvoker = (request: {
+  command: string;
+  args: readonly string[];
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  timeoutMs?: number;
+  capture?: 'tail' | 'full';
+  maxCaptureBytes?: number;
+}) => Promise<TargetProcessResult & { sandboxOutputRoot?: string }>;
+
+async function invokeProcess(
+  request: Parameters<typeof runTargetProcess>[0],
+  invoker?: SandboxedProcessInvoker,
+): Promise<TargetProcessResult> {
+  return invoker ? invoker(request) : runTargetProcess(request);
+}
 
 /** Timeout shared by lightweight host-tool version/static probes. */
 export function staticProbeTimeoutMs(): number {
@@ -99,13 +116,13 @@ export function resolveScriptPath(relPath: string = SCRIPT_REL_PATH): string {
  * PATH (the artifact diagnostics will surface the miss). Roadmap §3.3:
  * runs through runTargetProcess (absolute resolution, deadline, bounded
  * output, allowlisted env) instead of raw execFile with the ambient env. */
-export async function detectSolcVersion(executionContext?: TargetExecutionContext): Promise<string> {
-  const probe = await runTargetProcess({
+export async function detectSolcVersion(executionContext?: TargetExecutionContext, invoker?: SandboxedProcessInvoker): Promise<string> {
+  const probe = await invokeProcess({
     command: 'solc',
     args: ['--version'],
     env: versionProbeEnv(executionContext),
     timeoutMs: staticProbeTimeoutMs(),
-  });
+  }, invoker);
   if (probe.status !== 'ok') return 'unknown';
   const m = probe.stdout.match(/Version:\s*([^\s]+)/);
   return m ? m[1] : 'unknown';
@@ -113,7 +130,7 @@ export async function detectSolcVersion(executionContext?: TargetExecutionContex
 
 /** Cached host-compatible SOLC_VERSION (or '' when none can be resolved).
  * Module-scoped so we probe solc-select once per process. */
-let hostSolcVersionCache: string | null = null;
+let hostSolcVersionCache: { mode: 'host' | 'sandbox'; value: string } | null = null;
 
 /** Test-only: reset the process-level solc-version cache so a test can
  * exercise resolveHostSolcVersion under different env/host conditions. */
@@ -148,12 +165,28 @@ function parseSolcVersion(v: string): [number, number, number] | null {
  * Returns '' when nothing usable is found (callers then leave the env
  * untouched and let crytic-compile auto-resolve / fail as before).
  */
-export async function resolveHostSolcVersion(executionContext?: TargetExecutionContext): Promise<string> {
-  if (hostSolcVersionCache !== null) return hostSolcVersionCache;
+export async function resolveHostSolcVersion(executionContext?: TargetExecutionContext, invoker?: SandboxedProcessInvoker): Promise<string> {
+  const mode = invoker ? 'sandbox' : 'host';
+  if (hostSolcVersionCache?.mode === mode) return hostSolcVersionCache.value;
   const override = process.env.ARGUS_SLOT_GRAPH_SOLC || process.env.SOLC_VERSION;
   if (override) {
-    hostSolcVersionCache = override;
+    hostSolcVersionCache = { mode, value: override };
     return override;
+  }
+
+  // A sealed analyzer manifest supplies the exact compiler executable. Do not
+  // invoke solc-select in that mode: its launcher has a separate Python
+  // environment and writes host-level state before it can report versions.
+  if (invoker) {
+    const probe = await invokeProcess({
+      command: 'solc',
+      args: ['--version'],
+      env: versionProbeEnv(executionContext),
+      timeoutMs: staticProbeTimeoutMs(),
+    }, invoker);
+    const match = probe.status === 'ok' ? probe.stdout.match(/Version:\s*([^\s]+)/) : null;
+    hostSolcVersionCache = { mode, value: match?.[1] ?? '' };
+    return hostSolcVersionCache.value;
   }
 
   // macOS on Apple Silicon can't run solc < 0.8.5 (Intel-only, needs
@@ -162,14 +195,14 @@ export async function resolveHostSolcVersion(executionContext?: TargetExecutionC
   const minRunnable: [number, number, number] | null = isMacArm ? [0, 8, 5] : null;
 
   let installed: string[] = [];
-  const probe = await runTargetProcess({
+  const probe = await invokeProcess({
     command: 'solc-select',
     args: ['versions'],
     env: versionProbeEnv(executionContext),
     timeoutMs: staticProbeTimeoutMs(),
-  });
+  }, invoker);
   if (probe.status !== 'ok') {
-    hostSolcVersionCache = '';
+    hostSolcVersionCache = { mode, value: '' };
     return '';
   }
   installed = probe.stdout
@@ -195,8 +228,8 @@ export async function resolveHostSolcVersion(executionContext?: TargetExecutionC
       return 0;
     });
 
-  hostSolcVersionCache = runnable.length > 0 ? runnable[0].raw : '';
-  return hostSolcVersionCache;
+  hostSolcVersionCache = { mode, value: runnable.length > 0 ? runnable[0].raw : '' };
+  return hostSolcVersionCache.value;
 }
 
 /** Build the child-process env with a host-compatible SOLC_VERSION pinned
@@ -205,8 +238,9 @@ export async function resolveHostSolcVersion(executionContext?: TargetExecutionC
  * home and scratch dirs instead of the shared per-UID home. */
 export async function buildSlitherEnv(
   executionContext?: TargetExecutionContext,
+  invoker?: SandboxedProcessInvoker,
 ): Promise<NodeJS.ProcessEnv> {
-  const solc = await resolveHostSolcVersion(executionContext);
+  const solc = await resolveHostSolcVersion(executionContext, invoker);
   if (executionContext) {
     return executionContext.envFor('slither', { compilerVersion: solc || undefined });
   }
@@ -218,19 +252,29 @@ export async function buildSlitherEnv(
 export async function detectSlitherVersion(
   pythonBin: string,
   executionContext?: TargetExecutionContext,
+  invoker?: SandboxedProcessInvoker,
 ): Promise<string> {
+  if (invoker) {
+    const probe = await invokeProcess({
+      command: pythonBin,
+      args: ['-m', 'slither', '--version'],
+      env: versionProbeEnv(executionContext),
+      timeoutMs: staticProbeTimeoutMs(),
+    }, invoker);
+    return probe.status === 'ok' ? probe.stdout.trim() || 'unknown' : 'unknown';
+  }
   // Try the venv-shipped slither script first; fall back to standalone.
   const candidates = [
     resolve(dirname(pythonBin), 'slither'),
     'slither',
   ];
   for (const bin of candidates) {
-    const probe = await runTargetProcess({
+    const probe = await invokeProcess({
       command: bin,
       args: ['--version'],
       env: versionProbeEnv(executionContext),
       timeoutMs: staticProbeTimeoutMs(),
-    });
+    }, invoker);
     if (probe.status !== 'ok') continue;
     const trimmed = probe.stdout.trim();
     if (trimmed) return trimmed;
@@ -270,8 +314,9 @@ export interface ApiProbeReport {
 export async function runApiProbe(
   pythonBin: string,
   executionContext?: TargetExecutionContext,
+  invoker?: SandboxedProcessInvoker,
 ): Promise<ApiProbeReport> {
-  const slitherVer = await detectSlitherVersion(pythonBin, executionContext);
+  const slitherVer = await detectSlitherVersion(pythonBin, executionContext, invoker);
   const cacheKey = `${pythonBin}::${slitherVer}`;
   const cached = probeCache.get(cacheKey);
   if (cached) return cached;
@@ -283,7 +328,7 @@ export async function runApiProbe(
     const report: ApiProbeReport = {
       ok: false,
       slitherVersion: slitherVer,
-      solcVersion: await detectSolcVersion(executionContext),
+      solcVersion: await detectSolcVersion(executionContext, invoker),
       fatal: `probe script not found at ${probePath}`,
       assertions: [],
     };
@@ -291,15 +336,15 @@ export async function runApiProbe(
     return report;
   }
 
-  const probeEnv = await buildSlitherEnv(executionContext);
-  const probe = await runTargetProcess({
+  const probeEnv = await buildSlitherEnv(executionContext, invoker);
+  const probe = await invokeProcess({
     command: pythonBin,
     args: [probePath, '--json'],
     env: probeEnv,
     timeoutMs: 60_000,
     capture: 'full',
     maxCaptureBytes: 8 * 1024 * 1024,
-  });
+  }, invoker);
   let report: ApiProbeReport;
   if (probe.status === 'spawn-error' || probe.status === 'startup-timeout') {
     report = {
@@ -371,6 +416,12 @@ export interface LoadOptions {
   /** Audit-scoped execution context (roadmap §3.1): the extractor and probe
    * run with the per-audit home/scratch dirs when provided. */
   executionContext?: TargetExecutionContext;
+  /** Required for production analyzer execution; tests may omit it for synthetic failures. */
+  sandboxInvoker?: SandboxedProcessInvoker;
+  /** Identity of the pinned analyzer runtime; included in cache keys. */
+  sandboxIdentity?: string;
+  /** Project-relative analyzer paths mapped back to audited target paths. */
+  scopePathMappings?: ReadonlyArray<{ targetPrefix: string; projectPrefix: string }>;
   /** Containment boundary for compilation dependencies. Multi-tree loads set
    * this to the parent audit root so sibling remappings can join cache identity. */
   dependencyBoundary?: string;
@@ -673,6 +724,10 @@ async function computeCacheKey(
   h.update(slitherVersion);
   h.update('|');
   h.update(solcVersion);
+  h.update('|');
+  h.update(opts.sandboxIdentity ?? 'unsealed');
+  h.update('|');
+  h.update(JSON.stringify(opts.scopePathMappings ?? []));
   try {
     const scriptBytes = await readFile(scriptPath);
     h.update(scriptBytes);
@@ -720,6 +775,42 @@ async function writeCache(path: string, artifact: SlotGraphArtifact): Promise<vo
   await writeFileAtomically(path, JSON.stringify(artifact, null, 2));
 }
 
+function mapAnalyzerOutputPath(
+  value: string,
+  mappings: LoadOptions['scopePathMappings'],
+): string {
+  if (!mappings || mappings.length === 0) return value;
+  const normalized = toPosix(value);
+  const match = [...mappings]
+    .sort((left, right) => right.projectPrefix.length - left.projectPrefix.length)
+    .find(({ projectPrefix }) => projectPrefix === '.' || normalized === projectPrefix || normalized.startsWith(`${projectPrefix}/`));
+  if (!match) return normalized;
+  const suffix = match.projectPrefix === '.' ? normalized : normalized.slice(match.projectPrefix.length).replace(/^\//u, '');
+  return match.targetPrefix === '.' ? suffix : [match.targetPrefix, suffix].filter(Boolean).join('/');
+}
+
+function remapAnalyzerArtifact(artifact: SlotGraphArtifact, opts: LoadOptions): SlotGraphArtifact {
+  artifact.repoPath = opts.repoPath;
+  const remapSite = (site: { file: string }): void => {
+    site.file = mapAnalyzerOutputPath(site.file, opts.scopePathMappings);
+  };
+  artifact.writes.forEach(remapSite);
+  artifact.reads.forEach(remapSite);
+  for (const pair of artifact.pairs) {
+    remapSite(pair.write);
+    remapSite(pair.read);
+    for (const gate of pair.extractedGates ?? []) gate.file = mapAnalyzerOutputPath(gate.file, opts.scopePathMappings);
+  }
+  for (const diagnostic of artifact.diagnostics) {
+    if (diagnostic.file) diagnostic.file = mapAnalyzerOutputPath(diagnostic.file, opts.scopePathMappings);
+  }
+  for (const chain of artifact.crossTreeChains ?? []) {
+    remapSite(chain.seedWrite);
+    chain.crossSites.forEach(remapSite);
+  }
+  return artifact;
+}
+
 /** Spawn the python extractor and capture its stdout. Returns the parsed
  * artifact or a structured failure. */
 async function runExtractor(
@@ -752,20 +843,20 @@ async function runExtractor(
     }
     const pythonBin = pythonBinOverride ?? await detectPythonBin(opts.pythonBin);
     const timeoutMs = opts.timeoutMs ?? 10 * 60 * 1000;
-    const extractorEnv = await buildSlitherEnv(opts.executionContext);
+    const extractorEnv = await buildSlitherEnv(opts.executionContext, opts.sandboxInvoker);
 
     // Roadmap §3.3: absolute executable resolution, hard deadline with
     // process-group kill (the extractor spawns solc children), and bounded
     // capture — stdout carries the artifact JSON, so it uses the capped `full`
     // mode rather than the rolling diagnostic tail.
     const startedAt = Date.now();
-    const proc = await runTargetProcess({
+    const proc = await invokeProcess({
       command: pythonBin,
       args,
       env: extractorEnv,
       timeoutMs,
       capture: 'full',
-    });
+    }, opts.sandboxInvoker);
 
     if (proc.status === 'spawn-error' || proc.status === 'startup-timeout') {
       // spawn-error means the resolved python wasn't found/executable at all.
@@ -798,6 +889,16 @@ async function runExtractor(
         // not JSON — leave the raw stderr.
       }
       return { ok: false, failure: { reason, detail, stderr } };
+    }
+    if (proc.status !== 'ok') {
+      return {
+        ok: false,
+        failure: {
+          reason: 'extractor-failed',
+          detail: proc.error ?? `sandbox rejected extractor result (${proc.status})`,
+          stderr,
+        },
+      };
     }
     if (proc.stdoutTruncated) {
       return {
@@ -836,7 +937,7 @@ async function runExtractor(
     const elapsed = Date.now() - startedAt;
     return {
       ok: true,
-      result: { artifact: parsed, cacheHit: false, extractionMs: elapsed },
+      result: { artifact: remapAnalyzerArtifact(parsed, opts), cacheHit: false, extractionMs: elapsed },
     };
   } finally {
     if (scopeSidecarDir) {
@@ -884,7 +985,7 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
   // match what the extractor reads; running anyway would produce
   // silently-wrong artifacts (the regression I shipped last session).
   if (!effectiveOpts.skipApiProbe) {
-    const probe = await runApiProbe(pythonBin, effectiveOpts.executionContext);
+    const probe = await runApiProbe(pythonBin, effectiveOpts.executionContext, effectiveOpts.sandboxInvoker);
     if (!probe.ok) {
       const failingAssertions = probe.assertions
         .filter((a) => !a.passed)
@@ -907,8 +1008,8 @@ export async function loadSlotGraph(opts: LoadOptions): Promise<LoaderOutcome> {
   // also surfaced on the artifact's diagnostics so a `(repo, slither X,
   // solc Y) → digest` audit trail is reconstructable.
   const [slitherVersion, solcVersion] = await Promise.all([
-    detectSlitherVersion(pythonBin, effectiveOpts.executionContext),
-    detectSolcVersion(effectiveOpts.executionContext),
+    detectSlitherVersion(pythonBin, effectiveOpts.executionContext, effectiveOpts.sandboxInvoker),
+    detectSolcVersion(effectiveOpts.executionContext, effectiveOpts.sandboxInvoker),
   ]);
 
   const { key, cacheSafe } = await computeCacheKey(
@@ -1329,6 +1430,9 @@ export async function loadSlotGraphMultiTree(
       skipApiProbe: opts.skipApiProbe,
       executionContext: opts.executionContext,
       dependencyBoundary: opts.dependencyBoundary ?? opts.repoPath,
+      sandboxInvoker: opts.sandboxInvoker,
+      sandboxIdentity: opts.sandboxIdentity,
+      scopePathMappings: opts.scopePathMappings,
     };
     const outcome = await loadSlotGraph(subtreeOpts);
     if (outcome.ok) {

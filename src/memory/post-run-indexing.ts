@@ -1,13 +1,13 @@
 import type { VerdictStore } from '../feedback/store.js';
 import type { AttackMemoryStore } from './attack-memory.js';
-import type { MemoryStore } from './store.js';
+import type { PostRunMemoryWriter } from './store.js';
 
 type BlackboardInput = Parameters<AttackMemoryStore['updateBlackboardFromAudit']>[0];
 
 export interface PostRunMemoryIndexingInput extends BlackboardInput {
   enabled: boolean;
   attackMemoryStore: Pick<AttackMemoryStore, 'updateBlackboardFromAudit'>;
-  storageMemoryStore: Pick<MemoryStore, 'syncFromReports'>;
+  storageMemoryStore: PostRunMemoryWriter;
   verdictStore: VerdictStore;
   log: (message: string) => void;
 }

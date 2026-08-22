@@ -23,6 +23,11 @@ import { join } from 'node:path';
 
 import { sanitizedTargetEnvFor } from './child-env.js';
 import { redactSecrets, SecretValue } from './secrets.js';
+import type {
+  TargetSandboxBackend,
+  TargetSandboxRequest,
+  TargetSandboxResult,
+} from '../inspection/target-sandbox.js';
 
 export type TargetRunner = 'foundry' | 'slither' | 'cargo' | 'npm' | 'anchor';
 
@@ -38,12 +43,29 @@ export interface TargetExecutionContext extends AsyncDisposable {
   readonly homeDir: string;
   /** Per-audit scratch directory (TMPDIR/TMP/TEMP) for target subprocesses. */
   readonly tempDir: string;
+  /** True only when an explicit OS-sandbox backend was injected. */
+  readonly sandboxAvailable: boolean;
   envFor(runner: TargetRunner, options?: TargetExecutionEnvOptions): NodeJS.ProcessEnv;
+  /** Execute a fully bound target command. There is deliberately no direct-process fallback. */
+  run(request: TargetSandboxRequest): Promise<TargetSandboxResult>;
   /** Redact every secret registered with this context from diagnostic text. */
   redact(text: string): string;
   /** Remove the context directory tree. Idempotent; safe in a `finally`. */
   dispose(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
+}
+
+export interface TargetExecutionContextOptions {
+  sandboxBackend?: TargetSandboxBackend;
+}
+
+export class TargetSandboxUnavailableError extends Error {
+  readonly code = 'TARGET_SANDBOX_UNAVAILABLE';
+
+  constructor() {
+    super('Target execution sandbox is unavailable; refusing a direct subprocess fallback');
+    this.name = 'TargetSandboxUnavailableError';
+  }
 }
 
 // Host tool-state roots that sanitizedTargetEnv would otherwise allowlist
@@ -66,6 +88,7 @@ const COMPILER_VERSION_PATTERN = /^[0-9][0-9A-Za-z.+-]*$/;
 
 export async function createTargetExecutionContext(
   source: NodeJS.ProcessEnv = process.env,
+  options: TargetExecutionContextOptions = {},
 ): Promise<TargetExecutionContext> {
   const root = await mkdtemp(join(tmpdir(), 'argus-exec-'));
   const homeDir = join(root, 'home');
@@ -94,6 +117,7 @@ export async function createTargetExecutionContext(
   const context: TargetExecutionContext = {
     homeDir,
     tempDir,
+    sandboxAvailable: options.sandboxBackend !== undefined,
 
     envFor(runner, options = {}) {
       if (disposed) {
@@ -145,6 +169,17 @@ export async function createTargetExecutionContext(
           break;
       }
       return env;
+    },
+
+    async run(request) {
+      if (disposed) {
+        throw new Error('TargetExecutionContext is disposed; refusing target execution');
+      }
+      if (!options.sandboxBackend) throw new TargetSandboxUnavailableError();
+      const env = request.env ?? (request.runner === 'synthetic'
+        ? sanitizedTargetEnvFor('npm', {}, source, homeDir)
+        : context.envFor(request.runner));
+      return options.sandboxBackend.run({ ...request, env });
     },
 
     redact(text) {
