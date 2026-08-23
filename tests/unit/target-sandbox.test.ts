@@ -111,6 +111,31 @@ describe('TargetSandboxBackend', () => {
     expect(profile).toContain('(literal "/sealed/evidence/profile.sb")');
   });
 
+  it('admits generated executables only for an explicitly cargo-capable profile', () => {
+    const common = {
+      executable: '/toolchain/bin/cargo',
+      executableFiles: ['/toolchain/bin/cargo', '/toolchain/bin/rustc'],
+      targetRoot: '/sealed/target',
+      harnessRoot: '/sealed/harness',
+      buildRoot: '/sealed/build',
+      scratchRoot: '/sealed/scratch',
+      profilePath: '/sealed/evidence/profile.sb',
+      runtimeReads: [],
+    };
+    const cargoProfile = buildMacTargetSandboxProfile({ ...common, allowBuildExecutables: true });
+    const defaultProfile = buildMacTargetSandboxProfile(common);
+    expect(cargoProfile).toContain(
+      '(allow process-exec (literal "/toolchain/bin/cargo") (literal "/toolchain/bin/rustc") (subpath "/sealed/build"))',
+    );
+    expect(cargoProfile).toContain(
+      '(allow file-map-executable (literal "/toolchain/bin/cargo") (literal "/toolchain/bin/rustc") (subpath "/sealed/build")',
+    );
+    const defaultProcessExec = defaultProfile.split('\n').find((line) => line.startsWith('(allow process-exec'));
+    const defaultExecutableMap = defaultProfile.split('\n').find((line) => line.startsWith('(allow file-map-executable'));
+    expect(defaultProcessExec).not.toContain('(subpath "/sealed/build")');
+    expect(defaultExecutableMap).not.toContain('(subpath "/sealed/build")');
+  });
+
   it.runIf(nativeSandboxAvailable)('allows exact target reads into the harness and retains broker-only evidence', async () => {
     const f = await fixture();
     const backend = await createMacTargetSandboxBackend({

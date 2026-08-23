@@ -210,6 +210,7 @@ function hashInvocation(value: unknown): string {
 export function buildMacTargetSandboxProfile(input: {
   executable: string;
   executableFiles: readonly string[];
+  allowBuildExecutables?: boolean;
   targetRoot: string;
   harnessRoot: string;
   buildRoot: string;
@@ -227,6 +228,7 @@ export function buildMacTargetSandboxProfile(input: {
   ];
   const execRules = [
     ...input.executableFiles.map((path) => `(literal "${literal(path)}")`),
+    ...(input.allowBuildExecutables ? [`(subpath "${literal(input.buildRoot)}")`] : []),
   ];
   const declaredPaths = [
     input.targetRoot, input.harnessRoot, input.buildRoot, input.scratchRoot,
@@ -238,7 +240,7 @@ export function buildMacTargetSandboxProfile(input: {
     '(import "dyld-support.sb")',
     '(allow process-fork)',
     `(allow process-exec ${execRules.join(' ')})`,
-    `(allow file-map-executable ${input.executableFiles.map((path) => `(literal "${literal(path)}")`).join(' ')} ${SYSTEM_RUNTIME_READ_ROOTS.map((root) => `(subpath "${literal(root)}")`).join(' ')})`,
+    `(allow file-map-executable ${input.executableFiles.map((path) => `(literal "${literal(path)}")`).join(' ')} ${input.allowBuildExecutables ? `(subpath "${literal(input.buildRoot)}")` : ''} ${SYSTEM_RUNTIME_READ_ROOTS.map((root) => `(subpath "${literal(root)}")`).join(' ')})`,
     '(allow signal process-info-dirtycontrol process-info-pidinfo (target self))',
     '(allow sysctl-read)',
     '(allow mach-lookup (global-name "com.apple.logd") (global-name "com.apple.system.logger"))',
@@ -414,7 +416,7 @@ export async function createMacTargetSandboxBackend(
         }));
         const profile = buildMacTargetSandboxProfile({
           executable, executableFiles: runnerExecutables, targetRoot, harnessRoot, buildRoot, scratchRoot,
-          profilePath, runtimeReads,
+          profilePath, runtimeReads, allowBuildExecutables: request.runner === 'cargo',
         });
         const profileSha256 = createHash('sha256').update(profile).digest('hex');
         const executableSha256 = await hashFile(executable);
@@ -446,6 +448,15 @@ export async function createMacTargetSandboxBackend(
         }
         if (request.env?.FOUNDRY_OFFLINE === 'true') env.FOUNDRY_OFFLINE = 'true';
         if (request.env?.FOUNDRY_AUTO_DETECT_SOLC === 'false') env.FOUNDRY_AUTO_DETECT_SOLC = 'false';
+        if (request.runner === 'cargo') {
+          const cargoHome = request.env?.CARGO_HOME;
+          if (cargoHome && runtimeReads.some((entry) => entry.kind === 'directory' && entry.path === cargoHome)) {
+            env.CARGO_HOME = cargoHome;
+          }
+          const cargoTargetDir = request.env?.CARGO_TARGET_DIR;
+          if (cargoTargetDir && containedBy(cargoTargetDir, buildRoot)) env.CARGO_TARGET_DIR = cargoTargetDir;
+          if (request.env?.CARGO_NET_OFFLINE === 'true') env.CARGO_NET_OFFLINE = 'true';
+        }
         env.TMPDIR = scratchRoot; env.TMP = scratchRoot; env.TEMP = scratchRoot;
         env.PATH = [...new Set(runnerExecutables.map(dirname))].join(delimiter);
         const environmentSha256 = hashEnvironment(env);

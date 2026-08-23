@@ -188,4 +188,83 @@ describe('protocol context library', () => {
     const match = await matchProtocol(ctx);
     expect(match.entry.id).not.toBe('arc');
   });
+
+  it('matches the curated SynArc profile only from a protocol-specific signal cluster', async () => {
+    const ctx: DeterministicContext = {
+      protocolHints: [],
+      dependencies: ['@openzeppelin/contracts/token/ERC20/extensions/ERC20Votes.sol'],
+      topLevelDirs: ['contracts'],
+      structs: ['Proposal', 'QueuedWithdrawal', 'Milestone'],
+      functions: [
+        'largeWithdrawalVotingThreshold',
+        'milestoneApprovedWeight',
+        'withdrawMilestone',
+        'synArcTreasury',
+        'syncBalance',
+        'executeWithdrawal',
+      ],
+      testKeywords: ['milestone', 'governance', 'withdrawal'],
+      buildFlags: { overflowChecks: null },
+      readmeSnippet: '',
+      callGraph: { edges: [], stateAccesses: [], functions: [], guards: [] },
+      detectedSemantics: [],
+    };
+
+    const match = await matchProtocol(ctx);
+    expect(match.entry.id).toBe('synarc');
+    expect(match.confidence).toBeGreaterThan(0.7);
+    expect(match.entry.criticalFlows?.length).toBeGreaterThanOrEqual(10);
+    expect(match.entry.criticalBugPatterns?.length).toBeGreaterThanOrEqual(10);
+    expect(match.entry.hunterAssignments?.length).toBeGreaterThanOrEqual(7);
+    expect(match.entry.compositeAttackProfile?.compositeChains?.length).toBeGreaterThanOrEqual(8);
+    expect(match.entry.priorAuditCorpus?.status).toBe('unknown');
+    expect(match.entry.knownIssueClaims).toEqual([]);
+  });
+
+  it('matches the curated Arcorapay profile and preserves its current-deployment boundary', async () => {
+    const ctx: DeterministicContext = {
+      protocolHints: [],
+      dependencies: ['@openzeppelin/contracts/access/AccessControl.sol'],
+      topLevelDirs: ['packages'],
+      structs: ['Invoice', 'Escrow', 'DelegateAuth'],
+      functions: ['settleInvoice', 'recordPayerRefund', 'adminRecoverEscrow', 'authorizeDelegate'],
+      testKeywords: ['escrow', 'merchant', 'relayer', 'refund'],
+      buildFlags: { overflowChecks: null },
+      readmeSnippet: '',
+      callGraph: { edges: [], stateAccesses: [], functions: [], guards: [] },
+      detectedSemantics: [],
+    };
+
+    const match = await matchProtocol(ctx);
+    expect(match.entry.id).toBe('arcorapay');
+    expect(match.confidence).toBeGreaterThan(0.7);
+    expect(match.entry.criticalFlows?.length).toBeGreaterThanOrEqual(12);
+    expect(match.entry.criticalBugPatterns?.length).toBeGreaterThanOrEqual(10);
+    expect(match.entry.hunterAssignments?.length).toBeGreaterThanOrEqual(7);
+    expect(match.entry.compositeAttackProfile?.compositeChains?.length).toBeGreaterThanOrEqual(8);
+    expect(match.entry.priorAuditCorpus?.status).toBe('unknown');
+    expect(match.entry.knownIssueClaims).toEqual([]);
+  });
+
+  it('does not match SynArc or Arcorapay from generic OpenZeppelin dependencies alone', async () => {
+    const ctx: DeterministicContext = {
+      protocolHints: [],
+      dependencies: [
+        '@openzeppelin/contracts/access/AccessControl.sol',
+        '@openzeppelin/contracts/token/ERC20/extensions/ERC20Votes.sol',
+      ],
+      topLevelDirs: ['contracts'],
+      structs: [],
+      functions: ['deposit', 'withdraw', 'pause'],
+      testKeywords: [],
+      buildFlags: { overflowChecks: null },
+      readmeSnippet: '',
+      callGraph: { edges: [], stateAccesses: [], functions: [], guards: [] },
+      detectedSemantics: [],
+    };
+
+    const match = await matchProtocol(ctx);
+    expect(match.entry.id).not.toBe('synarc');
+    expect(match.entry.id).not.toBe('arcorapay');
+  });
 });

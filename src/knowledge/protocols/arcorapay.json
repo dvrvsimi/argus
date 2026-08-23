@@ -1,0 +1,956 @@
+{
+  "id": "arcorapay",
+  "displayName": "Arcorapay",
+  "type": "payments-escrow",
+  "_provenance": {
+    "repository": "https://github.com/arcoralabs/arcorapay",
+    "pinnedCommit": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+    "acquiredAt": "2026-08-22",
+    "bindingRecord": "test/vulnerable-repos/Arc/ecosystem-research-2026-08-22/execution/arcorapay-sealed-VD1Yk7/deployment-binding.json",
+    "profileBoundary": "Canonical current gateway only; the retired v1.2 address is source-divergent and historical."
+  },
+  "fingerprint": {
+    "deps": [
+      "@openzeppelin/contracts/access/AccessControl.sol"
+    ],
+    "dirs": [
+      "packages"
+    ],
+    "symbolGroups": [
+      [
+        "settleinvoice",
+        "recordpayerrefund",
+        "adminrecoverescrow",
+        "authorizeDelegate"
+      ],
+      [
+        "right_create_invoice",
+        "right_refund",
+        "protocolfeesaccrued",
+        "claimableat"
+      ]
+    ],
+    "testKeywordGroups": [
+      [
+        "escrow",
+        "merchant",
+        "relayer",
+        "refund"
+      ]
+    ]
+  },
+  "trustModel": "The default admin chooses supported tokens, pause state, relayers, merchant reactivation, fee withdrawal, and delayed recovery destinations. Relayers attest off-chain payment and swap facts and fund settlement escrow in the payout token. Merchants control their live payout address and delegate rights. Treat these roles as trusted only for their explicit policy inputs; still prove invoice state exclusivity, escrow solvency, authorization expiry, timing, fee separation, and asset conservation.",
+  "invariants": [
+    "Each global invoice identifier is created at most once and belongs to exactly one merchant invoice identity.",
+    "An invoice follows one legal terminal path: Failed before payment, or Paid followed by exactly one of Refunded, Claimed, or Recovered.",
+    "A Paid invoice has one corresponding escrow whose token and amount cover the full future refund, claim, or recovery transfer.",
+    "The sum of live escrow liabilities plus accrued protocol fees for each token never exceeds actual gateway holdings for that token.",
+    "Settlement uses the invoice's snapshotted pay-in token and payout token and cannot overwrite a non-Created invoice.",
+    "Refund is authorized only for the merchant, the default admin, or a non-expired delegate carrying RIGHT_REFUND.",
+    "Delegated invoice creation is authorized only for a non-expired delegate carrying RIGHT_CREATE_INVOICE.",
+    "Refund and claim boundary semantics are mutually exclusive by state even where their timestamp predicates meet at equality.",
+    "Claim fees are computed once from the escrowed amount, accrued once, and cannot be withdrawn from live escrow principal.",
+    "Administrative recovery applies only to a Paid invoice for an inactive merchant and only after both the refund window and recovery delay.",
+    "Batch claim and recovery are atomic: a duplicate or invalid identifier cannot partially finalize earlier elements in a reverted transaction.",
+    "Merchant payout-token policy at invoice creation is explicit; token-support changes cannot silently create a new unsupported settlement path.",
+    "Token transfers are accounted by actual received and sent assets for every supported token behavior admitted by configuration.",
+    "Deployment-specific conclusions apply only to the current gateway runtime proven equal to the pinned checkout."
+  ],
+  "historicalExploitClasses": [],
+  "notABug": [
+    "A relayer can choose payer, amountIn, grossPayout, and swapTxHash as part of its explicit off-chain attestation role; this is reportable only with a role bypass, invariant violation outside the declared trust model, or impact on an honest settlement despite correct relayer inputs.",
+    "The merchant's payout address is intentionally read at claim time while payout token is snapshotted at invoice creation; do not label the live address update alone as unauthorized redirection by the merchant.",
+    "The default admin's deliberate recovery destination or supported-token choice is not an external exploit without an authority bypass or a permissionless consequence violating escrow conservation.",
+    "The retired gateway address is not affected by current-checkout behavior unless exact historical source is separately acquired and bound."
+  ],
+  "priorAuditCorpus": {
+    "status": "unknown",
+    "asOf": "2026-08-22",
+    "limitation": "The pinned SECURITY.md states that no external audit has been completed; this profile does not infer the absence of private review or claim exhaustive internet discovery.",
+    "sourcesChecked": [
+      {
+        "reference": "https://github.com/arcoralabs/arcorapay/blob/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/SECURITY.md",
+        "result": "Repository policy identifies ArcFXGateway.sol as the canonical on-chain surface and states no external audit has been completed."
+      }
+    ]
+  },
+  "knownIssueClaims": [],
+  "intendedDesignClaims": [
+    {
+      "id": "ARCORAPAY-ID-001",
+      "title": "Relayer-funded settlement escrow",
+      "claim": "A RELAYER_ROLE caller transfers grossPayout in the invoice's snapshotted payout token into gateway escrow and records the payer and off-chain settlement context.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "packages/contracts/src/ArcFXGateway.sol",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+      },
+      "affectedSurfaces": [
+        "settlement",
+        "escrow"
+      ],
+      "auditTreatment": "Treat relayer attestations as privileged inputs but verify exact escrow receipt, state transition, token binding, and downstream conservation.",
+      "verifyAgainst": [
+        "settleInvoice",
+        "escrows",
+        "invoices"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-ID-002",
+      "title": "Payout token snapshot and live payout address",
+      "claim": "Invoice creation snapshots the merchant payout token, while claim reads the merchant's current payout address.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "packages/contracts/src/ArcFXGateway.sol",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+      },
+      "affectedSurfaces": [
+        "merchant-configuration",
+        "claim"
+      ],
+      "auditTreatment": "Verify the asymmetry consistently across merchant updates, deactivation/reactivation, settlement, refund, claim, and recovery; do not convert it into a finding without unauthorized impact.",
+      "verifyAgainst": [
+        "_createInvoice",
+        "updatePayoutAddress",
+        "updatePayoutToken",
+        "claim"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-ID-003",
+      "title": "Time-bounded refund",
+      "claim": "A Paid invoice can be refunded through claimableAt by its merchant, the default admin, or a currently authorized refund delegate.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "packages/contracts/src/ArcFXGateway.sol",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+      },
+      "affectedSurfaces": [
+        "refund",
+        "delegation"
+      ],
+      "auditTreatment": "Check rights masks, expiry equality, state terminality, and the refund/claim timestamp boundary.",
+      "verifyAgainst": [
+        "authorizeDelegate",
+        "refundInvoice",
+        "claim"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-ID-004",
+      "title": "Claim-time protocol fee",
+      "claim": "Protocol fees accrue only when a Paid escrow is claimed and are computed from the full escrow amount.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "packages/contracts/src/ArcFXGateway.sol",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+      },
+      "affectedSurfaces": [
+        "claim",
+        "fees"
+      ],
+      "auditTreatment": "Verify rounding, once-only accrual, token separation, and withdrawal solvency.",
+      "verifyAgainst": [
+        "claim",
+        "protocolFeesAccrued",
+        "withdrawFees"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-ID-005",
+      "title": "Inactive-merchant delayed recovery",
+      "claim": "Default-admin recovery requires an inactive merchant and a time later than claimableAt plus ADMIN_RECOVERY_DELAY.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "packages/contracts/src/ArcFXGateway.sol",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+      },
+      "affectedSurfaces": [
+        "recovery",
+        "merchant-lifecycle"
+      ],
+      "auditTreatment": "Verify deactivation/reactivation timing, live merchant lookup, delay arithmetic, batch atomicity, and exclusive terminal state.",
+      "verifyAgainst": [
+        "deactivateMerchant",
+        "reactivateMerchant",
+        "adminRecoverEscrow"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-ID-006",
+      "title": "Off-chain payer refund record",
+      "claim": "recordPayerRefund marks a Created invoice Failed and emits relayer-attested refund data without moving on-chain escrow funds.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "packages/contracts/src/ArcFXGateway.sol",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+      },
+      "affectedSurfaces": [
+        "off-chain-settlement",
+        "invoice-lifecycle"
+      ],
+      "auditTreatment": "Do not infer an on-chain refund transfer; verify only authorization, state exclusivity, and consistency with later settlement.",
+      "verifyAgainst": [
+        "recordPayerRefund",
+        "settleInvoice"
+      ]
+    }
+  ],
+  "auditorHeuristics": [
+    "Construct a per-token ledger: actual balance = sum of live escrows + accrued fees, adjusting only for transfers proven by exact token deltas.",
+    "Treat invoice status and escrow existence as one coupled state machine; inspect every path that changes either side.",
+    "Separate privileged relayer assertions from token custody. A trusted event field does not excuse escrow undercollateralization.",
+    "Exercise timestamp equality for delegate expiry, invoice expiry, refund cutoff, claim start, and recovery start.",
+    "For batch functions, include duplicates and a late invalid element and confirm transaction-wide rollback.",
+    "Track merchant active state, payout token, and payout address independently because they are read at different lifecycle stages.",
+    "Confirm any non-standard-token hypothesis against the actual supported-token set before assigning deployed impact."
+  ],
+  "entryPoints": [
+    "ArcFXGateway.registerMerchant",
+    "ArcFXGateway.updatePayoutAddress",
+    "ArcFXGateway.updatePayoutToken",
+    "ArcFXGateway.deactivateMerchant",
+    "ArcFXGateway.reactivateMerchant",
+    "ArcFXGateway.createInvoice",
+    "ArcFXGateway.createInvoiceFor",
+    "ArcFXGateway.authorizeDelegate",
+    "ArcFXGateway.revokeDelegate",
+    "ArcFXGateway.settleInvoice",
+    "ArcFXGateway.refundInvoice",
+    "ArcFXGateway.claim",
+    "ArcFXGateway.adminRecoverEscrow",
+    "ArcFXGateway.recordPayerRefund",
+    "ArcFXGateway.withdrawFees"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "packages/contracts/src/ArcFXGateway.sol",
+      "functions": [
+        "registerMerchant",
+        "updatePayoutAddress",
+        "updatePayoutToken",
+        "deactivateMerchant",
+        "reactivateMerchant",
+        "_createInvoice",
+        "authorizeDelegate",
+        "revokeDelegate"
+      ],
+      "vulnerabilities": [
+        "delegate expiry or rights-mask bypass",
+        "unsupported payout-token persistence",
+        "merchant lifecycle state drift",
+        "live-versus-snapshotted configuration confusion",
+        "invoice identifier collision or reuse"
+      ],
+      "surface": "merchant-invoice-control",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "packages/contracts/src/ArcFXGateway.sol",
+      "functions": [
+        "settleInvoice",
+        "refundInvoice",
+        "claim",
+        "adminRecoverEscrow",
+        "recordPayerRefund",
+        "withdrawFees"
+      ],
+      "vulnerabilities": [
+        "escrow undercollateralization",
+        "illegal or repeated terminal transition",
+        "refund-claim boundary race",
+        "fee and escrow commingling",
+        "batch duplicate behavior",
+        "non-standard token accounting",
+        "recovery authorization or timing bypass"
+      ],
+      "surface": "settlement-escrow",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "Merchant invoice to claimed payout",
+      "path": "registerMerchant -> createInvoice/createInvoiceFor -> settleInvoice -> claim -> withdrawFees",
+      "check": "Trace merchant configuration snapshots, relayer-funded custody, claim timing, live payout address, fee accrual, and final per-token conservation.",
+      "surface": "settlement"
+    },
+    {
+      "name": "Delegated invoice creation",
+      "path": "authorizeDelegate -> createInvoiceFor -> _createInvoice -> revokeDelegate/expiry",
+      "check": "Prove merchant identity, rights-mask isolation, expiry boundaries, and revocation before invoice creation.",
+      "surface": "delegation"
+    },
+    {
+      "name": "Delegated escrow refund",
+      "path": "authorizeDelegate(RIGHT_REFUND) -> settleInvoice -> refundInvoice",
+      "check": "Verify exact authorization and that refund sends the complete escrow to the recorded payer exactly once.",
+      "surface": "refund"
+    },
+    {
+      "name": "Refund-to-claim boundary",
+      "path": "settleInvoice -> claimableAt equality -> refundInvoice or claim",
+      "check": "Evaluate both calls at claimableAt and immediately around it; prove state exclusivity makes the race economically coherent.",
+      "surface": "timing"
+    },
+    {
+      "name": "Inactive merchant recovery",
+      "path": "settleInvoice -> deactivateMerchant -> claimableAt + ADMIN_RECOVERY_DELAY -> adminRecoverEscrow",
+      "check": "Trace merchant reactivation and payout-address changes between each step and prove only one terminal transfer.",
+      "surface": "recovery"
+    },
+    {
+      "name": "Token-support lifecycle",
+      "path": "setTokenSupport -> register/update merchant -> create invoice -> support removal -> settle/refund/claim",
+      "check": "Determine where support is enforced, which fields are snapshotted, and whether removal blocks new exposure without stranding existing escrow.",
+      "surface": "token-policy"
+    },
+    {
+      "name": "Escrow and fee conservation",
+      "path": "multiple settleInvoice -> mixed refund/claim -> withdrawFees",
+      "check": "Reconcile each token across live liabilities, claimed fees, and actual holdings after every terminal ordering.",
+      "surface": "accounting"
+    },
+    {
+      "name": "Batch claim atomicity",
+      "path": "claim([valid, duplicate, invalid]) -> state and transfers",
+      "check": "Prove a later revert restores prior loop iterations and that duplicate IDs cannot double claim.",
+      "surface": "batching"
+    },
+    {
+      "name": "Batch recovery atomicity",
+      "path": "adminRecoverEscrow([valid, duplicate, invalid], to) -> state and transfers",
+      "check": "Prove transaction-wide rollback and exact recovery conditions for every element.",
+      "surface": "batching"
+    },
+    {
+      "name": "Failed off-chain payment record",
+      "path": "createInvoice -> recordPayerRefund -> attempted settle/refund/claim",
+      "check": "Verify Failed is terminal on-chain and no escrow or fee liability is fabricated from event-only refund data.",
+      "surface": "off-chain-settlement"
+    },
+    {
+      "name": "Payout configuration transition",
+      "path": "createInvoice -> updatePayoutAddress/updatePayoutToken -> settleInvoice -> claim",
+      "check": "Verify token remains the invoice snapshot while destination follows the intended live merchant setting, including deactivation.",
+      "surface": "merchant-configuration"
+    },
+    {
+      "name": "Non-exact ERC20 transfer",
+      "path": "setTokenSupport -> settleInvoice safeTransferFrom -> escrow amount -> refund/claim/recovery",
+      "check": "Compare actual received balance delta with grossPayout and determine whether one invoice can consume assets backing another.",
+      "surface": "token-accounting"
+    }
+  ],
+  "specificChecks": [
+    {
+      "check": "Build the complete InvoiceStatus transition matrix and reject every transition not represented by an exact function guard.",
+      "surface": "invoice-lifecycle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For each Paid invoice, assert escrow amount and token are nonzero, correspond to that invoice, and disappear on exactly one terminal path.",
+      "surface": "escrow",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Compare gateway token balance before and after settleInvoice with grossPayout; do not assume transferFrom delivers the requested amount.",
+      "surface": "token-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Reconcile sum(live escrow amounts) + protocolFeesAccrued per token against actual holdings after mixed lifecycle operations.",
+      "surface": "accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Test invoice expiry at equality and one second after; distinguish creation-time expiry validation from settlement-time enforcement.",
+      "surface": "timing",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Test delegate expiry at equality in createInvoiceFor and refundInvoice; record the different comparison operators if any.",
+      "surface": "delegation",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Test refund and claim at claimableAt equality in both transaction orderings and prove the second action reverts without residual transfer.",
+      "surface": "timing",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Verify rights outside RIGHT_CREATE_INVOICE | RIGHT_REFUND are rejected and rights zero cannot authorize an operation.",
+      "surface": "delegation",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Track supportedTokens enforcement separately for merchant payout token, invoice payIn, snapshotted payout token, and already-live escrow.",
+      "surface": "token-policy",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Check reactivation when a merchant's stored payout token has since been disabled; require concrete value impact before promotion.",
+      "surface": "merchant-lifecycle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Verify payout address and payout token update semantics against invoices created before and after each update.",
+      "surface": "merchant-configuration",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Evaluate fee rounding for the smallest escrow amounts and confirm zero-fee claims do not break conservation.",
+      "surface": "fees",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Prove withdrawFees cannot name a token whose accrued amount belongs to a different token or live escrow.",
+      "surface": "fees",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Test duplicate global IDs inside claim and recovery arrays and an invalid tail element; assert complete rollback.",
+      "surface": "batching",
+      "evidenceClass": "tests"
+    },
+    {
+      "check": "Trace deactivation, admin recovery maturity, and reactivation in both orderings around the recovery call.",
+      "surface": "recovery",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Treat payer, amountIn, and swapTxHash as relayer assertions; verify they cannot alter token custody outside the exact state transition.",
+      "surface": "settlement",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Verify recordPayerRefund cannot modify Paid or terminal invoices and creates no escrow or fee accounting.",
+      "surface": "off-chain-settlement",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Bind current deployment conclusions to 0xEaE914D53B2895c832dA83419a7687eF7D1d0142 and reject current-source claims about the retired address.",
+      "surface": "deployment-provenance",
+      "evidenceClass": "config"
+    }
+  ],
+  "criticalBugPatterns": [
+    {
+      "pattern": "Escrow amount exceeds actual received tokens",
+      "whyCritical": "Recording grossPayout without measuring receipt can make one invoice consume assets backing another when a supported token has transfer-side effects.",
+      "attackerGoal": "Create an undercollateralized Paid invoice and extract shared gateway liquidity.",
+      "mustTrace": [
+        "supported-token reachability",
+        "settle balance delta",
+        "escrow record",
+        "refund or claim",
+        "other live escrow"
+      ],
+      "skepticalChecks": [
+        "Confirm the exact affected token is supported in the bound deployment.",
+        "Distinguish admin misconfiguration from a permissionless path."
+      ]
+    },
+    {
+      "pattern": "Invoice and escrow states diverge",
+      "whyCritical": "A terminal status without matching escrow deletion, or a live escrow without Paid status, can enable double transfer or permanent lock.",
+      "attackerGoal": "Reach two terminal transfers or strand escrow principal.",
+      "mustTrace": [
+        "settleInvoice",
+        "refundInvoice",
+        "claim",
+        "adminRecoverEscrow",
+        "recordPayerRefund"
+      ]
+    },
+    {
+      "pattern": "Expiry comparison inconsistency",
+      "whyCritical": "Different equality semantics across delegate, invoice, refund, and claim boundaries can create an unintended overlap or gap.",
+      "attackerGoal": "Execute an action at a boundary assumed closed by another participant.",
+      "mustTrace": [
+        "all timestamp predicates",
+        "exact equality",
+        "transaction ordering",
+        "state terminality"
+      ]
+    },
+    {
+      "pattern": "Live merchant configuration changes an old invoice",
+      "whyCritical": "Reading some fields live and others from a snapshot can route value under assumptions different from invoice creation.",
+      "attackerGoal": "Change payout destination or eligibility after a payer commits.",
+      "skepticalChecks": [
+        "Merchant-controlled payout-address updates are explicit design.",
+        "Require unauthorized or policy-contradicting impact, not change alone."
+      ]
+    },
+    {
+      "pattern": "Disabled token remains usable through stored merchant state",
+      "whyCritical": "Support checks at registration but not invoice creation can permit new exposure after policy removal.",
+      "attackerGoal": "Create or settle new invoices using a token the administrator attempted to disable.",
+      "mustTrace": [
+        "setTokenSupport",
+        "merchant state",
+        "_createInvoice",
+        "settleInvoice"
+      ],
+      "skepticalChecks": [
+        "Establish what disable is intended to block.",
+        "Show concrete custody or user impact."
+      ]
+    },
+    {
+      "pattern": "Batch duplicate crosses a terminal transition",
+      "whyCritical": "Repeated IDs in one loop can expose ordering bugs if state is updated after interaction or partial failure is tolerated.",
+      "attackerGoal": "Claim or recover the same escrow more than once.",
+      "mustTrace": [
+        "duplicate element",
+        "state write order",
+        "token interaction",
+        "revert atomicity"
+      ]
+    },
+    {
+      "pattern": "Fee withdrawal consumes escrow principal",
+      "whyCritical": "Commingled holdings require exact accrued-fee accounting to preserve live liabilities.",
+      "attackerGoal": "Withdraw more than fees and leave Paid invoices insolvent.",
+      "mustTrace": [
+        "claim fee accrual",
+        "per-token mapping",
+        "withdrawFees",
+        "live escrow sum"
+      ]
+    },
+    {
+      "pattern": "Recovery eligibility changes through merchant lifecycle",
+      "whyCritical": "Admin recovery reads live active state after a long delay, so deactivation/reactivation ordering can alter custody outcomes.",
+      "attackerGoal": "Recover escrow outside the intended abandoned-merchant condition or block legitimate recovery indefinitely.",
+      "mustTrace": [
+        "deactivateMerchant",
+        "reactivateMerchant",
+        "claimableAt",
+        "ADMIN_RECOVERY_DELAY",
+        "adminRecoverEscrow"
+      ]
+    },
+    {
+      "pattern": "Relayer attestation becomes custody authority beyond settlement",
+      "whyCritical": "Trusted off-chain fields should not permit overwriting an invoice, redirecting escrow, or bypassing token binding.",
+      "attackerGoal": "Use RELAYER_ROLE inputs to alter on-chain ownership beyond the declared settlement fact.",
+      "skepticalChecks": [
+        "Relayer compromise alone is within the explicit trust model unless authority exceeds it.",
+        "Search for an unprivileged role-acquisition or confused-deputy path."
+      ]
+    },
+    {
+      "pattern": "Refund and claim both appear valid at equality",
+      "whyCritical": "Overlapping time predicates can produce a race over who receives escrow.",
+      "attackerGoal": "Select a terminal recipient contrary to the expected cutoff semantics.",
+      "skepticalChecks": [
+        "State exclusivity prevents double spend.",
+        "Require policy evidence before treating an intentional first-transaction-wins boundary as a bug."
+      ]
+    },
+    {
+      "pattern": "Event-only refund state is treated as on-chain payment",
+      "whyCritical": "Off-chain settlement consumers may over-trust an event whose amount and payer are relayer assertions and which transfers no funds.",
+      "attackerGoal": "Create inconsistent invoice/payment state across on-chain and off-chain systems.",
+      "mustTrace": [
+        "recordPayerRefund",
+        "InvoiceStatus.Failed",
+        "event consumers",
+        "later on-chain operations"
+      ]
+    },
+    {
+      "pattern": "Current source projected onto retired deployment",
+      "whyCritical": "A correct source review becomes a false deployed claim when runtime identity differs.",
+      "attackerGoal": "Not applicable; prevent evidence misbinding.",
+      "mustTrace": [
+        "commit",
+        "compiler",
+        "runtime hash",
+        "address"
+      ]
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "access-control",
+      "goal": "Prove admin, relayer, merchant, and delegate authority for every lifecycle transition, with exact rights and expiry boundaries.",
+      "playbookInputs": [
+        "ARCORAPAY-ID-003",
+        "ARCORAPAY-ID-005",
+        "Delegated invoice creation",
+        "Delegated escrow refund",
+        "Inactive merchant recovery"
+      ],
+      "passes": [
+        "role graph",
+        "delegate mask and expiry",
+        "merchant lifecycle authority"
+      ]
+    },
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Reconcile per-token actual holdings, live escrows, terminal transfers, and accrued fees across mixed invoice lifecycles.",
+      "playbookInputs": [
+        "ARCORAPAY-ID-001",
+        "ARCORAPAY-ID-004",
+        "Escrow and fee conservation",
+        "Non-exact ERC20 transfer"
+      ],
+      "passes": [
+        "per-token solvency",
+        "once-only fee accrual",
+        "non-standard token deltas"
+      ]
+    },
+    {
+      "hunter": "precision-boundaries",
+      "goal": "Exercise every expiry, refund, claim, recovery, fee-rounding, and amount equality boundary.",
+      "playbookInputs": [
+        "Refund-to-claim boundary",
+        "Inactive merchant recovery",
+        "Claim-time protocol fee"
+      ],
+      "passes": [
+        "timestamp equality matrix",
+        "minimum amount and fee rounding",
+        "batch boundary behavior"
+      ]
+    },
+    {
+      "hunter": "chain-hunter",
+      "goal": "Compose merchant configuration, delegation, settlement, escrow, refund, claim, recovery, and fee withdrawal into end-to-end value paths.",
+      "playbookInputs": [
+        "Merchant invoice to claimed payout",
+        "Token-support lifecycle",
+        "Payout configuration transition",
+        "Escrow and fee conservation"
+      ],
+      "passes": [
+        "invoice-to-terminal path",
+        "configuration change during live invoice",
+        "multi-invoice shared-liquidity path"
+      ]
+    },
+    {
+      "hunter": "reentrancy",
+      "goal": "Check every ERC20 interaction after state mutation and across batch loops for cross-function callbacks and shared-token effects.",
+      "playbookInputs": [
+        "settleInvoice",
+        "refundInvoice",
+        "claim",
+        "adminRecoverEscrow",
+        "withdrawFees"
+      ],
+      "passes": [
+        "checks-effects-interactions",
+        "cross-function callback",
+        "batch loop interaction"
+      ]
+    },
+    {
+      "hunter": "slot-graph",
+      "goal": "Prioritize state edges among invoices, escrows, merchants, delegates, supported tokens, and protocol fee balances.",
+      "playbookInputs": [
+        "invoices",
+        "escrows",
+        "protocolFeesAccrued",
+        "merchants",
+        "delegates",
+        "supportedTokens"
+      ],
+      "passes": [
+        "terminal transition pairs",
+        "live-versus-snapshot configuration",
+        "shared token accounting"
+      ]
+    },
+    {
+      "hunter": "adversarial",
+      "goal": "Challenge lifecycle and solvency assumptions with temporal, batched, and multi-invoice compositions while respecting the explicit relayer/admin trust boundary.",
+      "playbookInputs": [
+        "Escrow amount exceeds actual received tokens",
+        "Invoice and escrow states diverge",
+        "Disabled token remains usable through stored merchant state",
+        "Recovery eligibility changes through merchant lifecycle"
+      ],
+      "passes": [
+        "unprivileged reachability",
+        "cross-invoice impact",
+        "mitigation and deployment-state falsification"
+      ]
+    }
+  ],
+  "compositeAttackProfile": {
+    "valueBearingSlots": [
+      "invoices",
+      "escrows",
+      "protocolFeesAccrued",
+      "merchants",
+      "delegates",
+      "supportedTokens"
+    ],
+    "falsePositiveSlots": [
+      "DEFAULT_ADMIN_ROLE",
+      "RELAYER_ROLE",
+      "RIGHT_CREATE_INVOICE",
+      "RIGHT_REFUND",
+      "PROTOCOL_FEE_BPS",
+      "REFUND_WINDOW",
+      "ADMIN_RECOVERY_DELAY"
+    ],
+    "transientLockSlots": [],
+    "callbackInterfaceMethods": [
+      "safeTransferFrom",
+      "safeTransfer"
+    ],
+    "dispatcherFunctions": [
+      "settleInvoice",
+      "refundInvoice",
+      "claim",
+      "adminRecoverEscrow",
+      "recordPayerRefund",
+      "withdrawFees"
+    ],
+    "snapshotBoundFunctions": [
+      "_createInvoice",
+      "settleInvoice",
+      "claim"
+    ],
+    "highLeverageInvariants": [
+      {
+        "slot": "escrows",
+        "field": "amount/payoutToken/claimableAt",
+        "claim": "Every Paid invoice has exactly one fully collateralized live escrow until one terminal transfer."
+      },
+      {
+        "slot": "invoices",
+        "field": "status",
+        "claim": "Status transitions are legal, exclusive, and synchronized with escrow deletion."
+      },
+      {
+        "slot": "protocolFeesAccrued",
+        "claim": "Accrued fees are per-token, once-only, and exclude live escrow principal."
+      },
+      {
+        "slot": "delegates",
+        "field": "expiresAt/rights",
+        "claim": "Only unexpired, explicitly granted rights authorize merchant actions."
+      },
+      {
+        "slot": "merchants",
+        "field": "payoutAddress/payoutToken/active",
+        "claim": "Each lifecycle stage reads the intended live or snapshotted merchant property."
+      }
+    ],
+    "compositeChains": [
+      {
+        "id": "arcorapay-settle-claim-fee",
+        "description": "Relayer-funded escrow becomes merchant payout plus protocol fee.",
+        "dispatchers": [
+          "_createInvoice",
+          "settleInvoice",
+          "claim",
+          "withdrawFees"
+        ],
+        "levers": [
+          "grossPayout",
+          "claimableAt",
+          "live payoutAddress",
+          "PROTOCOL_FEE_BPS"
+        ],
+        "crossContractSlots": [
+          "invoices",
+          "escrows",
+          "merchants",
+          "protocolFeesAccrued"
+        ],
+        "breaksInvariant": "Escrow principal and fees are conserved and paid exactly once."
+      },
+      {
+        "id": "arcorapay-refund-claim-race",
+        "description": "Refund and claim meet at the claimableAt boundary but compete for one terminal state.",
+        "dispatchers": [
+          "refundInvoice",
+          "claim"
+        ],
+        "levers": [
+          "claimableAt",
+          "transaction ordering",
+          "delegate expiry"
+        ],
+        "crossContractSlots": [
+          "invoices.status",
+          "escrows"
+        ],
+        "breaksInvariant": "Only the policy-authorized recipient receives the escrow once at the cutoff boundary."
+      },
+      {
+        "id": "arcorapay-delegate-lifecycle",
+        "description": "Merchant authorization controls invoice creation and refund across grant, expiry, and revoke.",
+        "dispatchers": [
+          "authorizeDelegate",
+          "createInvoiceFor",
+          "refundInvoice",
+          "revokeDelegate"
+        ],
+        "levers": [
+          "rights mask",
+          "expiresAt",
+          "merchant identity"
+        ],
+        "crossContractSlots": [
+          "delegates",
+          "invoices",
+          "escrows"
+        ],
+        "breaksInvariant": "No expired, revoked, or wrong-right delegate changes merchant invoice custody."
+      },
+      {
+        "id": "arcorapay-token-support-drift",
+        "description": "Token support and stored merchant configuration evolve independently around invoice snapshots.",
+        "dispatchers": [
+          "setTokenSupport",
+          "registerMerchant",
+          "updatePayoutToken",
+          "_createInvoice",
+          "settleInvoice"
+        ],
+        "levers": [
+          "supportedTokens",
+          "merchant payoutToken",
+          "invoice payoutToken"
+        ],
+        "crossContractSlots": [
+          "supportedTokens",
+          "merchants",
+          "invoices"
+        ],
+        "breaksInvariant": "Policy removal prevents unintended new exposure without corrupting live invoices."
+      },
+      {
+        "id": "arcorapay-inactive-recovery",
+        "description": "Merchant activity and two time windows govern administrative escrow recovery.",
+        "dispatchers": [
+          "deactivateMerchant",
+          "reactivateMerchant",
+          "adminRecoverEscrow"
+        ],
+        "levers": [
+          "active",
+          "claimableAt",
+          "ADMIN_RECOVERY_DELAY",
+          "recovery destination"
+        ],
+        "crossContractSlots": [
+          "merchants",
+          "invoices",
+          "escrows"
+        ],
+        "breaksInvariant": "Recovery occurs only for genuinely inactive merchants after the complete delay and only once."
+      },
+      {
+        "id": "arcorapay-shared-token-solvency",
+        "description": "Multiple invoices and accrued fees share one ERC20 balance.",
+        "dispatchers": [
+          "settleInvoice",
+          "refundInvoice",
+          "claim",
+          "withdrawFees"
+        ],
+        "levers": [
+          "actual received delta",
+          "multiple escrow amounts",
+          "fee balance"
+        ],
+        "crossContractSlots": [
+          "escrows",
+          "protocolFeesAccrued",
+          "gateway token balance"
+        ],
+        "breaksInvariant": "One invoice or fee withdrawal cannot consume tokens backing another live invoice."
+      },
+      {
+        "id": "arcorapay-batch-terminal",
+        "description": "Batch claim or recovery processes multiple terminal transitions under one transaction.",
+        "dispatchers": [
+          "claim",
+          "adminRecoverEscrow"
+        ],
+        "levers": [
+          "duplicate IDs",
+          "invalid tail element",
+          "token callback"
+        ],
+        "crossContractSlots": [
+          "invoices.status",
+          "escrows",
+          "protocolFeesAccrued"
+        ],
+        "breaksInvariant": "Batch failure is atomic and no identifier reaches a terminal state twice."
+      },
+      {
+        "id": "arcorapay-failed-offchain-payment",
+        "description": "Relayer refund evidence marks an unpaid invoice Failed without on-chain escrow.",
+        "dispatchers": [
+          "recordPayerRefund",
+          "settleInvoice"
+        ],
+        "levers": [
+          "relayer assertions",
+          "Created status",
+          "event consumers"
+        ],
+        "crossContractSlots": [
+          "invoices.status"
+        ],
+        "breaksInvariant": "Event-only off-chain refund evidence cannot fabricate or duplicate on-chain custody."
+      }
+    ],
+    "ranking": {
+      "bonuses": {
+        "crossContract": 2,
+        "valueBearing": 3,
+        "terminalTransition": 3,
+        "externalCall": 2,
+        "timeBoundary": 2
+      },
+      "penalties": {
+        "falsePositiveSlot": -3,
+        "viewOnly": -2,
+        "trustedRoleOnly": -1
+      }
+    }
+  },
+  "deployedVsRepo": {
+    "chainId": 5042002,
+    "blockNumber": 58292092,
+    "sourceBound": [
+      "0xEaE914D53B2895c832dA83419a7687eF7D1d0142"
+    ],
+    "sourceDivergent": [
+      "0x07BAC123A682D24d3eC439ce454cA8AC64eAe3A3"
+    ],
+    "proofRecord": "test/vulnerable-repos/Arc/ecosystem-research-2026-08-22/execution/arcorapay-sealed-VD1Yk7/deployment-binding.json"
+  },
+  "eligibleFrontier": {
+    "canonicalSource": [
+      "packages/contracts/src/ArcFXGateway.sol"
+    ],
+    "deploymentBound": [
+      "ArcFXGateway at 0xEaE914D53B2895c832dA83419a7687eF7D1d0142"
+    ],
+    "historicalOnly": [
+      "Retired ArcFXGateway at 0x07BAC123A682D24d3eC439ce454cA8AC64eAe3A3"
+    ]
+  }
+}

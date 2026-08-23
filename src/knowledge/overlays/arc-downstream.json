@@ -1,0 +1,177 @@
+{
+  "schemaVersion": 1,
+  "id": "arc-downstream-integration",
+  "displayName": "Arc downstream product integration",
+  "overlayKind": "downstream-integration",
+  "platformProfileId": "arc",
+  "activation": {
+    "targetKind": "downstream-product",
+    "explicitOptInRequired": true,
+    "forbiddenPrimaryProfileIds": ["arc"],
+    "minimumDistinctEvidenceKinds": 2,
+    "requireAny": [
+      { "kind": "dependency", "values": ["arc-node", "arc-contracts", "@circlefin/arc"] },
+      { "kind": "import", "values": ["ICallFrom", "IMulticall3From", "IMemo", "IPQ"] },
+      { "kind": "symbol", "values": ["CallFrom", "Multicall3From", "Precompiles", "ProtocolConfig"] },
+      { "kind": "configuration", "values": ["Arc chain id", "Arc system-contract address", "Arc precompile address"] },
+      { "kind": "runtime-interface", "values": ["Arc transaction admission", "Arc native fiat token", "Arc consensus parameters"] }
+    ]
+  },
+  "provenance": {
+    "asOf": "2026-08-22",
+    "behaviorClaimPrecedence": "pinned-source",
+    "sources": [
+      { "kind": "pinned-source", "reference": "src/knowledge/protocols/arc.json" },
+      { "kind": "pinned-source", "reference": "test/vulnerable-repos/Arc/arc-node", "pinnedRevision": "acquisition-index" },
+      { "kind": "program-scope", "reference": "https://hackerone.com/circle-bbp?type=team" }
+    ]
+  },
+  "trustBoundaries": [
+    "A downstream product's own contracts, operators, and deployment remain distinct from Arc core system contracts and operators.",
+    "Contract-visible configuration and node-runtime normalization are separate evidence surfaces.",
+    "Transaction admission, EVM execution, precompile execution, and consensus acceptance are separate validation layers.",
+    "Arc program eligibility never transfers automatically to an independently operated downstream product."
+  ],
+  "invariants": [
+    "Caller identity used for authorization or accounting must remain correct across direct, CallFrom, batch, and callback paths.",
+    "A downstream state transition must not rely on an Arc configuration value outside the range actually enforced by the consuming runtime.",
+    "Failure, return-data, and gas semantics assumed for an Arc precompile must match the activated runtime version.",
+    "Native-value and token-value restrictions must cover every route on which the downstream product claims they apply.",
+    "System-contract deployment, proxy initialization, and version assumptions must match the selected Arc network genesis."
+  ],
+  "integrationChecks": [
+    {
+      "id": "ARC-DOWN-001",
+      "title": "CallFrom attribution",
+      "check": "Trace the identity used by every authorization, accounting, signature-domain, and callback decision across direct calls and Arc caller-attribution interfaces.",
+      "surfaces": ["authorization", "accounting", "callbacks"],
+      "hunters": ["access-control", "chain-hunter"],
+      "requiredEvidence": ["downstream-source", "arc-interface"],
+      "falsifiers": ["The downstream path rejects attributed calls.", "Every sensitive decision intentionally uses the same authenticated identity."]
+    },
+    {
+      "id": "ARC-DOWN-002",
+      "title": "Batch failure and value semantics",
+      "check": "Verify atomicity, partial-failure, return-data, repeated-target, and native-value accounting assumptions for every Arc batch entry point the product exposes.",
+      "surfaces": ["batching", "value-flow", "state-ordering"],
+      "hunters": ["accounting-invariants", "reentrancy", "chain-hunter"],
+      "requiredEvidence": ["downstream-source", "arc-interface"],
+      "falsifiers": ["The product makes no security decision from partial results.", "The complete batch is deliberately atomic and locally asserted."]
+    },
+    {
+      "id": "ARC-DOWN-003",
+      "title": "Native-value and denylist coverage",
+      "check": "Map native-value, wrapped/tokenized value, delegated execution, and administrative paths to the exact Arc restriction layer that governs each path.",
+      "surfaces": ["native-value", "token-value", "denylist"],
+      "hunters": ["token-behavior", "access-control", "accounting-invariants"],
+      "requiredEvidence": ["downstream-source", "arc-runtime"],
+      "falsifiers": ["The product does not claim restriction equivalence across these value forms.", "Every reachable value path is covered by an independently verified control."]
+    },
+    {
+      "id": "ARC-DOWN-004",
+      "title": "Precompile lifecycle and decoding",
+      "check": "Bind precompile address, activation, ABI, malformed-input handling, return-data decoding, revert behavior, and gas assumptions to the selected Arc runtime version.",
+      "surfaces": ["precompiles", "decoding", "gas"],
+      "hunters": ["precision-boundaries", "adversarial"],
+      "requiredEvidence": ["downstream-source", "arc-runtime", "deployment-config"],
+      "falsifiers": ["The precompile is not reachable on the selected network.", "The product validates success and exact return shape before state mutation."]
+    },
+    {
+      "id": "ARC-DOWN-005",
+      "title": "Configuration normalization",
+      "check": "Compare contract-stored protocol parameters with node-runtime bounds, defaults, unit conversions, and update timing before relying on them downstream.",
+      "surfaces": ["protocol-config", "runtime-normalization", "timing"],
+      "hunters": ["precision-boundaries", "chain-hunter"],
+      "requiredEvidence": ["downstream-source", "arc-runtime"],
+      "falsifiers": ["The downstream invariant uses the normalized runtime value.", "The product independently constrains the parameter to a stricter valid domain."]
+    },
+    {
+      "id": "ARC-DOWN-006",
+      "title": "Time and finality assumptions",
+      "check": "Validate expiry, auction, oracle, liquidation, and replay windows against Arc's effective block-time and finality behavior rather than a contract field alone.",
+      "surfaces": ["time", "finality", "economic-windows"],
+      "hunters": ["precision-boundaries", "adversarial"],
+      "requiredEvidence": ["downstream-source", "arc-runtime"],
+      "falsifiers": ["The mechanism uses timestamp-independent ordering.", "The configured safety margin covers the pinned runtime bounds."]
+    },
+    {
+      "id": "ARC-DOWN-007",
+      "title": "Memo attribution and ordering",
+      "check": "Treat Arc memo data and events as untrusted metadata unless the downstream source independently binds sender, payload, ordering, and replay domain.",
+      "surfaces": ["memo", "events", "offchain-consumers"],
+      "hunters": ["access-control", "chain-hunter"],
+      "requiredEvidence": ["downstream-source", "arc-interface"],
+      "falsifiers": ["Memo data is never authoritative.", "The consumer verifies an independent authenticated commitment."]
+    },
+    {
+      "id": "ARC-DOWN-008",
+      "title": "Post-quantum input and gas boundaries",
+      "check": "Measure size, parsing, failure, and gas behavior for every product path that delegates validation to Arc post-quantum interfaces.",
+      "surfaces": ["post-quantum", "input-bounds", "gas"],
+      "hunters": ["precision-boundaries", "adversarial"],
+      "requiredEvidence": ["downstream-source", "arc-runtime", "local-reproduction"],
+      "falsifiers": ["Inputs are bounded before the Arc interface call.", "Failure cannot commit downstream state or strand an obligation."]
+    },
+    {
+      "id": "ARC-DOWN-009",
+      "title": "Genesis and proxy identity",
+      "check": "Bind every system-contract address, implementation, admin, initializer state, storage namespace, and interface assumption to the chosen Arc genesis.",
+      "surfaces": ["genesis", "proxy", "system-contracts"],
+      "hunters": ["proxy-upgrade", "access-control"],
+      "requiredEvidence": ["downstream-source", "deployment-config"],
+      "falsifiers": ["The downstream product verifies code identity before use.", "The integration is independent of the system proxy's mutable implementation behavior."]
+    },
+    {
+      "id": "ARC-DOWN-010",
+      "title": "Delegated-account identity",
+      "check": "Review assumptions that classify an address by code presence, EOA status, caller origin, or signature authority under Arc-supported delegated-account behavior.",
+      "surfaces": ["account-abstraction", "identity", "signatures"],
+      "hunters": ["access-control", "adversarial"],
+      "requiredEvidence": ["downstream-source", "arc-runtime"],
+      "falsifiers": ["The product authenticates capabilities rather than address class.", "Delegated-account behavior is unavailable at the pinned activation point."]
+    },
+    {
+      "id": "ARC-DOWN-011",
+      "title": "Fee, gas, and denomination units",
+      "check": "Trace fee, gas, decimal, denomination, rounding, and min/max conversions across Arc configuration, RPC data, and downstream accounting.",
+      "surfaces": ["fees", "gas", "units", "rounding"],
+      "hunters": ["precision-boundaries", "accounting-invariants"],
+      "requiredEvidence": ["downstream-source", "arc-runtime"],
+      "falsifiers": ["All values share an explicitly asserted unit and domain.", "Rounding cannot alter solvency, authorization, or obligation settlement."]
+    },
+    {
+      "id": "ARC-DOWN-012",
+      "title": "Admission-to-consensus differential",
+      "check": "Trace an accepted product operation through Arc transaction admission, EVM execution, block construction, and consensus acceptance; identify validation present in only one layer.",
+      "surfaces": ["admission", "execution", "consensus"],
+      "hunters": ["chain-hunter", "adversarial"],
+      "requiredEvidence": ["downstream-source", "arc-runtime", "local-reproduction"],
+      "falsifiers": ["The relevant invariant is enforced identically at every reachable layer.", "A later layer rejects before any externally observable downstream commitment."]
+    }
+  ],
+  "hunterAssignments": [
+    { "hunter": "access-control", "goal": "Resolve identity and privilege across Arc attribution, memo, proxy, and delegated-account boundaries.", "checkIds": ["ARC-DOWN-001", "ARC-DOWN-007", "ARC-DOWN-009", "ARC-DOWN-010"] },
+    { "hunter": "accounting-invariants", "goal": "Resolve value, fee, and unit invariants across batches and native/token routes.", "checkIds": ["ARC-DOWN-002", "ARC-DOWN-003", "ARC-DOWN-011"] },
+    { "hunter": "precision-boundaries", "goal": "Resolve configuration, time, precompile, post-quantum, fee, and gas boundaries.", "checkIds": ["ARC-DOWN-004", "ARC-DOWN-005", "ARC-DOWN-006", "ARC-DOWN-008", "ARC-DOWN-011"] },
+    { "hunter": "proxy-upgrade", "goal": "Bind system proxy and initializer assumptions to the chosen genesis and code identities.", "checkIds": ["ARC-DOWN-009"] },
+    { "hunter": "reentrancy", "goal": "Review callback and partial-batch state ordering where Arc composition exposes an external call boundary.", "checkIds": ["ARC-DOWN-002"] },
+    { "hunter": "token-behavior", "goal": "Separate native-value restrictions from token and wrapped-value behavior.", "checkIds": ["ARC-DOWN-003"] },
+    { "hunter": "chain-hunter", "goal": "Compose only source-supported cross-layer paths from attribution through runtime and consensus.", "checkIds": ["ARC-DOWN-001", "ARC-DOWN-002", "ARC-DOWN-005", "ARC-DOWN-007", "ARC-DOWN-012"] },
+    { "hunter": "adversarial", "goal": "Test sequencing and boundary differentials without assuming Arc-core behavior is itself a downstream defect.", "checkIds": ["ARC-DOWN-004", "ARC-DOWN-006", "ARC-DOWN-008", "ARC-DOWN-010", "ARC-DOWN-012"] }
+  ],
+  "compositionPaths": [
+    { "id": "ARC-DOWN-C01", "stages": ["caller attribution", "batch dispatch", "callback", "authorization or accounting"], "invariant": "The authenticated actor and charged actor remain intentionally identical or explicitly separated.", "requiredEvidence": ["downstream entry point", "Arc interface", "post-callback state"] },
+    { "id": "ARC-DOWN-C02", "stages": ["value representation", "restriction layer", "downstream settlement"], "invariant": "No value route bypasses the restriction claimed by the product.", "requiredEvidence": ["all value routes", "Arc runtime enforcement", "settlement invariant"] },
+    { "id": "ARC-DOWN-C03", "stages": ["contract configuration", "runtime normalization", "time-sensitive downstream action"], "invariant": "Economic safety uses the effective runtime domain.", "requiredEvidence": ["stored value", "normalization path", "downstream threshold"] },
+    { "id": "ARC-DOWN-C04", "stages": ["precompile input", "runtime result", "decoder", "state mutation"], "invariant": "Malformed, unavailable, or ambiguous results cannot commit trusted state.", "requiredEvidence": ["activation identity", "result semantics", "mutation guard"] },
+    { "id": "ARC-DOWN-C05", "stages": ["network genesis", "system proxy", "interface assumption", "product operation"], "invariant": "The product binds to the intended system implementation and initialized state.", "requiredEvidence": ["genesis allocation", "implementation identity", "downstream dependency"] }
+  ],
+  "falsePositiveControls": [
+    "Do not report an Arc-core behavior as a downstream product defect without a reachable downstream reliance and impact.",
+    "Do not infer a runtime failure from a contract-stored out-of-range value when the pinned consumer normalizes or rejects it.",
+    "Do not treat an Arc operator-only action as an external downstream path without an independently reachable privilege transition.",
+    "Do not inherit Arc bounty eligibility, severity, deployment, or affected-version claims into the downstream target.",
+    "Do not treat documentation or a profile statement as stronger than pinned source, deployment configuration, or local executable evidence."
+  ]
+}
+

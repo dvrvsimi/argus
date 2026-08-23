@@ -10,6 +10,7 @@
   "scripts": {
     "build": "tsc",
     "start": "tsx src/cli.ts",
+    "research:watchman": "tsx scripts/research-watchman.ts",
     "start:legacy": "tsx src/orchestrator-v2.ts",
     "mcp": "tsx src/mcp/server.ts",
     "dev": "tsx watch src/cli.ts",

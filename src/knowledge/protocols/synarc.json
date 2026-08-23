@@ -1,0 +1,992 @@
+{
+  "id": "synarc",
+  "displayName": "SynArc",
+  "type": "governance-treasury",
+  "_provenance": {
+    "repository": "https://github.com/kellycryptos/SynArc",
+    "pinnedCommit": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+    "acquiredAt": "2026-08-22",
+    "bindingRecord": "test/vulnerable-repos/Arc/ecosystem-research-2026-08-22/execution/synarc-sealed-hOhJXq/deployment-binding.json",
+    "profileBoundary": "Current checkout behavior and exact source-bound deployments only; divergent governor and older treasury deployments are not treated as matching source."
+  },
+  "fingerprint": {
+    "deps": [
+      "@openzeppelin/contracts/token/ERC20/extensions/ERC20Votes.sol"
+    ],
+    "dirs": [
+      "contracts"
+    ],
+    "symbolGroups": [
+      [
+        "largewithdrawalvotingthreshold",
+        "milestoneapprovedweight",
+        "withdrawmilestone",
+        "synarctreasury",
+        "syncbalance",
+        "executewithdrawal"
+      ],
+      [
+        "submitdaoproposal",
+        "fundcampaign",
+        "executeyieldstrategy",
+        "maxrebalanceamount",
+        "queuewithdrawal",
+        "registeronregistry"
+      ]
+    ],
+    "testKeywordGroups": [
+      [
+        "milestone",
+        "governance",
+        "withdrawal"
+      ]
+    ]
+  },
+  "trustModel": "Token ownership can mint voting power; the governor controls treasury withdrawals; the treasury owner can replace the governor, agent, delay, and pause state; the agent owner appoints an executor that can submit proposals and invoke approved strategy targets. Treat these roles as trusted only for explicitly authorized policy choices, not as evidence that accounting, voting, timelock, or lifecycle invariants may be violated.",
+  "invariants": [
+    "Every governance vote weight is taken from one immutable snapshot block and can be counted at most once per voter and proposal.",
+    "A proposal cannot execute unless its applicable approval rule, voting window, and execution delay all hold at execution time.",
+    "Large-withdrawal policy parameters must be initialized to meaningful values and must remain reachable through the governance mechanism that is supposed to change them.",
+    "Treasury internal balances plus amounts reserved by live queued withdrawals must reconcile to actual token balances, modulo explicitly identified direct transfers.",
+    "Calling balance synchronization cannot make already-reserved funds newly spendable.",
+    "A queued withdrawal can reach exactly one terminal state, executed or canceled, and cancellation restores accounting exactly once.",
+    "A configured withdrawal delay applies to every path described as delayed; an uninitialized value must not silently collapse the delay.",
+    "Crowdfund milestone amounts sum to the campaign goal and successful withdrawals cannot exceed the campaign's received token balance.",
+    "Milestone approval weight represents the intended contributor set and cannot be frozen from a materially smaller funding snapshot if policy expects final-funding consent.",
+    "After a successful overfunded campaign, every contributed token is either withdrawable under an explicit rule or refundable; no surplus is permanently orphaned.",
+    "A failed campaign refund reduces each contributor's refundable balance exactly once without affecting another contributor.",
+    "Agent per-operation limits, pause state, and caller authorization cover every external-value path, including low-level strategy calls and token approvals.",
+    "Token approvals created for a campaign or strategy do not leave unintended reusable allowance after the intended operation.",
+    "Current-checkout conclusions about a deployment require an exact runtime binding; repository similarity alone cannot establish affected deployment."
+  ],
+  "historicalExploitClasses": [],
+  "notABug": [
+    "A result that requires the token owner, treasury owner, governor, or agent owner/executor to deliberately violate an explicitly granted administrative policy is not an external exploit unless an unprivileged path acquires or bypasses that authority.",
+    "Permissionless execution of a mature queued withdrawal is intentional when the recipient, amount, token, and delay were already fixed by an authorized queue action.",
+    "Repository-only behavior in SynArcGovernor or the older treasury address is not proof of deployed impact because those runtimes diverge from this checkout.",
+    "Loss or accounting drift that exists only for an administrator-selected non-standard token requires evidence that the token is supported in the affected deployment or that the behavior also applies to the declared Arc stablecoins."
+  ],
+  "priorAuditCorpus": {
+    "status": "unknown",
+    "asOf": "2026-08-22",
+    "limitation": "No third-party audit report was present in the pinned checkout, and no claim of exhaustive public-audit discovery is made.",
+    "sourcesChecked": [
+      {
+        "reference": "https://github.com/kellycryptos/SynArc/tree/ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "result": "Pinned repository inventory contained no audit-report artifact and no SECURITY.md file."
+      }
+    ]
+  },
+  "knownIssueClaims": [],
+  "intendedDesignClaims": [
+    {
+      "id": "SYNARC-ID-001",
+      "title": "Previous-block governance snapshots",
+      "claim": "Proposal voting power is read at the block immediately preceding proposal creation.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/SynArcGovernor.sol",
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+      },
+      "affectedSurfaces": [
+        "governance-voting"
+      ],
+      "auditTreatment": "Verify snapshot consistency and one-vote accounting; do not infer quorum or majority guarantees beyond the implemented state transition.",
+      "verifyAgainst": [
+        "propose",
+        "_castVoteWithReason",
+        "state"
+      ]
+    },
+    {
+      "id": "SYNARC-ID-002",
+      "title": "Queued treasury reservation",
+      "claim": "Queued treasury withdrawals reduce the internal token balance when queued and restore it only when canceled.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/SynArcTreasury.sol",
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+      },
+      "affectedSurfaces": [
+        "treasury-accounting",
+        "withdrawal-lifecycle"
+      ],
+      "auditTreatment": "Treat queued amounts as reserved liabilities and test every function that can change internal or actual balances while a queue entry is live.",
+      "verifyAgainst": [
+        "withdrawUSDC",
+        "withdrawEURC",
+        "withdraw",
+        "cancelWithdrawal",
+        "syncBalance"
+      ]
+    },
+    {
+      "id": "SYNARC-ID-003",
+      "title": "Milestone budget equals goal",
+      "claim": "Campaign construction requires the sum of milestone amounts to equal the declared funding goal.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/SynArcCrowdfund.sol",
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+      },
+      "affectedSurfaces": [
+        "crowdfund-accounting"
+      ],
+      "auditTreatment": "Verify that goal equality also yields full disposition of actual contributions, including overfunding and non-standard transfer behavior.",
+      "verifyAgainst": [
+        "constructor",
+        "contribute",
+        "withdrawMilestone",
+        "claimRefund"
+      ]
+    },
+    {
+      "id": "SYNARC-ID-004",
+      "title": "Agent operation ceiling",
+      "claim": "Proposal, campaign, and strategy operations initiated through SynArcAgent are individually bounded by maxRebalanceAmount when value is nonzero.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/SynArcAgent.sol",
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+      },
+      "affectedSurfaces": [
+        "agent-execution"
+      ],
+      "auditTreatment": "Check all value paths and repeated-call composition; a per-call ceiling is not a cumulative exposure limit.",
+      "verifyAgainst": [
+        "submitDAOProposal",
+        "fundCampaign",
+        "executeYieldStrategy"
+      ]
+    },
+    {
+      "id": "SYNARC-ID-005",
+      "title": "Agent withdrawal delay",
+      "claim": "SynArcAgent fixes its queued-withdrawal delay at one day.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/SynArcAgent.sol",
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+      },
+      "affectedSurfaces": [
+        "agent-withdrawals"
+      ],
+      "auditTreatment": "Verify timestamp boundaries and terminal-state exclusivity without treating owner authority as an external path.",
+      "verifyAgainst": [
+        "queueWithdrawal",
+        "executeWithdrawal",
+        "cancelWithdrawal"
+      ]
+    }
+  ],
+  "auditorHeuristics": [
+    "Build a conservation table for actual USDC/EURC, internal available balances, and every live queued liability before evaluating a withdrawal sequence.",
+    "Separate current-checkout governance behavior from deployed-governor behavior; the pinned governor address is source-divergent.",
+    "For crowdfunding, evaluate contribution, approval, later contribution, withdrawal, refund, and overfunding in different temporal orders.",
+    "Trace governance configuration setters to a real self-call mechanism instead of assuming address(this)-gated methods are reachable.",
+    "Treat agent low-level calls as a trusted-executor surface, then look for effects that remain exploitable by an untrusted counterparty after the authorized call returns.",
+    "Measure token balances before and after transfers when the candidate depends on exact received amounts."
+  ],
+  "entryPoints": [
+    "SynArcGovernor.propose",
+    "SynArcGovernor.castVote",
+    "SynArcGovernor.execute",
+    "SynArcTreasury.depositUSDC",
+    "SynArcTreasury.depositEURC",
+    "SynArcTreasury.withdraw",
+    "SynArcTreasury.executeWithdrawal",
+    "SynArcTreasury.cancelWithdrawal",
+    "SynArcTreasury.syncBalance",
+    "SynArcCrowdfund.contribute",
+    "SynArcCrowdfund.approveMilestone",
+    "SynArcCrowdfund.withdrawMilestone",
+    "SynArcCrowdfund.claimRefund",
+    "SynArcAgent.fundCampaign",
+    "SynArcAgent.executeYieldStrategy"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "contracts/SynArcGovernor.sol",
+      "functions": [
+        "setLargeWithdrawalThreshold",
+        "setLargeWithdrawalVotingThreshold",
+        "propose",
+        "_castVoteWithReason",
+        "execute",
+        "state"
+      ],
+      "vulnerabilities": [
+        "uninitialized governance parameters",
+        "unreachable configuration",
+        "incorrect vote denominator",
+        "zero-duration and boundary-state transitions",
+        "execution without the intended approval threshold"
+      ],
+      "surface": "governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/SynArcTreasury.sol",
+      "functions": [
+        "withdrawUSDC",
+        "withdrawEURC",
+        "withdraw",
+        "executeWithdrawal",
+        "cancelWithdrawal",
+        "syncBalance"
+      ],
+      "vulnerabilities": [
+        "reserved-balance resurrection",
+        "zero-delay queue execution",
+        "double reservation",
+        "actual-versus-internal balance divergence",
+        "terminal-state accounting mismatch"
+      ],
+      "surface": "treasury",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/SynArcCrowdfund.sol",
+      "functions": [
+        "contribute",
+        "approveMilestone",
+        "withdrawMilestone",
+        "claimRefund"
+      ],
+      "vulnerabilities": [
+        "approval snapshot drift",
+        "overfunded surplus lock",
+        "fee-on-transfer misaccounting",
+        "funding and voting boundary races",
+        "incomplete terminal disposition"
+      ],
+      "surface": "crowdfund",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/SynArcAgent.sol",
+      "functions": [
+        "submitDAOProposal",
+        "fundCampaign",
+        "executeYieldStrategy",
+        "queueWithdrawal",
+        "executeWithdrawal"
+      ],
+      "vulnerabilities": [
+        "residual token approval",
+        "repeated-call exposure beyond a per-call limit",
+        "untrusted target post-call capability",
+        "queue oversubscription",
+        "authorization and pause asymmetry"
+      ],
+      "surface": "agent",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/SynArcToken.sol",
+      "functions": [
+        "mint",
+        "_update",
+        "delegate",
+        "delegateBySig"
+      ],
+      "vulnerabilities": [
+        "mint authority affecting future governance snapshots",
+        "delegation checkpoint edge cases",
+        "supply and quorum assumption drift"
+      ],
+      "surface": "governance-token",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "Proposal to treasury disposition",
+      "path": "SynArcGovernor.propose -> _castVoteWithReason -> state -> execute -> SynArcTreasury.withdraw -> executeWithdrawal",
+      "check": "Trace snapshot weight, approval rule, execution delay, treasury reservation, configured withdrawal delay, and final transfer as one state machine.",
+      "surface": "governance-treasury"
+    },
+    {
+      "name": "Large-withdrawal policy update",
+      "path": "proposal creation -> governance execution capability -> setLargeWithdrawalThreshold / setLargeWithdrawalVotingThreshold -> state",
+      "check": "Prove the self-call-gated setters are reachable through an implemented execution path and that defaults cannot authorize an unintended rule.",
+      "surface": "governance"
+    },
+    {
+      "name": "Queued reserve reconciliation",
+      "path": "depositUSDC/depositEURC -> withdraw* queue -> syncBalance -> second withdrawal -> execute/cancel",
+      "check": "Keep available balance, actual balance, and queued liability separate across every ordering.",
+      "surface": "treasury-accounting"
+    },
+    {
+      "name": "Instant-recipient branch",
+      "path": "SynArcGovernor.execute -> SynArcTreasury.withdraw -> recipient equals owner or agentAddress -> immediate transfer",
+      "check": "Verify policy and impact of bypassing the queued path for privileged recipient identities.",
+      "surface": "treasury"
+    },
+    {
+      "name": "Early milestone approval",
+      "path": "initial contribute -> approveMilestone -> later contributions -> goal reached -> withdrawMilestone",
+      "check": "Determine whether an approval formed against an early funding denominator remains valid after the contributor set and total raised change.",
+      "surface": "crowdfund-governance"
+    },
+    {
+      "name": "Overfunded campaign disposition",
+      "path": "contribute beyond goal -> approve milestones -> withdraw all milestone amounts -> residual balance",
+      "check": "Account for every token after all reachable terminal actions.",
+      "surface": "crowdfund-accounting"
+    },
+    {
+      "name": "Failed campaign refunds",
+      "path": "contribute -> deadline -> claimRefund -> repeated refund / other contributor refund",
+      "check": "Verify exact once-only refunds and distinguish cosmetic counters from value accounting.",
+      "surface": "crowdfund-accounting"
+    },
+    {
+      "name": "Agent campaign allowance",
+      "path": "fundCampaign -> token approve -> campaign contribute -> post-call allowance",
+      "check": "Verify exact token consumption and whether a selected campaign retains capability beyond the authorized amount.",
+      "surface": "agent"
+    },
+    {
+      "name": "Agent strategy composition",
+      "path": "executeYieldStrategy -> token approve -> arbitrary target call -> callback/token pull -> later call",
+      "check": "Separate trusted executor choice from any persistent allowance, callback, or balance effect usable by an untrusted target.",
+      "surface": "agent"
+    },
+    {
+      "name": "Mint to governance snapshot",
+      "path": "SynArcToken.mint/delegate -> proposal snapshot -> castVote -> treasury execution",
+      "check": "Confirm the snapshot blocks same-proposal post-creation minting while documenting the owner-controlled future-vote trust assumption.",
+      "surface": "governance-token"
+    }
+  ],
+  "specificChecks": [
+    {
+      "check": "Read the initialized values and all write paths for executionDelay, largeWithdrawalThreshold, and largeWithdrawalVotingThreshold before evaluating proposal state.",
+      "surface": "governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Trace whether any implemented execution path can make msg.sender equal to the governor contract for its configuration setters.",
+      "surface": "governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Evaluate for, against, and abstain combinations separately for normal and large withdrawals; include zero and equality boundaries.",
+      "surface": "governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Evaluate votingDuration equal to zero and executionDelay equal to zero without assuming deployment configuration.",
+      "surface": "governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For every live queued withdrawal, compute actualBalance - queuedLiabilities and compare it with the internal available balance before and after syncBalance.",
+      "surface": "treasury-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Test queue, synchronize, queue again, instant privileged withdrawal, execute, and cancel orderings with exact conservation assertions.",
+      "surface": "treasury-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Confirm the deployment's withdrawalDelay value before attributing runtime timelock impact; the checkout constructor does not by itself prove deployment state.",
+      "surface": "treasury",
+      "evidenceClass": "config"
+    },
+    {
+      "check": "Measure token balance deltas for deposits and compare them to credited internal amounts.",
+      "surface": "treasury-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Compare milestone approval weight with totalRaised at vote time, at approval time, and when goal becomes reachable.",
+      "surface": "crowdfund-governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Prove disposition of totalRaised - goal when contributions can exceed the goal.",
+      "surface": "crowdfund-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Check whether every milestone may be approved before the goal is met and whether that matches the intended contributor-consent model.",
+      "surface": "crowdfund-governance",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Treat totalContributors after refunds as analytics unless it gates a security-sensitive decision.",
+      "surface": "crowdfund-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Compare requested and received amounts for campaign contributions and treasury deposits under the exact supported tokens.",
+      "surface": "token-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Inspect allowance before and after agent campaign and strategy calls; verify zero-to-nonzero approval behavior for the deployed token implementation.",
+      "surface": "agent",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Do not treat maxRebalanceAmount as cumulative; explicitly test repeated operations and parallel allowances.",
+      "surface": "agent",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Bind every deployment-specific conclusion to deployment-binding.json and reject governor or older-treasury runtime claims from this checkout.",
+      "surface": "deployment-provenance",
+      "evidenceClass": "config"
+    },
+    {
+      "check": "Check zero-address constructor and setter inputs only where a reachable deployment or unprivileged caller can create material impact.",
+      "surface": "configuration",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Check pause asymmetry: queued treasury cancellations remain available while paused, but executions and most agent cancellation paths do not.",
+      "surface": "lifecycle",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "criticalBugPatterns": [
+    {
+      "pattern": "Default policy parameter becomes permissive",
+      "whyCritical": "A zero-initialized threshold or delay can silently select an approval or execution rule that differs from the documented security model.",
+      "attackerGoal": "Reach a value-moving state with less approval or delay than stakeholders expect.",
+      "mustTrace": [
+        "constructor/default state",
+        "all setters",
+        "setter reachability",
+        "state decision",
+        "value transfer"
+      ],
+      "skepticalChecks": [
+        "Read runtime storage before claiming deployed impact.",
+        "Separate governance trust from a policy rule that cannot be configured."
+      ]
+    },
+    {
+      "pattern": "Reserved balance reclassified as free balance",
+      "whyCritical": "A synchronizer that compares actual holdings only to available accounting can count live liabilities twice.",
+      "attackerGoal": "Cause overcommitment, queue insolvency, or preferential withdrawal from funds reserved for another recipient.",
+      "mustTrace": [
+        "queue reservation",
+        "syncBalance",
+        "second reservation or instant withdrawal",
+        "both terminal paths"
+      ]
+    },
+    {
+      "pattern": "Approval freezes against an early denominator",
+      "whyCritical": "An irreversible approval formed before later funding may not represent the contributors whose funds ultimately become withdrawable.",
+      "attackerGoal": "Preapprove fund release using a temporarily dominant early contribution.",
+      "mustTrace": [
+        "early contribution",
+        "milestone vote",
+        "later contribution",
+        "goal transition",
+        "withdrawal"
+      ]
+    },
+    {
+      "pattern": "Successful overfunding has no terminal recipient",
+      "whyCritical": "Milestones bounded by the goal cannot dispose of contributions above the goal when refunds are disabled for successful campaigns.",
+      "attackerGoal": "Demonstrate permanent user-fund lock under ordinary contribution behavior.",
+      "mustTrace": [
+        "unbounded contribution",
+        "goal and milestone totals",
+        "all withdrawal paths",
+        "refund condition"
+      ]
+    },
+    {
+      "pattern": "Per-call ceiling mistaken for total exposure",
+      "whyCritical": "Repeated authorized calls or retained allowances can exceed the apparent operation limit.",
+      "attackerGoal": "Compose individually valid actions into larger persistent exposure.",
+      "mustTrace": [
+        "limit check",
+        "repeated calls",
+        "allowance after call",
+        "target-controlled token pull"
+      ]
+    },
+    {
+      "pattern": "Exact-amount accounting with non-exact transfer semantics",
+      "whyCritical": "Crediting the requested amount instead of the received amount can make deposits, refunds, or queued liabilities insolvent.",
+      "attackerGoal": "Create accounting credit greater than assets received.",
+      "skepticalChecks": [
+        "Confirm affected tokens are supported in the exact deployment.",
+        "Do not extrapolate from arbitrary administrator-selected tokens without reachability."
+      ]
+    },
+    {
+      "pattern": "Configuration method is self-only but no self-call dispatcher exists",
+      "whyCritical": "A security parameter may be permanently stuck at its default despite appearing governable.",
+      "attackerGoal": "Rely on a permanently permissive default to satisfy a value-moving proposal rule.",
+      "mustTrace": [
+        "self-only guard",
+        "all external call sites",
+        "proposal execution semantics"
+      ]
+    },
+    {
+      "pattern": "State terminality differs across pause boundaries",
+      "whyCritical": "Pausing can strand a queue or prevent the only safe terminal transition while another value path remains available.",
+      "attackerGoal": "Create a live liability that cannot be safely resolved during an incident.",
+      "mustTrace": [
+        "pause authority",
+        "queue",
+        "execute",
+        "cancel"
+      ]
+    },
+    {
+      "pattern": "Snapshot protects vote weight but not proposal policy",
+      "whyCritical": "A vote snapshot can be correct while thresholds or decision parameters are read from mutable global state later.",
+      "attackerGoal": "Change the rule applied to an already-created proposal.",
+      "mustTrace": [
+        "proposal fields",
+        "global thresholds",
+        "setter timing",
+        "state evaluation"
+      ]
+    },
+    {
+      "pattern": "Privileged recipient branch bypasses the general timelock",
+      "whyCritical": "Recipient identity, rather than proposal class, can choose immediate transfer semantics.",
+      "attackerGoal": "Route a governance-approved transfer through an identity with weaker delay guarantees.",
+      "skepticalChecks": [
+        "Treat deliberate governance and owner behavior as trusted unless privilege is bypassed.",
+        "Still verify the branch matches explicit policy and emitted evidence."
+      ]
+    },
+    {
+      "pattern": "Current source is projected onto a divergent deployment",
+      "whyCritical": "A valid repository finding can become a false deployed claim when runtime identity differs.",
+      "attackerGoal": "Not applicable; this is an evidence-integrity failure to prevent.",
+      "mustTrace": [
+        "commit",
+        "compiler settings",
+        "runtime binding",
+        "address"
+      ]
+    },
+    {
+      "pattern": "Approval or strategy target retains post-call capability",
+      "whyCritical": "An authorized one-time action can create a capability that survives the guarded call.",
+      "attackerGoal": "Use residual allowance or callback-controlled state after the executor's intended operation.",
+      "mustTrace": [
+        "approve",
+        "target call",
+        "allowance consumption",
+        "later transferFrom"
+      ]
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "access-control",
+      "goal": "Prove every owner, governor, executor, and self-call boundary, including whether configuration-only self calls are actually reachable.",
+      "playbookInputs": [
+        "SYNARC-ID-001",
+        "SYNARC-ID-002",
+        "Proposal to treasury disposition",
+        "Large-withdrawal policy update"
+      ],
+      "passes": [
+        "role graph and setter reachability",
+        "privileged-recipient branch",
+        "pause and terminal-state authority"
+      ]
+    },
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Reconcile actual assets, internal available balances, queued liabilities, campaign contributions, milestone payouts, and refunds across all orderings.",
+      "playbookInputs": [
+        "SYNARC-ID-002",
+        "SYNARC-ID-003",
+        "Queued reserve reconciliation",
+        "Overfunded campaign disposition"
+      ],
+      "passes": [
+        "treasury conservation",
+        "crowdfund terminal disposition",
+        "non-exact token transfer behavior"
+      ]
+    },
+    {
+      "hunter": "precision-boundaries",
+      "goal": "Exercise timestamp, percentage, equality, zero, and overfunding boundaries in governance, queues, milestones, and refunds.",
+      "playbookInputs": [
+        "Large-withdrawal policy update",
+        "Early milestone approval",
+        "Failed campaign refunds"
+      ],
+      "passes": [
+        "greater-than versus equality",
+        "zero-duration and zero-delay",
+        "vote percentage arithmetic"
+      ]
+    },
+    {
+      "hunter": "chain-hunter",
+      "goal": "Compose governance, treasury, crowdfunding, token, and agent paths rather than reviewing each contract in isolation.",
+      "playbookInputs": [
+        "Proposal to treasury disposition",
+        "Queued reserve reconciliation",
+        "Early milestone approval",
+        "Agent strategy composition",
+        "Mint to governance snapshot"
+      ],
+      "passes": [
+        "governance-to-value path",
+        "reserve resurrection sequence",
+        "early-vote-to-late-funding sequence"
+      ]
+    },
+    {
+      "hunter": "reentrancy",
+      "goal": "Check external token and arbitrary strategy calls for cross-function state exposure, residual approvals, and callback effects despite local nonReentrant guards.",
+      "playbookInputs": [
+        "Agent campaign allowance",
+        "Agent strategy composition",
+        "Queued reserve reconciliation"
+      ],
+      "passes": [
+        "checks-effects-interactions",
+        "cross-contract callback",
+        "post-call capability"
+      ]
+    },
+    {
+      "hunter": "slot-graph",
+      "goal": "Prioritize state transitions connecting proposal thresholds, available balances, queued liabilities, milestone approvals, contributions, and allowances.",
+      "playbookInputs": [
+        "largeWithdrawalThreshold",
+        "largeWithdrawalVotingThreshold",
+        "usdcBalance",
+        "eurcBalance",
+        "queuedWithdrawals",
+        "milestoneApprovedWeight",
+        "totalRaised"
+      ],
+      "passes": [
+        "write-read pair ranking",
+        "cross-contract value-slot composition"
+      ]
+    },
+    {
+      "hunter": "adversarial",
+      "goal": "Challenge each apparent mitigation with temporal and cross-contract sequences, while separating trusted-role policy from externally reachable impact.",
+      "playbookInputs": [
+        "Default policy parameter becomes permissive",
+        "Reserved balance reclassified as free balance",
+        "Approval freezes against an early denominator",
+        "Successful overfunding has no terminal recipient"
+      ],
+      "passes": [
+        "attacker reachability",
+        "mitigation search",
+        "deployment binding and impact ceiling"
+      ]
+    }
+  ],
+  "compositeAttackProfile": {
+    "valueBearingSlots": [
+      "usdcBalance",
+      "eurcBalance",
+      "queuedWithdrawals",
+      "withdrawalCount",
+      "withdrawalDelay",
+      "totalRaised",
+      "contributions",
+      "milestoneApprovedWeight",
+      "milestones",
+      "largeWithdrawalThreshold",
+      "largeWithdrawalVotingThreshold",
+      "proposals",
+      "hasVoted",
+      "maxRebalanceAmount"
+    ],
+    "falsePositiveSlots": [
+      "title",
+      "description",
+      "category",
+      "frameworkModel",
+      "transactions",
+      "totalContributors"
+    ],
+    "transientLockSlots": [],
+    "callbackInterfaceMethods": [
+      "safeTransfer",
+      "safeTransferFrom",
+      "approve",
+      "call",
+      "contribute",
+      "withdraw"
+    ],
+    "dispatcherFunctions": [
+      "execute",
+      "withdraw",
+      "executeWithdrawal",
+      "approveMilestone",
+      "withdrawMilestone",
+      "executeYieldStrategy"
+    ],
+    "snapshotBoundFunctions": [
+      "propose",
+      "_castVoteWithReason",
+      "state",
+      "approveMilestone"
+    ],
+    "highLeverageInvariants": [
+      {
+        "slot": "queuedWithdrawals",
+        "field": "amount",
+        "claim": "Actual token holdings cover live queued amounts plus internal available balance."
+      },
+      {
+        "slot": "milestoneApprovedWeight",
+        "claim": "Approval weight is evaluated against the contributor/funding population intended by policy."
+      },
+      {
+        "slot": "proposals",
+        "field": "forVotes/againstVotes",
+        "claim": "Execution applies an initialized and reachable approval rule."
+      },
+      {
+        "slot": "totalRaised",
+        "claim": "Every contributed token has a reachable terminal disposition."
+      },
+      {
+        "slot": "maxRebalanceAmount",
+        "claim": "The limit bounds the exposure it is represented to bound, including persistent allowances and repeated calls."
+      }
+    ],
+    "compositeChains": [
+      {
+        "id": "synarc-governance-treasury",
+        "description": "Proposal approval and execution reaches a treasury reservation or immediate transfer.",
+        "dispatchers": [
+          "propose",
+          "castVote",
+          "execute",
+          "withdraw"
+        ],
+        "levers": [
+          "snapshotBlock",
+          "largeWithdrawalThreshold",
+          "largeWithdrawalVotingThreshold",
+          "executionDelay",
+          "agentAddress"
+        ],
+        "crossContractSlots": [
+          "proposals",
+          "hasVoted",
+          "usdcBalance",
+          "queuedWithdrawals"
+        ],
+        "breaksInvariant": "Only a correctly approved and delayed proposal can dispose of treasury value."
+      },
+      {
+        "id": "synarc-reserve-sync",
+        "description": "A queued liability remains in actual holdings while synchronization can change available accounting.",
+        "dispatchers": [
+          "withdrawUSDC",
+          "withdrawEURC",
+          "syncBalance",
+          "executeWithdrawal",
+          "cancelWithdrawal"
+        ],
+        "levers": [
+          "actual token balance",
+          "internal available balance",
+          "live queue amount"
+        ],
+        "crossContractSlots": [
+          "usdcBalance",
+          "eurcBalance",
+          "queuedWithdrawals"
+        ],
+        "breaksInvariant": "Reserved assets cannot be counted again as freely available."
+      },
+      {
+        "id": "synarc-early-milestone-vote",
+        "description": "Milestone approval may be established before later contributions change the funding population.",
+        "dispatchers": [
+          "contribute",
+          "approveMilestone",
+          "withdrawMilestone"
+        ],
+        "levers": [
+          "contribution timing",
+          "approval threshold",
+          "goal transition"
+        ],
+        "crossContractSlots": [
+          "contributions",
+          "totalRaised",
+          "milestoneApprovedWeight",
+          "milestones"
+        ],
+        "breaksInvariant": "Milestone release reflects the intended contributor majority."
+      },
+      {
+        "id": "synarc-overfunded-terminal",
+        "description": "Contributions above the fixed milestone budget survive every successful-campaign payout.",
+        "dispatchers": [
+          "contribute",
+          "withdrawMilestone",
+          "claimRefund"
+        ],
+        "levers": [
+          "uncapped totalRaised",
+          "fixed goal",
+          "refund success condition"
+        ],
+        "crossContractSlots": [
+          "totalRaised",
+          "contributions",
+          "milestones"
+        ],
+        "breaksInvariant": "All contributed value has a terminal owner or refund path."
+      },
+      {
+        "id": "synarc-agent-allowance",
+        "description": "An authorized agent action creates an allowance and transfers control to a selected target.",
+        "dispatchers": [
+          "fundCampaign",
+          "executeYieldStrategy"
+        ],
+        "levers": [
+          "maxRebalanceAmount",
+          "target-controlled consumption",
+          "residual allowance"
+        ],
+        "crossContractSlots": [
+          "maxRebalanceAmount",
+          "token allowance",
+          "agent token balance"
+        ],
+        "breaksInvariant": "A bounded operation cannot leave a larger or persistent target capability."
+      },
+      {
+        "id": "synarc-mint-vote-execute",
+        "description": "Token ownership affects future vote snapshots that control treasury execution.",
+        "dispatchers": [
+          "mint",
+          "delegate",
+          "propose",
+          "castVote",
+          "execute"
+        ],
+        "levers": [
+          "mint authority",
+          "delegation timing",
+          "snapshotBlock"
+        ],
+        "crossContractSlots": [
+          "vote checkpoints",
+          "proposals",
+          "treasury balances"
+        ],
+        "breaksInvariant": "Governance impact matches the declared token-owner trust model and snapshot semantics."
+      },
+      {
+        "id": "synarc-pause-queue-lifecycle",
+        "description": "Pause state affects queue creation, execution, and cancellation differently across treasury and agent contracts.",
+        "dispatchers": [
+          "pause",
+          "queueWithdrawal",
+          "executeWithdrawal",
+          "cancelWithdrawal"
+        ],
+        "levers": [
+          "pause authority",
+          "maturity timestamp",
+          "terminal state"
+        ],
+        "crossContractSlots": [
+          "paused",
+          "queuedWithdrawals"
+        ],
+        "breaksInvariant": "Incident response leaves a safe terminal action for every live liability."
+      },
+      {
+        "id": "synarc-source-deployment-boundary",
+        "description": "Repository logic and deployed runtime identity must remain distinct per address.",
+        "dispatchers": [
+          "compile",
+          "normalize runtime",
+          "bind address"
+        ],
+        "levers": [
+          "commit",
+          "compiler",
+          "metadata",
+          "immutables"
+        ],
+        "crossContractSlots": [
+          "deployment identity",
+          "source identity"
+        ],
+        "breaksInvariant": "No deployment-specific finding is promoted from divergent source."
+      }
+    ],
+    "ranking": {
+      "bonuses": {
+        "crossContract": 2,
+        "valueBearing": 3,
+        "snapshotBoundary": 2,
+        "externalCall": 2
+      },
+      "penalties": {
+        "falsePositiveSlot": -3,
+        "viewOnly": -2
+      }
+    }
+  },
+  "deployedVsRepo": {
+    "chainId": 5042002,
+    "blockNumber": 58292092,
+    "sourceBound": [
+      "0xBd0C6b83DaBF2c04Ab762C262ea0B036d2D1368e",
+      "0xd5374DFC4B01F60115A52Df027704062506b3030",
+      "0xE6bAC65d7f060B805B8dd6f1c4DBfa6571905f28"
+    ],
+    "sourceDivergent": [
+      "0xFE0F6bF45D363d34CD5fC1781594a7471736dC18",
+      "0x83Fa2adf3f66e4951D7E9F2576a79e9d644aE25e"
+    ],
+    "proofRecord": "test/vulnerable-repos/Arc/ecosystem-research-2026-08-22/execution/synarc-sealed-hOhJXq/deployment-binding.json"
+  },
+  "eligibleFrontier": {
+    "currentCheckout": [
+      "contracts/SynArcAgent.sol",
+      "contracts/SynArcCrowdfund.sol",
+      "contracts/SynArcGovernor.sol",
+      "contracts/SynArcToken.sol",
+      "contracts/SynArcTreasury.sol"
+    ],
+    "deploymentBound": [
+      "SynArcToken at 0xBd0C6b83DaBF2c04Ab762C262ea0B036d2D1368e",
+      "SynArcCrowdfund at 0xd5374DFC4B01F60115A52Df027704062506b3030",
+      "SynArcTreasury at 0xE6bAC65d7f060B805B8dd6f1c4DBfa6571905f28"
+    ],
+    "deploymentUnknownOrDivergent": [
+      "Current SynArcGovernor source versus 0x83Fa2adf3f66e4951D7E9F2576a79e9d644aE25e",
+      "Current SynArcTreasury source versus older 0xFE0F6bF45D363d34CD5fC1781594a7471736dC18",
+      "SynArcAgent deployment address"
+    ]
+  }
+}
