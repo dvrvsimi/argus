@@ -3,9 +3,8 @@ import { describe, expect, it } from 'vitest';
 import type { CandidateV2 } from '../../src/agents/coordinator.js';
 import { buildInvariantTargets, enrichCandidatesWithInvariantLinks } from '../../src/invariants/targets.js';
 import { canonicalizeDiscoveryClaims } from '../../src/phases/canonical-claims.js';
-import { promoteHighEvidenceCandidates } from '../../src/phases/candidate-promotion.js';
+import { prepareCandidatesForFalsification } from '../../src/phases/candidate-promotion.js';
 import { summarizeDiscoveryRecall } from '../../src/phases/discovery-recall.js';
-import { generateMarkdownReport } from '../../src/orchestrator-v2.js';
 import type { AuditContext, CodebaseProfile, FileContent } from '../../src/types/index.js';
 
 /**
@@ -133,9 +132,8 @@ describe('enrichment → canonicalization → promotion chain (behavioral)', () 
 
     // Promotion consumes the claims directly; different invariantTargetIds
     // produce different path keys, so BOTH claims stay promotable.
-    const promotion = promoteHighEvidenceCandidates(claims, [], context, files);
-    expect(promotion.promoted).toHaveLength(2);
-    expect(promotion.withheldPathCollisionCandidates).toHaveLength(0);
+    const promotion = prepareCandidatesForFalsification(claims, [], context, files);
+    expect(promotion.assessmentFindings).toHaveLength(2);
 
     // Recall accounting measures the raw → canonical collapse (here: none)
     // against the raw artifact population.
@@ -171,52 +169,5 @@ describe('enrichment → canonicalization → promotion chain (behavioral)', () 
     expect(recall.v2.duplicatesCollapsed).toBe(2); // 3 raw − 1 claim
     expect(recall.v2.candidateArtifactFamilies['oracle-boundary']).toBe(3);
     expect(recall.v2.canonicalCandidateFamilies['oracle-boundary']).toBe(1);
-  });
-});
-
-// ─── Markdown withheld-lane rendering (follow-up review fix) ────────────────
-
-describe('markdown report renders path-collision withheld candidates', () => {
-  it('prints the path-key prioritization section with the withheld reason', () => {
-    const withheld = rawCandidate({
-      id: 'CAND-WITHHELD',
-      promotionReason: "Withheld: shares invariant path key 'x' with higher-scored canonical claim claim-abcdef (kept distinct by the claim comparator — visible, not promoted).",
-    });
-
-    const markdown = generateMarkdownReport(
-      'audit-md',
-      '/tmp/repo',
-      [],
-      profile,
-      0,
-      [withheld],
-      [],
-      [],
-      [],
-      null,
-      [],
-      { evidenceOnly: [], outOfScope: [], pathCollision: [withheld] },
-    );
-
-    expect(markdown).toContain('## Withheld by Path-Key Prioritization (1)');
-    expect(markdown).toContain('CAND-WITHHELD');
-    expect(markdown).toContain('withheld reason: Withheld: shares invariant path key');
-    // Summary line advertises the bucket…
-    expect(markdown).toContain('1 path-collision-withheld');
-    // …and the ledger entry carries the WITHHELD annotation.
-    expect(markdown).toContain('WITHHELD: path-collision-withheld');
-  });
-
-  it('omits the section when nothing was path-collision withheld', () => {
-    const markdown = generateMarkdownReport(
-      'audit-md-empty',
-      '/tmp/repo',
-      [],
-      profile,
-      0,
-      [rawCandidate({ id: 'CAND-PLAIN' })],
-    );
-
-    expect(markdown).not.toContain('Withheld by Path-Key Prioritization');
   });
 });

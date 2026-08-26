@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { loadExploitCatalog, loadProtocols, matchProtocol } from '../../src/context/protocol-context.js';
+import {
+  loadExploitCatalog,
+  loadProtocols,
+  matchProtocol,
+  type ProtocolEntry,
+} from '../../src/context/protocol-context.js';
 import {
   buildPathHunterPreamble,
   buildProtocolClaimContextBlock,
@@ -12,6 +17,20 @@ import {
 } from '../../src/agents/coordinator-prompts.js';
 import type { DeterministicContext } from '../../src/context/deterministic.js';
 import type { AuditContext } from '../../src/types/index.js';
+
+const ARC_PLATFORM_REVISION = '90d71dcb6e38c485b7f057fc42f45bff7bbc248f';
+
+function expectArcDownstreamContext(entry: ProtocolEntry): void {
+  expect(entry.researchReferences?.filter((reference) =>
+    reference.pinnedRevision === ARC_PLATFORM_REVISION,
+  )).toHaveLength(3);
+  const invariants = entry.invariants.join(' ').toLowerCase();
+  expect(invariants).toContain('native usdc');
+  expect(invariants).toContain('sub-second');
+  expect(invariants).toContain('idempotency');
+  expect(invariants).toContain('precompile');
+  expect(invariants).toContain('genesis');
+}
 
 describe('protocol context library', () => {
   it('ships a minimal tracked fallback library for clean checkouts', async () => {
@@ -218,7 +237,22 @@ describe('protocol context library', () => {
     expect(match.entry.hunterAssignments?.length).toBeGreaterThanOrEqual(7);
     expect(match.entry.compositeAttackProfile?.compositeChains?.length).toBeGreaterThanOrEqual(8);
     expect(match.entry.priorAuditCorpus?.status).toBe('unknown');
-    expect(match.entry.knownIssueClaims).toEqual([]);
+    expect(match.entry.knownIssueClaims?.length).toBeGreaterThanOrEqual(4);
+    expect(match.entry.researchReferences?.length).toBeGreaterThanOrEqual(7);
+    expect(match.entry.fixRegressionChecks?.length).toBeGreaterThanOrEqual(5);
+    expect(match.entry.postMortemAttackPlaybook?.length).toBeGreaterThanOrEqual(3);
+    expect(match.entry.executableProbes?.length).toBeGreaterThanOrEqual(2);
+    expect(match.entry.researchReferences?.every((reference) =>
+      Boolean(
+        reference.sourceClass && reference.pinnedRevision && reference.acquiredAt &&
+        reference.applicability && reference.confidence,
+      ),
+    )).toBe(true);
+    expect([
+      ...(match.entry.knownIssueClaims ?? []),
+      ...(match.entry.intendedDesignClaims ?? []),
+    ].every((claim) => Boolean(claim.applicability && claim.source.date))).toBe(true);
+    expectArcDownstreamContext(match.entry);
   });
 
   it('matches the curated Arcorapay profile and preserves its current-deployment boundary', async () => {
@@ -238,12 +272,27 @@ describe('protocol context library', () => {
     const match = await matchProtocol(ctx);
     expect(match.entry.id).toBe('arcorapay');
     expect(match.confidence).toBeGreaterThan(0.7);
-    expect(match.entry.criticalFlows?.length).toBeGreaterThanOrEqual(12);
+    expect(match.entry.criticalFlows?.length).toBeGreaterThanOrEqual(16);
     expect(match.entry.criticalBugPatterns?.length).toBeGreaterThanOrEqual(10);
     expect(match.entry.hunterAssignments?.length).toBeGreaterThanOrEqual(7);
     expect(match.entry.compositeAttackProfile?.compositeChains?.length).toBeGreaterThanOrEqual(8);
-    expect(match.entry.priorAuditCorpus?.status).toBe('unknown');
-    expect(match.entry.knownIssueClaims).toEqual([]);
+    expect(match.entry.priorAuditCorpus?.status).toBe('not-publicly-released');
+    expect(match.entry.knownIssueClaims?.length).toBeGreaterThanOrEqual(7);
+    expect(match.entry.researchReferences?.length).toBeGreaterThanOrEqual(7);
+    expect(match.entry.fixRegressionChecks?.length).toBeGreaterThanOrEqual(6);
+    expect(match.entry.postMortemAttackPlaybook?.length).toBeGreaterThanOrEqual(4);
+    expect(match.entry.executableProbes?.length).toBeGreaterThanOrEqual(2);
+    expect(match.entry.researchReferences?.every((reference) =>
+      Boolean(
+        reference.sourceClass && reference.pinnedRevision && reference.acquiredAt &&
+        reference.applicability && reference.confidence,
+      ),
+    )).toBe(true);
+    expect([
+      ...(match.entry.knownIssueClaims ?? []),
+      ...(match.entry.intendedDesignClaims ?? []),
+    ].every((claim) => Boolean(claim.applicability && claim.source.date))).toBe(true);
+    expectArcDownstreamContext(match.entry);
   });
 
   it('does not match SynArc or Arcorapay from generic OpenZeppelin dependencies alone', async () => {

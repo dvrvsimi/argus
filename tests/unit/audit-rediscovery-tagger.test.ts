@@ -33,6 +33,20 @@ describe('matchesHistoricalExploitClass — protocol-agnostic deterministic gate
     expect(match).toBeNull();
   });
 
+  it('honors a preserved candidate historical-class annotation in finding references', () => {
+    const historicalClass = MIDNIGHT_CLASSES[2];
+    const match = matchesHistoricalExploitClass(
+      {
+        type: 'accounting',
+        description: 'Sparse canonical candidate awaiting independent assessment.',
+        references: [`Candidate intake matched historical class: ${historicalClass}`],
+      },
+      MIDNIGHT_CLASSES,
+    );
+
+    expect(match?.class).toBe(historicalClass);
+  });
+
   it('returns null for empty class array (no protocol profile loaded)', () => {
     const match = matchesHistoricalExploitClass(
       { description: 'some attack' },
@@ -100,4 +114,3 @@ describe('matchesHistoricalExploitClass — protocol-agnostic deterministic gate
     expect(match).toBeNull();
   });
 });
-

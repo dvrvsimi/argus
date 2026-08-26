@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { isPromotableCandidate } from '../../src/phases/candidate-promotion.js';
+import { isCandidateAssessmentEligible } from '../../src/phases/candidate-promotion.js';
 import type { CandidateV2 } from '../../src/agents/coordinator.js';
 
 function candidate(overrides: Partial<CandidateV2> = {}): CandidateV2 {
@@ -27,12 +27,12 @@ function candidate(overrides: Partial<CandidateV2> = {}): CandidateV2 {
 }
 
 describe('candidate promotion mock scope checks', () => {
-  it('does not promote candidates whose proof depends on mocks/placeholders only', () => {
-    expect(isPromotableCandidate(candidate())).toBe(false);
+  it('does not let mock dependence suppress falsifier assessment', () => {
+    expect(isCandidateAssessmentEligible(candidate())).toBe(true);
   });
 
-  it('allows promotion when mock terms are paired with concrete live deployment evidence', () => {
-    expect(isPromotableCandidate(candidate({
+  it('also accepts mock terms paired with concrete live deployment evidence', () => {
+    expect(isCandidateAssessmentEligible(candidate({
       evidence: 'Mainnet verified deployment uses the same unrestricted factory behavior; mock only reproduces it locally.',
       runtimeDependency: 'live mainnet deployed HCA factory at verified address',
     }))).toBe(true);

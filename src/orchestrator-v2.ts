@@ -24,11 +24,11 @@ import { randomUUID } from 'crypto';
 import chalk from 'chalk';
 
 // Engine
-import { agentCallAuto, DEFAULT_EFFORT, resolveModelForRole, setRepositoryAccessPolicy, clearRepositoryAccessPolicy, type EffortLevel, type ModelRole } from './engine/sdk-client.js';
+import { agentCallAuto, DEFAULT_EFFORT, resolveModelForProvider, resolveModelForRole, setRepositoryAccessPolicy, clearRepositoryAccessPolicy, type EffortLevel, type ModelRole } from './engine/sdk-client.js';
 import { AttemptLedger, clearAttemptLedger, getAttemptLedger, setAttemptLedger, summarizeAttemptLedger, type ProviderExecutionSummary } from './providers/attempt-ledger.js';
 import { errorFromFailure, extractProviderFailure, refusalFailureFromResult } from './providers/outcomes.js';
 import { isPolicyRefusalReason, isPolicyRefusalStopReason } from './providers/refusal.js';
-import { getRouter, type ProviderName, type ProviderRole } from './providers/index.js';
+import { getRouter, type ConcreteProviderName, type ProviderName, type ProviderRole } from './providers/index.js';
 
 // Tracing
 import { Tracer } from './trace/tracer.js';
@@ -67,7 +67,7 @@ import {
   deriveReportProofCeiling,
   type AuditCoverageSummary,
 } from './report/schema-v3.js';
-import { promoteHighEvidenceCandidates, type CandidatePromotionRejection } from './phases/candidate-promotion.js';
+import { prepareCandidatesForFalsification, type CandidateFalsificationPreparationRejection } from './phases/candidate-promotion.js';
 import { summarizeDiscoveryRecall } from './phases/discovery-recall.js';
 import {
   canonicalizeDiscoveryClaims,
@@ -83,7 +83,7 @@ import { auditEffortDefaults, type AuditEffort } from './config/audit-effort.js'
 import {
   buildLeadQueue,
   leadQueueToInvariantTargets,
-  synchronizePromotedLeadLifecycle,
+  synchronizeLeadAssessmentLifecycle,
   type LeadQueueEntry,
 } from './phases/lead-queue.js';
 import {
@@ -1213,9 +1213,8 @@ export function generateMarkdownReport(
     outOfScope: CandidateV2[];
     /** Roadmap §Phase 4: missing/unsafe cited sources → needs-context lane. */
     needsContext?: CandidateV2[];
-    /** Roadmap §Phase 4 (rework): distinct canonical claims withheld by the
-     * promotion path-key prioritization cap. */
-    pathCollision?: CandidateV2[];
+    /** Candidates merged into an equivalent direct finding's falsifier input. */
+    mergedIntoExisting?: CandidateV2[];
   } = { evidenceOnly: [], outOfScope: [] },
   /**
    * Roadmap §2.5 provider-health reporting. When any provider call was
@@ -1254,6 +1253,17 @@ export function generateMarkdownReport(
   lines.push(`**Chain:** ${profile.chain} | **Language:** ${profile.language}${profile.framework ? ` | **Framework:** ${profile.framework}` : ''}`);
   const proofCeiling = deriveReportProofCeiling(findings);
   lines.push(`**Proof ceiling:** ${proofCeiling.level} — ${proofCeiling.detail}`);
+  const routingPolicy = providerHealth?.execution?.routingPolicy;
+  if (routingPolicy) {
+    const overrides = Object.entries(routingPolicy.providerOverrides)
+      .map(([role, provider]) => `${role}=${provider}`)
+      .join(', ') || 'none';
+    lines.push(
+      `**Provider routing:** default=${routingPolicy.defaultProvider}; overrides=${overrides}; ` +
+      `refusal fallback=${routingPolicy.refusalFallbackProvider ?? (routingPolicy.refusalFallback ? 'unbound' : 'off')}; ` +
+      `failure fallback=${routingPolicy.providerFallbackProvider ?? (routingPolicy.providerFallback ? 'unbound' : 'off')}`,
+    );
+  }
   lines.push('');
 
   const partitions = partitionFindings(findings);
@@ -1282,6 +1292,9 @@ export function generateMarkdownReport(
 
   // Summary
   const discoveryRecall = summarizeDiscoveryRecall(candidates, findings, canonicalClaims, { rawCandidates });
+  const candidateAssessmentFindings = findings.filter((finding) =>
+    finding.originalFindingId && finding.perspective.endsWith('_candidate')).length;
+  const directFindingInputs = findings.length - candidateAssessmentFindings;
   const bySeverity: Record<string, number> = {};
   for (const f of confirmed) {
     bySeverity[f.severity] = (bySeverity[f.severity] || 0) + 1;
@@ -1297,7 +1310,7 @@ export function generateMarkdownReport(
     }
   }
   lines.push('');
-  lines.push(`**Total findings:** ${rawFindingCount} raw → ${findings.length} deduped → ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${unassessed.length + partitions.excludedUnassessed.length} unassessed (provider refusal/failure), ${disproved.length + partitions.excludedDisproved.length} disproved, ${excludedNotABug.length} excluded (known-OOS / already-refuted — typed not_a_bug rule)`);
+  lines.push(`**Falsifier inputs/results:** ${rawFindingCount} raw direct-finding artifact(s) → ${directFindingInputs} unique direct finding input(s) + ${candidateAssessmentFindings} canonical candidate assessment input(s) = ${findings.length} total; ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${unassessed.length + partitions.excludedUnassessed.length} unassessed (provider refusal/failure), ${disproved.length + partitions.excludedDisproved.length} disproved, ${excludedNotABug.length} excluded (known-OOS / already-refuted — typed not_a_bug rule)`);
   // Deployment-status counters. "Immediately submittable" intersects
   // deployment status with validation status — a failed-validation finding
   // is NOT submittable even on a deployed contract. local-only = real bug
@@ -1313,15 +1326,11 @@ export function generateMarkdownReport(
   lines.push(`**Invariant probe coverage:** ${invariantProbePlans.filter((plan) => plan.executable).length} executable plan(s), ${invariantProbePlans.filter((plan) => !plan.executable).length} generated recipe/static plan(s), ${invariantProbeResults.length} executed`);
   lines.push(`**Candidate ledger:** ${candidates.length} unconfirmed attack path${candidates.length === 1 ? '' : 's'} preserved for follow-up`);
   const needsContextWithheld = scopeWithheldCandidates.needsContext ?? [];
-  const pathCollisionWithheld = scopeWithheldCandidates.pathCollision ?? [];
+  const mergedIntoExisting = scopeWithheldCandidates.mergedIntoExisting ?? [];
   if (scopeWithheldCandidates.evidenceOnly.length > 0 || scopeWithheldCandidates.outOfScope.length > 0 || needsContextWithheld.length > 0) {
-    lines.push(`**Scope gate:** ${scopeWithheldCandidates.evidenceOnly.length} evidence-only + ${scopeWithheldCandidates.outOfScope.length} out-of-scope + ${needsContextWithheld.length} needs-context (missing/unsafe source) candidate(s) not promoted (visible below — never reportable primary findings)`);
+    lines.push(`**Scope gate:** ${scopeWithheldCandidates.evidenceOnly.length} evidence-only + ${scopeWithheldCandidates.outOfScope.length} out-of-scope + ${needsContextWithheld.length} needs-context (missing/unsafe source) candidate(s) not delivered to falsification (visible below — never reportable primary findings)`);
   }
-  // Review fix (medium 18): the path-collision count is a PROMOTION
-  // PRIORITIZATION outcome, not a scope-gate outcome — its own counter.
-  if (pathCollisionWithheld.length > 0) {
-    lines.push(`**Promotion prioritization:** ${pathCollisionWithheld.length} path-collision-withheld candidate(s) — distinct canonical claims sharing an invariant path key with a higher-scored claim (visible below, not promoted)`);
-  }
+  lines.push(`**Candidate falsification routing:** ${candidateAssessmentFindings} independent assessment(s), ${mergedIntoExisting.length} merged into equivalent direct finding input(s), ${needsContextWithheld.length + scopeWithheldCandidates.evidenceOnly.length + scopeWithheldCandidates.outOfScope.length} source/scope non-delivery disposition(s)`);
   lines.push(`**Discovery recall lane:** ${discoveryRecall.concreteCandidates} concrete candidate(s), ${discoveryRecall.harnessReadyCandidates} harness-ready, ${discoveryRecall.nonReportableConcreteCandidates} concrete non-reportable lead(s) preserved`);
   // Roadmap §Phase 4: emitted-artifact vs canonical-claim split.
   const uniqueClaimCount = Object.values(discoveryRecall.v2.uniqueClaimFamilies).reduce((a, b) => a + b, 0);
@@ -1329,6 +1338,16 @@ export function generateMarkdownReport(
   lines.push(`**Excluded after validation:** ${survivedExcluded.length} surviving findings excluded (${excludedArtifact.length} artifact/context, ${excludedBreaker.length} circuit breaker)`);
   if (coverage) {
     lines.push(`**Audit coverage status:** ${coverage.status.toUpperCase()} (${coverage.gaps.length} explicit gap class${coverage.gaps.length === 1 ? '' : 'es'})`);
+    if (coverage.protocolContext) {
+      const routing = coverage.protocolContext;
+      lines.push(
+        `**Protocol context routing:** ${routing.delivered} delivered, ` +
+        `${routing.failedDeliveryOnly} failed-delivery-only, ${routing.neverRouted} never routed, ` +
+        `${routing.deterministicConsumer} deterministic, ${routing.manualOnly} manual-only ` +
+        `(metadata coverage ${(routing.routingMetadataCoverage * 100).toFixed(1)}%)`,
+      );
+      lines.push('**Projected-context QA:** Even a passing Arc parity gate would not establish selector quality for sparse profiles; retain controlled legacy-full spot-checks after activation.');
+    }
   }
   lines.push('');
 
@@ -1424,7 +1443,7 @@ export function generateMarkdownReport(
   if (discoveryRecall.entries.length > 0) {
     lines.push(`## Discovery Recall Lane (${discoveryRecall.entries.length})`);
     lines.push('');
-    lines.push('These entries are concrete discoveries that improve recall even when they are not reportable findings yet, usually because severity/status blocks promotion or proof is incomplete.');
+    lines.push('These entries are concrete discoveries that improve recall even when they are not reportable findings yet, usually because source/scope delivery failed or proof remains incomplete.');
     lines.push('');
     for (const entry of discoveryRecall.entries.slice(0, 20)) {
       lines.push(`- **${entry.id}** (${entry.kind}, ${entry.family}, ${entry.status ?? 'unknown'}): ${entry.file}${entry.function ? `:${entry.function}` : ''} — ${entry.reason}`);
@@ -1477,7 +1496,7 @@ export function generateMarkdownReport(
   if (scopeWithheldCandidates.evidenceOnly.length > 0 || scopeWithheldCandidates.outOfScope.length > 0) {
     lines.push(`## Withheld by Scope Gate (${scopeWithheldCandidates.evidenceOnly.length + scopeWithheldCandidates.outOfScope.length})`);
     lines.push('');
-    lines.push('These promotable candidates were withheld by the primary-only promotion gate (roadmap §1.3): excluded/evidence-only files can never become reportable primary findings. They remain visible here as scope risk / supporting context, with the reason and the cited file\'s provenance.');
+    lines.push('These candidates were not delivered as originating falsifier findings by the primary-source scope boundary: excluded/evidence-only files can never become reportable primary findings. They remain visible here as scope risk / supporting context, with the reason and the cited file\'s provenance.');
     lines.push('');
     for (const [bucket, list] of [
       ['evidence-only', scopeWithheldCandidates.evidenceOnly],
@@ -1494,28 +1513,15 @@ export function generateMarkdownReport(
     lines.push('');
   }
 
-  if (pathCollisionWithheld.length > 0) {
-    lines.push(`## Withheld by Path-Key Prioritization (${pathCollisionWithheld.length})`);
-    lines.push('');
-    lines.push('These canonical claims were kept DISTINCT by the claim comparator (e.g. conflicting root cause or asset on overlapping ranges) but share an exact invariant path key with a higher-scored claim, so only that claim promoted (roadmap §Phase 4). They remain visible here — not discarded.');
-    lines.push('');
-    for (const c of pathCollisionWithheld) {
-      lines.push(`- **${c.id}** (${c.hunter}_r${c.round}): ${c.file}${c.function ? `:${c.function}` : ''}`);
-      if (c.promotionReason) lines.push(`  - withheld reason: ${c.promotionReason}`);
-    }
-    lines.push('');
-  }
-
   if (candidates.length > 0) {
     // Withheld candidates keep their ledger entries too, annotated with the
     // gate outcome so the ledger alone explains why they never promoted.
     const withheldById = new Map<string, string>();
     for (const c of scopeWithheldCandidates.evidenceOnly) withheldById.set(c.id, 'evidence-only');
     for (const c of scopeWithheldCandidates.outOfScope) withheldById.set(c.id, 'out-of-scope');
-    for (const c of pathCollisionWithheld) withheldById.set(c.id, 'path-collision-withheld');
     lines.push(`## Candidate Ledger (${candidates.length})`);
     lines.push('');
-    lines.push('These are concrete attack paths or near-misses that hunters could not yet promote to confirmed findings. They are preserved so later rounds and manual review can deepen, mutate, or falsify them instead of losing the trail.');
+    lines.push('These are concrete attack paths or near-misses preserved independently from their falsification and reportability status, so later rounds and manual review can deepen, mutate, or revisit them without losing the trail.');
     lines.push('');
     for (const c of candidates) {
       const sev = c.severityGuess ? ` | severity guess: ${c.severityGuess}` : '';
@@ -1528,7 +1534,7 @@ export function generateMarkdownReport(
         lines.push(`**Provenance:** ${c.provenance.corpusRole} | sha256: \`${c.provenance.contentHash}\` | scope: ${c.provenance.scopeSource}`);
       }
       if (c.promotionReason) {
-        lines.push(`**Promotion Gate:** ${c.promotionReason}`);
+        lines.push(`**Routing Disposition:** ${c.promotionReason}`);
       }
       if (c.lifecycleStage || c.invariantTargetId) {
         lines.push(`**Lifecycle:** ${c.lifecycleStage ?? 'candidate'}${c.invariantTargetId ? ` | **Invariant Target:** ${c.invariantTargetId}${typeof c.invariantScore === 'number' ? ` (${c.invariantScore})` : ''}` : ''}`);
@@ -1879,7 +1885,9 @@ export interface AuditOptions {
   /** Explicit provider retry/fallback policy. All defaults are fail-closed. */
   providerRouting?: {
     refusalFallback?: boolean;
+    refusalFallbackProvider?: ConcreteProviderName;
     providerFallback?: boolean;
+    providerFallbackProvider?: ConcreteProviderName;
     maxAttemptsPerProvider?: number;
     providerOverrides?: Partial<Record<ProviderRole, ProviderName>>;
   };
@@ -1905,6 +1913,8 @@ export interface AuditOptions {
   exclude?: string[];
   /** Audit depth profile. */
   effortProfile?: AuditEffort;
+  /** Audit-scoped profile context delivery. Projected mode remains opt-in pending recall parity. */
+  protocolContextMode?: 'projected' | 'legacy-full';
   /** Enable/disable local post-run memory indexing. Stored history never affects audits. */
   memoryMode?: 'on' | 'off';
   /** Override recon narrowing. Explicit scopes default to no narrowing. */
@@ -1919,20 +1929,67 @@ export interface AuditOptions {
   verdictStorePath?: string;
 }
 
-const MODEL_ROLE_TO_PROVIDER_ROLE: Record<ModelRole, ProviderRole> = {
+const ACTIVE_MODEL_ROLES = [
+  'recon',
+  'hunter',
+  'hunter_adversarial',
+  'meta_hunter',
+  'falsifier',
+] as const satisfies readonly ModelRole[];
+
+const MODEL_ROLE_TO_PROVIDER_ROLE: Record<(typeof ACTIVE_MODEL_ROLES)[number], ProviderRole> = {
   recon: 'recon',
   hunter: 'hunter',
   hunter_adversarial: 'meta_hunter',
   meta_hunter: 'meta_hunter',
-  validator: 'validator',
   falsifier: 'falsifier',
 };
 
 /** Fail locally before scope/acquisition work or any billed provider call. */
 function preflightAuditProviders(): void {
   const router = getRouter();
-  for (const role of Object.keys(MODEL_ROLE_TO_PROVIDER_ROLE) as ModelRole[]) {
-    router.preflightRole(MODEL_ROLE_TO_PROVIDER_ROLE[role], resolveModelForRole(role));
+  const routingConfig = router.getConfig();
+  const fallbackProviders = new Set([
+    routingConfig.refusalFallbackProvider,
+    routingConfig.providerFallbackProvider,
+  ].filter((provider): provider is ConcreteProviderName => provider !== undefined));
+  const portableRequirements = { structuredOutput: true };
+  const fallbackEligibleRoles = new Map<ConcreteProviderName, number>(
+    [...fallbackProviders].map((provider) => [provider, 0]),
+  );
+  for (const role of ACTIVE_MODEL_ROLES) {
+    const providerRole = MODEL_ROLE_TO_PROVIDER_ROLE[role];
+    const configuredPrimary = router.getProviderForRole(providerRole);
+    const primary = router.preflightRole(
+      providerRole,
+      resolveModelForRole(role),
+      {
+        ...portableRequirements,
+        ...(configuredPrimary.name === 'codex' && process.env.ARGUS_CODEX_NATIVE_MODE === 'true'
+          ? { nativeFileInspection: true }
+          : {}),
+      },
+    );
+    for (const fallbackProvider of fallbackProviders) {
+      if (fallbackProvider === primary.name) continue;
+      fallbackEligibleRoles.set(
+        fallbackProvider,
+        (fallbackEligibleRoles.get(fallbackProvider) ?? 0) + 1,
+      );
+      router.preflightProvider(
+        fallbackProvider,
+        providerRole,
+        resolveModelForProvider(role, fallbackProvider),
+        portableRequirements,
+      );
+    }
+  }
+  for (const [fallbackProvider, eligibleRoles] of fallbackEligibleRoles) {
+    if (eligibleRoles === 0) {
+      throw new Error(
+        `Provider preflight failed: fallback '${fallbackProvider}' is already the primary provider for every active role`,
+      );
+    }
   }
 }
 
@@ -2121,31 +2178,26 @@ export interface AuditResult {
   /** Concrete unconfirmed attack paths preserved from hunter rounds. */
   candidates: CandidateV2[];
   /**
-   * Promotable candidates withheld by the primary-only promotion gate
+   * Candidates not delivered by the primary-source scope boundary
    * (roadmap §1.3): cited file resolves to the evidence corpus. Visible,
    * never reportable. Empty on whole-repo audits.
    */
   evidenceOnlyCandidates: CandidateV2[];
   /**
-   * Promotable candidates withheld because the cited file is outside the
-   * declared scope (undeclared/excluded). Visible as scope risk, never
-   * reportable.
+   * Candidates not delivered because the cited file is outside the declared
+   * scope (undeclared/excluded). Visible as scope risk, never reportable.
    */
   outOfScopeCandidates: CandidateV2[];
   /**
-   * Promotable candidates whose cited source is missing (never loaded) or
+   * Candidates whose cited source is missing (never loaded) or
    * unsafe (roadmap §Phase 4). Forced to needs-context, visible — never
    * silently dropped.
    */
   needsContextCandidates: CandidateV2[];
-  /**
-   * Distinct canonical claims the comparator kept distinct but that lost the
-   * promotion path-key prioritization cap (roadmap §Phase 4 rework). Visible
-   * with a reason — never silently discarded.
-   */
-  withheldPathCollisionCandidates: CandidateV2[];
+  /** Canonical candidates merged into equivalent direct findings before falsification. */
+  mergedIntoExistingCandidates: CandidateV2[];
   /** Typed deterministic rejections emitted before falsification. */
-  prePromotionRejections: CandidatePromotionRejection[];
+  preFalsificationRejections: CandidateFalsificationPreparationRejection[];
   /**
    * THE canonical claim set (roadmap §Phase 4): claimIds, fingerprints,
    * representatives, FULL structured contributions (the in-memory list is
@@ -2272,11 +2324,22 @@ async function runAudit(
 ): Promise<AuditResult> {
   const startTime = Date.now();
 
-  // Initialize infrastructure
-  getRouter({
+  // Reject unsupported or incomplete local execution options before provider
+  // capability probing or any target/manifest inspection.
+  const targetExecutionManifestPath = _options?.targetExecutionManifestPath;
+  if (_options?.poc) {
+    throw new Error('PoC execution is unavailable until its Forge/fork subprocesses are routed through a separately authorized sandbox runner; refusing the legacy host-process path');
+  }
+  if (_options?.allowTargetExecution === true && !targetExecutionManifestPath) {
+    throw new Error('Target execution requires an explicit --execution-manifest with sealed target, harness, and toolchain identities');
+  }
+
+  // Initialize and preflight provider infrastructure before target work.
+  const auditRouter = getRouter({
     ..._options?.providerRouting,
     defaultProvider: _options?.provider ?? 'auto',
   });
+  preflightAuditProviders();
   const effortProfile = _options?.effortProfile ?? 'balanced';
   const effortDefaults = auditEffortDefaults(effortProfile);
   const memoryStorageEnabled = _options?.memoryMode
@@ -2298,6 +2361,15 @@ async function runAudit(
   log(chalk.bold(`ARGUS V2 SECURITY AUDIT`));
   log(`Audit ID: ${auditId}`);
   log(`Repository: ${repoPath}`);
+  const routingConfig = auditRouter.getConfig();
+  const routingOverrides = Object.entries(routingConfig.providerOverrides ?? {})
+    .map(([role, provider]) => `${role}=${provider}`)
+    .join(', ') || 'none';
+  log(
+    `Provider routing: default=${routingConfig.defaultProvider}; overrides=${routingOverrides}; ` +
+    `refusal fallback=${routingConfig.refusalFallbackProvider ?? (routingConfig.refusalFallback ? 'unbound' : 'off')}; ` +
+    `failure fallback=${routingConfig.providerFallbackProvider ?? (routingConfig.providerFallback ? 'unbound' : 'off')}`,
+  );
   log(`${chalk.bold('═'.repeat(60))}`);
 
   // Wrap the entire pipeline in try/catch — if any phase throws, we still
@@ -2308,20 +2380,13 @@ async function runAudit(
   let preparedTargetExecution: PreparedTargetExecution | undefined;
   let analyzerSandboxInvoker: import('./static-analysis/slot-graph-loader.js').SandboxedProcessInvoker | undefined;
   try {
-    if (_options?.poc) {
-      throw new Error('PoC execution is unavailable until its Forge/fork subprocesses are routed through a separately authorized sandbox runner; refusing the legacy host-process path');
-    }
     if (_options?.allowTargetExecution === true) {
-      if (!_options.targetExecutionManifestPath) {
-        throw new Error('Target execution requires an explicit --execution-manifest with sealed target, harness, and toolchain identities');
-      }
       preparedTargetExecution = await prepareTargetExecution(
         repoPath,
-        _options.targetExecutionManifestPath,
+        targetExecutionManifestPath!,
         auditId,
       );
     }
-    preflightAuditProviders();
     await ensureRuntimeScaffold();
 
     // Roadmap §3.1: one isolated execution context per audit. Every
@@ -3514,7 +3579,6 @@ async function runAudit(
               callgraphScriptPath: preparedTargetExecution.analyzer.scriptPathsByName['slither-callgraph.py']!,
             }
           : undefined,
-        memorySeedsProvider: undefined,
       });
       relationalGraph = pipelineResult.graph;
       relationalContextByHunter = pipelineResult.contextByHunter;
@@ -3587,7 +3651,6 @@ async function runAudit(
         extractorCounts: pipelineResult.stats.extractorCounts,
         extractionMs: pipelineResult.stats.extractionMs,
         perHunterTokens: pipelineResult.stats.perHunterTokens,
-        memorySeeds: pipelineResult.stats.memorySeeds,
         quality: pipelineResult.stats.quality,
       };
       // Mark the graph as available only if at least one node was extracted.
@@ -3768,6 +3831,7 @@ async function runAudit(
     log(`\n${chalk.bold('[HUNT]')} Running hunters...`);
     const coordResult = await runCoordinator(context, tracer, rootSpanId, {
       effortProfile,
+      protocolContextMode: _options?.protocolContextMode,
     });
     // Roadmap §Phase 4 (rework): the coordinator returns RAW candidates — no
     // destructive reduction upstream. Candidate ids are globally unique by
@@ -3816,39 +3880,39 @@ async function runAudit(
     // references (absent from the final set) are re-linked.
     reannotateClaimRepresentatives(canonicalClaims, bugFindingInvariantTargets);
     log(`[LEADS] ${leadQueue.length} durable lead(s), ${leadInvariantTargets.length} lead-derived probe target(s)`);
-    // Promotion consumes the canonical claim set directly (roadmap §Phase 4
+    // Falsifier preparation consumes the canonical claim set directly
     // rework): every claim already carries its resolved SourceEvidenceStatus
-    // (primary-only promotion when scoped, with evidence-cited /
+    // (primary-source delivery when scoped, with evidence-cited /
     // out-of-scope-cited / missing-or-unsafe-source claims surfaced as
     // VISIBLE typed outcomes on the coordinator result instead of the old
     // silent missing-file drop). No re-dedup, no second canonicalization.
-    const candidatePromotion = promoteHighEvidenceCandidates(
+    const candidateFalsificationPrep = prepareCandidatesForFalsification(
       canonicalClaims,
       coordResult.findings,
       context,
       loadedFiles,
     );
-    synchronizePromotedLeadLifecycle(leadQueue, candidatePromotion.promoted);
-    const promotedCandidateFindings = candidatePromotion.promoted;
-    coordResult.evidenceOnlyCandidates = candidatePromotion.evidenceOnlyCandidates;
-    coordResult.outOfScopeCandidates = candidatePromotion.outOfScopeCandidates;
+    synchronizeLeadAssessmentLifecycle(leadQueue, candidateFalsificationPrep.assessmentFindings);
+    const candidateAssessmentInputs = candidateFalsificationPrep.assessmentFindings;
+    coordResult.evidenceOnlyCandidates = candidateFalsificationPrep.evidenceOnlyCandidates;
+    coordResult.outOfScopeCandidates = candidateFalsificationPrep.outOfScopeCandidates;
     // Roadmap §Phase 4: missing/unsafe cited sources become visible
     // needs-context candidates — never silently dropped.
-    coordResult.needsContextCandidates = candidatePromotion.needsContextCandidates;
-    // Distinct claims that lost the promotion path-key cap stay visible too.
-    coordResult.withheldPathCollisionCandidates = candidatePromotion.withheldPathCollisionCandidates;
-    if (candidatePromotion.evidenceOnlyCandidates.length > 0 || candidatePromotion.outOfScopeCandidates.length > 0 || candidatePromotion.needsContextCandidates.length > 0 || candidatePromotion.withheldPathCollisionCandidates.length > 0) {
+    coordResult.needsContextCandidates = candidateFalsificationPrep.needsContextCandidates;
+    coordResult.mergedIntoExistingCandidates = candidateFalsificationPrep.mergedIntoExistingCandidates;
+    if (candidateFalsificationPrep.evidenceOnlyCandidates.length > 0 || candidateFalsificationPrep.outOfScopeCandidates.length > 0 || candidateFalsificationPrep.needsContextCandidates.length > 0) {
       log(
-        `[HUNT] Scope gate: ${candidatePromotion.evidenceOnlyCandidates.length} evidence-only, ` +
-        `${candidatePromotion.outOfScopeCandidates.length} out-of-scope, ` +
-        `${candidatePromotion.needsContextCandidates.length} needs-context (missing/unsafe source), ` +
-        `${candidatePromotion.withheldPathCollisionCandidates.length} path-collision-withheld candidate(s) not promoted (visible in report)`
+        `[HUNT] Scope gate: ${candidateFalsificationPrep.evidenceOnlyCandidates.length} evidence-only, ` +
+        `${candidateFalsificationPrep.outOfScopeCandidates.length} out-of-scope, ` +
+        `${candidateFalsificationPrep.needsContextCandidates.length} needs-context (missing/unsafe source)`
       );
     }
-    if (promotedCandidateFindings.length > 0) {
-      coordResult.findings.push(...promotedCandidateFindings);
-      coordResult.totalFindingsRaw += promotedCandidateFindings.length;
-      log(`[HUNT] Promoted ${promotedCandidateFindings.length} high-evidence candidate(s) into falsification`);
+    if (candidateFalsificationPrep.mergedIntoExistingCandidates.length > 0) {
+      log(`[HUNT] Merged ${candidateFalsificationPrep.mergedIntoExistingCandidates.length} canonical candidate(s) into equivalent finding(s) already queued for falsification`);
+    }
+    if (candidateAssessmentInputs.length > 0) {
+      coordResult.findings.push(...candidateAssessmentInputs);
+      log(`[HUNT] Queued ${candidateAssessmentInputs.length} canonical candidate(s) for falsification`);
     }
 
     // Aggregate per-hunter stats for logging. Also keep first error
@@ -3908,7 +3972,9 @@ async function runAudit(
       }
     }
 
-    log(`\n[HUNT] Total: ${coordResult.findings.length} unique findings (${coordResult.totalFindingsRaw} raw), ${coordResult.candidates.length} candidates from ${hunterStats.size} hunters`);
+    const directFindingInputs = coordResult.findings.length - candidateAssessmentInputs.length;
+    log(`\n[HUNT] Discovery: ${directFindingInputs} unique direct finding(s) (${coordResult.totalFindingsRaw} raw), ${coordResult.candidates.length} canonical candidate(s) from ${hunterStats.size} hunter(s)`);
+    log(`[HUNT] Falsifier intake: ${coordResult.findings.length} total (${directFindingInputs} direct finding(s), ${candidateAssessmentInputs.length} independent candidate assessment(s), ${candidateFalsificationPrep.mergedIntoExistingCandidates.length} candidate contribution(s) merged into direct finding inputs)`);
 
     // ─── Verification and falsification ──────────────────────────────────
     const postHunt = await executePostHuntPhases({
@@ -3938,6 +4004,7 @@ async function runAudit(
       scanSiblingPatternCandidates,
       reconInvariants: recon.invariants,
       protocolRuntimeSignals: protocolMatch?.runtimeSignals,
+      protocolContextRouting: context.protocolContextRouting,
       allowTargetExecution: boundTargetExecutionEnabled,
       executionContext,
       sandboxHarness: preparedTargetExecution?.harness,
@@ -3962,7 +4029,10 @@ async function runAudit(
     // Roadmap §2.5: aggregate the audit-scoped attempt ledger into the
     // providerExecution health block consumed by the JSON report, the trace
     // root span, the metrics file, and the markdown coverage section.
-    const providerExecution = summarizeAttemptLedger(getAttemptLedger());
+    const providerExecution = summarizeAttemptLedger(
+      getAttemptLedger(),
+      auditRouter.getConfig(),
+    );
     const auditTotalCostUsd = providerExecution.knownCostUsd;
     const protocolContextDegraded = protocolMatch?.entry.contextDegraded === true;
     if (providerExecution.refused + providerExecution.failed > 0) {
@@ -3975,10 +4045,15 @@ async function runAudit(
     }
 
     const scopeReportMetadata = buildScopeReportMetadata(detectedScope, evidenceFiles, activeResolvedScope);
+    const protocolContextRouting = context.protocolContextRouting?.mode === 'projected'
+      ? context.protocolContextRouting.tracker.coverage()
+      : undefined;
     const coverage = deriveAuditCoverage({
       providerExecution,
       hunterOutputIssues: coordResult.hunterOutputIssues,
       protocolContextDegraded,
+      protocolContextRouting,
+      protocolContextRoutingExpected: context.protocolContextRouting?.mode === 'projected',
       scopeDiagnostics: activeResolvedScope?.diagnostics,
       repositoryExecutionProbe: executionProbe,
       invariantProbePlans,
@@ -4003,7 +4078,7 @@ async function runAudit(
         evidenceOnly: coordResult.evidenceOnlyCandidates ?? [],
         outOfScope: coordResult.outOfScopeCandidates ?? [],
         needsContext: coordResult.needsContextCandidates ?? [],
-        pathCollision: coordResult.withheldPathCollisionCandidates ?? [],
+        mergedIntoExisting: coordResult.mergedIntoExistingCandidates ?? [],
       },
       {
         execution: providerExecution,
@@ -4138,18 +4213,17 @@ async function runAudit(
         demoted_artifact: partitions.excludedArtifact.length,
         demoted_breaker: partitions.excludedBreaker.length,
         candidates: coordResult.candidates.length,
-        // Scoped-promotion accounting (roadmap §1.3): candidates withheld
-        // by the primary-only promotion gate, kept VISIBLE — never silently
+        // Scoped routing accounting: candidates not delivered by the
+        // primary-source boundary, kept VISIBLE — never silently
         // dropped. Zero on whole-repo audits.
         evidence_only_candidates: coordResult.evidenceOnlyCandidates?.length ?? 0,
         out_of_scope_candidates: coordResult.outOfScopeCandidates?.length ?? 0,
         // Roadmap §Phase 4: missing/unsafe cited sources → needs-context
         // lane (visible, never silently dropped).
         needs_context_source_candidates: coordResult.needsContextCandidates?.length ?? 0,
-        // Distinct canonical claims withheld by the promotion path-key cap
-        // (visible, not discarded).
-        path_collision_withheld_candidates: coordResult.withheldPathCollisionCandidates?.length ?? 0,
-        pre_promotion_rejections: candidatePromotion.prePromotionRejections.length,
+        candidate_assessments_queued: candidateAssessmentInputs.length,
+        candidates_merged_into_existing_falsifier_inputs: coordResult.mergedIntoExistingCandidates?.length ?? 0,
+        pre_falsification_rejections: candidateFalsificationPrep.preFalsificationRejections.length,
         discovery_concrete_candidates: discoveryRecall.concreteCandidates,
         discovery_harness_ready_candidates: discoveryRecall.harnessReadyCandidates,
         discovery_non_reportable_concrete_candidates: discoveryRecall.nonReportableConcreteCandidates,
@@ -4207,7 +4281,7 @@ async function runAudit(
       },
       invariant_targets: bugFindingInvariantTargets,
       lead_queue: leadQueue,
-      pre_promotion_rejections: candidatePromotion.prePromotionRejections.map((rejection) => ({
+      pre_falsification_rejections: candidateFalsificationPrep.preFalsificationRejections.map((rejection) => ({
         candidate_id: rejection.candidate.id,
         code: rejection.code,
         reason: rejection.reason,
@@ -4245,9 +4319,7 @@ async function runAudit(
       needs_context_candidates: (coordResult.needsContextCandidates ?? []).map((c) => ({
         id: c.id, file: c.file, hunter: c.hunter, reason: c.promotionReason,
       })),
-      // Roadmap §Phase 4 (rework): distinct canonical claims withheld by the
-      // promotion path-key prioritization cap — visible with their reason.
-      withheld_path_collision_candidates: (coordResult.withheldPathCollisionCandidates ?? []).map((c) => ({
+      candidates_merged_into_existing_falsifier_inputs: (coordResult.mergedIntoExistingCandidates ?? []).map((c) => ({
         id: c.id, file: c.file, hunter: c.hunter, reason: c.promotionReason,
       })),
       // Roadmap §Phase 4 (rework): THE canonical claim set — claimId,
@@ -4325,8 +4397,8 @@ async function runAudit(
       evidenceOnlyCandidates: coordResult.evidenceOnlyCandidates ?? [],
       outOfScopeCandidates: coordResult.outOfScopeCandidates ?? [],
       needsContextCandidates: coordResult.needsContextCandidates ?? [],
-      withheldPathCollisionCandidates: coordResult.withheldPathCollisionCandidates ?? [],
-      prePromotionRejections: candidatePromotion.prePromotionRejections,
+      mergedIntoExistingCandidates: coordResult.mergedIntoExistingCandidates ?? [],
+      preFalsificationRejections: candidateFalsificationPrep.preFalsificationRejections,
       canonicalClaims,
       rawCandidates: coordResult.rawCandidates ?? [],
       leadQueue,

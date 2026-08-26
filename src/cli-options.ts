@@ -2,10 +2,12 @@ import { resolve } from 'path';
 
 import type { AuditOptions } from './orchestrator-v2.js';
 import type { ModelRole } from './engine/sdk-client.js';
-import type { ProviderName, ProviderRole } from './providers/index.js';
+import type { ConcreteProviderName, ProviderName, ProviderRole } from './providers/index.js';
 
 export const PROVIDER_NAMES = ['auto', 'anthropic', 'claude-direct', 'openai', 'codex', 'kimi'] as const;
+export const CONCRETE_PROVIDER_NAMES = ['anthropic', 'claude-direct', 'openai', 'codex', 'kimi'] as const;
 export const AUDIT_EFFORTS = ['fast', 'balanced', 'thorough'] as const;
+export const PROTOCOL_CONTEXT_MODES = ['legacy-full', 'projected'] as const;
 
 function requiredChoice<T extends string>(
   value: unknown,
@@ -88,6 +90,13 @@ export function buildAuditOptions(options: unknown): AuditOptions {
   if (opts.effort !== undefined) {
     auditOptions.effortProfile = requiredChoice(opts.effort, '--effort', AUDIT_EFFORTS);
   }
+  if (opts.protocolContextMode !== undefined) {
+    auditOptions.protocolContextMode = requiredChoice(
+      opts.protocolContextMode,
+      '--protocol-context-mode',
+      PROTOCOL_CONTEXT_MODES,
+    );
+  }
   if (opts.memory === false) auditOptions.memoryMode = 'off';
   if (opts.reconNarrow === true) auditOptions.reconNarrow = true;
   if (opts.slotGraphRefresh === true) auditOptions.slotGraphRefresh = true;
@@ -107,23 +116,61 @@ export function buildAuditOptions(options: unknown): AuditOptions {
     ['recon', opts.reconProvider],
     ['hunter', opts.hunterProvider],
     ['meta_hunter', opts.metaHunterProvider],
-    ['falsifier', opts.falsifierProvider],
-    ['validator', opts.validatorProvider],
   ];
   const providerOverrides: Partial<Record<ProviderRole, ProviderName>> = {};
   for (const [role, value] of providerOverrideInputs) {
     if (value === undefined) continue;
     providerOverrides[role] = requiredChoice(value, `--${role.replace(/_/gu, '-')}-provider`, PROVIDER_NAMES) as ProviderName;
   }
+  const falsifierProvider = opts.falsifierProvider === undefined
+    ? undefined
+    : requiredChoice(opts.falsifierProvider, '--falsifier-provider', PROVIDER_NAMES);
+  const validatorProvider = opts.validatorProvider === undefined
+    ? undefined
+    : requiredChoice(opts.validatorProvider, '--validator-provider', PROVIDER_NAMES);
+  if (falsifierProvider && validatorProvider && falsifierProvider !== validatorProvider) {
+    throw new Error('--validator-provider is a deprecated alias of --falsifier-provider; their values must match');
+  }
+  const effectiveFalsifierProvider = falsifierProvider ?? validatorProvider;
+  if (effectiveFalsifierProvider) providerOverrides.falsifier = effectiveFalsifierProvider;
+
+  const refusalFallbackProvider = opts.refusalFallbackProvider === undefined
+    ? undefined
+    : requiredChoice(
+        opts.refusalFallbackProvider,
+        '--refusal-fallback-provider',
+        CONCRETE_PROVIDER_NAMES,
+      ) as ConcreteProviderName;
+  if (refusalFallbackProvider && opts.refusalFallback === false) {
+    throw new Error('--refusal-fallback-provider cannot be combined with disabled refusal fallback');
+  }
+  const providerFallbackProvider = opts.providerFallbackProvider === undefined
+    ? undefined
+    : requiredChoice(
+        opts.providerFallbackProvider,
+        '--provider-fallback-provider',
+        CONCRETE_PROVIDER_NAMES,
+      ) as ConcreteProviderName;
+  if (providerFallbackProvider && opts.providerFallback === false) {
+    throw new Error('--provider-fallback-provider cannot be combined with disabled provider fallback');
+  }
   if (
     opts.refusalFallback === true ||
+    refusalFallbackProvider !== undefined ||
     opts.providerFallback === true ||
+    providerFallbackProvider !== undefined ||
     opts.providerAttempts !== undefined ||
     Object.keys(providerOverrides).length > 0
   ) {
     auditOptions.providerRouting = {
-      ...(opts.refusalFallback === true ? { refusalFallback: true } : {}),
-      ...(opts.providerFallback === true ? { providerFallback: true } : {}),
+      ...(opts.refusalFallback === true || refusalFallbackProvider
+        ? { refusalFallback: true }
+        : {}),
+      ...(refusalFallbackProvider ? { refusalFallbackProvider } : {}),
+      ...(opts.providerFallback === true || providerFallbackProvider
+        ? { providerFallback: true }
+        : {}),
+      ...(providerFallbackProvider ? { providerFallbackProvider } : {}),
       ...(opts.providerAttempts !== undefined
         ? { maxAttemptsPerProvider: parseRequiredInteger(opts.providerAttempts, '--provider-attempts', 1) }
         : {}),
@@ -137,14 +184,19 @@ export function buildAuditOptions(options: unknown): AuditOptions {
     ['hunter', opts.hunterModel],
     ['hunter_adversarial', opts.hunterAdversarialModel],
     ['meta_hunter', opts.metaHunterModel],
-    ['falsifier', opts.falsifierModel],
-    ['validator', opts.validatorModel],
   ];
   const modelOverrides: Partial<Record<ModelRole, string>> = {};
   for (const [role, value] of modelInputs) {
     const model = optionalString(value) ?? globalModel;
     if (model) modelOverrides[role] = model;
   }
+  const falsifierModel = optionalString(opts.falsifierModel);
+  const validatorModel = optionalString(opts.validatorModel);
+  if (falsifierModel && validatorModel && falsifierModel !== validatorModel) {
+    throw new Error('--validator-model is a deprecated alias of --falsifier-model; their values must match');
+  }
+  const effectiveFalsifierModel = falsifierModel ?? validatorModel ?? globalModel;
+  if (effectiveFalsifierModel) modelOverrides.falsifier = effectiveFalsifierModel;
   if (Object.keys(modelOverrides).length > 0) auditOptions.modelOverrides = modelOverrides;
   const include = stringArray(opts.include);
   if (include) auditOptions.scope = include;

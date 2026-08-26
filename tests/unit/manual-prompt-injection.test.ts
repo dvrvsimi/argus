@@ -60,40 +60,25 @@ describe('manual prompt injection', () => {
     })).rejects.toThrow(/different source bundle/u);
   });
 
-  it('requires explicit, non-core, two-kind activation for the Arc downstream overlay', async () => {
-    const base = {
+  it('accepts the active protocol profile only as a current-run bound component', async () => {
+    const profileContent = '{"id":"synthetic-profile","specificChecks":["SYNTHETIC_CHECK"]}';
+    const packet = await buildManualPromptPacket({
       auditId,
       sourceBundleIdentity,
       role: { kind: 'hunter' as const, chain: 'evm' as const, hunter: 'access-control' as const },
-      components: [component()],
-      overlay: {
-        id: 'arc-downstream-integration',
-        activation: {
-          explicitOptIn: true,
-          primaryProfileId: 'downstream-product',
-          evidence: [
-            { kind: 'import' as const, value: 'ICallFrom' },
-            { kind: 'symbol' as const, value: 'Multicall3From' },
-          ],
-        },
-      },
-    };
-    const packet = await buildManualPromptPacket(base);
-    expect(packet.overlayId).toBe('arc-downstream-integration');
-    expect(packet.userPrompt).toContain('ARC-DOWN-001');
-    expect(packet.userPrompt).not.toContain('ARC-DOWN-011');
-
-    await expect(buildManualPromptPacket({
-      ...base,
-      overlay: { ...base.overlay, activation: { ...base.overlay.activation, primaryProfileId: 'arc' } },
-    })).rejects.toThrow(/forbidden-primary-profile/u);
-    await expect(buildManualPromptPacket({
-      ...base,
-      overlay: {
-        ...base.overlay,
-        activation: { ...base.overlay.activation, evidence: [{ kind: 'import', value: 'ICallFrom' }] },
-      },
-    })).rejects.toThrow(/insufficient-evidence/u);
+      components: [
+        component(),
+        component({
+          kind: 'protocol-profile',
+          name: 'protocol_profile',
+          content: profileContent,
+          contentSha256: createHash('sha256').update(profileContent).digest('hex'),
+          bytes: Buffer.byteLength(profileContent),
+        }),
+      ],
+    });
+    expect(packet.userPrompt).toContain('SYNTHETIC_CHECK');
+    expect(packet.promptManifest.components['declared:current_run:protocol_profile']).toBeDefined();
   });
 
   it('loads the exact validator prompt under a distinct manual lane', async () => {
@@ -108,4 +93,3 @@ describe('manual prompt injection', () => {
     expect(packet.promptManifest.components['declared:research_context']).toBeDefined();
   });
 });
-

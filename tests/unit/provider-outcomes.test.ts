@@ -201,6 +201,7 @@ describe('provider error classification', () => {
     const parse = provider.classifyError?.(invoke('output_parse_failure', false), 'm');
     expect(parse?.kind).toBe('output_parse');
     expect(parse?.retryableSameProvider).toBe(false);
+    expect(parse?.fallbackEligible).toBe(true);
 
     // Refusal signalled via process diagnostics dominates the nonzero exit.
     const refusal = provider.classifyError?.(
@@ -405,6 +406,36 @@ describe('ProviderCallRunner state machine', () => {
     expect(optInRun.outcome.attempts).toHaveLength(2);
   });
 
+  it('pins fallback-eligible failures to the configured general fallback provider', async () => {
+    const parseFailure = attachProviderFailure(new Error('invalid structured output'), {
+      kind: 'output_parse',
+      provider: 'anthropic',
+      model: 'mock-model',
+      message: 'invalid structured output',
+      retryableSameProvider: false,
+      fallbackEligible: true,
+    });
+    const anthropic = mockProvider('anthropic', async () => { throw parseFailure; });
+    let openaiCalls = 0;
+    const openai = mockProvider('openai', async () => {
+      openaiCalls += 1;
+      return okResult({ text: 'wrong fallback' });
+    });
+    const kimi = mockProvider('kimi', async () => okResult({ text: 'pinned fallback' }));
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai, kimi],
+      { providerFallbackProvider: 'kimi', maxAttemptsPerProvider: 1 },
+    ));
+
+    const run = await runner.runForResult(callIntent(), callOptions());
+
+    expect(run.outcome.kind).toBe('completed');
+    expect(run.result?.text).toBe('pinned fallback');
+    expect(run.outcome.attempts.map((attempt) => attempt.provider)).toEqual(['anthropic', 'kimi']);
+    expect(run.outcome.attempts[1].routeReason).toContain('pinned-fallback:kimi');
+    expect(openaiCalls).toBe(0);
+  });
+
   it('providerFallback recovers when the explicitly requested provider is unregistered', async () => {
     const savedKey = process.env.ANTHROPIC_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
@@ -476,6 +507,80 @@ describe('ProviderCallRunner state machine', () => {
     expect(run.outcome.attempts[0].outcome).toBe('refused');
     expect(run.outcome.attempts[0].failure?.kind).toBe('policy_refusal');
     expect(run.outcome.attempts[1].routeReason).toContain('refusal-fallback');
+  });
+
+  it('uses only the pinned refusal fallback provider', async () => {
+    const anthropic = mockProvider('anthropic', async () =>
+      okResult({ text: REFUSAL_BANNER, stopReason: 'refusal' }),
+    );
+    let openaiCalls = 0;
+    const openai = mockProvider('openai', async () => {
+      openaiCalls += 1;
+      return okResult({ text: 'wrong fallback' });
+    });
+    const kimi = mockProvider('kimi', async () => okResult({ text: 'pinned fallback' }));
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai, kimi],
+      { refusalFallback: true, refusalFallbackProvider: 'kimi' },
+    ));
+    const run = await runner.runForResult(callIntent(), callOptions());
+    expect(run.outcome.kind).toBe('completed');
+    expect(run.result?.text).toBe('pinned fallback');
+    expect(run.outcome.attempts.map((attempt) => attempt.provider)).toEqual(['anthropic', 'kimi']);
+    expect(run.outcome.attempts[1].routeReason).toContain('pinned-fallback:kimi');
+    expect(openaiCalls).toBe(0);
+  });
+
+  it('does not silently substitute another provider when the pinned refusal fallback is unavailable', async () => {
+    const anthropic = mockProvider('anthropic', async () =>
+      okResult({ text: REFUSAL_BANNER, stopReason: 'refusal' }),
+    );
+    let openaiCalls = 0;
+    const openai = mockProvider('openai', async () => {
+      openaiCalls += 1;
+      return okResult({ text: 'unrequested fallback' });
+    });
+    const unavailableKimi = {
+      ...mockProvider('kimi', async () => okResult()),
+      isAvailable: () => false,
+    };
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai, unavailableKimi],
+      { refusalFallback: true, refusalFallbackProvider: 'kimi' },
+    ));
+    const run = await runner.runForResult(callIntent(), callOptions());
+    expect(run.outcome.kind).toBe('refused');
+    expect(run.outcome.attempts).toHaveLength(1);
+    expect(openaiCalls).toBe(0);
+  });
+
+  it('does not route to a third provider when the pinned provider is also filtered', async () => {
+    const filtered = (provider: ConcreteProvider, model = 'mock-model') =>
+      attachProviderFailure(new Error(`${provider} filtered`), {
+        kind: 'content_filter', provider, model,
+        message: `${provider} filtered`,
+        retryableSameProvider: false,
+        fallbackEligible: true,
+      });
+    const anthropic = mockProvider('anthropic', async () => { throw filtered('anthropic'); });
+    const kimi = mockProvider('kimi', async () => { throw filtered('kimi'); });
+    let openaiCalls = 0;
+    const openai = mockProvider('openai', async () => {
+      openaiCalls += 1;
+      return okResult({ text: 'unrequested third provider' });
+    });
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai, kimi],
+      {
+        refusalFallbackProvider: 'kimi',
+        providerFallback: true,
+        maxAttemptsPerProvider: 1,
+      },
+    ));
+    const run = await runner.runForResult(callIntent(), callOptions());
+    expect(run.outcome.kind).toBe('failed');
+    expect(run.outcome.attempts.map((attempt) => attempt.provider)).toEqual(['anthropic', 'kimi']);
+    expect(openaiCalls).toBe(0);
   });
 
   it('classifies a thrown refusal as refused and applies the same one-time fallback policy', async () => {
@@ -955,6 +1060,13 @@ describe('attempt ledger', () => {
     }
     expect(records.map((r) => r.callName)).toEqual(['hunter-a', 'hunter-b', 'hunter-c']);
     expect(records.map((r) => r.outcome.kind)).toEqual(['completed', 'failed', 'refused']);
+    const summary = summarizeAttemptLedger(ledger, router.getConfig());
+    expect(summary.routingPolicy).toMatchObject({
+      defaultProvider: 'anthropic',
+      refusalFallback: false,
+      refusalFallbackProvider: null,
+    });
+    expect(summary.logicalCalls[0].attempts[0].routeReason).toBe('explicit-provider');
   });
 
   it('clearAttemptLedger detaches the ledger; runs without one do not throw', async () => {

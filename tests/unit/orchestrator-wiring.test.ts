@@ -55,7 +55,7 @@ describe('slot-graph ranker consumes the protocol compositeAttackProfile', () =>
   });
 });
 
-// ─── 2. Slim call-site guards (behavior proven above + in relational-seeds.test.ts) ──
+// ─── 2. Slim call-site guards ────────────────────────────────────────────────
 
 const ORCH = readFileSync(new URL('../../src/orchestrator-v2.ts', import.meta.url), 'utf8');
 const COORDINATOR_PROMPTS = readFileSync(new URL('../../src/agents/coordinator-prompts.ts', import.meta.url), 'utf8');
@@ -67,10 +67,20 @@ function blockAfter(marker: string, window = 400): string {
 }
 
 describe('orchestrator call-site guards', () => {
+  it('preflights providers before target-execution manifest preparation', () => {
+    const routerInit = ORCH.indexOf('const auditRouter = getRouter({');
+    const providerPreflight = ORCH.indexOf('preflightAuditProviders();', routerInit);
+    const targetPreparation = ORCH.indexOf('preparedTargetExecution = await prepareTargetExecution(', routerInit);
+    expect(routerInit).toBeGreaterThanOrEqual(0);
+    expect(providerPreflight).toBeGreaterThan(routerInit);
+    expect(targetPreparation).toBeGreaterThan(providerPreflight);
+  });
+
   it('keeps stored audit history out of prompts, policy, and graph ranking', () => {
     expect(ORCH).not.toContain('retrieveForHunt(');
     expect(ORCH).not.toContain('buildRelationalSeeds(');
-    expect(ORCH).toContain('memorySeedsProvider: undefined');
+    expect(ORCH).not.toContain('memorySeedsProvider');
+    expect(ORCH).not.toContain('memorySeeds:');
     expect(COORDINATOR_PROMPTS).not.toContain('context.huntMemoryContext');
     expect(COORDINATOR_PROMPTS).not.toContain('context.attackMemoryContext');
     expect(COORDINATOR_PROMPTS).not.toContain('<post_mortem_attack_memory');
@@ -89,7 +99,7 @@ describe('orchestrator call-site guards', () => {
   });
 
   it('coordinator injects the guard-asymmetry block into the cacheable hunter prefix', () => {
-    expect(COORDINATOR_PROMPTS).toMatch(/formatGuardAsymmetry\(context\),/);
+    expect(COORDINATOR_PROMPTS).toMatch(/formatGuardAsymmetry\(context\)/);
   });
 });
 
@@ -131,7 +141,7 @@ describe('liability-omission hunter-payload block + wiring', () => {
   it('orchestrator computes leads and the coordinator injects the block', () => {
     expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/findLiabilityOmissions\(relationalGraph\)/);
     expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/\n\s*liabilityOmissionLeads,/);
-    expect(COORDINATOR_PROMPTS).toMatch(/formatLiabilityOmission\(context\),/);
+    expect(COORDINATOR_PROMPTS).toMatch(/formatLiabilityOmission\(context\)/);
   });
 });
 
@@ -154,7 +164,7 @@ describe('approval-drain hunter-payload block + wiring', () => {
   it('orchestrator computes leads from the slot-graph artifact and the coordinator injects the block', () => {
     expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/findApprovalDrains\(outcome\.result\.artifact\)/);
     expect(readFileSync('src/orchestrator-v2.ts', 'utf8')).toMatch(/\n\s*approvalDrainLeads,/);
-    expect(COORDINATOR_PROMPTS).toMatch(/formatApprovalDrain\(context\),/);
+    expect(COORDINATOR_PROMPTS).toMatch(/formatApprovalDrain\(context\)/);
   });
 });
 
@@ -193,8 +203,8 @@ describe('composite attack chains + deployment frontier — profile-field wiring
     expect(formatDeploymentFrontier({} as AuditContext)).toBe('');
   });
 
-  it('coordinator injects both blocks into the cacheable hunter prefix', () => {
-    expect(COORDINATOR_PROMPTS).toMatch(/formatCompositeChains\(context\),/);
-    expect(COORDINATOR_PROMPTS).toMatch(/formatDeploymentFrontier\(context\),/);
+  it('keeps the legacy blocks while projected mode routes them through the catalog', () => {
+    expect(COORDINATOR_PROMPTS).toContain("!projected ? formatCompositeChains(context) : ''");
+    expect(COORDINATOR_PROMPTS).toContain("!projected ? formatDeploymentFrontier(context) : ''");
   });
 });

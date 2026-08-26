@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CandidateV2 } from '../../src/agents/coordinator.js';
-import { buildLeadQueue, leadQueueToInvariantTargets, synchronizePromotedLeadLifecycle } from '../../src/phases/lead-queue.js';
+import { buildLeadQueue, leadQueueToInvariantTargets, synchronizeLeadAssessmentLifecycle } from '../../src/phases/lead-queue.js';
 import type { AuditContext, FindingV2, RelationalGraph } from '../../src/types/index.js';
 
 function candidate(overrides: Partial<CandidateV2> = {}): CandidateV2 {
@@ -41,13 +41,13 @@ describe('lead queue', () => {
     expect(queue[0].proofObligations.map((item) => item.kind)).toContain('invariant-break');
   });
 
-  it('synchronizes candidate leads after their canonical claim promotes', () => {
+  it('marks candidate leads as under assessment when their canonical claim enters falsification', () => {
     const claimIds = new Map([['CAND-LEAD-1', 'claim-synthetic']]);
     const queue = buildLeadQueue({} as AuditContext, [candidate()], claimIds);
-    synchronizePromotedLeadLifecycle(queue, [{
+    synchronizeLeadAssessmentLifecycle(queue, [{
       claimId: 'claim-synthetic', originalFindingId: 'CAND-LEAD-1',
     } as FindingV2]);
-    expect(queue[0].lifecycle).toBe('promoted');
+    expect(queue[0].lifecycle).toBe('under-assessment');
   });
 
   it('keeps known-risk candidates as annotations instead of dropping them', () => {

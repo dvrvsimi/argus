@@ -3,9 +3,10 @@ import {
   type PriorCandidate,
 } from './hunters.js';
 import type { AuditContext } from '../types/index.js';
-import type { ProtocolMatch } from '../context/protocol-context.js';
+import type { ProtocolMatch, SpecificCheckEntry } from '../context/protocol-context.js';
 import { coerceStringArray } from '../utils/coerce.js';
 import { buildProtocolClaimContextBlock } from '../context/hunter-preamble.js';
+import type { ProtocolContextProjection } from '../context/protocol-context-router.js';
 
 export interface HunterPayload {
   prompt: string;
@@ -39,9 +40,64 @@ export function buildProfileHunterAssignmentSegment(
     if (passes.length > 0) {
       lines.push(`  <required_passes>${passes.map(escapeXml).join(' | ')}</required_passes>`);
     }
+    const checkIds = coerceStringArray(assignment.checkIds);
+    if (checkIds.length > 0) {
+      lines.push(`  <assigned_checks>${checkIds.map(escapeXml).join(' | ')}</assigned_checks>`);
+    }
   }
   lines.push('</profile_hunter_assignment>');
   return lines.join('\n');
+}
+
+/** Render only the authored checks assigned to one ordinary hunter. */
+export function buildProfileSpecificCheckSegment(
+  hunterType: HunterType,
+  match: ProtocolMatch | null | undefined,
+): string {
+  const aliases = hunterType === 'chain-hunter' || hunterType === 'path-hunter'
+    ? new Set(['chain-hunter', 'path-hunter'])
+    : new Set([hunterType]);
+  const assignedIds = new Set((match?.entry.hunterAssignments ?? [])
+    .filter((assignment) => aliases.has(assignment.hunter))
+    .flatMap((assignment) => coerceStringArray(assignment.checkIds)));
+  const checks = (match?.entry.specificChecks ?? []).filter((check): check is SpecificCheckEntry => {
+    if (typeof check === 'string') return false;
+    return (check.id !== undefined && assignedIds.has(check.id)) ||
+      (check.hunters ?? []).some((hunter) => aliases.has(hunter));
+  });
+  if (checks.length === 0) return '';
+
+  const lines = ['<profile_specific_checks>'];
+  for (const check of checks) {
+    lines.push(`  <check id="${escapeXml(check.id ?? '')}" title="${escapeXml(check.title ?? '')}">`);
+    lines.push(`    <action>${escapeXml(check.check)}</action>`);
+    if (check.requiredEvidence?.length) {
+      lines.push(`    <required_evidence>${check.requiredEvidence.map(escapeXml).join(' | ')}</required_evidence>`);
+    }
+    if (check.falsifiers?.length) {
+      lines.push(`    <falsifiers>${check.falsifiers.map(escapeXml).join(' | ')}</falsifiers>`);
+    }
+    lines.push('  </check>');
+  }
+  lines.push('</profile_specific_checks>');
+  return lines.join('\n');
+}
+
+/** Compact protocol context for legacy targeted microtasks. */
+export function buildLegacyTargetedProtocolContextSegment(
+  hunterType: HunterType,
+  match: ProtocolMatch | null | undefined,
+): string {
+  if (!match) return '';
+  return [
+    '<targeted_protocol_context>',
+    `  <protocol>${escapeXml(match.entry.displayName)}</protocol>`,
+    `  <type>${escapeXml(match.entry.type)}</type>`,
+    `  <trust_model>${escapeXml(match.entry.trustModel)}</trust_model>`,
+    buildProfileHunterAssignmentSegment(hunterType, match),
+    buildProfileSpecificCheckSegment(hunterType, match),
+    '</targeted_protocol_context>',
+  ].filter(Boolean).join('\n');
 }
 
 export const RELATIONAL_UNAVAILABLE_DIRECTIVE =
@@ -191,12 +247,15 @@ export function buildSlotGraphCompositionSeedsSegment(
 export function buildProtocolInvariantsSegment(
   hunterType: string,
   context: AuditContext,
+  options: { includeProfile?: boolean; includeRecon?: boolean } = {},
 ): string {
   const isChainOrPath = hunterType === 'chain-hunter' || hunterType === 'path-hunter';
   if (!isChainOrPath) return '';
 
-  const profileInvariants = context.protocolMatch?.entry.invariants ?? [];
-  const reconInvariants = (context.invariants ?? [])
+  const profileInvariants = options.includeProfile === false
+    ? []
+    : context.protocolMatch?.entry.invariants ?? [];
+  const reconInvariants = options.includeRecon === false ? [] : (context.invariants ?? [])
     .filter((inv) => inv && inv.property)
     .map((inv) => inv.property);
 
@@ -515,7 +574,15 @@ export function buildHunterPayload(
   context: AuditContext,
   hunterType: HunterType,
   codeContent: string,
+  options: {
+    protocolProjection?: ProtocolContextProjection;
+    protocolContextMode?: 'projected' | 'legacy-full';
+    roundDirective?: string;
+  } = {},
 ): HunterPayload {
+  const projected = options.protocolContextMode === 'projected'
+    ? options.protocolProjection
+    : undefined;
   const protocolHeuristics = context.protocolMatch
     ? [
         ...context.protocolMatch.entry.auditorHeuristics,
@@ -525,12 +592,22 @@ export function buildHunterPayload(
     : [];
 
   const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
-  const profileHunterAssignment = buildProfileHunterAssignmentSegment(
+  const profileHunterAssignment = projected ? '' : buildProfileHunterAssignmentSegment(
+    hunterType,
+    context.protocolMatch,
+  );
+  const profileSpecificChecks = projected ? '' : buildProfileSpecificCheckSegment(
     hunterType,
     context.protocolMatch,
   );
   const evidenceCorpus = formatEvidenceCorpus(context, hunterType, codeContent);
-  const invariantTargets = formatInvariantTargets(context);
+  const invariantTargets = formatInvariantTargets(
+    context,
+    projected ? new Set(['recon', 'semantic']) : undefined,
+  );
+  const synthesisLane = hunterType === 'adversarial' ||
+    hunterType === 'chain-hunter' ||
+    hunterType === 'path-hunter';
 
   const cacheableParts: string[] = [
     `<audit_context>
@@ -540,6 +617,10 @@ export function buildHunterPayload(
   <programs>${context.recon.programs.map(p => p.name).join(', ')}</programs>
   <entry_points>${context.recon.programs.flatMap(p => p.entryPoints).join(', ')}</entry_points>
 </audit_context>`,
+    projected?.stableLayers.core ?? '',
+    projected?.stableLayers.assignment ?? '',
+    !projected ? profileHunterAssignment : '',
+    !projected ? profileSpecificChecks : '',
     context.surfaceContext
       ? `<surface_context>
   <surface_families>${context.surfaceContext.surfaceFamilies.join(' | ')}</surface_families>
@@ -557,8 +638,9 @@ export function buildHunterPayload(
   <rationale>${hunterIntent.rationale.join(' | ')}</rationale>
 </hunter_surface_intent>`
       : '',
-    profileHunterAssignment,
-    context.protocolMatch
+    projected?.stableLayers.surface ?? '',
+    projected?.stableLayers.claim ?? '',
+    !projected && context.protocolMatch
       ? `<protocol_context>
   <protocol>${context.protocolMatch.entry.displayName}</protocol>
   <type>${context.protocolMatch.entry.type}</type>
@@ -568,19 +650,32 @@ export function buildHunterPayload(
   <runtime_signals>${(context.protocolRuntimeSignals ?? []).join(' | ')}</runtime_signals>
 </protocol_context>`
       : '',
-    context.protocolMatch ? buildProtocolClaimContextBlock(context.protocolMatch) : '',
+    !projected && context.protocolMatch ? buildProtocolClaimContextBlock(context.protocolMatch) : '',
     invariantTargets || '',
-    formatGuardAsymmetry(context),
-    formatLiabilityOmission(context),
-    formatValueMovementGuard(context),
-    formatStateMachineTransitions(context),
-    formatSignatureReplay(context),
-    formatOracleSettlement(context),
-    formatCallbackValueComposite(context),
-    formatApprovalDrain(context),
-    formatCompositeChains(context),
-    formatComputedCrossTreeChains(context),
-    formatDeploymentFrontier(context),
+    synthesisLane || hunterType === 'access-control' || hunterType === 'proxy-upgrade'
+      ? formatGuardAsymmetry(context) : '',
+    synthesisLane || hunterType === 'accounting-invariants' ||
+      hunterType === 'precision-boundaries' || hunterType === 'flash-loan'
+      ? formatLiabilityOmission(context) : '',
+    synthesisLane || hunterType === 'access-control' || hunterType === 'token-behavior' ||
+      hunterType === 'flash-loan'
+      ? formatValueMovementGuard(context) : '',
+    synthesisLane || hunterType === 'access-control' || hunterType === 'proxy-upgrade'
+      ? formatStateMachineTransitions(context) : '',
+    synthesisLane || hunterType === 'access-control'
+      ? formatSignatureReplay(context) : '',
+    synthesisLane || hunterType === 'oracle-manipulation' ||
+      hunterType === 'accounting-invariants' || hunterType === 'precision-boundaries' ||
+      hunterType === 'flash-loan'
+      ? formatOracleSettlement(context) : '',
+    synthesisLane || hunterType === 'reentrancy' || hunterType === 'flash-loan'
+      ? formatCallbackValueComposite(context) : '',
+    synthesisLane || hunterType === 'access-control' || hunterType === 'token-behavior' ||
+      hunterType === 'slot-graph'
+      ? formatApprovalDrain(context) : '',
+    !projected ? formatCompositeChains(context) : '',
+    synthesisLane || hunterType === 'slot-graph' ? formatComputedCrossTreeChains(context) : '',
+    !projected ? formatDeploymentFrontier(context) : '',
     context.testGapHints && context.testGapHints.length > 0
       ? `<test_gap_hints>
   ${context.testGapHints.join('\n  ')}
@@ -593,6 +688,10 @@ ${codeContent}
   ].filter((s) => s && s.length > 0);
 
   const tailParts: string[] = [];
+  if (projected && options.roundDirective !== undefined) {
+    tailParts.push(`<round_directive>${escapeXml(options.roundDirective)}</round_directive>`);
+  }
+  if (projected?.variableContent) tailParts.push(projected.variableContent);
   if (priorContext) tailParts.push(priorContext);
 
   const cacheablePrefix = cacheableParts.join('\n\n');
@@ -631,12 +730,11 @@ function evidenceRetrievalQuery(context: AuditContext, hunterType: HunterType, c
   const hunterIntent = context.hunterSurfaceIntents?.[hunterType];
   return [
     hunterType,
-    context.files.map((file) => file.path).join(' '),
     hunterIntent?.targetSurfaces.join(' ') ?? '',
     hunterIntent?.evidenceFocus.join(' ') ?? '',
     context.protocolMatch?.entry.displayName ?? '',
     context.protocolRuntimeSignals?.join(' ') ?? '',
-    codeContent.slice(0, 12_000),
+    codeContent.slice(0, 8_000),
   ].join(' ');
 }
 
@@ -664,15 +762,20 @@ function scoreEvidenceFile(
   return score;
 }
 
+export const MAX_INLINE_EVIDENCE_FILES = 12;
+export const MAX_INLINE_EVIDENCE_CHARS_PER_FILE = 2_500;
+
 export function selectRelevantEvidenceFiles(
   context: AuditContext,
   hunterType: HunterType,
   codeContent: string,
-  maxFiles = 32,
+  maxFiles = MAX_INLINE_EVIDENCE_FILES,
 ): NonNullable<AuditContext['evidenceFiles']> {
   const evidenceFiles = context.evidenceFiles ?? [];
   if (evidenceFiles.length === 0 || maxFiles <= 0) return [];
-  const queryTokens = new Set(tokenizePromptText(evidenceRetrievalQuery(context, hunterType, codeContent)));
+  const queryTokens = new Set(
+    [...new Set(tokenizePromptText(evidenceRetrievalQuery(context, hunterType, codeContent)))].slice(0, 256),
+  );
   return evidenceFiles
     .map((file, index) => ({ file, index, score: scoreEvidenceFile(file, queryTokens) }))
     .filter(({ file }) => file.chars <= 80_000)
@@ -681,11 +784,26 @@ export function selectRelevantEvidenceFiles(
     .map(({ file }) => file);
 }
 
+/** Conservative prompt-reserve bound for the rendered supporting-evidence projection. */
+export function maximumInlineEvidenceCorpusBytes(context: AuditContext): number {
+  const renderedFileBytes = (context.evidenceFiles ?? [])
+    .filter((file) => file.chars <= 80_000)
+    .map((file) => Buffer.byteLength(
+      escapeXml(truncateText(file.content, MAX_INLINE_EVIDENCE_CHARS_PER_FILE)) +
+      escapeXml(file.path) + escapeXml(file.evidenceClass ?? 'config'),
+      'utf8',
+    ) + 128)
+    .sort((left, right) => right - left)
+    .slice(0, MAX_INLINE_EVIDENCE_FILES);
+  if (renderedFileBytes.length === 0) return 0;
+  return renderedFileBytes.reduce((total, bytes) => total + bytes, 512);
+}
+
 function formatEvidenceCorpus(context: AuditContext, hunterType: HunterType, codeContent: string): string {
   const evidenceFiles = context.evidenceFiles ?? [];
   if (evidenceFiles.length === 0) return '';
 
-  const selected = selectRelevantEvidenceFiles(context, hunterType, codeContent, 32);
+  const selected = selectRelevantEvidenceFiles(context, hunterType, codeContent);
   if (selected.length === 0) {
     return `<evidence_corpus count="${evidenceFiles.length}">
   <note>Supporting evidence files were detected but omitted from hunter prompt due to size limits. Use repository tools for tests, configs, ABIs, deployments, docs, and scripts when needed.</note>
@@ -699,7 +817,7 @@ function formatEvidenceCorpus(context: AuditContext, hunterType: HunterType, cod
   for (const file of selected) {
     lines.push(
       `  <evidence_file path="${escapeXml(file.path)}" class="${escapeXml(file.evidenceClass ?? 'config')}">`,
-      escapeXml(truncateText(file.content, 4_000)),
+      escapeXml(truncateText(file.content, MAX_INLINE_EVIDENCE_CHARS_PER_FILE)),
       '  </evidence_file>',
     );
   }
@@ -707,8 +825,13 @@ function formatEvidenceCorpus(context: AuditContext, hunterType: HunterType, cod
   return lines.join('\n');
 }
 
-function formatInvariantTargets(context: AuditContext): string {
-  const targets = context.invariantTargets ?? [];
+function formatInvariantTargets(
+  context: AuditContext,
+  allowedSources?: ReadonlySet<string>,
+): string {
+  const targets = (context.invariantTargets ?? []).filter((target) =>
+    !allowedSources || allowedSources.has(target.source),
+  );
   if (targets.length === 0) return '';
 
   const lines = [

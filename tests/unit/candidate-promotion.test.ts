@@ -4,11 +4,11 @@ import type { CandidateV2 } from '../../src/agents/coordinator.js';
 import { buildRepositoryAccessPolicy } from '../../src/context/repository-access-policy.js';
 import type { RepositoryAccessPolicy } from '../../src/context/repository-access-policy.js';
 import { hashFileContent } from '../../src/context/source-provenance.js';
-import { isPromotableCandidate, promoteHighEvidenceCandidates } from '../../src/phases/candidate-promotion.js';
+import { isCandidateAssessmentEligible, prepareCandidatesForFalsification } from '../../src/phases/candidate-promotion.js';
 import { canonicalizeDiscoveryClaims } from '../../src/phases/canonical-claims.js';
 import type { AuditContext, FileContent, FindingV2 } from '../../src/types/index.js';
 
-// Phase 4 rework (deliberate signature change): promoteHighEvidenceCandidates
+// Phase 4 rework (deliberate signature change): prepareCandidatesForFalsification
 // now consumes THE canonical claim set built at the single orchestrator
 // boundary instead of canonicalizing internally. Tests reproduce that
 // boundary inline — canonicalize with the same policy/content context the
@@ -78,41 +78,76 @@ const context = {
 } as AuditContext;
 
 describe('candidate promotion phase', () => {
-  it('promotes high-evidence implementation candidates into falsifiable findings', () => {
-    const promoted = promoteHighEvidenceCandidates(claimsFor([candidate()], files), [], context, files).promoted;
+  it('converts an implementation candidate into a falsifier assessment envelope', () => {
+    const promoted = prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings;
 
     expect(promoted).toHaveLength(1);
-    expect(promoted[0].id).toBe('candidate-cand-1');
+    expect(promoted[0].id).toMatch(/^candidate-cand-1-[a-f0-9]{16}$/);
     expect(promoted[0].trace_id).toBe('');
     expect(promoted[0].audit_id).toBe('audit-1');
+    expect(promoted[0].reasoning?.resolution).toBe('under_assessment');
     expect(promoted[0].codeSnippet).toContain('withdraw');
     expect(promoted[0].invariantTargetId).toBe('target-asset-conservation');
     expect(promoted[0].affectedAsset).toEqual({ name: 'token principal', chain: 'evm' });
     expect(promoted[0].hunterExploitPath?.entryPoint).toContain('contracts/Vault.sol:10');
   });
 
-  it('returns a typed record for a deterministic pre-promotion rejection', () => {
+  it('queues low-severity and hunter-falsified candidates for independent falsification', () => {
+    const low = candidate({ id: 'CAND-LOW', severityGuess: 'low', status: 'likely-low' });
+    const hunterFalsified = candidate({ id: 'CAND-HUNTER-FALSIFIED', status: 'falsified' });
+
+    const lowResult = prepareCandidatesForFalsification(claimsFor([low], files), [], context, files);
+    const falsifiedResult = prepareCandidatesForFalsification(claimsFor([hunterFalsified], files), [], context, files);
+
+    expect(lowResult.assessmentFindings[0].originalFindingId).toBe('CAND-LOW');
+    expect(falsifiedResult.assessmentFindings[0].originalFindingId).toBe('CAND-HUNTER-FALSIFIED');
+  });
+
+  it('queues source-unread self-acknowledgments for the falsifier source-read gate', () => {
     const unread = candidate({
       evidence: 'The issue appears reachable, but I did not read contracts/Vault.sol.',
     });
-    const result = promoteHighEvidenceCandidates(claimsFor([unread], files), [], context, files);
-    expect(result.promoted).toHaveLength(0);
-    expect(result.prePromotionRejections).toEqual([
-      expect.objectContaining({ code: 'source-self-acknowledged-unread', candidate: unread }),
-    ]);
-    expect(unread.promotionReason).toContain('Rejected before promotion');
+    const result = prepareCandidatesForFalsification(claimsFor([unread], files), [], context, files);
+    expect(result.assessmentFindings).toHaveLength(1);
+    expect(result.preFalsificationRejections).toEqual([]);
+    expect(result.assessmentFindings[0].exploitScenario).toContain(unread.evidence);
   });
 
-  it('does not promote low-evidence or duplicate-path candidates', () => {
-    expect(isPromotableCandidate(candidate({ rootCause: undefined }))).toBe(false);
-    expect(isPromotableCandidate(candidate({ file: 'test/Vault.t.sol' }))).toBe(false);
+  it('uses mechanical assessment eligibility and merges true duplicates into an existing falsifier input', () => {
+    expect(isCandidateAssessmentEligible(candidate({ rootCause: undefined }))).toBe(true);
+    expect(isCandidateAssessmentEligible(candidate({ file: 'test/Vault.t.sol' }))).toBe(true);
 
     const existing: FindingV2[] = [{
-      ...promoteHighEvidenceCandidates(claimsFor([candidate()], files), [], context, files).promoted[0],
+      ...prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings[0],
       id: 'existing',
     }];
 
-    expect(promoteHighEvidenceCandidates(claimsFor([candidate()], files), existing, context, files).promoted).toHaveLength(0);
+    const contribution = candidate({
+      id: 'CAND-DUPLICATE-CONTRIBUTION',
+      evidence: 'Additional candidate evidence for the same canonical withdrawal claim.',
+      nextProbe: 'Run an additional bounded invariant probe for the same canonical withdrawal claim.',
+    });
+    const result = prepareCandidatesForFalsification(claimsFor([contribution], files), existing, context, files);
+    expect(result.assessmentFindings).toHaveLength(0);
+    expect(result.mergedIntoExistingCandidates).toHaveLength(1);
+    expect(existing[0].references).toEqual(expect.arrayContaining([
+      expect.stringContaining('canonical candidate contribution'),
+    ]));
+    expect(existing[0].exploitScenario).toEqual(expect.arrayContaining([
+      contribution.evidence,
+      contribution.nextProbe,
+    ]));
+  });
+
+  it('records malformed programmatic candidates as explicit pre-falsification non-delivery', () => {
+    const malformed = candidate({ id: 'CAND-MALFORMED', evidence: '' });
+    const result = prepareCandidatesForFalsification(claimsFor([malformed], files), [], context, files);
+
+    expect(result.assessmentFindings).toEqual([]);
+    expect(result.needsContextCandidates).toEqual([malformed]);
+    expect(result.preFalsificationRejections).toEqual([
+      expect.objectContaining({ code: 'invalid-normalized-candidate', candidate: malformed }),
+    ]);
   });
 
   it('preserves distinct vulnerable spans in the same invariant and function', () => {
@@ -125,7 +160,7 @@ describe('candidate promotion phase', () => {
       rootCause: 'the transfer sink is reachable without reserving liabilities',
     });
 
-    const promoted = promoteHighEvidenceCandidates(claimsFor([first, second], files), [], context, files).promoted;
+    const promoted = prepareCandidatesForFalsification(claimsFor([first, second], files), [], context, files).assessmentFindings;
     expect(promoted.map((finding) => finding.originalFindingId).sort()).toEqual([
       'CAND-FIRST',
       'CAND-SECOND',
@@ -133,7 +168,7 @@ describe('candidate promotion phase', () => {
   });
 
   it('suppresses an existing semantic duplicate when candidate line evidence is absent', () => {
-    const existing = promoteHighEvidenceCandidates(claimsFor([candidate()], files), [], context, files).promoted[0];
+    const existing = prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings[0];
     const duplicate = candidate({
       id: 'CAND-NO-LINES',
       lines: undefined,
@@ -141,24 +176,24 @@ describe('candidate promotion phase', () => {
       evidence: 'The withdraw path checks totalBalance and transfers token principal despite outstanding liabilities.',
     });
 
-    expect(promoteHighEvidenceCandidates(claimsFor([duplicate], files), [existing], context, files).promoted).toHaveLength(0);
+    expect(prepareCandidatesForFalsification(claimsFor([duplicate], files), [existing], context, files).assessmentFindings).toHaveLength(0);
   });
 
   it('suppresses overlapping source ranges for an existing promotion path', () => {
-    const existing = promoteHighEvidenceCandidates(claimsFor([candidate()], files), [], context, files).promoted[0];
+    const existing = prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings[0];
     const duplicate = candidate({ id: 'CAND-OVERLAP', lines: [12, 20] });
 
-    expect(promoteHighEvidenceCandidates(claimsFor([duplicate], files), [existing], context, files).promoted).toHaveLength(0);
+    expect(prepareCandidatesForFalsification(claimsFor([duplicate], files), [existing], context, files).assessmentFindings).toHaveLength(0);
   });
 
   it('deduplicates semantic candidate paths before promotion when one lacks lines', () => {
     const withoutLines = candidate({ id: 'CAND-NO-LINES', lines: undefined });
-    const promoted = promoteHighEvidenceCandidates(claimsFor([candidate(), withoutLines], files), [], context, files).promoted;
+    const promoted = prepareCandidatesForFalsification(claimsFor([candidate(), withoutLines], files), [], context, files).assessmentFindings;
     expect(promoted).toHaveLength(1);
   });
 
-  it('blocks known-risk annotations before promotion', () => {
-    const promoted = promoteHighEvidenceCandidates(claimsFor([
+  it('passes known-risk annotations into falsification instead of suppressing them', () => {
+    const promoted = prepareCandidatesForFalsification(claimsFor([
       candidate({
         auditRediscoveryMatch: {
           matchedClass: 'historical accounting drift class',
@@ -167,9 +202,12 @@ describe('candidate promotion phase', () => {
           overlapRatio: 0.6,
         },
       }),
-    ], files), [], context, files).promoted;
+    ], files), [], context, files).assessmentFindings;
 
-    expect(promoted).toHaveLength(0);
+    expect(promoted).toHaveLength(1);
+    expect(promoted[0].references).toEqual(expect.arrayContaining([
+      expect.stringContaining('historical accounting drift class'),
+    ]));
   });
 });
 
@@ -203,18 +241,17 @@ function scopedPolicy(overrides: { primary?: string[]; evidence?: string[] } = {
 const evidenceContents = new Map([['docs/Helper.sol', EVIDENCE_CONTENT]]);
 
 describe('candidate promotion source-provenance gate (scoped policy)', () => {
-  it('keeps a scoped candidate without source premises visible as needs-context', () => {
+  it('queues a scoped candidate without source premises for source-backed falsification', () => {
     const cand = candidate();
-    const result = promoteHighEvidenceCandidates(claimsFor([cand], files, {
+    const result = prepareCandidatesForFalsification(claimsFor([cand], files, {
       policy: scopedPolicy(),
       evidenceContents,
     }), [], context, files);
 
-    expect(result.promoted).toHaveLength(0);
-    expect(result.needsContextCandidates).toContain(cand);
-    expect(result.prePromotionRejections).toEqual(expect.arrayContaining([
-      expect.objectContaining({ code: 'source-premise-missing', candidate: cand }),
-    ]));
+    expect(result.assessmentFindings).toHaveLength(1);
+    expect(result.needsContextCandidates).toEqual([]);
+    expect(result.preFalsificationRejections).toEqual([]);
+    expect(result.assessmentFindings[0].reasoning?.resolution_reason).toContain('without machine-checkable source premises');
   });
 
   it('promotes primary-cited candidates with content-hashed provenance attached', () => {
@@ -229,12 +266,12 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
         snippet: 'function withdraw(uint256 amount) external {',
       }],
     });
-    const result = promoteHighEvidenceCandidates(claimsFor([cand], files, {
+    const result = prepareCandidatesForFalsification(claimsFor([cand], files, {
       policy: scopedPolicy(),
       evidenceContents,
     }), [], context, files);
 
-    expect(result.promoted).toHaveLength(1);
+    expect(result.assessmentFindings).toHaveLength(1);
     expect(result.evidenceOnlyCandidates).toHaveLength(0);
     expect(result.outOfScopeCandidates).toHaveLength(0);
 
@@ -246,18 +283,43 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
       contentHash: hashFileContent(files[0].content),
       scopeSource: 'test-scope',
     };
-    expect(result.promoted[0].provenance).toEqual(expected);
+    expect(result.assessmentFindings[0].provenance).toEqual(expected);
     expect(cand.provenance).toEqual(expected);
   });
 
-  it('does not promote evidence-cited candidates — visible as evidenceOnlyCandidates', () => {
-    const cand = candidate({ id: 'CAND-EVIDENCE', file: 'docs/Helper.sol' });
-    const result = promoteHighEvidenceCandidates(claimsFor([cand], files, {
+  it('passes contradicted source-premise evidence into the falsifier input', () => {
+    const cand = candidate({
+      id: 'CAND-CONTRADICTED-PREMISE',
+      sourcePremises: [{
+        kind: 'source-span',
+        file: 'contracts/Vault.sol',
+        line: 10,
+        endLine: 13,
+        subject: 'withdraw',
+        expectation: 'present',
+        snippet: 'function missingFromThisSpan() external',
+      }],
+    });
+    const result = prepareCandidatesForFalsification(claimsFor([cand], files, {
       policy: scopedPolicy(),
       evidenceContents,
     }), [], context, files);
 
-    expect(result.promoted).toHaveLength(0);
+    expect(result.assessmentFindings).toHaveLength(1);
+    expect(cand.sourcePremiseValidation?.verdict).toBe('contradicted');
+    expect(result.assessmentFindings[0].reasoning?.evidence_against).toEqual(expect.arrayContaining([
+      expect.stringContaining('Source premise contradicted'),
+    ]));
+  });
+
+  it('does not promote evidence-cited candidates — visible as evidenceOnlyCandidates', () => {
+    const cand = candidate({ id: 'CAND-EVIDENCE', file: 'docs/Helper.sol' });
+    const result = prepareCandidatesForFalsification(claimsFor([cand], files, {
+      policy: scopedPolicy(),
+      evidenceContents,
+    }), [], context, files);
+
+    expect(result.assessmentFindings).toHaveLength(0);
     expect(result.evidenceOnlyCandidates).toEqual([cand]);
     expect(result.outOfScopeCandidates).toHaveLength(0);
     // Evidence provenance is still recorded (hash of the loaded evidence bytes).
@@ -272,12 +334,12 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
 
   it('does not promote undeclared-cited candidates — visible as outOfScopeCandidates', () => {
     const cand = candidate({ id: 'CAND-UNDECLARED', file: 'other/Phantom.sol' });
-    const result = promoteHighEvidenceCandidates(claimsFor([cand], files, {
+    const result = prepareCandidatesForFalsification(claimsFor([cand], files, {
       policy: scopedPolicy(),
       evidenceContents,
     }), [], context, files);
 
-    expect(result.promoted).toHaveLength(0);
+    expect(result.assessmentFindings).toHaveLength(0);
     expect(result.evidenceOnlyCandidates).toHaveLength(0);
     expect(result.outOfScopeCandidates).toEqual([cand]);
     // Bytes were never loaded → provenance omitted (no opportunistic disk read).
@@ -291,12 +353,12 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
     // 'missing' → needs-context lane (needsContextCandidates), never
     // silently dropped.
     const cand = candidate({ id: 'CAND-UNLOADED', file: 'contracts/Unloaded.sol' });
-    const result = promoteHighEvidenceCandidates(claimsFor([cand], files, {
+    const result = prepareCandidatesForFalsification(claimsFor([cand], files, {
       policy: scopedPolicy({ primary: ['contracts/Vault.sol', 'contracts/Unloaded.sol'] }),
       evidenceContents,
     }), [], context, files);
 
-    expect(result.promoted).toHaveLength(0);
+    expect(result.assessmentFindings).toHaveLength(0);
     expect(result.outOfScopeCandidates).toHaveLength(0);
     expect(result.needsContextCandidates).toEqual([cand]);
     expect(cand.status).toBe('needs-context');
@@ -309,7 +371,7 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
     const loaded = candidate({ id: 'CAND-LOADED' });
     const missing = candidate({ id: 'CAND-MISSING', file: 'contracts/Other.sol' });
 
-    const result = promoteHighEvidenceCandidates(claimsFor([loaded, missing], files, {
+    const result = prepareCandidatesForFalsification(claimsFor([loaded, missing], files, {
       policy: wholeRepoPolicy,
       evidenceContents,
     }), [], context, files);
@@ -317,8 +379,8 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
     // Loaded file promotes without provenance. Roadmap §Phase 4 deliberate
     // change: the missing file takes the needs-context lane instead of the
     // old silent droppedByMissingFile drop.
-    expect(result.promoted).toHaveLength(1);
-    expect(result.promoted[0].provenance).toBeUndefined();
+    expect(result.assessmentFindings).toHaveLength(1);
+    expect(result.assessmentFindings[0].provenance).toBeUndefined();
     expect(loaded.provenance).toBeUndefined();
     expect(result.evidenceOnlyCandidates).toHaveLength(0);
     expect(result.outOfScopeCandidates).toHaveLength(0);
@@ -330,9 +392,9 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
     // Phase 4 rework (deliberate signature change): promotion consumes
     // canonical claims; "no source context" now means the claims were built
     // without a scoped policy — every cited file resolves 'loaded'.
-    const result = promoteHighEvidenceCandidates(claimsFor([candidate()], files), [], context, files);
-    expect(result.promoted).toHaveLength(1);
-    expect(result.promoted[0].provenance).toBeUndefined();
+    const result = prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files);
+    expect(result.assessmentFindings).toHaveLength(1);
+    expect(result.assessmentFindings[0].provenance).toBeUndefined();
   });
 });
 
@@ -344,7 +406,7 @@ describe('candidate promotion source-provenance gate (scoped policy)', () => {
 // convergence metadata comes from real claim contributions.
 
 describe('candidate promotion consumes canonical claims (Phase 4 rework)', () => {
-  it('keeps path-key collision losers visible with a reason instead of discarding them', () => {
+  it('queues every comparator-distinct claim even when path keys collide', () => {
     // Two claims the comparator deliberately keeps DISTINCT: same
     // invariantTargetId/file/function/lines (so the same promotion path key)
     // but conflicting root causes — overlapping-range collapse is vetoed.
@@ -363,13 +425,11 @@ describe('candidate promotion consumes canonical claims (Phase 4 rework)', () =>
     // The comparator kept them distinct (conflicting root cause/asset keys).
     expect(claims).toHaveLength(2);
 
-    const result = promoteHighEvidenceCandidates(claims, [], context, files);
-    expect(result.promoted).toHaveLength(1);
-    expect(result.promoted[0].originalFindingId).toBe('CAND-FIRST');
-    // The loser is VISIBLE with a reason — not silently discarded.
-    expect(result.withheldPathCollisionCandidates).toHaveLength(1);
-    expect(result.withheldPathCollisionCandidates[0].id).toBe('CAND-SECOND');
-    expect(result.withheldPathCollisionCandidates[0].promotionReason).toContain('Withheld: shares invariant path key');
+    const result = prepareCandidatesForFalsification(claims, [], context, files);
+    expect(result.assessmentFindings.map((finding) => finding.originalFindingId).sort()).toEqual([
+      'CAND-FIRST',
+      'CAND-SECOND',
+    ]);
   });
 
   it('applies missing/unsafe source status to EVERY claim, including non-promotable ones', () => {
@@ -380,7 +440,7 @@ describe('candidate promotion consumes canonical claims (Phase 4 rework)', () =>
       severityGuess: 'low',
       file: 'contracts/Unloaded.sol',
     });
-    const result = promoteHighEvidenceCandidates(
+    const result = prepareCandidatesForFalsification(
       claimsFor([nonPromotable], files, {
         policy: scopedPolicy({ primary: ['contracts/Vault.sol', 'contracts/Unloaded.sol'] }),
         evidenceContents,
@@ -390,7 +450,7 @@ describe('candidate promotion consumes canonical claims (Phase 4 rework)', () =>
       files,
     );
 
-    expect(result.promoted).toHaveLength(0);
+    expect(result.assessmentFindings).toHaveLength(0);
     expect(result.needsContextCandidates).toEqual([nonPromotable]);
     expect(nonPromotable.status).toBe('needs-context');
     expect(nonPromotable.promotionReason).toContain('never loaded');
@@ -411,7 +471,7 @@ describe('candidate promotion consumes canonical claims (Phase 4 rework)', () =>
       file: 'other/Phantom.sol',
     });
 
-    const result = promoteHighEvidenceCandidates(
+    const result = prepareCandidatesForFalsification(
       claimsFor([evidenceCited, outOfScopeCited], files, {
         policy: scopedPolicy(),
         evidenceContents,
@@ -421,7 +481,7 @@ describe('candidate promotion consumes canonical claims (Phase 4 rework)', () =>
       files,
     );
 
-    expect(result.promoted).toHaveLength(0);
+    expect(result.assessmentFindings).toHaveLength(0);
     expect(result.evidenceOnlyCandidates).toEqual([evidenceCited]);
     expect(evidenceCited.promotionReason).toContain('supporting-evidence');
     expect(result.outOfScopeCandidates).toEqual([outOfScopeCited]);
@@ -440,10 +500,10 @@ describe('candidate promotion consumes canonical claims (Phase 4 rework)', () =>
     expect(claims).toHaveLength(1);
     expect(claims[0].contributingHunters.sort()).toEqual(['accounting', 'economic-invariants']);
 
-    const result = promoteHighEvidenceCandidates(claims, [], context, files);
-    expect(result.promoted).toHaveLength(1);
+    const result = prepareCandidatesForFalsification(claims, [], context, files);
+    expect(result.assessmentFindings).toHaveLength(1);
     // The convergence note lands in the promoted finding's resolution reason.
-    const reason = result.promoted[0].reasoning?.resolution_reason ?? '';
+    const reason = result.assessmentFindings[0].reasoning?.resolution_reason ?? '';
     expect(reason).toContain('CONVERGENT-HUNTER-NOISE');
     expect(reason).toContain('accounting');
     expect(reason).toContain('economic-invariants');

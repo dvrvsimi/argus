@@ -155,8 +155,10 @@ export interface ModelCallResult {
   costUsd: number;
   /** Token usage. */
   usage: {
+    /** Total prompt input, including cache-created/read input when reported. */
     input_tokens: number;
     output_tokens: number;
+    /** Cache counters are subsets of input_tokens, retained for economics. */
     cache_creation_input_tokens?: number;
     cache_read_input_tokens?: number;
   };
@@ -290,6 +292,7 @@ export type ProviderRole = 'recon' | 'hunter' | 'meta_hunter' | 'falsifier' | 'v
 // ─── Router Configuration ───────────────────────────────────────────────────
 
 export type ProviderName = 'anthropic' | 'openai' | 'codex' | 'claude-direct' | 'kimi' | 'auto';
+export type ConcreteProviderName = Exclude<ProviderName, 'auto'>;
 
 export interface RouterConfig {
   /** Default provider for all roles. */
@@ -303,11 +306,24 @@ export interface RouterConfig {
    */
   refusalFallback?: boolean;
   /**
+   * Exact provider used for the one refusal fallback and for unsalvaged
+   * platform-filter failures. When omitted, the runner retains the legacy
+   * best-available refusal policy. `auto` is not accepted because a pinned
+   * fallback must be replayable and preflightable.
+   */
+  refusalFallbackProvider?: ConcreteProviderName;
+  /**
    * Roadmap §2.3: explicit (strict) provider selection does not fall back to
    * another provider after a failure unless this is explicitly enabled.
    * Auto-mode calls may always fall back on fallback-eligible failures.
    */
   providerFallback?: boolean;
+  /**
+   * Exact provider used for fallback-eligible non-refusal failures. When set,
+   * `providerFallback` is enabled and the runner must not substitute another
+   * registered provider. This keeps routes such as Codex -> Kimi explicit.
+   */
+  providerFallbackProvider?: ConcreteProviderName;
   /**
    * Runner-level retry budget per provider. Adapter-internal retry loops are
    * disabled so every physical attempt is visible here.

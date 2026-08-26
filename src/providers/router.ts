@@ -8,6 +8,8 @@
  */
 
 import type {
+  CallIntent,
+  ConcreteProviderName,
   ModelProvider,
   ProviderRole,
   RouterConfig,
@@ -44,6 +46,8 @@ export class ModelRouter {
 
   constructor(config: Partial<RouterConfig> = {}) {
     this.config = { ...DEFAULT_CONFIG, ...config };
+    this.normalizePinnedRefusalFallback(config);
+    this.normalizePinnedProviderFallback(config);
 
     // Register built-in providers
     this.register(new AnthropicProvider());
@@ -93,8 +97,33 @@ export class ModelRouter {
    * This catches missing credentials, unavailable local binaries, model
    * mismatches, and provider-specific surface mismatches before acquisition.
    */
-  preflightRole(role: ProviderRole, model: string): ModelProvider {
+  preflightRole(
+    role: ProviderRole,
+    model: string,
+    requirements: CallIntent['requirements'] = {},
+  ): ModelProvider {
     const provider = this.getProviderForRole(role);
+    return this.preflightProvider(
+      provider.name as ConcreteProviderName,
+      role,
+      model,
+      requirements,
+    );
+  }
+
+  /** Validate an exact provider/role/model tuple without contacting it. */
+  preflightProvider(
+    providerName: ConcreteProviderName,
+    role: ProviderRole,
+    model: string,
+    requirements: CallIntent['requirements'] = {},
+  ): ModelProvider {
+    const provider = this.providers.get(providerName);
+    if (!provider) {
+      throw new Error(
+        `Provider preflight failed for role '${role}': '${providerName}' is not registered`,
+      );
+    }
     if (provider.isAvailable?.() === false) {
       throw new Error(
         `Provider preflight failed for role '${role}': '${provider.name}' is unavailable or missing credentials`,
@@ -106,6 +135,25 @@ export class ModelRouter {
       );
     }
     provider.validateConfiguration?.(model, role);
+    const missingCapabilities = [
+      requirements.structuredOutput && provider.supportsStructuredOutput?.() !== true
+        ? 'structured output'
+        : undefined,
+      requirements.customTools && provider.supportsCustomTools?.() !== true
+        ? 'custom tools'
+        : undefined,
+      requirements.mcpServers && provider.supportsMcpServers?.() !== true
+        ? 'MCP servers'
+        : undefined,
+      requirements.nativeFileInspection && provider.supportsNativeFileInspection?.() !== true
+        ? 'native file inspection'
+        : undefined,
+    ].filter((capability): capability is string => capability !== undefined);
+    if (missingCapabilities.length > 0) {
+      throw new Error(
+        `Provider preflight failed for role '${role}': '${provider.name}' cannot satisfy required capabilities: ${missingCapabilities.join(', ')}`,
+      );
+    }
     return provider;
   }
 
@@ -132,13 +180,38 @@ export class ModelRouter {
    * Update configuration.
    */
   updateConfig(config: Partial<RouterConfig>): void {
-    this.config = { ...this.config, ...config };
-    if (config.providerOverrides) {
-      this.config.providerOverrides = {
-        ...this.config.providerOverrides,
-        ...config.providerOverrides,
-      };
+    const nextConfig: RouterConfig = {
+      ...this.config,
+      ...config,
+      providerOverrides: config.providerOverrides
+        ? { ...this.config.providerOverrides, ...config.providerOverrides }
+        : this.config.providerOverrides,
+    };
+    if (nextConfig.refusalFallbackProvider && config.refusalFallback === false) {
+      throw new Error('refusalFallbackProvider cannot be combined with refusalFallback=false');
     }
+    if (nextConfig.providerFallbackProvider && config.providerFallback === false) {
+      throw new Error('providerFallbackProvider cannot be combined with providerFallback=false');
+    }
+    this.config = nextConfig;
+    this.normalizePinnedRefusalFallback(config);
+    this.normalizePinnedProviderFallback(config);
+  }
+
+  private normalizePinnedRefusalFallback(config: Partial<RouterConfig>): void {
+    if (!this.config.refusalFallbackProvider) return;
+    if (config.refusalFallback === false) {
+      throw new Error('refusalFallbackProvider cannot be combined with refusalFallback=false');
+    }
+    this.config.refusalFallback = true;
+  }
+
+  private normalizePinnedProviderFallback(config: Partial<RouterConfig>): void {
+    if (!this.config.providerFallbackProvider) return;
+    if (config.providerFallback === false) {
+      throw new Error('providerFallbackProvider cannot be combined with providerFallback=false');
+    }
+    this.config.providerFallback = true;
   }
 
   /**
@@ -222,8 +295,10 @@ function configSignature(config: Partial<RouterConfig> | undefined): string {
   return JSON.stringify({
     defaultProvider: config.defaultProvider ?? null,
     providerOverrides: Object.fromEntries(Object.entries(overrides).sort(([a], [b]) => a.localeCompare(b))),
-    refusalFallback: config.refusalFallback ?? null,
-    providerFallback: config.providerFallback ?? null,
+    refusalFallback: config.refusalFallback ?? (config.refusalFallbackProvider ? true : null),
+    refusalFallbackProvider: config.refusalFallbackProvider ?? null,
+    providerFallback: config.providerFallback ?? (config.providerFallbackProvider ? true : null),
+    providerFallbackProvider: config.providerFallbackProvider ?? null,
     maxAttemptsPerProvider: config.maxAttemptsPerProvider ?? null,
     retryBaseDelayMs: config.retryBaseDelayMs ?? null,
     retryMaxDelayMs: config.retryMaxDelayMs ?? null,

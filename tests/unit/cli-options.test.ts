@@ -45,6 +45,15 @@ describe('cli audit options', () => {
     expect(buildAuditOptions({ memory: false }).memoryMode).toBe('off');
   });
 
+  it('keeps protocol context routing audit-scoped and rejects unknown modes', () => {
+    expect(buildAuditOptions({ protocolContextMode: 'projected' }).protocolContextMode)
+      .toBe('projected');
+    expect(buildAuditOptions({ protocolContextMode: 'legacy-full' }).protocolContextMode)
+      .toBe('legacy-full');
+    expect(() => buildAuditOptions({ protocolContextMode: 'automatic' }))
+      .toThrow('--protocol-context-mode must be one of');
+  });
+
   it('maps explicit recon and slot-graph controls', () => {
     expect(buildAuditOptions({
       reconNarrow: true,
@@ -78,6 +87,46 @@ describe('cli audit options', () => {
     });
     expect(() => buildAuditOptions({ providerAttempts: '0' }))
       .toThrow('--provider-attempts');
+  });
+
+  it('pins refusal fallback to one concrete audit-scoped provider', () => {
+    expect(buildAuditOptions({
+      refusalFallbackProvider: 'kimi',
+    }).providerRouting).toEqual({
+      refusalFallback: true,
+      refusalFallbackProvider: 'kimi',
+    });
+    expect(() => buildAuditOptions({ refusalFallbackProvider: 'auto' }))
+      .toThrow('--refusal-fallback-provider must be one of');
+  });
+
+  it('pins general failure fallback without enabling unbound provider selection', () => {
+    expect(buildAuditOptions({
+      providerFallbackProvider: 'kimi',
+    }).providerRouting).toEqual({
+      providerFallback: true,
+      providerFallbackProvider: 'kimi',
+    });
+    expect(() => buildAuditOptions({ providerFallbackProvider: 'auto' }))
+      .toThrow('--provider-fallback-provider must be one of');
+  });
+
+  it('normalizes deprecated validator options onto the live falsifier lane', () => {
+    expect(buildAuditOptions({
+      validatorProvider: 'codex',
+      validatorModel: 'gpt-5.6-sol',
+    })).toMatchObject({
+      providerRouting: { providerOverrides: { falsifier: 'codex' } },
+      modelOverrides: { falsifier: 'gpt-5.6-sol' },
+    });
+    expect(() => buildAuditOptions({
+      falsifierProvider: 'codex',
+      validatorProvider: 'kimi',
+    })).toThrow('deprecated alias');
+    expect(() => buildAuditOptions({
+      falsifierModel: 'gpt-5.6-sol',
+      validatorModel: 'k3',
+    })).toThrow('deprecated alias');
   });
 
   it('rejects invalid provider and effort values instead of silently falling back', () => {
@@ -118,7 +167,6 @@ describe('cli audit options', () => {
         hunter_adversarial: 'shared-model',
         meta_hunter: 'gpt-5.6-sol',
         falsifier: 'gpt-5.6-sol',
-        validator: 'shared-model',
       },
     });
   });

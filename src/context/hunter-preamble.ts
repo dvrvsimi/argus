@@ -46,7 +46,15 @@ function renderItems(items: string[], indent = '  '): string {
 }
 
 function specificCheckText(check: string | SpecificCheckEntry): string {
-  return typeof check === 'string' ? check : check.check;
+  if (typeof check === 'string') return check;
+  const identity = [check.id, check.title].filter(Boolean).join(' ');
+  const evidence = check.requiredEvidence?.length
+    ? ` Required evidence: ${check.requiredEvidence.join(', ')}.`
+    : '';
+  const falsifiers = check.falsifiers?.length
+    ? ` Disconfirm when: ${check.falsifiers.join(' OR ')}`
+    : '';
+  return `${identity ? `${identity}: ` : ''}${check.check}${evidence}${falsifiers}`;
 }
 
 function renderCriticalBugPatternsBlock(
@@ -120,12 +128,21 @@ function renderResearchContextBlock(
   if (!references || references.length === 0) return '';
   return `${indent}<research_context>
 ${references.map((reference, i) => {
+  const provenanceAttributes = [
+    reference.sourceClass ? ` source_class="${esc(reference.sourceClass)}"` : '',
+    reference.pinnedRevision ? ` pinned_revision="${esc(reference.pinnedRevision)}"` : '',
+    reference.acquiredAt ? ` acquired_at="${esc(reference.acquiredAt)}"` : '',
+    reference.confidence ? ` confidence="${esc(reference.confidence)}"` : '',
+  ].join('');
   const lines = [
-    `${indent}  <reference id="REF-${i + 1}">`,
+    `${indent}  <reference id="REF-${i + 1}"${provenanceAttributes}>`,
     `${indent}    <title>${esc(reference.title)}</title>`,
   ];
   if (reference.source) {
     lines.push(`${indent}    <source>${esc(reference.source)}</source>`);
+  }
+  if (reference.applicability) {
+    lines.push(`${indent}    <applicability>${esc(reference.applicability)}</applicability>`);
   }
   lines.push(
     `${indent}    <takeaway>${esc(reference.takeaway)}</takeaway>`,
@@ -158,8 +175,10 @@ function renderKnownIssueClaimsBlock(
 ${claims.map((claim) => `${indent}  <claim id="${esc(claim.id)}" status="${esc(claim.status)}">
 ${indent}    <title>${esc(claim.title)}</title>
 ${indent}    <claim_text>${esc(claim.claim)}</claim_text>
-${indent}    <source kind="${esc(claim.source.kind)}" release="${esc(claim.source.release)}" pinned_revision="${esc(claim.source.pinnedRevision)}">${esc(claim.source.reference)}</source>
-${indent}    <affected_surfaces>${claim.affectedSurfaces.map(esc).join(' | ')}</affected_surfaces>
+${indent}    <source kind="${esc(claim.source.kind)}" release="${esc(claim.source.release)}" pinned_revision="${esc(claim.source.pinnedRevision)}"${claim.source.date ? ` acquired_at="${esc(claim.source.date)}"` : ''}>${esc(claim.source.reference)}</source>
+${claim.source.additionalReferences?.length
+    ? `${indent}    <additional_sources>${claim.source.additionalReferences.map(esc).join(' | ')}</additional_sources>\n`
+    : ''}${indent}    <affected_surfaces>${claim.affectedSurfaces.map(esc).join(' | ')}</affected_surfaces>
 ${indent}    <applicability>${esc(claim.applicability)}</applicability>
 ${indent}    <audit_treatment>${esc(claim.auditTreatment)}</audit_treatment>
 ${claim.regressionChecks?.length
@@ -177,7 +196,7 @@ function renderIntendedDesignClaimsBlock(
 ${claims.map((claim) => `${indent}  <claim id="${esc(claim.id)}" status="${esc(claim.status)}">
 ${indent}    <title>${esc(claim.title)}</title>
 ${indent}    <claim_text>${esc(claim.claim)}</claim_text>
-${indent}    <source kind="${esc(claim.source.kind)}" release="${esc(claim.source.release)}" pinned_revision="${esc(claim.source.pinnedRevision)}">${esc(claim.source.reference)}</source>
+${indent}    <source kind="${esc(claim.source.kind)}" release="${esc(claim.source.release)}" pinned_revision="${esc(claim.source.pinnedRevision)}"${claim.source.date ? ` acquired_at="${esc(claim.source.date)}"` : ''}>${esc(claim.source.reference)}</source>
 ${indent}    <affected_surfaces>${claim.affectedSurfaces.map(esc).join(' | ')}</affected_surfaces>
 ${indent}    <applicability>${esc(claim.applicability)}</applicability>
 ${indent}    <audit_treatment>${esc(claim.auditTreatment)}</audit_treatment>
@@ -1214,6 +1233,7 @@ export function buildPathHunterPreamble(
   chain?: ChainType,
   stateDependencies?: StateDependency[],
   unresolvedDependencies?: UnresolvedDependency[],
+  options: { includeProtocolProfileContext?: boolean } = {},
 ): string {
   const blocks = [
     buildFramingBlock(),
@@ -1224,10 +1244,12 @@ export function buildPathHunterPreamble(
     blocks.push(buildAttackerModelBlock('cross', chain, match.entry.type));
   }
 
-  blocks.push(buildProtocolContextBlock(match));
+  if (options.includeProtocolProfileContext !== false) {
+    blocks.push(buildProtocolContextBlock(match));
 
-  if (match.relevantExploits.length > 0) {
-    blocks.push(buildExploitsBlock(match));
+    if (match.relevantExploits.length > 0) {
+      blocks.push(buildExploitsBlock(match));
+    }
   }
 
   // Inject recon-derived security invariants

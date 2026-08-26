@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -42,11 +42,12 @@ function successfulSandboxResult(request: TargetSandboxRequest): TargetSandboxRe
   };
 }
 
-async function createFixture(options: { analyzer?: boolean } = {}): Promise<{
+async function createFixture(options: { analyzer?: boolean; targetBuildProfilePath?: string } = {}): Promise<{
   root: string;
   target: string;
   manifestPath: string;
   sourcePath: string;
+  buildProfileAuxiliaryPath: string;
   analyzerScriptPath?: string;
 }> {
   const root = await mkdtemp(join(tmpdir(), 'argus-execution-manifest-test-'));
@@ -55,7 +56,15 @@ async function createFixture(options: { analyzer?: boolean } = {}): Promise<{
   const harness = join(root, 'harness');
   const sourcePath = join(target, 'contracts/src/A.sol');
   const dependencyPath = join(target, 'lib/example/Dep.sol');
+  const targetBuildProfilePath = options.targetBuildProfilePath ?? 'foundry.toml';
+  const targetBuildProfile = join(target, targetBuildProfilePath);
+  const targetBuildProfileDir = targetBuildProfilePath.includes('/')
+    ? targetBuildProfilePath.slice(0, targetBuildProfilePath.lastIndexOf('/'))
+    : '';
+  const buildProfileAuxiliaryRelative = [targetBuildProfileDir, 'remappings.txt'].filter(Boolean).join('/');
+  const buildProfileAuxiliaryPath = join(target, buildProfileAuxiliaryRelative);
   const foundryToml = '[profile.default]\nsrc = "src"\n';
+  const remappings = '@example/=lib/example/\n';
   const source = 'contract A {}\n';
   const dependency = 'library Dep {}\n';
   const forgePath = join(root, 'forge');
@@ -64,12 +73,14 @@ async function createFixture(options: { analyzer?: boolean } = {}): Promise<{
     mkdir(join(target, '.git/refs/heads'), { recursive: true }),
     mkdir(join(target, 'contracts/src'), { recursive: true }),
     mkdir(join(target, 'lib/example'), { recursive: true }),
+    mkdir(join(targetBuildProfile, '..'), { recursive: true }),
     mkdir(join(harness, 'toolchain'), { recursive: true }),
   ]);
   await Promise.all([
     writeFile(join(target, '.git/HEAD'), 'ref: refs/heads/main\n'),
     writeFile(join(target, '.git/refs/heads/main'), `${commit}\n`),
-    writeFile(join(target, 'foundry.toml'), foundryToml),
+    writeFile(targetBuildProfile, foundryToml),
+    writeFile(buildProfileAuxiliaryPath, remappings),
     writeFile(sourcePath, source),
     writeFile(dependencyPath, dependency),
     writeFile(join(harness, 'foundry.toml'), foundryToml),
@@ -80,7 +91,7 @@ async function createFixture(options: { analyzer?: boolean } = {}): Promise<{
 
   const broker = new TargetInspectionBroker({
     auditId: 'synthetic-source-identity',
-    roots: [{ id: 'target', path: target, role: 'target', allowedDirectories: ['foundry.toml'] }],
+    roots: [{ id: 'target', path: target, role: 'target', allowedDirectories: [targetBuildProfilePath] }],
   });
   const gitHead = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
   expect(gitHead.status).toBe('ok');
@@ -98,7 +109,15 @@ async function createFixture(options: { analyzer?: boolean } = {}): Promise<{
     dependencyClosure: {
       files: [{ package: '@example/pkg', path: 'Dep.sol', bytes: Buffer.byteLength(dependency), sha256: sha256(dependency) }],
     },
-    targetBuildProfile: { foundryTomlSha256: sha256(foundryToml) },
+    targetBuildProfile: {
+      path: targetBuildProfilePath,
+      foundryTomlSha256: sha256(foundryToml),
+      files: [{
+        path: buildProfileAuxiliaryRelative,
+        bytes: Buffer.byteLength(remappings),
+        sha256: sha256(remappings),
+      }],
+    },
     localToolchain: {
       forge: { sha256: forgeSha256 },
       exactSolc: { sha256: compilerSha256 },
@@ -111,6 +130,7 @@ async function createFixture(options: { analyzer?: boolean } = {}): Promise<{
     targetRoot: 'target',
     harnessRoot: 'harness',
     sourceIdentityPath: 'harness/source-identity.json',
+    ...(options.targetBuildProfilePath ? { targetBuildProfilePath } : {}),
     dependencyRoots: { '@example/pkg': 'target/lib/example' },
     expectedHarnessSha256: '',
     foundry: {
@@ -183,7 +203,7 @@ async function createFixture(options: { analyzer?: boolean } = {}): Promise<{
   }
   manifest.expectedHarnessSha256 = await hashExecutionHarnessTree(harness, target);
   await writeFile(manifestPath, JSON.stringify(manifest));
-  return { root, target, manifestPath, sourcePath, analyzerScriptPath };
+  return { root, target, manifestPath, sourcePath, buildProfileAuxiliaryPath, analyzerScriptPath };
 }
 
 afterEach(async () => {
@@ -202,6 +222,8 @@ describe('target execution manifest', () => {
       .toBe(prepared.harness.targetIdentity.expectedSha256);
     expect(await prepared.harness.harnessIdentity.verifySha256())
       .toBe(prepared.harness.harnessIdentity.expectedSha256);
+    expect(prepared.harness.harnessFiles).toContain('foundry.toml');
+    expect(prepared.harness.foundryTestContracts).toEqual([]);
     const runRoots = await prepared.harness.createRunRoots();
     expect((await stat(runRoots.buildRoot)).isDirectory()).toBe(true);
     expect(new Set(Object.values(runRoots)).size).toBe(3);
@@ -210,9 +232,49 @@ describe('target execution manifest', () => {
     await expect(stat(runRoots.buildRoot)).rejects.toThrow();
   });
 
+  it('binds a nested Foundry build profile without weakening Git-root identity', async () => {
+    const fixture = await createFixture({
+      targetBuildProfilePath: 'packages/contracts/foundry.toml',
+    });
+    const prepared = await prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-nested', {
+      createBackend: async () => fakeBackend,
+      forbiddenTargetRoots: [],
+    });
+
+    expect(await prepared.harness.targetIdentity.verifySha256())
+      .toBe(prepared.harness.targetIdentity.expectedSha256);
+    await prepared.dispose();
+  });
+
+  it('rejects a manifest build-profile path that disagrees with source identity', async () => {
+    const fixture = await createFixture({
+      targetBuildProfilePath: 'packages/contracts/foundry.toml',
+    });
+    const manifest = JSON.parse(await readFile(fixture.manifestPath, 'utf8')) as Record<string, unknown>;
+    manifest.targetBuildProfilePath = 'other/foundry.toml';
+    await writeFile(fixture.manifestPath, JSON.stringify(manifest));
+
+    await expect(prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-mismatch', {
+      createBackend: async () => fakeBackend,
+      forbiddenTargetRoots: [],
+    })).rejects.toThrow('build-profile path disagrees');
+  });
+
   it('fails closed when a sealed target source changes', async () => {
     const fixture = await createFixture();
     await writeFile(fixture.sourcePath, 'contract Changed {}\n');
+
+    await expect(prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-test', {
+      createBackend: async () => fakeBackend,
+      forbiddenTargetRoots: [],
+    })).rejects.toThrow('target identity');
+  });
+
+  it('fails closed when an auxiliary build-profile file changes', async () => {
+    const fixture = await createFixture({
+      targetBuildProfilePath: 'packages/contracts/foundry.toml',
+    });
+    await writeFile(fixture.buildProfileAuxiliaryPath, '@changed/=elsewhere/\n');
 
     await expect(prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-test', {
       createBackend: async () => fakeBackend,

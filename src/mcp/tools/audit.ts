@@ -67,7 +67,9 @@ export function mapMcpAuditArgsToOptions(args: {
   falsifier_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
   validator_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
   refusal_fallback?: boolean;
+  refusal_fallback_provider?: 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
   provider_fallback?: boolean;
+  provider_fallback_provider?: 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
   max_attempts_per_provider?: number;
   model?: string;
   recon_model?: string;
@@ -93,13 +95,21 @@ export function mapMcpAuditArgsToOptions(args: {
   poc_work_dir?: string;
   poc_addresses?: Record<string, string>;
 }): AuditOptions {
+  if (args.falsifier_provider && args.validator_provider &&
+      args.falsifier_provider !== args.validator_provider) {
+    throw new Error('validator_provider is a deprecated alias of falsifier_provider; their values must match');
+  }
+  const effectiveFalsifierProvider = args.falsifier_provider ?? args.validator_provider;
   const providerOverrides = {
     ...(args.recon_provider ? { recon: args.recon_provider } : {}),
     ...(args.hunter_provider ? { hunter: args.hunter_provider } : {}),
     ...(args.meta_hunter_provider ? { meta_hunter: args.meta_hunter_provider } : {}),
-    ...(args.falsifier_provider ? { falsifier: args.falsifier_provider } : {}),
-    ...(args.validator_provider ? { validator: args.validator_provider } : {}),
+    ...(effectiveFalsifierProvider ? { falsifier: effectiveFalsifierProvider } : {}),
   };
+  if (args.falsifier_model && args.validator_model && args.falsifier_model !== args.validator_model) {
+    throw new Error('validator_model is a deprecated alias of falsifier_model; their values must match');
+  }
+  const effectiveFalsifierModel = args.falsifier_model ?? args.validator_model ?? args.model;
   const modelOverrides = {
     ...((args.recon_model ?? args.model) ? { recon: args.recon_model ?? args.model! } : {}),
     ...((args.hunter_model ?? args.model) ? { hunter: args.hunter_model ?? args.model! } : {}),
@@ -107,8 +117,7 @@ export function mapMcpAuditArgsToOptions(args: {
       ? { hunter_adversarial: args.hunter_adversarial_model ?? args.model! }
       : {}),
     ...((args.meta_hunter_model ?? args.model) ? { meta_hunter: args.meta_hunter_model ?? args.model! } : {}),
-    ...((args.falsifier_model ?? args.model) ? { falsifier: args.falsifier_model ?? args.model! } : {}),
-    ...((args.validator_model ?? args.model) ? { validator: args.validator_model ?? args.model! } : {}),
+    ...(effectiveFalsifierModel ? { falsifier: effectiveFalsifierModel } : {}),
   };
   const hasPocOption = args.rpc_url !== undefined
     || args.fork_block !== undefined
@@ -128,17 +137,34 @@ export function mapMcpAuditArgsToOptions(args: {
       (!Number.isSafeInteger(args.max_attempts_per_provider) || args.max_attempts_per_provider <= 0)) {
     throw new Error('max_attempts_per_provider must be a positive safe integer');
   }
+  if (args.refusal_fallback_provider && args.refusal_fallback === false) {
+    throw new Error('refusal_fallback_provider cannot be combined with refusal_fallback=false');
+  }
+  if (args.provider_fallback_provider && args.provider_fallback === false) {
+    throw new Error('provider_fallback_provider cannot be combined with provider_fallback=false');
+  }
 
   const hasRoutingOptions = Object.keys(providerOverrides).length > 0 ||
-    args.refusal_fallback !== undefined || args.provider_fallback !== undefined ||
+    args.refusal_fallback !== undefined || args.refusal_fallback_provider !== undefined ||
+    args.provider_fallback !== undefined || args.provider_fallback_provider !== undefined ||
     args.max_attempts_per_provider !== undefined;
 
   return {
     provider: args.provider,
     providerRouting: hasRoutingOptions ? {
       ...(Object.keys(providerOverrides).length > 0 ? { providerOverrides } : {}),
-      ...(args.refusal_fallback !== undefined ? { refusalFallback: args.refusal_fallback } : {}),
-      ...(args.provider_fallback !== undefined ? { providerFallback: args.provider_fallback } : {}),
+      ...(args.refusal_fallback !== undefined || args.refusal_fallback_provider
+        ? { refusalFallback: args.refusal_fallback ?? true }
+        : {}),
+      ...(args.refusal_fallback_provider
+        ? { refusalFallbackProvider: args.refusal_fallback_provider }
+        : {}),
+      ...(args.provider_fallback !== undefined || args.provider_fallback_provider
+        ? { providerFallback: args.provider_fallback ?? true }
+        : {}),
+      ...(args.provider_fallback_provider
+        ? { providerFallbackProvider: args.provider_fallback_provider }
+        : {}),
       ...(args.max_attempts_per_provider !== undefined
         ? { maxAttemptsPerProvider: args.max_attempts_per_provider }
         : {}),
@@ -187,9 +213,19 @@ const auditCodebaseSchema = {
     hunter_provider: providerOverrideSchema('standard hunters'),
     meta_hunter_provider: providerOverrideSchema('meta-hunters'),
     falsifier_provider: providerOverrideSchema('falsification'),
-    validator_provider: providerOverrideSchema('validation'),
+    validator_provider: providerOverrideSchema('falsification (deprecated alias)'),
     refusal_fallback: { type: 'boolean', description: 'Allow an audit-scoped fallback after a typed provider refusal.' },
+    refusal_fallback_provider: {
+      type: 'string',
+      enum: ['anthropic', 'claude-direct', 'openai', 'codex', 'kimi'],
+      description: 'Exact preflighted provider used after a typed refusal or unsalvaged platform filter; implies refusal_fallback=true.',
+    },
     provider_fallback: { type: 'boolean', description: 'Allow audit-scoped fallback to a different provider after terminal failure.' },
+    provider_fallback_provider: {
+      type: 'string',
+      enum: ['anthropic', 'claude-direct', 'openai', 'codex', 'kimi'],
+      description: 'Exact preflighted provider used after other fallback-eligible failures; implies provider_fallback=true.',
+    },
     max_attempts_per_provider: { type: 'integer', minimum: 1, description: 'Maximum runner-visible attempts per provider and logical call.' },
     model: { type: 'string', description: 'Model override for every task role.' },
     recon_model: { type: 'string', description: 'Model override for recon.' },
@@ -197,7 +233,7 @@ const auditCodebaseSchema = {
     hunter_adversarial_model: { type: 'string', description: 'Model override for the adversarial hunter.' },
     meta_hunter_model: { type: 'string', description: 'Model override for chain/path meta-hunters.' },
     falsifier_model: { type: 'string', description: 'Model override for falsification.' },
-    validator_model: { type: 'string', description: 'Model override for validation.' },
+    validator_model: { type: 'string', description: 'Deprecated alias of falsifier_model.' },
     chain: {
       type: 'string',
       enum: ['evm', 'solana', 'stellar'],
@@ -273,7 +309,9 @@ Progress phases:
     falsifier_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
     validator_provider?: 'auto' | 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
     refusal_fallback?: boolean;
+    refusal_fallback_provider?: 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
     provider_fallback?: boolean;
+    provider_fallback_provider?: 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
     max_attempts_per_provider?: number;
     model?: string;
     recon_model?: string;

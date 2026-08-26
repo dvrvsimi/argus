@@ -6,7 +6,7 @@
  * raw coordinator candidates ONCE, after invariant enrichment (so
  * sink/invariantTarget fields are stable) and with the audit's source
  * context. Every downstream consumer — lead generation, invariant targeting,
- * promotion, recall accounting, reporting — reads that same claim set.
+ * falsifier preparation, recall accounting, reporting — reads that same claim set.
  * Replaces the ad-hoc pairwise dedups that previously lived in
  * candidate-promotion.ts (rangesOverlap / candidateMatchesExistingFinding /
  * candidatesDescribeSamePath) and the keyed dedup in coordinator.ts
@@ -145,9 +145,9 @@ export interface CandidateSourceEvidence {
  *
  * Contributor-level policy state (release-blocker fix): each contributor's
  * own status/severity/lifecycle and deterministic gate tags are preserved so
- * the claim-level policy reduction can act on a LOSING contribution's
- * authoritative notABugRuleMatch / auditRediscoveryMatch / runtime blocker
- * even when the representative candidate carries none.
+ * the claim-level policy reduction and falsifier input can preserve a LOSING
+ * contribution's authoritative notABugRuleMatch / auditRediscoveryMatch /
+ * runtime blocker even when the representative candidate carries none.
  */
 export interface ClaimContribution {
   candidateId: string;
@@ -175,9 +175,9 @@ export interface ClaimContribution {
 
 /**
  * Claim-level reduction of contributor policy state (release-blocker fix).
- * Promotion and the rediscovery/not-a-bug gates consult THIS reduction, not
- * just the representative — roadmap rule: historical/public rediscovery and
- * authoritative notABug matches cannot auto-promote, and that must hold when
+ * Falsifier preparation and the rediscovery/not-a-bug gates consult THIS
+ * reduction, not just the representative — historical/public rediscovery and
+ * authoritative notABug matches must remain reportability evidence when
  * ANY contributor matches.
  */
 export interface ClaimPolicyReduction {
@@ -281,7 +281,7 @@ function slugify(value: string): string {
  * 'unsafe' upstream of identity comparison, so normalizing them into a
  * different-looking key is harmless.
  */
-function normalizeClaimPath(file: string): string {
+export function normalizeClaimPath(file: string): string {
   const slashes = (file ?? '').replace(/\\/g, '/');
   if (!slashes) return '';
   const normalized = posix.normalize(slashes);
@@ -295,7 +295,7 @@ function normalizeClaimPath(file: string): string {
  * Parameter signatures are deliberately PRESERVED — 'settle(uint256)' and
  * 'settle()' are legitimately distinct overloads and must not collapse.
  */
-function normalizeClaimFunction(fn: string | undefined): string | undefined {
+export function normalizeClaimFunction(fn: string | undefined): string | undefined {
   const trimmed = (fn ?? '').trim();
   if (!trimmed) return undefined;
   return trimmed.replace(/::/g, '.');
@@ -994,9 +994,8 @@ const MERGE_ANNOTATION_MARKER = 'same canonical discovery claim';
  * Reduce contributor-level policy state to the claim (release-blocker fix).
  * A claim inherits known-risk tags and runtime blockers from EVERY
  * contributor, not just the representative: a merged-out duplicate's
- * authoritative notABugRuleMatch or auditRediscoveryMatch must still block
- * auto-promotion of the claim (roadmap: historical/public rediscovery and
- * authoritative notABug matches cannot auto-promote).
+ * authoritative notABugRuleMatch or auditRediscoveryMatch must still reach
+ * the falsifier and reportability reducer.
  */
 function reduceClaimPolicy(members: PreparedCandidate[]): ClaimPolicyReduction {
   const knownRiskContributorIds: string[] = [];

@@ -507,9 +507,10 @@ describe('fix 6: markdown report renders withheld candidates', () => {
     // Ledger entries carry the WITHHELD annotation + provenance/gate lines.
     expect(markdown).toContain('WITHHELD: evidence-only');
     expect(markdown).toContain('**Provenance:** evidence');
-    expect(markdown).toContain('**Promotion Gate:**');
+    expect(markdown).toContain('**Routing Disposition:**');
     // Summary line advertises the buckets too.
     expect(markdown).toContain('**Scope gate:** 1 evidence-only + 1 out-of-scope');
+    expect(markdown).toContain('**Candidate falsification routing:** 0 independent assessment(s), 0 merged into equivalent direct finding input(s), 2 source/scope non-delivery disposition(s)');
   });
 
   it('omits the withheld section when nothing was withheld', () => {

@@ -25,7 +25,7 @@ import type { ChainType, FileContent } from '../types/index.js';
 /** Number of progressive rounds per hunter per batch. */
 export const HUNTER_ROUNDS = 3;
 
-/** Max tokens per batch (same as V1). */
+/** Max tokens per legacy source batch (same as V1). */
 export const MAX_TOKENS_PER_BATCH = 100_000;
 
 /** Chars per token estimate (same as V1). */
@@ -602,11 +602,14 @@ export type { FileContent };
  * Batch source files into groups that fit within MAX_CHARS_PER_BATCH.
  * Files are never split mid-content. Matches V1 batching logic exactly.
  */
-export function batchFiles(files: FileContent[]): FileContent[][] {
+export function batchFiles(
+  files: FileContent[],
+  maxChars = MAX_CHARS_PER_BATCH,
+): FileContent[][] {
   const totalChars = files.reduce((sum, f) => sum + f.chars, 0);
 
   // Single batch if it fits
-  if (totalChars <= MAX_CHARS_PER_BATCH) {
+  if (totalChars <= maxChars) {
     return [files];
   }
 
@@ -616,7 +619,7 @@ export function batchFiles(files: FileContent[]): FileContent[][] {
   let currentChars = 0;
 
   for (const file of files) {
-    if (currentChars + file.chars > MAX_CHARS_PER_BATCH && currentBatch.length > 0) {
+    if (currentChars + file.chars > maxChars && currentBatch.length > 0) {
       batches.push(currentBatch);
       currentBatch = [];
       currentChars = 0;
@@ -728,14 +731,15 @@ function connectedComponents(files: FileContent[], callGraph: SemanticBatchCallG
 export function batchFilesSemantically(
   files: FileContent[],
   callGraph?: SemanticBatchCallGraph,
+  maxChars = MAX_CHARS_PER_BATCH,
 ): FileContent[][] {
-  if (!callGraph || files.length <= 1) return batchFiles(files);
+  if (!callGraph || files.length <= 1) return batchFiles(files, maxChars);
 
   const components = connectedComponents(files, callGraph);
-  if (components.length === files.length) return batchFiles(files);
+  if (components.length === files.length) return batchFiles(files, maxChars);
 
   const ordered = components.flat();
-  return batchFiles(ordered);
+  return batchFiles(ordered, maxChars);
 }
 
 /**

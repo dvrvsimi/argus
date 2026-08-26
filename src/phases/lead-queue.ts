@@ -26,7 +26,7 @@ export type LeadLifecycle =
   | 'open'
   | 'needs-proof'
   | 'needs-context'
-  | 'promoted'
+  | 'under-assessment'
   | 'annotated-known-risk';
 
 export type ProofObligationKind =
@@ -86,23 +86,23 @@ export interface LeadQueueEntry {
   sourceRef?: Record<string, unknown>;
 }
 
-/** Synchronize durable candidate leads after the promotion gate decides. */
-export function synchronizePromotedLeadLifecycle(
+/** Mark durable candidate leads whose canonical claim entered falsification. */
+export function synchronizeLeadAssessmentLifecycle(
   entries: LeadQueueEntry[],
-  promotedFindings: readonly FindingV2[],
+  assessmentFindings: readonly FindingV2[],
 ): void {
-  const promotedClaimIds = new Set(
-    promotedFindings.map((finding) => finding.claimId).filter((id): id is string => Boolean(id)),
+  const assessedClaimIds = new Set(
+    assessmentFindings.map((finding) => finding.claimId).filter((id): id is string => Boolean(id)),
   );
-  const promotedCandidateIds = new Set(
-    promotedFindings.map((finding) => finding.originalFindingId).filter((id): id is string => Boolean(id)),
+  const assessedCandidateIds = new Set(
+    assessmentFindings.map((finding) => finding.originalFindingId).filter((id): id is string => Boolean(id)),
   );
   for (const entry of entries) {
-    if ((entry.claimId && promotedClaimIds.has(entry.claimId)) ||
+    if ((entry.claimId && assessedClaimIds.has(entry.claimId)) ||
         (entry.source === 'hunter-candidate' &&
           typeof entry.sourceRef?.candidateId === 'string' &&
-          promotedCandidateIds.has(entry.sourceRef.candidateId))) {
-      entry.lifecycle = 'promoted';
+          assessedCandidateIds.has(entry.sourceRef.candidateId))) {
+      entry.lifecycle = 'under-assessment';
     }
   }
 }

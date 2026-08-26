@@ -9,7 +9,8 @@ describe('MCP audit option mapping', () => {
     for (const field of [
       'recon_provider', 'hunter_provider', 'meta_hunter_provider',
       'falsifier_provider', 'validator_provider', 'refusal_fallback',
-      'provider_fallback', 'max_attempts_per_provider', 'model', 'recon_model',
+      'refusal_fallback_provider',
+      'provider_fallback', 'provider_fallback_provider', 'max_attempts_per_provider', 'model', 'recon_model',
       'hunter_model', 'hunter_adversarial_model', 'meta_hunter_model',
       'falsifier_model', 'validator_model', 'execution_manifest',
     ]) {
@@ -80,5 +81,41 @@ describe('MCP audit option mapping', () => {
     });
     expect(() => mapMcpAuditArgsToOptions({ max_attempts_per_provider: 0 }))
       .toThrow('positive safe integer');
+  });
+
+  it('pins refusal fallback and aliases validator options to falsification', () => {
+    expect(mapMcpAuditArgsToOptions({
+      refusal_fallback_provider: 'codex',
+      validator_provider: 'kimi',
+      validator_model: 'k3',
+    })).toMatchObject({
+      providerRouting: {
+        refusalFallback: true,
+        refusalFallbackProvider: 'codex',
+        providerOverrides: { falsifier: 'kimi' },
+      },
+      modelOverrides: { falsifier: 'k3' },
+    });
+    expect(() => mapMcpAuditArgsToOptions({
+      falsifier_provider: 'codex',
+      validator_provider: 'kimi',
+    })).toThrow('deprecated alias');
+    expect(() => mapMcpAuditArgsToOptions({
+      refusal_fallback: false,
+      refusal_fallback_provider: 'codex',
+    })).toThrow('cannot be combined');
+  });
+
+  it('pins the general failure fallback independently of refusal fallback', () => {
+    expect(mapMcpAuditArgsToOptions({
+      provider_fallback_provider: 'kimi',
+    }).providerRouting).toEqual({
+      providerFallback: true,
+      providerFallbackProvider: 'kimi',
+    });
+    expect(() => mapMcpAuditArgsToOptions({
+      provider_fallback: false,
+      provider_fallback_provider: 'kimi',
+    })).toThrow('cannot be combined');
   });
 });

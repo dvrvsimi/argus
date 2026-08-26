@@ -54,7 +54,11 @@ const sourceIdentitySchema = z.object({
     files: z.array(identityFileSchema.extend({ package: z.string().min(1).max(512) }))
       .max(MAX_HARNESS_ENTRIES),
   }).passthrough(),
-  targetBuildProfile: z.object({ foundryTomlSha256: sha256Schema }).passthrough(),
+  targetBuildProfile: z.object({
+    path: relativePathSchema.optional(),
+    foundryTomlSha256: sha256Schema,
+    files: z.array(identityFileSchema).max(64).optional(),
+  }).passthrough(),
   localToolchain: z.object({
     forge: z.object({ sha256: sha256Schema }).passthrough(),
     exactSolc: z.object({ sha256: sha256Schema }).passthrough(),
@@ -66,6 +70,7 @@ const executionManifestSchema = z.object({
   targetRoot: z.string().min(1).max(4_096),
   harnessRoot: z.string().min(1).max(4_096),
   sourceIdentityPath: z.string().min(1).max(4_096),
+  targetBuildProfilePath: relativePathSchema.optional(),
   dependencyRoots: z.record(z.string().min(1).max(512), z.string().min(1).max(4_096)),
   expectedHarnessSha256: sha256Schema,
   foundry: z.object({
@@ -175,14 +180,20 @@ function resolveManifestPath(manifestDir: string, value: string): string {
 function targetIdentityPayload(value: {
   commit: string;
   gitMetadataSha256: string;
+  buildProfilePath: string;
   foundryTomlSha256: string;
+  buildProfileFiles: Array<{ path: string; bytes: number; sha256: string }>;
   sources: Array<{ path: string; bytes: number; sha256: string }>;
   dependencies: Array<{ package: string; path: string; bytes: number; sha256: string }>;
 }): string {
   return sha256(JSON.stringify({
     commit: value.commit,
     gitMetadataSha256: value.gitMetadataSha256,
+    buildProfilePath: value.buildProfilePath,
     foundryTomlSha256: value.foundryTomlSha256,
+    buildProfileFiles: [...value.buildProfileFiles]
+      .sort((a, b) => a.path.localeCompare(b.path))
+      .map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })),
     sources: [...value.sources]
       .sort((a, b) => a.path.localeCompare(b.path))
       .map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })),
@@ -229,6 +240,42 @@ export async function hashExecutionHarnessTree(harnessRoot: string, targetRoot: 
 
   await visit(canonicalHarness);
   return hash.digest('hex');
+}
+
+async function inventoryExecutionHarness(harnessRoot: string): Promise<{
+  files: string[];
+  foundryTestContracts: string[];
+}> {
+  const canonicalHarness = await realpath(harnessRoot);
+  const files: string[] = [];
+  const contracts = new Set<string>();
+  let entriesSeen = 0;
+
+  const visit = async (directory: string): Promise<void> => {
+    const entries = await readdir(directory, { withFileTypes: true });
+    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+      entriesSeen += 1;
+      if (entriesSeen > MAX_HARNESS_ENTRIES) throw new Error('execution harness exceeds the entry limit');
+      const path = join(directory, entry.name);
+      const display = relative(canonicalHarness, path).split(sep).join('/');
+      const info = await lstat(path);
+      if (info.isSymbolicLink()) continue;
+      if (info.isDirectory()) {
+        await visit(path);
+        continue;
+      }
+      if (!info.isFile()) continue;
+      files.push(display);
+      if (!display.endsWith('.sol')) continue;
+      const source = await readFile(path, 'utf8');
+      const declaration = /(?:abstract\s+)?(?:contract|library|interface)\s+([A-Za-z_]\w*)/gu;
+      let match: RegExpExecArray | null;
+      while ((match = declaration.exec(source)) !== null) contracts.add(match[1]!);
+    }
+  };
+
+  await visit(canonicalHarness);
+  return { files, foundryTestContracts: [...contracts].sort() };
 }
 
 /** Hash a pinned tool/runtime tree without admitting its contents as target data. */
@@ -333,7 +380,15 @@ export async function prepareTargetExecution(
     throw new Error('execution harness identity does not match its manifest pin');
   }
   const sourceIdentity = sourceIdentitySchema.parse(await readBoundedJson(sourceIdentityPath));
+  const targetBuildProfilePath = manifest.targetBuildProfilePath ?? 'foundry.toml';
+  if (
+    sourceIdentity.targetBuildProfile.path !== undefined &&
+    sourceIdentity.targetBuildProfile.path !== targetBuildProfilePath
+  ) {
+    throw new Error('execution manifest build-profile path disagrees with the sealed source identity');
+  }
   assertUniquePaths(sourceIdentity.auditedSnapshot.files, 'sealed source identity');
+  assertUniquePaths(sourceIdentity.targetBuildProfile.files ?? [], 'sealed build-profile identity');
   assertUniquePaths(sourceIdentity.dependencyClosure.files.map((file) => ({ path: `${file.package}/${file.path}` })), 'sealed dependency identity');
   assertExactDependencyRoots(sourceIdentity, manifest.dependencyRoots);
 
@@ -349,7 +404,13 @@ export async function prepareTargetExecution(
     roots: [
       {
         id: 'target', path: targetRoot, role: 'target',
-        allowedDirectories: [...sourceIdentity.auditedSnapshot.files.map((file) => file.path), 'foundry.toml'],
+        allowedDirectories: [
+          ...new Set([
+            ...sourceIdentity.auditedSnapshot.files.map((file) => file.path),
+            targetBuildProfilePath,
+            ...(sourceIdentity.targetBuildProfile.files ?? []).map((file) => file.path),
+          ]),
+        ],
       },
       ...dependencyRootEntries.map((entry) => ({
         id: entry.id,
@@ -368,7 +429,9 @@ export async function prepareTargetExecution(
   const expectedTargetSha256 = targetIdentityPayload({
     commit: sourceIdentity.auditedSnapshot.commit,
     gitMetadataSha256: sourceIdentity.auditedSnapshot.gitMetadataSha256,
+    buildProfilePath: targetBuildProfilePath,
     foundryTomlSha256: sourceIdentity.targetBuildProfile.foundryTomlSha256,
+    buildProfileFiles: sourceIdentity.targetBuildProfile.files ?? [],
     sources: sourceIdentity.auditedSnapshot.files,
     dependencies: sourceIdentity.dependencyClosure.files,
   });
@@ -396,11 +459,21 @@ export async function prepareTargetExecution(
         sha256: read.status === 'ok' ? read.sourceHash : `status:${read.status}`,
       };
     }));
-    const config = await broker.readSource('target', 'foundry.toml', MAX_IDENTITY_FILE_BYTES);
+    const buildProfileFiles = await Promise.all((sourceIdentity.targetBuildProfile.files ?? []).map(async (expected) => {
+      const read = await broker.readSource('target', expected.path, MAX_IDENTITY_FILE_BYTES);
+      return {
+        path: expected.path,
+        bytes: read.status === 'ok' ? read.bytes : -1,
+        sha256: read.status === 'ok' ? read.sourceHash : `status:${read.status}`,
+      };
+    }));
+    const config = await broker.readSource('target', targetBuildProfilePath, MAX_IDENTITY_FILE_BYTES);
     return targetIdentityPayload({
       commit,
       gitMetadataSha256: git.sourceHash ?? 'missing',
+      buildProfilePath: targetBuildProfilePath,
       foundryTomlSha256: config.status === 'ok' ? config.sourceHash : `status:${config.status}`,
+      buildProfileFiles,
       sources,
       dependencies,
     });
@@ -544,6 +617,7 @@ export async function prepareTargetExecution(
   if (!backend) throw new Error('native macOS target sandbox is unavailable; refusing target execution');
 
   const disposableRoots = new Set<string>();
+  const harnessInventory = await inventoryExecutionHarness(harnessRoot);
   const harness: SandboxExecutionHarness = {
     targetRoot,
     targetIdentity: { expectedSha256: expectedTargetSha256, verifySha256: verifyTargetSha256 },
@@ -558,6 +632,8 @@ export async function prepareTargetExecution(
       compilerPath,
       compilerSha256: manifest.foundry.compilerSha256,
     },
+    harnessFiles: harnessInventory.files,
+    foundryTestContracts: harnessInventory.foundryTestContracts,
     async createRunRoots() {
       const root = await mkdtemp(join(tmpdir(), 'argus-bound-exec-'));
       disposableRoots.add(root);

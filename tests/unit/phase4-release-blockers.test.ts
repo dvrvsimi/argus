@@ -16,7 +16,7 @@ import {
   resolveCandidateSourceEvidence,
   serializeCanonicalClaims,
 } from '../../src/phases/canonical-claims.js';
-import { promoteHighEvidenceCandidates } from '../../src/phases/candidate-promotion.js';
+import { prepareCandidatesForFalsification } from '../../src/phases/candidate-promotion.js';
 import { summarizeDiscoveryRecall } from '../../src/phases/discovery-recall.js';
 import { buildLeadQueue, leadQueueToInvariantTargets } from '../../src/phases/lead-queue.js';
 import {
@@ -24,7 +24,7 @@ import {
   claimHashForFinding,
   isBindingFresh,
 } from '../../src/verify/evidence-ledger.js';
-import { generateMarkdownReport, type AuditResult } from '../../src/orchestrator-v2.js';
+import type { AuditResult } from '../../src/orchestrator-v2.js';
 import type { AuditContext, CodebaseProfile, FileContent } from '../../src/types/index.js';
 
 /**
@@ -195,9 +195,9 @@ describe('globally-unique candidate ids at raw conversion (blocker 1)', () => {
     const serialized = serializeCanonicalClaims(claims);
     expect(serialized[0].representativeCandidateId).toBe(claims[0].candidate.id);
 
-    const promotion = promoteHighEvidenceCandidates(claims, [], context, files);
-    expect(promotion.promoted).toHaveLength(1);
-    expect(promotion.promoted[0].originalFindingId).toBe(claims[0].candidate.id);
+    const promotion = prepareCandidatesForFalsification(claims, [], context, files);
+    expect(promotion.assessmentFindings).toHaveLength(1);
+    expect(promotion.assessmentFindings[0].originalFindingId).toBe(claims[0].candidate.id);
   });
 });
 
@@ -293,9 +293,9 @@ describe('claimId propagation (blocker 3)', () => {
     expect(targets.length).toBeGreaterThan(0);
     expect(targets[0].claimId).toBe(claim.claimId);
 
-    const promotion = promoteHighEvidenceCandidates(claims, [], context, files);
-    expect(promotion.promoted).toHaveLength(1);
-    const finding = promotion.promoted[0];
+    const promotion = prepareCandidatesForFalsification(claims, [], context, files);
+    expect(promotion.assessmentFindings).toHaveLength(1);
+    const finding = promotion.assessmentFindings[0];
     expect(finding.claimId).toBe(claim.claimId);
 
     // Evidence-ledger binding joins back to the canonical claim AND the
@@ -338,8 +338,8 @@ describe('claim-level policy reductions (blocker 4)', () => {
     expect(claim.policy.knownRiskKinds).toEqual(['not-a-bug-rule']);
     expect(claim.policy.conflictingSeverity).toBe(true);
 
-    const result = promoteHighEvidenceCandidates(claims, [], context, files);
-    expect(result.promoted).toHaveLength(1);
+    const result = prepareCandidatesForFalsification(claims, [], context, files);
+    expect(result.assessmentFindings).toHaveLength(1);
     expect(claim.policy.knownRiskKinds).toContain('not-a-bug-rule');
   });
 
@@ -390,9 +390,9 @@ describe('claim-level policy reductions (blocker 4)', () => {
       'requires the deployed proxy implementation slot layout',
     ]);
 
-    const result = promoteHighEvidenceCandidates(claims, [], context, files);
-    expect(result.promoted).toHaveLength(1);
-    const prerequisites = (result.promoted[0]!.prerequisites ?? []).join('\n');
+    const result = prepareCandidatesForFalsification(claims, [], context, files);
+    expect(result.assessmentFindings).toHaveLength(1);
+    const prerequisites = (result.assessmentFindings[0]!.prerequisites ?? []).join('\n');
     expect(prerequisites).toContain('Runtime dependency: requires the L2 sequencer uptime feed address');
     expect(prerequisites).toContain('Runtime dependency: requires the deployed proxy implementation slot layout');
   });
@@ -428,8 +428,8 @@ describe('claim-level policy reductions (blocker 4)', () => {
 // ─── Blocker 5: exact existing-finding collision is visible ─────────────────
 
 describe('exact existing-finding key collision (blocker 5)', () => {
-  it('comparator-distinct claims colliding on the exact key land in the visible withheld bucket', () => {
-    const existing = promoteHighEvidenceCandidates(claimsFor([candidate()]), [], context, files).promoted[0];
+  it('queues comparator-distinct claims even when they collide on an exact path key', () => {
+    const existing = prepareCandidatesForFalsification(claimsFor([candidate()]), [], context, files).assessmentFindings[0];
 
     // Same exact promotion path key (invariantTargetId/file/function/lines)
     // but a conflicting root cause + sink — the canonical comparator keeps
@@ -443,15 +443,12 @@ describe('exact existing-finding key collision (blocker 5)', () => {
       evidence: 'line 14 token.call triggers the callback before the balance write at line 16',
     });
 
-    const result = promoteHighEvidenceCandidates(claimsFor([distinct]), [existing], context, files);
-    expect(result.promoted).toHaveLength(0);
-    // Not silently dropped: visible in the withheld bucket with the reason.
-    expect(result.withheldPathCollisionCandidates.map((entry) => entry.id)).toEqual([distinct.id]);
-    expect(distinct.promotionReason).toContain('collides-with-existing-finding');
+    const result = prepareCandidatesForFalsification(claimsFor([distinct]), [existing], context, files);
+    expect(result.assessmentFindings.map((finding) => finding.originalFindingId)).toEqual([distinct.id]);
   });
 
   it('promotion compares existing findings against the FROZEN claim fingerprint, not the re-annotated representative', () => {
-    const existing = promoteHighEvidenceCandidates(claimsFor([candidate()]), [], context, files).promoted[0];
+    const existing = prepareCandidatesForFalsification(claimsFor([candidate()]), [], context, files).assessmentFindings[0];
 
     // Same type/file/function/lines and root-cause text as the existing
     // finding, but a DIFFERENT invariant target at the canonicalization
@@ -471,8 +468,8 @@ describe('exact existing-finding key collision (blocker 5)', () => {
     claims[0].candidate.invariantTargetId = existing.invariantTargetId;
     claims[0].candidate.invariantTarget = existing.invariantTarget;
 
-    const result = promoteHighEvidenceCandidates(claims, [existing], context, files);
-    expect(result.promoted.map((finding) => finding.originalFindingId)).toEqual([distinctAtBoundary.id]);
+    const result = prepareCandidatesForFalsification(claims, [existing], context, files);
+    expect(result.assessmentFindings.map((finding) => finding.originalFindingId)).toEqual([distinctAtBoundary.id]);
   });
 });
 
@@ -769,17 +766,16 @@ describe('family metric comparability (mediums 15/16)', () => {
 // ─── Medium 17: AuditResult exposes the canonical claim set ─────────────────
 
 describe('AuditResult canonical claim exposure (medium 17)', () => {
-  it('exposes canonicalClaims/rawCandidates/withheld buckets with uncapped in-memory contributions', () => {
+  it('exposes canonicalClaims/rawCandidates with uncapped in-memory contributions', () => {
     const raw = Array.from({ length: 27 }, (_, index) =>
       candidate({ id: `hunter_r1_b${index}_CAND-${index}`, hunter: `hunter-${index}` }));
     const claims = claimsFor(raw);
     expect(claims).toHaveLength(1);
 
     // Compile-time exposure: these fields are part of the AuditResult contract.
-    const resultSlice: Pick<AuditResult, 'canonicalClaims' | 'rawCandidates' | 'withheldPathCollisionCandidates'> = {
+    const resultSlice: Pick<AuditResult, 'canonicalClaims' | 'rawCandidates'> = {
       canonicalClaims: claims,
       rawCandidates: raw,
-      withheldPathCollisionCandidates: [],
     };
     // Contributions >25 are accessible programmatically (serialization caps
     // at 25; the in-memory claim set on AuditResult does not).
@@ -789,36 +785,5 @@ describe('AuditResult canonical claim exposure (medium 17)', () => {
     const [serialized] = serializeCanonicalClaims(claims) as Array<{ contributions: unknown[]; contributionsTruncated: number }>;
     expect(serialized.contributions).toHaveLength(25);
     expect(serialized.contributionsTruncated).toBe(2);
-  });
-});
-
-// ─── Medium 18: markdown separates promotion prioritization from scope gate ──
-
-describe('markdown promotion-prioritization counter (medium 18)', () => {
-  it('renders path-collision withholding as its own line, not inside the scope gate', () => {
-    const withheld = candidate({
-      id: 'hunter_r1_b0_CAND-WITHHELD',
-      promotionReason: "Withheld: collides-with-existing-finding — exact invariant path key 'x' is already reported by an existing finding.",
-    });
-
-    const markdown = generateMarkdownReport(
-      'audit-md-rb',
-      '/tmp/repo',
-      [],
-      profile,
-      0,
-      [withheld],
-      [],
-      [],
-      [],
-      null,
-      [],
-      { evidenceOnly: [], outOfScope: [], pathCollision: [withheld] },
-    );
-
-    expect(markdown).toContain('**Promotion prioritization:** 1 path-collision-withheld');
-    // No scope-gate items were supplied — the scope-gate line must not appear
-    // just because a prioritization-withheld candidate exists.
-    expect(markdown).not.toContain('**Scope gate:**');
   });
 });

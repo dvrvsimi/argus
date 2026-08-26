@@ -181,6 +181,8 @@ describe('deterministic pipeline contract: scope to report', () => {
         forgePath: fakeForge, forgeSha256: '5'.repeat(64),
         compilerPath: fakeCompiler, compilerSha256: '6'.repeat(64),
       },
+      harnessFiles: ['foundry.toml', 'src/Adapter.sol', 'test/Arithmetic.t.sol'],
+      foundryTestContracts: ['ArithmeticTest'],
       async createRunRoots() {
         const runRoot = await mkdtemp(join(root, 'sandbox-run-'));
         const buildRoot = join(runRoot, 'build');

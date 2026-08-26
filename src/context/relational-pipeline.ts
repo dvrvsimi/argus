@@ -14,7 +14,6 @@ import type {
   RelationalGraph,
   RelationalQualitySummary,
 } from '../types/index.js';
-import type { MemorySeedsMap } from './relational-rank.js';
 
 import { augmentGraph } from './relational/augmentation.js';
 import {
@@ -74,20 +73,6 @@ export interface PipelineOptions {
   };
   /** Reachability BFS depth for augmentation. Defaults to 4. */
   reachabilityDepth?: number;
-  /**
-   * Async provider for memory-driven personalization seeds. Called after
-   * extraction + augmentation so it can resolve memory-record (file, fn)
-   * pairs against live graph node ids. Confirmed-finding locations are
-   * boosted; notABug / disproved locations are suppressed. Omitted = no
-   * seed adjustment (uniform PageRank baseline). Failures are logged and
-   * treated as "no seeds" — never fatal.
-   */
-  memorySeedsProvider?: (
-    graph: RelationalGraph,
-  ) => Promise<{
-    seeds: MemorySeedsMap;
-    stats?: NonNullable<PipelineResult['stats']['memorySeeds']>;
-  } | undefined>;
   /** Logger (defaults to console.error). */
   logger?: (message: string) => void;
 }
@@ -107,14 +92,6 @@ export interface PipelineResult {
     quality: RelationalQualitySummary;
     /** Token estimate of each per-hunter injection slice. */
     perHunterTokens: Record<string, number>;
-    /** Memory-seed builder stats when a provider was supplied; otherwise undefined. */
-    memorySeeds?: {
-      confirmedRecords: number;
-      suppressedRecords: number;
-      skippedRecords: number;
-      confirmedPrefixes: number;
-      suppressedPrefixes: number;
-    };
   };
 }
 
@@ -271,37 +248,12 @@ export async function runRelationalPipeline(
     log('[GRAPH][WARN] High unresolved qualified-call rate; receiver/member-type resolution is likely the current bottleneck');
   }
 
-  // ─── Memory seeds (optional) ──────────────────────────────────────────
-  // Builder runs AFTER extraction + augmentation so it can resolve
-  // (file, function) pairs to live graph node ids. Failure is non-fatal —
-  // we fall back to uniform personalization.
-  let memorySeeds: MemorySeedsMap | undefined;
-  let memorySeedsStats: PipelineResult['stats']['memorySeeds'];
-  if (options.memorySeedsProvider) {
-    try {
-      const result = await options.memorySeedsProvider(merged);
-      memorySeeds = result?.seeds;
-      memorySeedsStats = result?.stats;
-      if (memorySeeds) {
-        const boost = memorySeeds.confirmedFindings.size;
-        const suppress = memorySeeds.notABugLocations.size;
-        if (boost > 0 || suppress > 0) {
-          log(`[GRAPH] Memory seeds: ${boost} boost prefix(es), ${suppress} suppress prefix(es)`);
-        }
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      log(`[GRAPH] Memory-seeds builder failed (continuing without): ${msg}`);
-    }
-  }
-
   // Build per-hunter injection slices.
   const contextByHunter: Record<string, RelationalContext> = {};
   for (const hunter of options.hunters) {
     const ctx = buildRelationalContext(merged, {
       hunter,
       tokenBudget: options.tokenBudget,
-      memorySeeds,
     });
     contextByHunter[hunter] = ctx;
   }
@@ -316,7 +268,6 @@ export async function runRelationalPipeline(
     log(`[GRAPH] Injected ${tokens} tokens for ${hunter} (budget ${options.tokenBudget ?? 4096})`);
   }
   stats.perHunterTokens = perHunterTokens;
-  stats.memorySeeds = memorySeedsStats;
 
   return { graph: merged, contextByHunter, stats };
 }

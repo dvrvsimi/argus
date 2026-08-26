@@ -44,6 +44,7 @@ import type {
   Framework,
   RelationalGraph,
   SurfaceContext,
+  AuditContext,
 } from '../types/index.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import type { InvariantExecutionProbeResult } from '../verify/execution.js';
@@ -222,6 +223,7 @@ export interface ExecutePostHuntInput {
     critical: boolean;
   }>;
   protocolRuntimeSignals?: string[];
+  protocolContextRouting?: NonNullable<AuditContext['protocolContextRouting']>;
   allowTargetExecution?: boolean;
   /** Audit-scoped execution context (roadmap §3.1) for probe/PoC subprocesses. */
   executionContext?: TargetExecutionContext;
@@ -293,6 +295,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     findings: input.findings,
     protocolMatch: input.protocolMatch ?? undefined,
     protocolRuntimeSignals: input.protocolRuntimeSignals,
+    protocolContextRouting: input.protocolContextRouting,
     reconInvariants: input.reconInvariants,
     invariantTargets: input.invariantTargets,
     callGraph: input.callGraph,

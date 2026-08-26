@@ -5,7 +5,7 @@
  *   - Role prompt: loaded byte-for-byte from tuned .md files, then prefixed
  *     centrally with Argus's shared authorized-research context at dispatch
  *   - User prompt: structured audit context + batched source code
- *   - Batching: 400K char max per batch, files never split
+ *   - Batching: bounded source batches, files never split
  *
  * Progressive rounds:
  *   Round 1: Fresh sweep, base effort
@@ -39,6 +39,8 @@ import {
   buildChainHunterRelationalSegment,
   buildDirectOutputSystemPrompt,
   buildHunterPayload,
+  buildLegacyTargetedProtocolContextSegment,
+  maximumInlineEvidenceCorpusBytes,
   buildMetaHunterSynthesisDirective,
   buildProtocolInvariantsSegment,
   buildSlotGraphCompositionSeedsSegment,
@@ -50,6 +52,7 @@ import { type HunterType } from './hunters.js';
 import type { CallGraph } from '../context/deterministic.js';
 import {
   buildHunterSurfaceIntent,
+  inferFileSurfaceFamilies,
   selectFilesForHunter,
 } from '../context/surface-context.js';
 import {
@@ -91,6 +94,16 @@ import {
   normalizeLineRange,
   type CanonicalDiscoveryClaim,
 } from '../phases/canonical-claims.js';
+import {
+  buildProtocolContextCatalog,
+  bindProtocolContextPrompt,
+  normalizeProtocolRoutingPath,
+  projectProtocolContext,
+  ProtocolContextRoutingTracker,
+  type ProtocolContextProjection,
+} from '../context/protocol-context-router.js';
+import { PromptBudgetEstimator, type PromptBudgetDecision } from '../context/prompt-budget.js';
+import { promptBudgetComponent, promptUsageCalibrationTokens } from '../context/prompt-budget.js';
 
 function formatSettledError(reason: unknown, stackLines = 3): string {
   if (!(reason instanceof Error)) return String(reason);
@@ -116,6 +129,133 @@ function formatSettledError(reason: unknown, stackLines = 3): string {
     if (stack) parts.push(stack);
   }
   return parts.join('\n');
+}
+
+function protocolProjectionForCall(
+  context: AuditContext,
+  callName: string,
+  phase: 'hunter' | 'meta',
+  hunter: HunterType,
+  round: number,
+  batch: readonly FileContent[],
+  candidates: readonly PriorCandidate[],
+): ProtocolContextProjection | undefined {
+  const routing = context.protocolContextRouting;
+  if (!routing || routing.mode !== 'projected') return undefined;
+  const batchPaths = new Set(batch.map((file) => normalizeProtocolRoutingPath(file.path)));
+  const graph = context.deterministic?.callGraph as CallGraph | undefined;
+  const batchFunctions = (graph?.functions ?? [])
+    .filter((fn) => batchPaths.has(normalizeProtocolRoutingPath(fn.file)))
+    .map((fn) => fn.name);
+  const projection = projectProtocolContext(routing.catalog, {
+    phase,
+    hunter,
+    round,
+    batchFiles: batch.map((file) => file.path),
+    batchFunctions,
+    surfaces: protocolSurfacesForFiles(context, hunter, batch.map((file) => file.path)),
+    candidates,
+  });
+  routing.tracker.recordProjection(callName, projection.manifest);
+  return projection;
+}
+
+function protocolSurfacesForFiles(
+  context: AuditContext,
+  hunter: HunterType,
+  paths: readonly string[],
+): string[] {
+  const normalizedPaths = new Set(paths.map(normalizeProtocolRoutingPath));
+  const files = context.files.filter((file) =>
+    normalizedPaths.has(normalizeProtocolRoutingPath(file.path)),
+  );
+  if (files.length > 0) {
+    return [...new Set(files.flatMap((file) => inferFileSurfaceFamilies(file.path)))];
+  }
+  return context.hunterSurfaceIntents?.[hunter]?.targetSurfaces ?? [];
+}
+
+export function projectedSourceBatchCharacterLimit(
+  context: AuditContext,
+  hunter: HunterType,
+  phase: 'hunter' | 'meta',
+  selectedFiles: readonly FileContent[],
+  surfaces: readonly string[],
+): number | undefined {
+  const routing = context.protocolContextRouting;
+  if (!routing) return undefined;
+  const selectedPaths = new Set(selectedFiles.map((file) => normalizeProtocolRoutingPath(file.path)));
+  const graph = context.deterministic?.callGraph as CallGraph | undefined;
+  const batchFunctions = (graph?.functions ?? [])
+    .filter((fn) => selectedPaths.has(normalizeProtocolRoutingPath(fn.file)))
+    .map((fn) => fn.name);
+  const projection = projectProtocolContext(routing.catalog, {
+    phase,
+    hunter,
+    round: 0,
+    batchFiles: selectedFiles.map((file) => file.path),
+    batchFunctions,
+    surfaces,
+  });
+  const projectedProfileBytes = projection.manifest.stableBytes + projection.manifest.variableBytes;
+  const inlineEvidenceBytes = maximumInlineEvidenceCorpusBytes(context);
+  // Reserve for the lane's actual maximum projection plus system/schema,
+  // deterministic context, and variable round state. Per-call admission is
+  // still authoritative; the 25K floor covers candidate/prior-state tails.
+  const reservedTokens = Math.min(
+    65_000,
+    Math.max(25_000, 12_000 + Math.ceil((projectedProfileBytes + inlineEvidenceBytes) / 3)),
+  );
+  return routing.budgetEstimator.sourceBatchCharacterLimit(reservedTokens);
+}
+
+function hunterPromptBudgetDecision(
+  context: AuditContext,
+  systemPrompt: string,
+  payload: { cacheablePrefix: string; variableTail: string; prompt: string },
+): PromptBudgetDecision | undefined {
+  const estimator = context.protocolContextRouting?.budgetEstimator;
+  if (!estimator) return undefined;
+  return estimator.decision([
+    promptBudgetComponent('system_prompt', 'prose-xml', systemPrompt),
+    promptBudgetComponent('output_schema', 'json-schema', JSON.stringify(DIRECT_HUNTER_OUTPUT_SCHEMA)),
+    promptBudgetComponent('cacheable_prefix', 'unknown', payload.cacheablePrefix),
+    promptBudgetComponent('variable_tail', 'prose-xml', payload.variableTail),
+  ]);
+}
+
+function assertPromptBudgetAdmission(decision: PromptBudgetDecision | undefined): void {
+  if (!decision || decision.admitted) return;
+  throw Object.assign(
+    new Error(`protocol-context prompt budget exceeded: estimated ${decision.estimatedTokens} tokens exceeds ${decision.admissionTargetTokens}`),
+    { code: 'context-budget-exceeded', promptBudgetDecision: decision },
+  );
+}
+
+function calibrateHunterPromptBudget(
+  context: AuditContext,
+  callName: string,
+  lane: string,
+  decision: PromptBudgetDecision | undefined,
+): void {
+  const estimator = context.protocolContextRouting?.budgetEstimator;
+  if (!estimator || !decision) return;
+  const record = getAttemptLedger()?.getAll().filter((entry) => entry.callName === callName).at(-1);
+  const observed = record?.outcome.attempts
+    .flatMap((attempt) => (attempt.requests ?? []).map((request) => ({ attempt, request })))
+    .find(({ request }) => request.visibility === 'direct' && (request.usage?.input_tokens ?? 0) > 0);
+  if (!observed?.request.usage) return;
+  const usage = observed.request.usage;
+  const calibrationTokens = promptUsageCalibrationTokens(usage);
+  estimator.queueCalibration(callName, {
+    provider: observed.attempt.provider,
+    model: observed.attempt.model,
+    lane,
+    components: decision.components,
+    estimatedTokens: decision.estimatedTokens,
+    ...calibrationTokens,
+    basisCharsPerToken: decision.effectiveCharsPerToken,
+  });
 }
 
 function ledgerIdentityForCall(callName: string): Pick<SingleRunResult, 'callId' | 'promptManifestId'> {
@@ -359,13 +499,8 @@ export interface CoordinatorResult {
    * Populated by the orchestrator after candidate promotion.
    */
   needsContextCandidates?: CandidateV2[];
-  /**
-   * Promotion outcome (roadmap §Phase 4 rework): canonical claims the
-   * comparator deliberately kept DISTINCT but that lost the promotion
-   * path-key prioritization cap to a higher-scored claim sharing the same
-   * invariant path key. Visible with a reason — never silently discarded.
-   */
-  withheldPathCollisionCandidates?: CandidateV2[];
+  /** Canonical candidates whose evidence was merged into an equivalent direct finding before falsification. */
+  mergedIntoExistingCandidates?: CandidateV2[];
   /** Deterministic micro-tasks, including their structured analysis facts. */
   targetedDiscoveryTasks: DiscoveryTask[];
   /** Full structured arithmetic fact set, including guarded/non-actionable facts. */
@@ -379,6 +514,8 @@ export interface CoordinatorResult {
 
 export interface CoordinatorOptions {
   effortProfile?: 'fast' | 'balanced' | 'thorough';
+  /** Audit-scoped comparison control; projected remains opt-in pending recall parity. */
+  protocolContextMode?: 'projected' | 'legacy-full';
 }
 
 export interface HunterRunResult {
@@ -446,9 +583,9 @@ export interface CandidateV2 {
   batch: number;
   /**
    * Set when a deterministic match against the protocol profile's
-   * `historicalExploitClasses` succeeds. Tagged candidates are NEVER
-   * promoted to findings and are routed into the AUDIT-REDISCOVERY bucket
-   * in the report. Caller-set in postprocessCandidates after hunter
+   * `historicalExploitClasses` succeeds. The annotation follows the
+   * candidate into falsification, where reportability is reduced into the
+   * AUDIT-REDISCOVERY bucket. Caller-set in postprocessCandidates after hunter
    * output is parsed — independent of the hunter's own status verdict
    * (a hunter can mark a candidate `unproven` while still re-discovering
    * a published audit finding; we don't want to trust the hunter to
@@ -464,8 +601,8 @@ export interface CandidateV2 {
    * Set when a typed `notABugRule` from the protocol profile matches the
    * candidate AND the rule cites authoritative documentation (protocol
    * docs, audit README, Immunefi exclusion, GHSA/CVE). Symmetric to the
-   * falsifier's auto-reject path for findings at falsifier.ts:1018-1063.
-   * Tagged candidates are blocked from promotion via isPromotableCandidate.
+   * falsifier's typed not-a-bug disposition path. It is evidence for the
+   * falsifier, not a hunter-stage assessment gate.
    */
   notABugRuleMatch?: {
     ruleId: string;
@@ -1162,6 +1299,27 @@ export function parseDirectHunterFindings(
   try {
     const repaired = jsonrepair(candidate);
     const parsed = JSON.parse(repaired) as unknown;
+    const hasFindingCollection = Array.isArray(parsed) || Boolean(
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray((parsed as { findings?: unknown }).findings),
+    );
+    if (!hasFindingCollection) {
+      return {
+        findings: [],
+        candidates: [],
+        invalidCandidates: 0,
+        normalizationWarnings: [
+          'output: parsed JSON did not contain the required findings array',
+          ...normalizationWarnings,
+        ],
+        outputStatus: contentFiltered
+          ? 'content-filter'
+          : providerInterrupted
+            ? 'provider-failure'
+            : 'parse-failed',
+      };
+    }
     const findingsArr = Array.isArray(parsed)
       ? parsed
       : parsed && typeof parsed === 'object' && Array.isArray((parsed as { findings?: unknown[] }).findings)
@@ -1171,10 +1329,20 @@ export function parseDirectHunterFindings(
       parsed && typeof parsed === 'object' && Array.isArray((parsed as { candidates?: unknown[] }).candidates)
         ? (parsed as { candidates: unknown[] }).candidates
         : [];
+    const invalidCandidateCollection = Boolean(
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Object.prototype.hasOwnProperty.call(parsed, 'candidates') &&
+      !Array.isArray((parsed as { candidates?: unknown }).candidates),
+    );
+    if (invalidCandidateCollection) {
+      normalizationWarnings.push('candidates: expected an array when present');
+    }
 
     const findings: RawFinding[] = [];
     const candidates: RawCandidate[] = [];
-    let invalidCandidates = 0;
+    let invalidCandidates = invalidCandidateCollection ? 1 : 0;
     for (const item of findingsArr) {
       const normalized = normalizeRawFindingCandidate(item, hunterType, normalizationWarnings);
       if (normalized) {
@@ -1502,7 +1670,7 @@ async function runWithConcurrencyLimit<T>(
  *
  * Execution:
  *   1. Resolve hunters (recon-driven, chain-validated)
- *   2. Batch source files (400K char limit)
+ *   2. Batch source files within the prompt admission budget
  *   3. For each round (1..HUNTER_ROUNDS):
  *      a. Inject prior rounds' findings + rejections into user prompt
  *      b. Escalate effort level
@@ -1518,6 +1686,21 @@ export async function runCoordinator(
 ): Promise<CoordinatorResult> {
   const phaseSpanId = tracer.startSpan('phase', 'hunt', parentSpanId);
   const effortProfile = options.effortProfile ?? 'balanced';
+  const protocolContextMode = options.protocolContextMode ?? 'legacy-full';
+  if (context.protocolMatch && protocolContextMode === 'projected') {
+    const catalog = buildProtocolContextCatalog(context.protocolMatch);
+    const budgetEstimator = new PromptBudgetEstimator();
+    context.protocolContextRouting = {
+      mode: 'projected',
+      catalog,
+      tracker: new ProtocolContextRoutingTracker(catalog, budgetEstimator),
+      budgetEstimator,
+    };
+  } else {
+    // A controlled legacy-full comparison must retain the historical batching
+    // and admission behavior, including when an AuditContext is reused in a test.
+    delete context.protocolContextRouting;
+  }
   const roundsToRun = effortProfile === 'fast' ? 2 : HUNTER_ROUNDS;
   const runMetaHunters = effortProfile !== 'fast';
   // 1. Resolve hunters from recon
@@ -1532,6 +1715,7 @@ export async function runCoordinator(
 
   // 2. Batch source files per hunter using surface-aware narrowing
   const hunterBatches = new Map<string, FileContent[][]>();
+  const hunterSelectedFiles = new Map<string, FileContent[]>();
   const hunterSurfaceIntents = new Map<string, ReturnType<typeof buildHunterSurfaceIntent>>();
   const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
   for (const config of allConfigs) {
@@ -1542,14 +1726,26 @@ export async function runCoordinator(
       callGraph,
       context.stateDependencies,
     );
+    hunterSelectedFiles.set(config.type, selectedFiles);
+    const surfaceIntent = buildHunterSurfaceIntent(
+      config.type as HunterType,
+      selectedFiles,
+      context.surfaceContext,
+    );
+    const sourceBatchLimit = projectedSourceBatchCharacterLimit(
+      context,
+      config.type as HunterType,
+      metaConfigs.includes(config) ? 'meta' : 'hunter',
+      selectedFiles,
+      surfaceIntent.targetSurfaces,
+    );
     hunterBatches.set(
       config.type,
-      selectedFiles.length > 0 ? batchFilesSemantically(selectedFiles, callGraph) : [],
+      selectedFiles.length > 0
+        ? batchFilesSemantically(selectedFiles, callGraph, sourceBatchLimit)
+        : [],
     );
-    hunterSurfaceIntents.set(
-      config.type,
-      buildHunterSurfaceIntent(config.type as HunterType, selectedFiles, context.surfaceContext),
-    );
+    hunterSurfaceIntents.set(config.type, surfaceIntent);
     // Log top-3 files by size so operators can see at a glance whether the
     // hunter is looking at the right targets (e.g., precision-boundaries on
     // Midnight previously got 1 file / 188 chars — the IOracle interface —
@@ -1774,6 +1970,7 @@ export async function runCoordinator(
   let endedEarlyAfterBarrenRoundOne = false;
 
   for (let roundNum = 1; roundNum <= roundsToRun; roundNum++) {
+    context.protocolContextRouting?.budgetEstimator.flushCalibration();
     const roundSpanId = tracer.startSpan('phase', `hunt_round_${roundNum}`, phaseSpanId);
 
     // Build prior-round context XML (empty for round 1)
@@ -1785,6 +1982,27 @@ export async function runCoordinator(
     );
 
     let skippedCount = 0;
+
+    // Recompute batch admission from the recorded calibration sequence.
+    // Underestimation can therefore split a later round conservatively; it
+    // never merges prior batches because estimator calibration only tightens.
+    for (const config of allConfigs) {
+      const selectedFiles = hunterSelectedFiles.get(config.type) ?? [];
+      const surfaceIntent = hunterSurfaceIntents.get(config.type);
+      const roundSourceBatchLimit = projectedSourceBatchCharacterLimit(
+        context,
+        config.type as HunterType,
+        metaConfigs.includes(config) ? 'meta' : 'hunter',
+        selectedFiles,
+        surfaceIntent?.targetSurfaces ?? [],
+      );
+      hunterBatches.set(
+        config.type,
+        selectedFiles.length > 0
+          ? batchFilesSemantically(selectedFiles, callGraph, roundSourceBatchLimit)
+          : [],
+      );
+    }
 
     console.error(
       `\n[HUNT] Round ${roundNum}/${roundsToRun}` +
@@ -1799,6 +2017,7 @@ export async function runCoordinator(
     // Track the batch key for each promise so we can identify clean batches.
     const roundTasks: Array<() => Promise<SingleRunResult>> = [];
     const promiseBatchKeys: string[] = []; // parallel array — same index as roundPromises
+    const promiseCleanKeys: string[] = [];
 
     for (const config of pattern) {
       if (
@@ -1821,18 +2040,20 @@ export async function runCoordinator(
         // Only kicks in for round 3+ — round 2 always runs because the prior
         // context from other hunters/batches might reveal new angles.
         const batchKey = `${config.type}::${batchIdx}`;
+        const cleanKey = `${config.type}::${batches[batchIdx].map((file) => file.path).join('\0')}`;
         const hunterIntent = context.hunterSurfaceIntents?.[config.type];
         const earlySkipForThinScope =
           roundNum > 1 &&
-          cleanBatches.has(batchKey) &&
+          cleanBatches.has(cleanKey) &&
           hunterIntent?.scopePolicy === 'implementation-first' &&
           context.surfaceContext?.scopeSufficiency === 'artifact-heavy';
-        if ((roundNum > 2 && cleanBatches.has(batchKey)) || earlySkipForThinScope) {
+        if ((roundNum > 2 && cleanBatches.has(cleanKey)) || earlySkipForThinScope) {
           skippedCount++;
           continue;
         }
 
         promiseBatchKeys.push(batchKey);
+        promiseCleanKeys.push(cleanKey);
         roundTasks.push(() =>
           runSingleHunterCall(
             config,
@@ -1841,6 +2062,7 @@ export async function runCoordinator(
             batches[batchIdx],
             systemPrompts.get(config.type)!,
             priorContext,
+            cumulativeCandidates,
             context,
             tracer,
             roundSpanId,
@@ -1979,7 +2201,7 @@ export async function runCoordinator(
       if (settled.status === 'fulfilled') {
         const r = settled.value;
         if (r.outputStatus === 'ok' && r.findings.length === 0 && r.candidates.length === 0 && r.rejections.length === 0) {
-          cleanBatches.add(promiseBatchKeys[i]);
+          cleanBatches.add(promiseCleanKeys[i]);
         }
       }
       // Failed calls are NOT marked clean — they should be retried next round.
@@ -2086,6 +2308,24 @@ export async function runCoordinator(
       );
       break;
     }
+  }
+
+  context.protocolContextRouting?.budgetEstimator.flushCalibration();
+  for (const config of metaConfigs) {
+    const selectedFiles = hunterSelectedFiles.get(config.type) ?? [];
+    const metaSourceBatchLimit = projectedSourceBatchCharacterLimit(
+      context,
+      config.type as HunterType,
+      'meta',
+      selectedFiles,
+      hunterSurfaceIntents.get(config.type)?.targetSurfaces ?? [],
+    );
+    hunterBatches.set(
+      config.type,
+      selectedFiles.length > 0
+        ? batchFilesSemantically(selectedFiles, callGraph, metaSourceBatchLimit)
+        : [],
+    );
   }
 
   // 4. Run meta-hunters (chain-hunter / path-hunter) with cumulative context.
@@ -2523,6 +2763,7 @@ export async function runCoordinator(
     }
   }
 
+  context.protocolContextRouting?.budgetEstimator.flushCalibration();
   return {
     findings: deduped,
     candidates: rawCandidates,
@@ -2620,6 +2861,7 @@ async function runMetaHunterCall(
       context.profile.chain,
       context.stateDependencies,
       context.unresolvedDependencies,
+      { includeProtocolProfileContext: context.protocolContextRouting?.mode !== 'projected' },
     );
     // D4: strip the legacy <call_graph>/<state_dependencies> blocks for
     // chain-hunter/path-hunter — they already get the same content (and
@@ -2639,7 +2881,10 @@ async function runMetaHunterCall(
   // doesn't keep claiming the graph is ground truth.
   const { directive: unavailableDirective, slice: relationalSlice } =
     buildChainHunterRelationalSegment(config.type, context);
-  const invariantsSegment = buildProtocolInvariantsSegment(config.type, context);
+  const invariantsSegment = buildProtocolInvariantsSegment(config.type, context, {
+    includeProfile: context.protocolContextRouting?.mode !== 'projected' && !preamble,
+    includeRecon: !preamble,
+  });
   const slotGraphSegment = buildSlotGraphSegment(config.type, context);
   // Slot-graph composition seeds — chain-hunter only, only meaningful when
   // slot-graph ran first and produced surviving candidates in the same meta
@@ -2657,12 +2902,21 @@ async function runMetaHunterCall(
 
   const codeContent = formatBatchCode(batch, context.profile.language);
   const synthesisDirective = buildMetaHunterSynthesisDirective(config.type);
+  const protocolProjection = protocolProjectionForCall(
+    context,
+    callName,
+    'meta',
+    config.type as HunterType,
+    0,
+    batch,
+    priorCandidates,
+  );
   const payload = buildHunterPayload(
     priorContext,
     context,
     config.type as HunterType,
     [
-      synthesisDirective,
+      context.protocolContextRouting?.mode === 'projected' ? '' : synthesisDirective,
       unavailableDirective,
       invariantsSegment,
       slotGraphSegment,
@@ -2671,15 +2925,28 @@ async function runMetaHunterCall(
       preamble,
       codeContent,
     ].filter(Boolean).join('\n\n'),
+    {
+      protocolProjection,
+      protocolContextMode: context.protocolContextRouting?.mode ?? 'legacy-full',
+      roundDirective: context.protocolContextRouting?.mode === 'projected'
+        ? synthesisDirective
+        : undefined,
+    },
   );
+  const directSystemPrompt = buildDirectOutputSystemPrompt(systemPrompt);
 
   try {
+    const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, payload);
+    if (protocolProjection && promptBudget) {
+      bindProtocolContextPrompt(protocolProjection, payload.cacheablePrefix, promptBudget);
+    }
+    assertPromptBudgetAdmission(promptBudget);
     const result: AgentCallResult = await agentCallAuto(
       {
         prompt: payload.variableTail.length > 0 ? payload.variableTail : payload.prompt,
         cacheableUserPrefix: payload.variableTail.length > 0 ? payload.cacheablePrefix : undefined,
         model: config.model,
-        systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
+        systemPrompt: directSystemPrompt,
         callName,
         providerRole: 'meta_hunter',
         maxTurns: metaHunterMaxTurns(),
@@ -2687,6 +2954,8 @@ async function runMetaHunterCall(
         cwd: context.repoPath,
         outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
         promptComponents: {
+          protocol_context_stable: protocolProjection?.stableContent ?? '',
+          protocol_context_variable: protocolProjection?.variableContent ?? '',
           prior_context: priorContext,
           source_bundle: codeContent,
           relational_context: relationalSlice,
@@ -2697,6 +2966,7 @@ async function runMetaHunterCall(
       tracer,
       spanId,
     );
+    calibrateHunterPromptBudget(context, callName, config.type, promptBudget);
 
     const parsedOutput = parseDirectHunterFindings(result.text, config.type, {
       stopReason: result.stopReason,
@@ -2708,6 +2978,11 @@ async function runMetaHunterCall(
     );
     const candidates = rawCandidatesToV2(parsedOutput.candidates, config.type, 0, batchIdx, 'm');
     const rejections: PriorRejection[] = [];
+    context.protocolContextRouting?.tracker.recordOutcome(
+      callName,
+      parsedOutput.outputStatus,
+      findings.length + candidates.length + rejections.length,
+    );
 
     for (const f of findings) {
       const findingSpanId = tracer.startSpan('finding', f.id, spanId);
@@ -2770,6 +3045,7 @@ async function runMetaHunterCall(
       ...ledgerIdentityForCall(callName),
     };
   } catch (err) {
+    context.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
     const errorMsg = err instanceof Error ? err.message : String(err);
     tracer.endSpan(spanId, { error: errorMsg });
     throw err;
@@ -2804,7 +3080,13 @@ async function runTargetedDiscoveryCall(
   const { directive: unavailableDirective, slice: relationalSlice } =
     buildChainHunterRelationalSegment(config.type, context);
   const targetedSupportContext = [
-    buildProtocolInvariantsSegment(config.type, context),
+    context.protocolContextRouting?.mode === 'projected'
+      ? ''
+      : buildLegacyTargetedProtocolContextSegment(config.type as HunterType, context.protocolMatch),
+    buildProtocolInvariantsSegment(config.type, context, {
+      includeProfile: context.protocolContextRouting?.mode !== 'projected',
+      includeRecon: true,
+    }),
     buildSlotGraphSegment(config.type, context),
     isChainOrPathTargeted ? unavailableDirective : '',
     isChainOrPathTargeted ? relationalSlice : '',
@@ -2827,19 +3109,50 @@ async function runTargetedDiscoveryCall(
     targetedSupportContext ? '' : '',
     formatDiscoveryTaskPrompt(task, context.profile.language),
   ].join('\n');
-
+  const protocolProjection = context.protocolContextRouting?.mode === 'projected'
+    ? projectProtocolContext(context.protocolContextRouting.catalog, {
+        phase: 'hunter',
+        hunter: task.hunter,
+        round: 0,
+        batchFiles: [task.primaryFile, ...task.relatedFiles],
+        batchFunctions: task.primaryFunction ? [task.primaryFunction] : [],
+        surfaces: protocolSurfacesForFiles(
+          context,
+          task.hunter,
+          [task.primaryFile, ...task.relatedFiles],
+        ),
+      })
+    : undefined;
+  if (protocolProjection) {
+    context.protocolContextRouting?.tracker.recordProjection(callName, protocolProjection.manifest);
+  }
+  const targetedPrefix = protocolProjection?.stableContent ?? '';
+  const targetedPrompt = [protocolProjection?.variableContent, prompt].filter(Boolean).join('\n\n');
+  const directSystemPrompt = buildDirectOutputSystemPrompt(systemPrompt);
   try {
+    const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, {
+      cacheablePrefix: targetedPrefix,
+      variableTail: targetedPrompt,
+      prompt: [targetedPrefix, targetedPrompt].filter(Boolean).join('\n\n'),
+    });
+    if (protocolProjection && promptBudget) {
+      bindProtocolContextPrompt(protocolProjection, targetedPrefix, promptBudget);
+    }
+    assertPromptBudgetAdmission(promptBudget);
     const result: AgentCallResult = await agentCallAuto(
       {
-        prompt,
+        prompt: targetedPrompt,
+        ...(targetedPrefix ? { cacheableUserPrefix: targetedPrefix } : {}),
         model: config.model,
-        systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
+        systemPrompt: directSystemPrompt,
         callName,
         maxTurns: targetedDiscoveryMaxTurns(),
         effort,
         cwd: context.repoPath,
         outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
         promptComponents: {
+          protocol_context_stable: protocolProjection?.stableContent ?? '',
+          protocol_context_variable: protocolProjection?.variableContent ?? '',
           targeted_task: formatDiscoveryTaskPrompt(task, context.profile.language),
           relational_context: relationalSlice,
           support_context: targetedSupportContext,
@@ -2849,6 +3162,7 @@ async function runTargetedDiscoveryCall(
       tracer,
       spanId,
     );
+    calibrateHunterPromptBudget(context, callName, config.type, promptBudget);
 
     const parsedOutput = parseDirectHunterFindings(result.text, config.type, {
       stopReason: result.stopReason,
@@ -2860,6 +3174,11 @@ async function runTargetedDiscoveryCall(
     );
     const candidates = rawCandidatesToV2(parsedOutput.candidates, config.type, 0, taskIdx, 't');
     const rejections: PriorRejection[] = [];
+    context.protocolContextRouting?.tracker.recordOutcome(
+      callName,
+      parsedOutput.outputStatus,
+      findings.length + candidates.length + rejections.length,
+    );
 
     for (const f of findings) {
       const findingSpanId = tracer.startSpan('finding', f.id, spanId);
@@ -2914,6 +3233,7 @@ async function runTargetedDiscoveryCall(
       ...ledgerIdentityForCall(callName),
     };
   } catch (err) {
+    context.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
     const errorMsg = err instanceof Error ? err.message : String(err);
     tracer.endSpan(spanId, {
       model: config.model,
@@ -2964,6 +3284,7 @@ async function runSingleHunterCall(
   batch: FileContent[],
   systemPrompt: string,
   priorContext: string,
+  routingCandidates: PriorCandidate[],
   context: AuditContext,
   tracer: Tracer,
   parentSpanId: string,
@@ -3004,6 +3325,7 @@ async function runSingleHunterCall(
           context.profile.chain,
           context.stateDependencies,
           context.unresolvedDependencies,
+          { includeProtocolProfileContext: context.protocolContextRouting?.mode !== 'projected' },
         )
       : '';
   // D4: strip the legacy <call_graph>/<state_dependencies> blocks for
@@ -3019,8 +3341,20 @@ async function runSingleHunterCall(
   // prompt knows it must fall back to source-reading.
   const { directive: unavailableDirectiveSingle, slice: relationalSliceSingle } =
     buildChainHunterRelationalSegment(config.type, context);
-  const invariantsSegmentSingle = buildProtocolInvariantsSegment(config.type, context);
+  const invariantsSegmentSingle = buildProtocolInvariantsSegment(config.type, context, {
+    includeProfile: context.protocolContextRouting?.mode !== 'projected' && !preamble,
+    includeRecon: !preamble,
+  });
   const slotGraphSegmentSingle = buildSlotGraphSegment(config.type, context);
+  const protocolProjection = protocolProjectionForCall(
+    context,
+    callName,
+    'hunter',
+    config.type as HunterType,
+    round,
+    batch,
+    routingCandidates,
+  );
   const payload = buildHunterPayload(
     priorContext,
     context,
@@ -3033,21 +3367,36 @@ async function runSingleHunterCall(
       preamble,
       codeContent,
     ].filter(Boolean).join('\n\n'),
+    {
+      protocolProjection,
+      protocolContextMode: context.protocolContextRouting?.mode ?? 'legacy-full',
+      roundDirective: context.protocolContextRouting?.mode === 'projected'
+        ? roundConfig.directive
+        : undefined,
+    },
   );
+  const directSystemPrompt = buildDirectOutputSystemPrompt(systemPrompt);
 
   try {
+    const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, payload);
+    if (protocolProjection && promptBudget) {
+      bindProtocolContextPrompt(protocolProjection, payload.cacheablePrefix, promptBudget);
+    }
+    assertPromptBudgetAdmission(promptBudget);
     const result: AgentCallResult = await agentCallAuto(
       {
         prompt: payload.variableTail.length > 0 ? payload.variableTail : payload.prompt,
         cacheableUserPrefix: payload.variableTail.length > 0 ? payload.cacheablePrefix : undefined,
         model: config.model,
-        systemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
+        systemPrompt: directSystemPrompt,
         callName,
         maxTurns: hunterMaxTurns(),
         effort,
         cwd: context.repoPath,
         outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
         promptComponents: {
+          protocol_context_stable: protocolProjection?.stableContent ?? '',
+          protocol_context_variable: protocolProjection?.variableContent ?? '',
           prior_context: priorContext,
           source_bundle: codeContent,
           relational_context: relationalSliceSingle,
@@ -3058,6 +3407,7 @@ async function runSingleHunterCall(
       tracer,
       spanId,
     );
+    calibrateHunterPromptBudget(context, callName, config.type, promptBudget);
 
     const parsedOutput = parseDirectHunterFindings(result.text, config.type, {
       stopReason: result.stopReason,
@@ -3069,6 +3419,11 @@ async function runSingleHunterCall(
     );
     const candidates = rawCandidatesToV2(parsedOutput.candidates, config.type, round, batchIdx, 'h');
     const rejections: PriorRejection[] = [];
+    context.protocolContextRouting?.tracker.recordOutcome(
+      callName,
+      parsedOutput.outputStatus,
+      findings.length + candidates.length + rejections.length,
+    );
 
     // Log each finding as a span
     for (const f of findings) {
@@ -3129,6 +3484,7 @@ async function runSingleHunterCall(
       ...ledgerIdentityForCall(callName),
     };
   } catch (err) {
+    context.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
     const errorMsg = err instanceof Error ? err.message : String(err);
     tracer.endSpan(spanId, {
       model: config.model,

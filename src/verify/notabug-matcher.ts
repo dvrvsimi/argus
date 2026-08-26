@@ -404,6 +404,8 @@ export function matchesHistoricalExploitClass(
     description?: string;
     brokenAssumption?: string;
     exploitScenario?: string | string[];
+    references?: string[];
+    reasoning?: { evidence_against: string[] };
   },
   classes: string[],
 ): { class: string; phraseHits: number; overlapRatio: number; overlapCount: number } | null {
@@ -419,6 +421,8 @@ export function matchesHistoricalExploitClass(
     finding.description ?? '',
     finding.brokenAssumption ?? '',
     exploitScenario,
+    ...(finding.references ?? []),
+    ...(finding.reasoning?.evidence_against ?? []),
   ].join(' ');
   if (candidateText.trim().length === 0) return null;
 

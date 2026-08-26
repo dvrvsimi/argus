@@ -348,8 +348,14 @@ export function runStaticFindingChecks(
 
   if (content && finding.lines) {
     const lineCount = content.split('\n').length;
+    if (!Number.isInteger(finding.lines[0]) || !Number.isInteger(finding.lines[1])) {
+      reasons.push(`finding line range must use integer line numbers: ${finding.lines[0]}-${finding.lines[1]}`);
+    }
     if (finding.lines[0] < 1 || finding.lines[0] > lineCount) {
       reasons.push(`finding start line ${finding.lines[0]} is outside ${finding.file} (${lineCount} lines)`);
+    }
+    if (finding.lines[1] > lineCount) {
+      reasons.push(`finding end line ${finding.lines[1]} is outside ${finding.file} (${lineCount} lines)`);
     }
     if (finding.lines[1] < finding.lines[0]) {
       reasons.push(`finding end line ${finding.lines[1]} is before start line ${finding.lines[0]}`);

@@ -5,6 +5,7 @@ import type { FindingV2, ProofLevel } from '../types/index.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from '../verify/execution.js';
 import { effectiveFindingExcluded, effectiveFindingStatus } from '../verify/evidence-ledger.js';
 import { z } from 'zod';
+import type { ProtocolContextRoutingCoverage } from '../context/protocol-context-router.js';
 
 export const AUDIT_REPORT_SCHEMA_VERSION = '3.0' as const;
 
@@ -16,6 +17,9 @@ export interface AuditCoverageGap {
     | 'provider-failure'
     | 'hunter-output-issue'
     | 'protocol-context-degraded'
+    | 'protocol-context-never-routed'
+    | 'protocol-context-delivery-failed'
+    | 'protocol-context-manifest-incomplete'
     | 'finding-unassessed'
     | 'scope-resolution-diagnostic'
     | 'repository-execution-not-run'
@@ -54,12 +58,15 @@ export interface AuditCoverageSummary {
     invalidArtifacts: number;
     staleBindings: number;
   };
+  protocolContext?: ProtocolContextRoutingCoverage;
 }
 
 export interface DeriveAuditCoverageInput {
   providerExecution?: ProviderExecutionSummary | null;
   hunterOutputIssues?: ReadonlyArray<unknown>;
   protocolContextDegraded?: boolean;
+  protocolContextRouting?: ProtocolContextRoutingCoverage;
+  protocolContextRoutingExpected?: boolean;
   scopeDiagnostics?: ResolvedScope['diagnostics'];
   repositoryExecutionProbe?: ExecutionProbeResult | null;
   invariantProbePlans?: readonly InvariantProbePlan[];
@@ -119,6 +126,21 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
     code: 'protocol-context-degraded', phase: 'provider', blocking: true,
     count: input.protocolContextDegraded ? 1 : 0,
     detail: 'Protocol-context synthesis was degraded and deterministic fallback context was used.',
+  });
+  pushGap(gaps, {
+    code: 'protocol-context-never-routed', phase: 'hunt', blocking: true,
+    count: input.protocolContextRouting?.neverRouted ?? 0,
+    detail: 'One or more provider-eligible protocol-profile units were never routed; this is a profile-metadata triage obligation, not evidence of irrelevance.',
+  });
+  pushGap(gaps, {
+    code: 'protocol-context-delivery-failed', phase: 'provider', blocking: true,
+    count: input.protocolContextRouting?.failedDeliveryOnly ?? 0,
+    detail: 'One or more protocol-profile units were projected only into calls that produced no consumable output.',
+  });
+  pushGap(gaps, {
+    code: 'protocol-context-manifest-incomplete', phase: 'hunt', blocking: true,
+    count: input.protocolContextRoutingExpected && !input.protocolContextRouting ? 1 : 0,
+    detail: 'Projected protocol context was expected but no terminal catalog-bound routing aggregation was produced.',
   });
   pushGap(gaps, {
     code: 'finding-unassessed', phase: 'verification', blocking: true, count: unassessed,
@@ -192,6 +214,7 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
       invalidArtifacts,
       staleBindings,
     },
+    ...(input.protocolContextRouting ? { protocolContext: input.protocolContextRouting } : {}),
   };
 }
 
@@ -359,6 +382,8 @@ const auditCoverageGapSchema = z.object({
   code: z.enum([
     'no-audit-work', 'provider-failure', 'hunter-output-issue',
     'protocol-context-degraded', 'finding-unassessed',
+    'protocol-context-never-routed', 'protocol-context-delivery-failed',
+    'protocol-context-manifest-incomplete',
     'scope-resolution-diagnostic', 'repository-execution-not-run',
     'invariant-probe-not-run', 'invariant-probe-no-work', 'probe-identity-mismatch',
     'finding-context-unresolved', 'invalid-proof-artifact',
@@ -385,6 +410,107 @@ const auditCoverageSchema = z.object({
     needsContext: z.number().int().nonnegative(), invalidArtifacts: z.number().int().nonnegative(),
     staleBindings: z.number().int().nonnegative(),
   }).strict(),
+  protocolContext: z.object({
+    schemaVersion: z.literal(1),
+    profileId: z.string().min(1),
+    profileSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    catalogSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    totalUnits: z.number().int().nonnegative(),
+    delivered: z.number().int().nonnegative(),
+    failedDeliveryOnly: z.number().int().nonnegative(),
+    neverRouted: z.number().int().nonnegative(),
+    deterministicConsumer: z.number().int().nonnegative(),
+    manualOnly: z.number().int().nonnegative(),
+    routingMetadataCoverage: z.number().min(0).max(1),
+    promptBudget: z.object({
+      estimatorVersion: z.literal('1'),
+      logicalCeilingTokens: z.literal(100_000),
+      admissionTargetTokens: z.literal(80_000),
+      calibrationSamples: z.array(z.object({
+        callName: z.string().min(1),
+        provider: z.string(),
+        model: z.string(),
+        lane: z.string(),
+        requestNumber: z.number().int().positive(),
+        components: z.array(z.object({
+          name: z.string(),
+          contentClass: z.enum(['source', 'json-schema', 'prose-xml', 'unknown']),
+          bytes: z.number().int().nonnegative(),
+        }).strict()),
+        estimatedTokens: z.number().int().nonnegative(),
+        actualInputTokens: z.number().int().nonnegative(),
+        cachedTokens: z.number().int().nonnegative(),
+        basisCharsPerToken: z.object({
+          source: z.number().positive(),
+          'json-schema': z.number().positive(),
+          'prose-xml': z.number().positive(),
+          unknown: z.number().positive(),
+        }).strict(),
+        priorSampleChainSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        sampleSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+      }).strict()),
+    }).strict().optional(),
+    projections: z.array(z.object({
+      callName: z.string().min(1),
+      manifest: z.object({
+        schemaVersion: z.literal(1),
+        selectorVersion: z.literal('1'),
+        profileId: z.string().min(1),
+        profileSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        catalogSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        stableRoutingKeySha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        routingInputSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        projectionSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        stableSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        variableSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        phase: z.enum(['hunter', 'meta', 'validator']),
+        hunter: z.string().optional(),
+        round: z.number().int().nonnegative().optional(),
+        stableBytes: z.number().int().nonnegative(),
+        variableBytes: z.number().int().nonnegative(),
+        selected: z.array(z.object({
+          unitId: z.string().min(1),
+          reason: z.enum(['mandatory-core', 'hunter-assignment', 'surface-match', 'file-match', 'function-match', 'candidate-match', 'phase-fallback', 'consumer-excluded', 'lane-excluded', 'lifecycle-excluded', 'no-projection', 'no-routing-match']),
+          bytes: z.number().int().nonnegative(),
+          layer: z.enum(['stable', 'variable']),
+        }).strict()),
+        omitted: z.array(z.object({
+          unitId: z.string().min(1),
+          reason: z.enum(['mandatory-core', 'hunter-assignment', 'surface-match', 'file-match', 'function-match', 'candidate-match', 'phase-fallback', 'consumer-excluded', 'lane-excluded', 'lifecycle-excluded', 'no-projection', 'no-routing-match']),
+        }).strict()),
+        promptBudget: z.object({
+          schemaVersion: z.literal(1),
+          estimatorVersion: z.literal('1'),
+          logicalCeilingTokens: z.literal(100_000),
+          admissionTargetTokens: z.literal(80_000),
+          components: z.array(z.object({
+            name: z.string(),
+            contentClass: z.enum(['source', 'json-schema', 'prose-xml', 'unknown']),
+            bytes: z.number().int().nonnegative(),
+          }).strict()),
+          estimatedTokens: z.number().int().nonnegative(),
+          admitted: z.boolean(),
+          effectiveCharsPerToken: z.object({
+            source: z.number().positive(),
+            'json-schema': z.number().positive(),
+            'prose-xml': z.number().positive(),
+            unknown: z.number().positive(),
+          }).strict(),
+          calibrationChainSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        }).strict().optional(),
+        cacheablePrefixSha256: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+        cacheablePrefixBytes: z.number().int().nonnegative().optional(),
+      }).strict(),
+    }).strict()),
+    units: z.array(z.object({
+      unitId: z.string().min(1),
+      disposition: z.enum(['delivered', 'failed-delivery-only', 'never-routed', 'deterministic-consumer', 'manual-only']),
+      selectedCallNames: z.array(z.string()),
+      deliveredCallNames: z.array(z.string()),
+      degradedCallNames: z.array(z.string()),
+      omissionReasons: z.array(z.enum(['mandatory-core', 'hunter-assignment', 'surface-match', 'file-match', 'function-match', 'candidate-match', 'phase-fallback', 'consumer-excluded', 'lane-excluded', 'lifecycle-excluded', 'no-projection', 'no-routing-match'])),
+    }).strict()),
+  }).strict().optional(),
 }).strict();
 
 const reportProofCeilingSchema = z.object({

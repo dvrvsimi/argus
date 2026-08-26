@@ -3,7 +3,7 @@ import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
-import type { FileContent, FindingV2, RelationalGraph, SurfaceContext } from '../types/index.js';
+import type { AuditContext, FileContent, FindingV2, RelationalGraph, SurfaceContext } from '../types/index.js';
 import type { FalsificationContext } from '../verify/falsifier.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from '../verify/execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
@@ -21,6 +21,7 @@ export interface BuildFalsificationContextInput {
   findings: FindingV2[];
   protocolMatch?: ProtocolMatch | null;
   protocolRuntimeSignals?: string[];
+  protocolContextRouting?: NonNullable<AuditContext['protocolContextRouting']>;
   reconInvariants?: FalsificationContext['invariants'];
   invariantTargets?: InvariantTarget[];
   callGraph?: CallGraph;
@@ -90,6 +91,7 @@ export async function buildFalsificationContext(
     repoPath: input.repoPath,
     protocolMatch: input.protocolMatch ?? undefined,
     protocolRuntimeSignals: input.protocolRuntimeSignals,
+    protocolContextRouting: input.protocolContextRouting,
     invariants: input.reconInvariants,
     invariantTargets: input.invariantTargets,
     callGraph: input.callGraph,

@@ -16,6 +16,7 @@ export type {
   ModelProvider,
   ProviderRole,
   ProviderName,
+  ConcreteProviderName,
   RouterConfig,
   ProviderFailureKind,
   RedactedProviderDiagnostics,

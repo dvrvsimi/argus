@@ -12,13 +12,12 @@ import type {
   RelationalGraph,
   RelationalNode,
 } from '../../types/index.js';
-import { type MemorySeedsMap, type RankableHunter, rankGraph } from '../relational-rank.js';
+import { type RankableHunter, rankGraph } from '../relational-rank.js';
 
 export interface InjectOptions {
   hunter: RankableHunter;
   tokenBudget?: number;
   minNodes?: number;
-  memorySeeds?: MemorySeedsMap;
 }
 
 const DEFAULT_TOKEN_BUDGET = 4096;
@@ -30,7 +29,6 @@ export function buildRelationalContext(
 ): RelationalContext {
   const ranked = rankGraph(graph, {
     hunter: options.hunter,
-    memorySeeds: options.memorySeeds,
   });
   const fnNodes = orderFunctionNodesForSlice(
     ranked.filter((record) => record.node.kind === 'function'),

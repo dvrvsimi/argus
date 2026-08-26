@@ -95,6 +95,10 @@ export interface SandboxExecutionHarness {
     compilerPath: string;
     compilerSha256: string;
   };
+  /** Content-free inventory of regular files sealed inside the harness. */
+  harnessFiles?: readonly string[];
+  /** Solidity contract names parsed from sealed, regular harness sources. */
+  foundryTestContracts?: readonly string[];
   /** Must return new, empty, mutually disjoint roots for every physical call. */
   createRunRoots(): Promise<{
     buildRoot: string;
@@ -183,6 +187,28 @@ export function selectExecutableInvariantProbePlans(
     )
     .slice(0, maxProbes)
     .map((item) => item.plan);
+}
+
+function planExistsInSealedHarness(
+  plan: InvariantProbePlan,
+  harness: SandboxExecutionHarness,
+): boolean {
+  if (plan.runner !== 'foundry' || plan.command[0] !== 'forge' || plan.command[1] !== 'test') {
+    return false;
+  }
+  const matchPath = plan.command.indexOf('--match-path');
+  if (matchPath >= 0) {
+    const selectedPath = plan.command[matchPath + 1]?.replace(/^\.\//u, '');
+    return Boolean(selectedPath) && (harness.harnessFiles ?? []).includes(selectedPath!);
+  }
+  const matchContract = plan.command.indexOf('--match-contract');
+  if (matchContract >= 0) {
+    const selectedContract = plan.command[matchContract + 1];
+    return Boolean(selectedContract) &&
+      (harness.foundryTestContracts ?? []).includes(selectedContract!);
+  }
+  // Broad `forge test` commands are not claim-bound invariant probes.
+  return false;
 }
 
 const CONTROLLED_FOUNDRY_OPTIONS = new Set([
@@ -479,8 +505,19 @@ export async function runInvariantExecutionProbes(
   }
 
   const timeoutMs = envPositiveInt('ARGUS_INVARIANT_PROBE_TIMEOUT_MS') ?? 120_000;
+  const harnessBoundPlans = plans.filter((plan) => planExistsInSealedHarness(plan, options.sandboxHarness!));
+  const selectedPlans = selectExecutableInvariantProbePlans(harnessBoundPlans, maxProbes);
+  if (selectedPlans.length === 0) {
+    return {
+      plans,
+      results: [],
+      executionSkippedReason:
+        'sealed execution harness contains no exact test path or contract selected by an executable invariant plan',
+    };
+  }
+
   const results: InvariantExecutionProbeResult[] = [];
-  for (const plan of selectExecutableInvariantProbePlans(plans, maxProbes)) {
+  for (const plan of selectedPlans) {
     const [command, ...args] = plan.command;
     const result = basename(command).toLowerCase() === 'forge'
       ? await runBoundFoundry(args, plan.timeoutMs ?? timeoutMs, options.executionContext, options.sandboxHarness)

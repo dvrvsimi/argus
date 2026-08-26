@@ -54,28 +54,6 @@ export type RankableHunter =
   | 'path-hunter'
   | 'default';
 
-/**
- * Memory-driven personalization input. Both sets contain "prefix" keys of the
- * form `<file>::<contract>::<function>`; any graph node whose id starts with
- * one of those prefixes is matched (node ids carry a `(types)` suffix that we
- * deliberately ignore so overloads collapse together).
- *
- * - `confirmedFindings`: prior TRUE-POSITIVE locations — boosted via
- *   element-wise max against `confirmedBoost` in the personalization vector.
- * - `notABugLocations`: prior notABug / rejected locations — multiplicatively
- *   suppressed by `notABugMultiplier` AFTER personalization is built.
- *
- * Wiring agent will populate these from MemoryStore later; for now the
- * rank.ts layer just accepts the prepared map so we don't reach into
- * memory/store internals.
- */
-export interface MemorySeedsMap {
-  /** Prior CONFIRMED findings at this location → boost by `confirmedBoost` (default 1.0). */
-  confirmedFindings: Set<string>;
-  /** Prior notABug entries / rejected hypotheses at this location → suppress by `notABugMultiplier` (default 0.3). */
-  notABugLocations: Set<string>;
-}
-
 export interface RankOptions {
   /** Hunter type — selects the personalization seed. */
   hunter: RankableHunter;
@@ -85,12 +63,6 @@ export interface RankOptions {
   maxIterations?: number;
   /** L1 convergence tolerance. Default 1e-8. */
   tolerance?: number;
-  /** Optional memory-driven seeds (confirmed-boost / notABug-suppress). */
-  memorySeeds?: MemorySeedsMap;
-  /** Multiplier applied to confirmedFindings prefixes via element-wise max. Default 1.0. */
-  confirmedBoost?: number;
-  /** Multiplier applied to notABugLocations prefixes after personalization. Default 0.3. */
-  notABugMultiplier?: number;
 }
 
 export interface RankedNode {
@@ -107,14 +79,6 @@ export function rankGraph(graph: RelationalGraph, options: RankOptions): RankedN
 
   const personalization = buildPersonalization(graph, options.hunter);
 
-  // Memory-driven seed adjustments.
-  if (options.memorySeeds) {
-    applyMemorySeeds(graph, personalization, options.memorySeeds, {
-      confirmedBoost: options.confirmedBoost ?? 1.0,
-      notABugMultiplier: options.notABugMultiplier ?? 0.3,
-    });
-  }
-
   const scores = personalizedPageRank(graph, personalization, {
     alpha: options.alpha ?? 0.85,
     maxIterations: options.maxIterations ?? 100,
@@ -130,19 +94,6 @@ export function rankGraph(graph: RelationalGraph, options: RankOptions): RankedN
     return a.node.id.localeCompare(b.node.id);
   });
   return ranked;
-}
-
-/**
- * Match graph node ids by a `<file>::<contract>::<function>` prefix.
- * Memory entries are at function granularity; node ids carry a
- * `(paramTypes)` suffix for overloads, so we collapse via startsWith.
- */
-export function matchNodeIdsByPrefix(graph: RelationalGraph, prefix: string): string[] {
-  const out: string[] = [];
-  for (const id of graph.nodes.keys()) {
-    if (id.startsWith(prefix)) out.push(id);
-  }
-  return out;
 }
 
 // ─── Edge-kind weighting ─────────────────────────────────────────────────────
@@ -591,42 +542,4 @@ function buildPersonalization(
   }
 
   return out;
-}
-
-// ─── Memory seed application ─────────────────────────────────────────────────
-
-/**
- * Mutate `personalization` in place to reflect memory-driven seeds:
- *   - For each prefix in confirmedFindings, take element-wise max with
- *     `confirmedBoost` against every matching node id.
- *   - For each prefix in notABugLocations, multiply existing seed by
- *     `notABugMultiplier` against every matching node id (after boosts).
- *
- * Suppression runs AFTER boost so a node that's both confirmed-elsewhere
- * AND notABug-here can still be partially down-weighted.
- */
-function applyMemorySeeds(
-  graph: RelationalGraph,
-  personalization: Map<string, number>,
-  seeds: MemorySeedsMap,
-  weights: { confirmedBoost: number; notABugMultiplier: number },
-): void {
-  // Boost.
-  for (const prefix of seeds.confirmedFindings) {
-    for (const id of matchNodeIdsByPrefix(graph, prefix)) {
-      const current = personalization.get(id) ?? 0;
-      if (weights.confirmedBoost > current) {
-        personalization.set(id, weights.confirmedBoost);
-      }
-    }
-  }
-  // Suppress.
-  for (const prefix of seeds.notABugLocations) {
-    for (const id of matchNodeIdsByPrefix(graph, prefix)) {
-      const current = personalization.get(id);
-      if (current !== undefined && current > 0) {
-        personalization.set(id, current * weights.notABugMultiplier);
-      }
-    }
-  }
 }

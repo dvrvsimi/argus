@@ -1652,42 +1652,6 @@ describe('rank.ts critique fixes — 2026-05-30', () => {
     expect(helper!.score).toBeGreaterThanOrEqual(transferOwnership!.score * 0.5);
   });
 
-  // A4: confirmedFindings boost lifts a node above unrelated peers.
-  it('A4: memorySeeds.confirmedFindings boosts targeted node above unrelated', () => {
-    const SRC = `
-      // SPDX-License-Identifier: MIT
-      pragma solidity ^0.8.0;
-      contract C {
-        uint256 internal a;
-        uint256 internal b;
-        function plain() external { a = 1; }
-        function alsoPlain() external { b = 1; }
-        function thirdPlain() external { a = 2; b = 2; }
-      }
-    `;
-    const graph = fallbackExtract('contracts/Mem.sol', SRC);
-
-    // Baseline (no memory): plain and alsoPlain are structurally similar.
-    const baseline = rankGraph(graph, { hunter: 'access-control' });
-    const basePlain = baseline.find((r) => r.node.name === 'plain')!.score;
-    const baseAlso = baseline.find((r) => r.node.name === 'alsoPlain')!.score;
-
-    // With memory: prefix-match `plain` as a confirmed prior finding.
-    const seeds = {
-      confirmedFindings: new Set<string>(['contracts/Mem.sol::C::plain']),
-      notABugLocations: new Set<string>(),
-    };
-    const boosted = rankGraph(graph, { hunter: 'access-control', memorySeeds: seeds });
-    const boostedPlain = boosted.find((r) => r.node.name === 'plain')!.score;
-    const boostedAlso = boosted.find((r) => r.node.name === 'alsoPlain')!.score;
-    // The targeted node must out-rank the otherwise-equivalent peer.
-    expect(boostedPlain).toBeGreaterThan(boostedAlso);
-    // And rise relative to its own baseline (absolute boost in mass).
-    expect(boostedPlain).toBeGreaterThan(basePlain);
-    // Sanity: unrelated peer should NOT have spuriously gained much.
-    expect(boostedAlso).toBeLessThanOrEqual(baseAlso + 1e-6);
-  });
-
   // B1: bare external out-ranks gated external for adversarial/chain hunters.
   it('B1: gated external ranks below bare external for chain-hunter', () => {
     const SRC = `

@@ -6,8 +6,45 @@
     "repository": "https://github.com/arcoralabs/arcorapay",
     "pinnedCommit": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
     "acquiredAt": "2026-08-22",
+    "platformRepository": "https://github.com/circlefin/arc-node",
+    "platformPinnedCommit": "90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+    "platformReviewedAt": "2026-08-24",
     "bindingRecord": "test/vulnerable-repos/Arc/ecosystem-research-2026-08-22/execution/arcorapay-sealed-VD1Yk7/deployment-binding.json",
-    "profileBoundary": "Canonical current gateway only; the retired v1.2 address is source-divergent and historical."
+    "profileBoundary": "Canonical current gateway only; the retired v1.2 address is source-divergent and historical.",
+    "arcIntegration": {
+      "platformProfileId": "arc",
+      "asOf": "2026-08-22",
+      "behaviorClaimPrecedence": "pinned-source",
+      "sources": [
+        {
+          "kind": "pinned-source",
+          "reference": "src/knowledge/protocols/arc.json"
+        },
+        {
+          "kind": "pinned-source",
+          "reference": "test/vulnerable-repos/Arc/arc-node",
+          "pinnedRevision": "acquisition-index"
+        },
+        {
+          "kind": "program-scope",
+          "reference": "https://hackerone.com/circle-bbp?type=team"
+        }
+      ],
+      "integrationCheckIds": [
+        "ARC-DOWN-001",
+        "ARC-DOWN-002",
+        "ARC-DOWN-003",
+        "ARC-DOWN-004",
+        "ARC-DOWN-005",
+        "ARC-DOWN-006",
+        "ARC-DOWN-007",
+        "ARC-DOWN-008",
+        "ARC-DOWN-009",
+        "ARC-DOWN-010",
+        "ARC-DOWN-011",
+        "ARC-DOWN-012"
+      ]
+    }
   },
   "fingerprint": {
     "deps": [
@@ -39,7 +76,7 @@
       ]
     ]
   },
-  "trustModel": "The default admin chooses supported tokens, pause state, relayers, merchant reactivation, fee withdrawal, and delayed recovery destinations. Relayers attest off-chain payment and swap facts and fund settlement escrow in the payout token. Merchants control their live payout address and delegate rights. Treat these roles as trusted only for their explicit policy inputs; still prove invoice state exclusivity, escrow solvency, authorization expiry, timing, fee separation, and asset conservation.",
+  "trustModel": "The default admin chooses supported tokens, pause state, relayers, merchant reactivation, fee withdrawal, and delayed recovery destinations; the pinned documentation states this is currently a single EOA pending multisig migration. The Vault-backed relayer pulls Permit2-authorized funds, runs the off-chain swap, attests payment facts, funds settlement escrow, and records payer refunds. The server hot wallet creates invoices; Postgres queues work; the indexer and webhook daemons reconcile chain state; compliance is Noop on testnet; merchants control payout address and delegate rights. Treat these roles as trusted only for explicit policy inputs and keep their failures visible: still prove customer authorization, queue idempotency, invoice state exclusivity, escrow solvency, refund completion, authorization expiry, timing, fee separation, reconciliation, and asset conservation. A trusted-role premise ends where attacker-controlled invoice, Permit2, queue, callback, token, or lifecycle data is interpreted: if the child turns that data into broader relayer/admin custody authority, changes the authenticated actor, or removes every honest escrow exit, treat it as a reachable child trust-model break rather than privileged behavior. Arc integration boundaries: A downstream product's own contracts, operators, and deployment remain distinct from Arc core system contracts and operators. Contract-visible configuration and node-runtime normalization are separate evidence surfaces. Transaction admission, EVM execution, precompile execution, and consensus acceptance are separate validation layers. Arc program eligibility never transfers automatically to an independently operated downstream product.",
   "invariants": [
     "Each global invoice identifier is created at most once and belongs to exactly one merchant invoice identity.",
     "An invoice follows one legal terminal path: Failed before payment, or Paid followed by exactly one of Refunded, Claimed, or Recovered.",
@@ -54,27 +91,352 @@
     "Batch claim and recovery are atomic: a duplicate or invalid identifier cannot partially finalize earlier elements in a reverted transaction.",
     "Merchant payout-token policy at invoice creation is explicit; token-support changes cannot silently create a new unsupported settlement path.",
     "Token transfers are accounted by actual received and sent assets for every supported token behavior admitted by configuration.",
-    "Deployment-specific conclusions apply only to the current gateway runtime proven equal to the pinned checkout."
+    "A Permit2 authorization is bound to the intended invoice and relayer, consumed at most once, and never broadened by queue retry or replay.",
+    "The relayer records a payer refund as Failed only after the corresponding off-chain token return succeeded; the event is not itself transfer evidence.",
+    "Database, indexer, and webhook state may lag but cannot authorize a second settlement, refund, claim, or recovery or overwrite canonical on-chain terminal state.",
+    "Compliance Noop, future KYB, cross-chain feature flags, and mainnet-gated providers remain explicit environment boundaries and are never interpreted as active protection.",
+    "Deployment-specific conclusions apply only to the current gateway runtime proven equal to the pinned checkout.",
+    "Arc native USDC value and ERC-20-interface USDC value must use one explicit denomination policy; native gas, gateway token balances, quotes, fees, and off-chain ledger units cannot be conflated.",
+    "Sub-second Arc finality does not make block timestamps unique and does not replace idempotency across queue, relayer, indexer, webhook, Vault, or reconciliation retries.",
+    "Any dependency on an Arc precompile, system contract, or native linked interface is valid only for the bound chain configuration, activated runtime version, and genesis identity.",
+    "A deterministic-finality claim cannot be used as evidence that an off-chain custody or database transition was submitted, observed, or applied exactly once.",
+    "Platform source, gateway source, deployment configuration, genesis, and observed runtime identities remain separately bound premises.",
+    "Caller identity used for authorization or accounting must remain correct across direct, CallFrom, batch, and callback paths.",
+    "A downstream state transition must not rely on an Arc configuration value outside the range actually enforced by the consuming runtime.",
+    "Failure, return-data, and gas semantics assumed for an Arc precompile must match the activated runtime version.",
+    "Native-value and token-value restrictions must cover every route on which the downstream product claims they apply.",
+    "System-contract deployment, proxy initialization, and version assumptions must match the selected Arc network genesis.",
+    "Attacker-controlled invoice, authorization, queue, callback, token, or lifecycle data cannot cause a trusted relayer or administrator to exercise custody authority beyond the exact authorized operation.",
+    "No unprivileged child action may eliminate every valid refund, claim, or recovery path for an honest live escrow by changing actor identity, role reachability, or terminal-state eligibility."
   ],
   "historicalExploitClasses": [],
   "notABug": [
     "A relayer can choose payer, amountIn, grossPayout, and swapTxHash as part of its explicit off-chain attestation role; this is reportable only with a role bypass, invariant violation outside the declared trust model, or impact on an honest settlement despite correct relayer inputs.",
     "The merchant's payout address is intentionally read at claim time while payout token is snapshotted at invoice creation; do not label the live address update alone as unauthorized redirection by the merchant.",
     "The default admin's deliberate recovery destination or supported-token choice is not an external exploit without an authority bypass or a permissionless consequence violating escrow conservation.",
-    "The retired gateway address is not affected by current-checkout behavior unless exact historical source is separately acquired and bound."
+    "The retired gateway address is not affected by current-checkout behavior unless exact historical source is separately acquired and bound.",
+    "Do not report an Arc-core behavior as a downstream product defect without a reachable downstream reliance and impact.",
+    "Do not infer a runtime failure from a contract-stored out-of-range value when the pinned consumer normalizes or rejects it.",
+    "Do not treat an Arc operator-only action as an external downstream path without an independently reachable privilege transition.",
+    "Do not inherit Arc bounty eligibility, severity, deployment, or affected-version claims into the downstream target.",
+    "Do not treat documentation or a profile statement as stronger than pinned source, deployment configuration, or local executable evidence.",
+    "A sole admin, merchant, or relayer becoming unable to submit Arc transactions is an operational dependency, not a downstream vulnerability, unless an unprivileged child path causes that condition or converts it into permanent loss for honest users."
   ],
   "priorAuditCorpus": {
-    "status": "unknown",
+    "status": "not-publicly-released",
     "asOf": "2026-08-22",
-    "limitation": "The pinned SECURITY.md states that no external audit has been completed; this profile does not infer the absence of private review or claim exhaustive internet discovery.",
+    "limitation": "No external audit has been completed. The litepaper and roadmap describe four internal review passes, and SECURITY.md says internal reports are available to partners; those private materials were not acquired and their conclusions remain unverified first-party context.",
     "sourcesChecked": [
       {
         "reference": "https://github.com/arcoralabs/arcorapay/blob/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/SECURITY.md",
         "result": "Repository policy identifies ArcFXGateway.sol as the canonical on-chain surface and states no external audit has been completed."
+      },
+      {
+        "reference": "https://github.com/arcoralabs/arcorapay/blob/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/docs/LITEPAPER.md",
+        "result": "First-party prose lists four internal review dates and says private reports exist, but no report artifact was present in the acquired corpus."
       }
     ]
   },
-  "knownIssueClaims": [],
+  "researchReferences": [
+    {
+      "title": "Arcorapay litepaper v0.4 at the pinned revision",
+      "source": "https://github.com/arcoralabs/arcorapay/blob/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/docs/LITEPAPER.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned Arcorapay architecture description; first-party security and review assertions remain unverified context.",
+      "confidence": "high",
+      "takeaway": "Defines the customer, server, queue, relayer, swap, gateway, indexer, webhook, Vault, compliance, custody, refund, fee, and mainnet-gate trust boundaries, while mixing first-party security assertions with source-checkable behavior.",
+      "offensiveUse": "Trace the complete invoice from Permit2 authorization through queue claim, swap/refund, settlement, indexing, webhook delivery, escrow terminality, and fee withdrawal; challenge every step that is only asserted in prose."
+    },
+    {
+      "title": "Arcorapay roadmap at the pinned revision",
+      "source": "https://github.com/arcoralabs/arcorapay/blob/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/docs/ROADMAP.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Roadmap status at the pinned revision; planned, gated, and later-version controls are not active protections.",
+      "confidence": "high",
+      "takeaway": "Separates current testnet beta, feature-flagged cross-chain demo, single-instance relayer, future multisig/KYB/compliance/oracle controls, V12 hardening, and mainnet gates.",
+      "offensiveUse": "Prevent planned or feature-flagged controls from suppressing current findings and route sparse-profile spot checks toward operational single points of failure."
+    },
+    {
+      "title": "Arcorapay known-issues register at the pinned revision",
+      "source": "https://github.com/arcoralabs/arcorapay/blob/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/KNOWN_ISSUES.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned known-issues register; acknowledgements guide regression work but do not suppress independent review.",
+      "confidence": "high",
+      "takeaway": "Records testnet-only operation, single relayer, Noop compliance, absent KYB, bounded webhook retries, production migration-journal drift, and source/deployment lineage claims.",
+      "offensiveUse": "Treat each acknowledged limitation as a regression and contradiction input, never as a blanket exclusion or proof that affected code is harmless."
+    },
+    {
+      "title": "Arcorapay security policy at the pinned revision",
+      "source": "https://github.com/arcoralabs/arcorapay/blob/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/SECURITY.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned scope and source-lineage policy; deployment claims require exact current-runtime binding.",
+      "confidence": "high",
+      "takeaway": "Defines the canonical gateway plus off-chain services as reportable scope, excludes retired deployments, and confirms no external audit or live bounty.",
+      "offensiveUse": "Keep current source, current deployment, retired deployment, and off-chain scope identities separate; do not treat private internal-audit assertions as evidence."
+    },
+    {
+      "title": "ArcFXGateway contract guide at the pinned revision",
+      "source": "https://github.com/arcoralabs/arcorapay/blob/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/packages/contracts/README.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned gateway guide for the canonical checkout; retired or divergent runtimes remain excluded from source-bound claims.",
+      "confidence": "high",
+      "takeaway": "Documents gateway scope, custody architecture, regression suite, deployment verification procedure, and the current/retired address model.",
+      "offensiveUse": "Bind source claims to exact deployment identity and use named regression families to target lifecycle, fee, reentrancy, and recovery checks."
+    },
+    {
+      "title": "Arcorapay relayer operations guide at the pinned revision",
+      "source": "https://github.com/arcoralabs/arcorapay/blob/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/ops/relayer/README.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned relayer operations design; environment credentials, deployments, and queue state are not inferred.",
+      "confidence": "high",
+      "takeaway": "The relayer is a custody-class actor spanning queue ownership, Permit2, swap, gateway submission, retries, database writes, and Vault key retrieval.",
+      "offensiveUse": "Test idempotency and recovery at every boundary where a crash or retry can separate token movement, chain state, and queue state."
+    },
+    {
+      "title": "Arcorapay indexer, health, and Vault operational guides at the pinned revision",
+      "source": "https://github.com/arcoralabs/arcorapay/tree/9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed/ops",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned operational documentation tree; described services and controls require configuration and activation evidence.",
+      "confidence": "high",
+      "takeaway": "Operational correctness depends on chain-to-database reconciliation, health alerting, and scoped Vault/AppRole capabilities; these are detective or operational controls, not gateway invariants.",
+      "offensiveUse": "Distinguish a stale dashboard or missed webhook from on-chain loss while still checking whether stale off-chain state can trigger repeated custody actions."
+    },
+    {
+      "title": "Arc native-USDC and sub-second-finality description at the pinned platform revision",
+      "source": "https://github.com/circlefin/arc-node/blob/90d71dcb6e38c485b7f057fc42f45bff7bbc248f/README.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+      "acquiredAt": "2026-08-24",
+      "applicability": "Arc platform context only; Arcorapay impact requires the current gateway/runtime binding and a reachable downstream reliance.",
+      "confidence": "high",
+      "takeaway": "The pinned Arc README describes USDC as the native gas asset, an ERC-20 linked interface for the same asset, and deterministic sub-second finality.",
+      "offensiveUse": "Check denomination conversions, shared-timestamp assumptions, and off-chain idempotency without treating platform marketing language as executable proof."
+    },
+    {
+      "title": "Arc custom-precompile architecture at the pinned platform revision",
+      "source": "https://github.com/circlefin/arc-node/blob/90d71dcb6e38c485b7f057fc42f45bff7bbc248f/docs/ARCHITECTURE.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+      "acquiredAt": "2026-08-24",
+      "applicability": "Platform interface inventory; availability and semantics require the selected Arc runtime and chain configuration.",
+      "confidence": "high",
+      "takeaway": "The pinned architecture lists native-coin authority/control, system-accounting, CallFrom, and signature-verification precompiles as custom execution-layer components.",
+      "offensiveUse": "Require version, activation, decoding, failure, and gas-semantics evidence before a downstream path relies on a platform precompile."
+    },
+    {
+      "title": "Arc v0.7 genesis and precompile activation record at the pinned platform revision",
+      "source": "https://github.com/circlefin/arc-node/blob/90d71dcb6e38c485b7f057fc42f45bff7bbc248f/CHANGELOG.md#v070",
+      "sourceClass": "release-changelog",
+      "pinnedRevision": "90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+      "acquiredAt": "2026-08-24",
+      "applicability": "Platform release record only; the active Arcorapay deployment must independently bind chain, genesis, fork, and runtime identities.",
+      "confidence": "high",
+      "takeaway": "The pinned release record distinguishes hardfork-gated precompiles, reserved genesis addresses, named mainnet configuration, and genesis-provisioned roles.",
+      "offensiveUse": "Reject source-only activation assumptions and bind every platform-dependent conclusion to the selected network genesis and runtime version."
+    }
+  ],
+  "knownIssueClaims": [
+    {
+      "id": "ARCORAPAY-KI-001",
+      "title": "Single-instance relayer",
+      "claim": "One VPS processes settlement and refund work; outages queue invoices until the relayer returns, and multi-relayer failover is future work.",
+      "status": "acknowledged",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "KNOWN_ISSUES.md",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "relayer-availability",
+        "queue-idempotency",
+        "refund-completion"
+      ],
+      "applicability": "Current testnet operational topology.",
+      "auditTreatment": "Availability alone is not a contract finding, but crash/retry boundaries remain in scope where they can duplicate or lose custody actions.",
+      "regressionChecks": [
+        "queue row ownership",
+        "retry after token pull",
+        "retry after swap",
+        "retry after chain submission",
+        "refund record ordering"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-KI-002",
+      "title": "Testnet compliance is Noop and KYB is absent",
+      "claim": "The active testnet compliance provider allows every wallet and no KYB is enforced; real providers and merchant KYB are mainnet-gated.",
+      "status": "acknowledged",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "KNOWN_ISSUES.md",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "compliance",
+        "merchant-onboarding",
+        "customer-authorization"
+      ],
+      "applicability": "Current public testnet beta only.",
+      "auditTreatment": "Never use compliance or KYB as a current mitigation. Test provider selection and fail-open/fail-closed behavior without reclassifying the deliberate Noop default as a bypass.",
+      "regressionChecks": [
+        "provider factory default",
+        "customer fail-closed flag",
+        "merchant fail-open flag",
+        "environment boundary"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-KI-003",
+      "title": "Webhook delivery has a finite retry horizon",
+      "claim": "Webhook delivery retries five times over roughly thirty minutes and then requires API reconciliation.",
+      "status": "acknowledged",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "KNOWN_ISSUES.md",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "webhooks",
+        "merchant-reconciliation"
+      ],
+      "applicability": "Current webhook daemon.",
+      "auditTreatment": "Missed delivery is an availability limitation; still test signature, SSRF, replay, event ordering, and whether API reconciliation exposes the canonical state.",
+      "regressionChecks": [
+        "retry cap",
+        "HMAC raw-body binding",
+        "DNS re-resolution",
+        "event idempotency",
+        "API recovery"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-KI-004",
+      "title": "Production migration journal is out of sync",
+      "claim": "Database migrations 0000-0005 were applied directly and the Drizzle journal does not represent production state.",
+      "status": "open",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "KNOWN_ISSUES.md",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "database-schema",
+        "queue-reconciliation",
+        "deployment-operations"
+      ],
+      "applicability": "Claimed production database; no live database was inspected.",
+      "auditTreatment": "Treat schema assumptions as unverified and check migrations against code expectations. Do not infer deployed data loss without bound production evidence.",
+      "regressionChecks": [
+        "migration journal reconciliation",
+        "queue constraints",
+        "invoice status columns",
+        "webhook uniqueness"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-KI-005",
+      "title": "Single-EOA gateway administration pending multisig",
+      "claim": "DEFAULT_ADMIN_ROLE remains a single EOA; multisig migration is a pre-mainnet gate.",
+      "status": "acknowledged",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "docs/ROADMAP.md",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "admin-role",
+        "token-policy",
+        "recovery",
+        "fee-withdrawal"
+      ],
+      "applicability": "Current testnet operating claim; runtime role membership requires separate binding.",
+      "auditTreatment": "Centralization itself is acknowledged. Continue testing authority bypass, role-grant/revoke behavior, and consequences outside the explicit admin trust model.",
+      "regressionChecks": [
+        "DEFAULT_ADMIN_ROLE members",
+        "RELAYER_ROLE administration",
+        "pause",
+        "setTokenSupport",
+        "adminRecoverEscrow",
+        "withdrawFees"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-KI-006",
+      "title": "Contract hardening is deferred to a future gateway",
+      "claim": "First-party documents say internal reviews found source hardening items that will ship with V12, while asserting no exploitable issue on the deployed gateway; the private reports and exact item list were not acquired.",
+      "status": "open",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "docs/LITEPAPER.md",
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "gateway-hardening",
+        "prior-audit-corpus",
+        "deployment-lineage"
+      ],
+      "applicability": "Unverified first-party claim; version labels in prose do not override pinned source or deployment binding.",
+      "auditTreatment": "Do not suppress independent review using the clean-internal-audit assertion. Surface private-report absence as context and rerun named regression families against the pinned source.",
+      "regressionChecks": [
+        "fee model",
+        "refund window",
+        "merchant reactivation",
+        "payer refund pause",
+        "fund-moving reentrancy",
+        "deployment bytecode binding"
+      ]
+    },
+    {
+      "id": "ARCORAPAY-KI-007",
+      "title": "Refund and fee prose differs from canonical source",
+      "claim": "Pinned prose describes surplus as a settlement-time protocol fee and says refunds need no merchant approval, while the canonical source escrows gross payout, accrues one fee at claim, and authorizes refund only to merchant, admin, or a live refund delegate.",
+      "status": "unknown",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "docs/LITEPAPER.md",
+        "additionalReferences": [
+          "KNOWN_ISSUES.md"
+        ],
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "settlement",
+        "fees",
+        "refund",
+        "documentation-source-contradiction"
+      ],
+      "applicability": "Pinned checkout; current deployment impact requires exact source binding.",
+      "auditTreatment": "Use ArcFXGateway.sol as behavioral authority. Route the contradiction to accounting, authorization, SDK/UI, and validator lanes so documentation does not create false mitigations or expected-state errors.",
+      "regressionChecks": [
+        "gross escrow at settle",
+        "zero settle-time fee accrual",
+        "single claim-time fee",
+        "refund caller matrix",
+        "refund/claim equality"
+      ]
+    }
+  ],
   "intendedDesignClaims": [
     {
       "id": "ARCORAPAY-ID-001",
@@ -84,12 +446,14 @@
       "source": {
         "kind": "source-code",
         "reference": "packages/contracts/src/ArcFXGateway.sol",
-        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "settlement",
         "escrow"
       ],
+      "applicability": "Pinned canonical ArcFXGateway source; deployed impact requires exact current-runtime binding.",
       "auditTreatment": "Treat relayer attestations as privileged inputs but verify exact escrow receipt, state transition, token binding, and downstream conservation.",
       "verifyAgainst": [
         "settleInvoice",
@@ -105,12 +469,14 @@
       "source": {
         "kind": "source-code",
         "reference": "packages/contracts/src/ArcFXGateway.sol",
-        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "merchant-configuration",
         "claim"
       ],
+      "applicability": "Pinned canonical ArcFXGateway source; retired or source-divergent deployments are excluded.",
       "auditTreatment": "Verify the asymmetry consistently across merchant updates, deactivation/reactivation, settlement, refund, claim, and recovery; do not convert it into a finding without unauthorized impact.",
       "verifyAgainst": [
         "_createInvoice",
@@ -127,12 +493,14 @@
       "source": {
         "kind": "source-code",
         "reference": "packages/contracts/src/ArcFXGateway.sol",
-        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "refund",
         "delegation"
       ],
+      "applicability": "Pinned canonical ArcFXGateway source and its exact refund/delegation state machine.",
       "auditTreatment": "Check rights masks, expiry equality, state terminality, and the refund/claim timestamp boundary.",
       "verifyAgainst": [
         "authorizeDelegate",
@@ -148,12 +516,14 @@
       "source": {
         "kind": "source-code",
         "reference": "packages/contracts/src/ArcFXGateway.sol",
-        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "claim",
         "fees"
       ],
+      "applicability": "Pinned canonical ArcFXGateway source; fee behavior in other gateway revisions is not inferred.",
       "auditTreatment": "Verify rounding, once-only accrual, token separation, and withdrawal solvency.",
       "verifyAgainst": [
         "claim",
@@ -169,12 +539,14 @@
       "source": {
         "kind": "source-code",
         "reference": "packages/contracts/src/ArcFXGateway.sol",
-        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "recovery",
         "merchant-lifecycle"
       ],
+      "applicability": "Pinned canonical ArcFXGateway source; deployment configuration and merchant state remain current-run evidence.",
       "auditTreatment": "Verify deactivation/reactivation timing, live merchant lookup, delay arithmetic, batch atomicity, and exclusive terminal state.",
       "verifyAgainst": [
         "deactivateMerchant",
@@ -190,12 +562,14 @@
       "source": {
         "kind": "source-code",
         "reference": "packages/contracts/src/ArcFXGateway.sol",
-        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed"
+        "pinnedRevision": "9cc6abc2c6b5a78a3b380a61f5f6835a0f9ca4ed",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "off-chain-settlement",
         "invoice-lifecycle"
       ],
+      "applicability": "Pinned canonical gateway and documented relayer workflow; emitted data is not token-transfer evidence.",
       "auditTreatment": "Do not infer an on-chain refund transfer; verify only authorization, state exclusivity, and consistency with later settlement.",
       "verifyAgainst": [
         "recordPayerRefund",
@@ -210,7 +584,12 @@
     "Exercise timestamp equality for delegate expiry, invoice expiry, refund cutoff, claim start, and recovery start.",
     "For batch functions, include duplicates and a late invalid element and confirm transaction-wide rollback.",
     "Track merchant active state, payout token, and payout address independently because they are read at different lifecycle stages.",
-    "Confirm any non-standard-token hypothesis against the actual supported-token set before assigning deployed impact."
+    "Confirm any non-standard-token hypothesis against the actual supported-token set before assigning deployed impact.",
+    "Keep Arc native-value units, gateway token units, quote units, and off-chain ledger units explicit across every custody and accounting boundary.",
+    "Treat sub-second finality and second-granularity timestamp uniqueness as different claims; model queue, indexer, and webhook retries independently.",
+    "Require activated-runtime and genesis evidence before relying on an Arc precompile or linked native-token interface.",
+    "For every relayer or admin action, trace each controlling field back to its first untrusted source and prove the trusted process revalidates the exact invoice, chain, actor, amount, token, nonce, destination, and terminal state before custody changes.",
+    "Enumerate every actor capable of refund, claim, or recovery after settlement; promote an admission or role-liveness concern only when a child-reachable transition removes all honest exits or creates durable user loss."
   ],
   "entryPoints": [
     "ArcFXGateway.registerMerchant",
@@ -273,6 +652,130 @@
       ],
       "surface": "settlement-escrow",
       "evidenceClass": "implementation"
+    },
+    {
+      "file": "ops/relayer/run.ts",
+      "functions": [
+        "claimNext",
+        "processOne",
+        "pullViaPermit2",
+        "runSwap",
+        "callSettle",
+        "refundPayer",
+        "resumeRefund"
+      ],
+      "vulnerabilities": [
+        "queue lease or retry duplication",
+        "token-return and Failed-state split brain",
+        "swap result misbinding",
+        "crash after custody movement",
+        "unbounded retry or stuck lease"
+      ],
+      "surface": "relayer-custody",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "ops/relayer/vault-signer.ts",
+      "functions": [
+        "vaultSigner",
+        "fetchPrivateKeyFromVault",
+        "assertVaultUrlSafe",
+        "redactAndCap"
+      ],
+      "vulnerabilities": [
+        "credential capability broadening",
+        "secret persistence in diagnostics",
+        "Vault token renewal or expiry failure",
+        "wrong signer or chain binding"
+      ],
+      "surface": "relayer-key-custody",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "ops/indexer/run.ts",
+      "functions": [
+        "getLastBlock",
+        "setLastBlock",
+        "enqueueWebhook",
+        "tick",
+        "blockTsMs"
+      ],
+      "vulnerabilities": [
+        "reorg or cursor inconsistency",
+        "terminal-state overwrite",
+        "duplicate event application",
+        "chain and database status drift"
+      ],
+      "surface": "indexer-reconciliation",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "ops/webhooks/run.ts",
+      "functions": [
+        "fetchDue",
+        "markSucceeded",
+        "markFailed",
+        "assertSafeAtDelivery",
+        "deliver",
+        "tick",
+        "signV2"
+      ],
+      "vulnerabilities": [
+        "duplicate or reordered delivery",
+        "HMAC body mismatch",
+        "retry exhaustion without recovery",
+        "stale event payload",
+        "secret exposure"
+      ],
+      "surface": "webhook-delivery",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "ops/webhooks/ssrf.ts",
+      "functions": [
+        "isBlockedAddress",
+        "assertAddressesPublic",
+        "postPinned"
+      ],
+      "vulnerabilities": [
+        "DNS rebinding",
+        "IPv4-mapped IPv6 bypass",
+        "redirect to private address",
+        "cloud metadata reachability",
+        "resolution-use mismatch"
+      ],
+      "surface": "webhook-egress",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "packages/app/app/api/checkout/submit/route.ts",
+      "functions": [
+        "POST"
+      ],
+      "vulnerabilities": [
+        "Permit2 witness or domain misbinding",
+        "cross-invoice replay",
+        "queue duplication",
+        "authorization/submit race",
+        "server-side validation drift"
+      ],
+      "surface": "customer-authorization",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "packages/app/lib/compliance/factory.ts",
+      "functions": [
+        "complianceRequired",
+        "resolveComplianceProvider"
+      ],
+      "vulnerabilities": [
+        "unexpected Noop selection",
+        "fail-open customer screening",
+        "environment/provider mismatch",
+        "future-control treated as active"
+      ],
+      "surface": "compliance-configuration",
+      "evidenceClass": "config"
     }
   ],
   "criticalFlows": [
@@ -347,6 +850,42 @@
       "path": "setTokenSupport -> settleInvoice safeTransferFrom -> escrow amount -> refund/claim/recovery",
       "check": "Compare actual received balance delta with grossPayout and determine whether one invoice can consume assets backing another.",
       "surface": "token-accounting"
+    },
+    {
+      "name": "Permit2 authorization to terminal settlement",
+      "path": "checkout authorize -> Permit2 witness signature -> submit queue -> relayer token pull -> swap -> settleInvoice",
+      "check": "Bind domain, chain, invoice, relayer, amount, token, expiry, nonce, and queue identity; prove retries cannot consume or settle twice.",
+      "surface": "customer-authorization"
+    },
+    {
+      "name": "Failed swap refund reconciliation",
+      "path": "relayer token pull -> swap shortfall/failure -> token return -> recordPayerRefund -> indexer -> invoice.failed webhook",
+      "check": "Prove token return completes before Failed is recorded and every crash boundary is safely retryable without duplicate transfer or false completion.",
+      "surface": "refund-completion"
+    },
+    {
+      "name": "Chain event to merchant webhook",
+      "path": "gateway terminal event -> indexer cursor -> Postgres event row -> webhook lease -> SSRF-pinned delivery -> retry/API reconciliation",
+      "check": "Preserve chain identity, event uniqueness, ordering, HMAC body bytes, destination validation, and recovery after the retry horizon.",
+      "surface": "off-chain-reconciliation"
+    },
+    {
+      "name": "Current versus feature-flagged cross-chain payment",
+      "path": "Arc-only checkout OR feature-flagged source-chain submit -> CCTP adapter -> Arc settlement",
+      "check": "Require explicit feature activation and keep source-chain authorization, attestation, and destination settlement state separate from the current Arc-only path.",
+      "surface": "feature-activation"
+    },
+    {
+      "name": "Untrusted intent through trusted relayer",
+      "path": "payer authorization/invoice -> queue claim and retry -> relayer custody -> settleInvoice or recordPayerRefund -> terminal state",
+      "check": "Trace every relayer-controlled field to its authenticated origin and prove no attacker-controlled mismatch broadens custody authority, changes the beneficiary, or consumes authorization for another invoice.",
+      "surface": "relayer-confused-deputy"
+    },
+    {
+      "name": "Arc admission dependency to escrow terminality",
+      "path": "Paid escrow -> actor or role transition -> Arc transaction admission -> refund, claim, or recovery",
+      "check": "Enumerate all honest terminal actors and determine whether a child-reachable identity, role, or lifecycle transition can make every exit unavailable and leave durable user loss.",
+      "surface": "escrow-liveness"
     }
   ],
   "specificChecks": [
@@ -439,6 +978,444 @@
       "check": "Bind current deployment conclusions to 0xEaE914D53B2895c832dA83419a7687eF7D1d0142 and reject current-source claims about the retired address.",
       "surface": "deployment-provenance",
       "evidenceClass": "config"
+    },
+    {
+      "check": "Verify the Permit2 witness and signature domain bind the exact invoice, relayer, chain, pay-in token, amount, expiry, and nonce before a queue row is accepted.",
+      "surface": "customer-authorization",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Enumerate relayer crash points before and after token pull, swap fill, token return, gateway submission, receipt, and database commit; prove each retry is idempotent.",
+      "surface": "relayer-custody",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Require evidence of the off-chain payer token return before recordPayerRefund can produce a terminal Failed record; the event alone is not transfer proof.",
+      "surface": "refund-completion",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Verify indexer cursor and uniqueness rules cannot regress or duplicate terminal invoice state after restart, replay, or short reorg.",
+      "surface": "indexer-reconciliation",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Verify webhook HMAC covers the exact delivered bytes, DNS is re-resolved and pinned at use, redirects cannot escape validation, and duplicate delivery is safely identifiable.",
+      "surface": "webhook-delivery",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Assert testnet Noop compliance, absent KYB, single relayer, future multisig, and feature-flagged cross-chain routes remain operator-visible configuration facts rather than assumed controls.",
+      "surface": "feature-activation",
+      "evidenceClass": "config"
+    },
+    {
+      "check": "Trace every conversion or comparison among Arc native USDC value, ERC-20-interface USDC value, quote amounts, gateway balances, fees, and off-chain ledger units.",
+      "surface": "token-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Test queue, relayer, indexer, webhook, and reconciliation retries without assuming sub-second finality yields unique timestamps or exactly-once off-chain processing.",
+      "surface": "timing",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For any Arc precompile, linked native-token interface, or system-contract reliance, bind the exact chain, genesis, fork activation, address, and runtime behavior before using it as a mitigation or impact premise.",
+      "surface": "deployment-provenance",
+      "evidenceClass": "config"
+    },
+    {
+      "id": "ARC-DOWN-001",
+      "title": "CallFrom attribution",
+      "check": "Trace the identity used by every authorization, accounting, signature-domain, and callback decision across direct calls and Arc caller-attribution interfaces.",
+      "surfaces": [
+        "authorization",
+        "accounting",
+        "callbacks"
+      ],
+      "hunters": [
+        "access-control",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-interface"
+      ],
+      "falsifiers": [
+        "The downstream path rejects attributed calls.",
+        "Every sensitive decision intentionally uses the same authenticated identity."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-002",
+      "title": "Batch failure and value semantics",
+      "check": "Verify atomicity, partial-failure, return-data, repeated-target, and native-value accounting assumptions for every Arc batch entry point the product exposes.",
+      "surfaces": [
+        "batching",
+        "value-flow",
+        "state-ordering"
+      ],
+      "hunters": [
+        "accounting-invariants",
+        "reentrancy",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-interface"
+      ],
+      "falsifiers": [
+        "The product makes no security decision from partial results.",
+        "The complete batch is deliberately atomic and locally asserted."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-003",
+      "title": "Native-value and denylist coverage",
+      "check": "Map native-value, wrapped/tokenized value, delegated execution, and administrative paths to the exact Arc restriction layer that governs each path.",
+      "surfaces": [
+        "native-value",
+        "token-value",
+        "denylist"
+      ],
+      "hunters": [
+        "token-behavior",
+        "access-control",
+        "accounting-invariants"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "The product does not claim restriction equivalence across these value forms.",
+        "Every reachable value path is covered by an independently verified control."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-004",
+      "title": "Precompile lifecycle and decoding",
+      "check": "Bind precompile address, activation, ABI, malformed-input handling, return-data decoding, revert behavior, and gas assumptions to the selected Arc runtime version.",
+      "surfaces": [
+        "precompiles",
+        "decoding",
+        "gas"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime",
+        "deployment-config"
+      ],
+      "falsifiers": [
+        "The precompile is not reachable on the selected network.",
+        "The product validates success and exact return shape before state mutation."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-005",
+      "title": "Configuration normalization",
+      "check": "Compare contract-stored protocol parameters with node-runtime bounds, defaults, unit conversions, and update timing before relying on them downstream.",
+      "surfaces": [
+        "protocol-config",
+        "runtime-normalization",
+        "timing"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "The downstream invariant uses the normalized runtime value.",
+        "The product independently constrains the parameter to a stricter valid domain."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-006",
+      "title": "Time and finality assumptions",
+      "check": "Validate expiry, auction, oracle, liquidation, and replay windows against Arc's effective block-time and finality behavior rather than a contract field alone.",
+      "surfaces": [
+        "time",
+        "finality",
+        "economic-windows"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "The mechanism uses timestamp-independent ordering.",
+        "The configured safety margin covers the pinned runtime bounds."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-007",
+      "title": "Memo attribution and ordering",
+      "check": "Treat Arc memo data and events as untrusted metadata unless the downstream source independently binds sender, payload, ordering, and replay domain.",
+      "surfaces": [
+        "memo",
+        "events",
+        "offchain-consumers"
+      ],
+      "hunters": [
+        "access-control",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-interface"
+      ],
+      "falsifiers": [
+        "Memo data is never authoritative.",
+        "The consumer verifies an independent authenticated commitment."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-008",
+      "title": "Post-quantum input and gas boundaries",
+      "check": "Measure size, parsing, failure, and gas behavior for every product path that delegates validation to Arc post-quantum interfaces.",
+      "surfaces": [
+        "post-quantum",
+        "input-bounds",
+        "gas"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime",
+        "local-reproduction"
+      ],
+      "falsifiers": [
+        "Inputs are bounded before the Arc interface call.",
+        "Failure cannot commit downstream state or strand an obligation."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-009",
+      "title": "Genesis and proxy identity",
+      "check": "Bind every system-contract address, implementation, admin, initializer state, storage namespace, and interface assumption to the chosen Arc genesis.",
+      "surfaces": [
+        "genesis",
+        "proxy",
+        "system-contracts"
+      ],
+      "hunters": [
+        "proxy-upgrade",
+        "access-control"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "deployment-config"
+      ],
+      "falsifiers": [
+        "The downstream product verifies code identity before use.",
+        "The integration is independent of the system proxy's mutable implementation behavior."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-010",
+      "title": "Delegated-account identity",
+      "check": "Review assumptions that classify an address by code presence, EOA status, caller origin, or signature authority under Arc-supported delegated-account behavior.",
+      "surfaces": [
+        "account-abstraction",
+        "identity",
+        "signatures"
+      ],
+      "hunters": [
+        "access-control",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "The product authenticates capabilities rather than address class.",
+        "Delegated-account behavior is unavailable at the pinned activation point."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-011",
+      "title": "Fee, gas, and denomination units",
+      "check": "Trace fee, gas, decimal, denomination, rounding, and min/max conversions across Arc configuration, RPC data, and downstream accounting.",
+      "surfaces": [
+        "fees",
+        "gas",
+        "units",
+        "rounding"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "accounting-invariants"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "All values share an explicitly asserted unit and domain.",
+        "Rounding cannot alter solvency, authorization, or obligation settlement."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-012",
+      "title": "Admission-to-consensus differential",
+      "check": "Trace an accepted product operation through Arc transaction admission, EVM execution, block construction, and consensus acceptance; identify validation present in only one layer.",
+      "surfaces": [
+        "admission",
+        "execution",
+        "consensus"
+      ],
+      "hunters": [
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime",
+        "local-reproduction"
+      ],
+      "falsifiers": [
+        "The relevant invariant is enforced identically at every reachable layer.",
+        "A later layer rejects before any externally observable downstream commitment."
+      ]
+    },
+    {
+      "id": "ARCORAPAY-TRUST-001",
+      "title": "Relayer confused-deputy boundary",
+      "check": "Trace every attacker-influenced invoice, Permit2, queue, swap, and refund field into the trusted relayer and prove the relayer cannot exercise broader custody authority than the authenticated customer intent.",
+      "surfaces": [
+        "customer-authorization",
+        "relayer-custody",
+        "settlement"
+      ],
+      "hunters": [
+        "access-control",
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "authenticated-input-origin",
+        "relayer-validation-path",
+        "custody-delta",
+        "local-reproduction"
+      ],
+      "falsifiers": [
+        "Every custody-changing field is recomputed from one authenticated invoice commitment.",
+        "A mismatch fails before authorization consumption, custody movement, or terminal-state mutation."
+      ]
+    },
+    {
+      "id": "ARCORAPAY-TRUST-002",
+      "title": "Authorization identity continuity",
+      "check": "Compare the authenticated, authorized, debited, refunded, and event-attributed actors across direct, CallFrom, batch, callback, Permit2, and queue-retry paths.",
+      "surfaces": [
+        "identity",
+        "delegation",
+        "callbacks",
+        "off-chain-reconciliation"
+      ],
+      "hunters": [
+        "access-control",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "caller-provenance",
+        "signature-domain",
+        "state-and-event-binding"
+      ],
+      "falsifiers": [
+        "Every path binds the same intended actor or records an explicit, authorized actor change.",
+        "Metadata and callback senders cannot satisfy authorization or accounting decisions."
+      ]
+    },
+    {
+      "id": "ARCORAPAY-TRUST-003",
+      "title": "Escrow terminal-actor coverage",
+      "check": "For each live Paid escrow, enumerate all actors and transaction paths capable of refund, claim, or recovery after role rotation, merchant lifecycle changes, pause, and Arc admission restrictions.",
+      "surfaces": [
+        "escrow-liveness",
+        "recovery",
+        "admission"
+      ],
+      "hunters": [
+        "access-control",
+        "accounting-invariants",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "terminal-path-inventory",
+        "role-transition",
+        "admission-state",
+        "asset-impact"
+      ],
+      "falsifiers": [
+        "At least one honest terminal path remains executable for every reachable state.",
+        "The blocking condition requires only trusted operational failure and creates no permanent user loss."
+      ]
+    },
+    {
+      "id": "ARCORAPAY-TRUST-004",
+      "title": "Recovery authority externalization",
+      "check": "Prove no unprivileged merchant, delegate, payer, token, or callback action can manufacture recovery eligibility, select the recovery destination, or prevent the rightful terminal recipient from acting.",
+      "surfaces": [
+        "recovery",
+        "merchant-lifecycle",
+        "authorization"
+      ],
+      "hunters": [
+        "access-control",
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "state-transition",
+        "caller-authority",
+        "destination-binding",
+        "timing"
+      ],
+      "falsifiers": [
+        "Only the trusted admin can create the disputed recovery condition and destination.",
+        "Reactivation or another honest terminal action safely prevents unauthorized recovery."
+      ]
+    },
+    {
+      "id": "ARCORAPAY-TRUST-005",
+      "title": "Child trust-break promotion gate",
+      "check": "Promote a trusted-role hotspot only when evidence forms a complete chain from an unprivileged child input through a trusted action to unauthorized custody change, permanent escrow loss, or another concrete impact on honest users.",
+      "surfaces": [
+        "trust-boundary",
+        "candidate-promotion",
+        "impact"
+      ],
+      "hunters": [
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "unprivileged-entry",
+        "trusted-action",
+        "affected-honest-state",
+        "local-reproduction"
+      ],
+      "falsifiers": [
+        "The result depends solely on deliberate trusted-role misconduct or key loss.",
+        "A correct honest path preserves custody and reaches a terminal state."
+      ]
     }
   ],
   "criticalBugPatterns": [
@@ -540,12 +1517,51 @@
       ]
     },
     {
-      "pattern": "Relayer attestation becomes custody authority beyond settlement",
-      "whyCritical": "Trusted off-chain fields should not permit overwriting an invoice, redirecting escrow, or bypassing token binding.",
-      "attackerGoal": "Use RELAYER_ROLE inputs to alter on-chain ownership beyond the declared settlement fact.",
+      "pattern": "Untrusted intent turns the relayer into a custody confused deputy",
+      "whyCritical": "A trusted relayer may receive attacker-controlled invoice, authorization, queue, swap, or refund fields and exercise custody authority broader than the authenticated customer intent.",
+      "attackerGoal": "Cause the honest relayer to consume another authorization, move custody for the wrong invoice, redirect a beneficiary, or finalize unsupported payment facts.",
+      "mustTrace": [
+        "first untrusted field origin",
+        "Permit2 commitment and nonce",
+        "queue identity and retry",
+        "relayer validation",
+        "custody delta and terminal state"
+      ],
       "skepticalChecks": [
-        "Relayer compromise alone is within the explicit trust model unless authority exceeds it.",
-        "Search for an unprivileged role-acquisition or confused-deputy path."
+        "Relayer compromise or deliberate false attestation alone remains within the explicit trust model.",
+        "Require an unprivileged input that a correct relayer processes into unauthorized custody or durable honest-user impact."
+      ]
+    },
+    {
+      "pattern": "Authorization identity drifts across dispatch surfaces",
+      "whyCritical": "Direct calls, CallFrom, batches, callbacks, Permit2, queues, and event consumers can disagree about the actor being authenticated, charged, refunded, or credited.",
+      "attackerGoal": "Satisfy authorization as one identity while assigning custody or terminal-state effects to another.",
+      "mustTrace": [
+        "authenticated signer",
+        "runtime caller",
+        "merchant and delegate identity",
+        "payer and beneficiary",
+        "event-attributed actor"
+      ],
+      "skepticalChecks": [
+        "An explicit authorized actor translation is not identity drift.",
+        "Require a security decision or asset effect, not a cosmetic event discrepancy."
+      ]
+    },
+    {
+      "pattern": "Admission failure eliminates every escrow terminal path",
+      "whyCritical": "A child protocol can amplify an Arc actor-admission restriction when every refund, claim, and recovery path depends on identities that a child-reachable transition can make unable to act.",
+      "attackerGoal": "Permanently strand honest escrow or force an unauthorized terminal recipient by removing all valid actors.",
+      "mustTrace": [
+        "live escrow",
+        "all terminal actors",
+        "role and merchant transitions",
+        "Arc admission state",
+        "alternate recovery"
+      ],
+      "skepticalChecks": [
+        "A trusted operator choosing or losing an unusable account is operational risk, not an external exploit.",
+        "Require a child-reachable trigger and durable asset impact after all honest recovery paths are exhausted."
       ]
     },
     {
@@ -583,7 +1599,7 @@
   "hunterAssignments": [
     {
       "hunter": "access-control",
-      "goal": "Prove admin, relayer, merchant, and delegate authority for every lifecycle transition, with exact rights and expiry boundaries.",
+      "goal": "Prove admin, relayer, merchant, and delegate authority for every lifecycle transition, then trace whether untrusted intent can make a correct trusted actor exceed that authority.",
       "playbookInputs": [
         "ARCORAPAY-ID-003",
         "ARCORAPAY-ID-005",
@@ -594,7 +1610,18 @@
       "passes": [
         "role graph",
         "delegate mask and expiry",
-        "merchant lifecycle authority"
+        "merchant lifecycle authority",
+        "Resolve identity and privilege across Arc attribution, memo, proxy, and delegated-account boundaries."
+      ],
+      "checkIds": [
+        "ARC-DOWN-001",
+        "ARC-DOWN-007",
+        "ARC-DOWN-009",
+        "ARC-DOWN-010",
+        "ARCORAPAY-TRUST-001",
+        "ARCORAPAY-TRUST-002",
+        "ARCORAPAY-TRUST-003",
+        "ARCORAPAY-TRUST-004"
       ]
     },
     {
@@ -609,7 +1636,14 @@
       "passes": [
         "per-token solvency",
         "once-only fee accrual",
-        "non-standard token deltas"
+        "non-standard token deltas",
+        "Resolve value, fee, and unit invariants across batches and native/token routes."
+      ],
+      "checkIds": [
+        "ARC-DOWN-002",
+        "ARC-DOWN-003",
+        "ARC-DOWN-011",
+        "ARCORAPAY-TRUST-003"
       ]
     },
     {
@@ -623,12 +1657,20 @@
       "passes": [
         "timestamp equality matrix",
         "minimum amount and fee rounding",
-        "batch boundary behavior"
+        "batch boundary behavior",
+        "Resolve configuration, time, precompile, post-quantum, fee, and gas boundaries."
+      ],
+      "checkIds": [
+        "ARC-DOWN-004",
+        "ARC-DOWN-005",
+        "ARC-DOWN-006",
+        "ARC-DOWN-008",
+        "ARC-DOWN-011"
       ]
     },
     {
       "hunter": "chain-hunter",
-      "goal": "Compose merchant configuration, delegation, settlement, escrow, refund, claim, recovery, and fee withdrawal into end-to-end value paths.",
+      "goal": "Compose merchant configuration, delegation, settlement, escrow, refund, claim, recovery, and fee withdrawal into end-to-end value paths, including untrusted intent crossing a trusted relayer or admin boundary.",
       "playbookInputs": [
         "Merchant invoice to claimed payout",
         "Token-support lifecycle",
@@ -638,7 +1680,19 @@
       "passes": [
         "invoice-to-terminal path",
         "configuration change during live invoice",
-        "multi-invoice shared-liquidity path"
+        "multi-invoice shared-liquidity path",
+        "Compose only source-supported cross-layer paths from attribution through runtime and consensus."
+      ],
+      "checkIds": [
+        "ARC-DOWN-001",
+        "ARC-DOWN-002",
+        "ARC-DOWN-005",
+        "ARC-DOWN-007",
+        "ARC-DOWN-012",
+        "ARCORAPAY-TRUST-001",
+        "ARCORAPAY-TRUST-002",
+        "ARCORAPAY-TRUST-004",
+        "ARCORAPAY-TRUST-005"
       ]
     },
     {
@@ -654,7 +1708,11 @@
       "passes": [
         "checks-effects-interactions",
         "cross-function callback",
-        "batch loop interaction"
+        "batch loop interaction",
+        "Review callback and partial-batch state ordering where Arc composition exposes an external call boundary."
+      ],
+      "checkIds": [
+        "ARC-DOWN-002"
       ]
     },
     {
@@ -676,7 +1734,7 @@
     },
     {
       "hunter": "adversarial",
-      "goal": "Challenge lifecycle and solvency assumptions with temporal, batched, and multi-invoice compositions while respecting the explicit relayer/admin trust boundary.",
+      "goal": "Challenge lifecycle and solvency assumptions with temporal, batched, and multi-invoice compositions; distinguish trusted misconduct from a child path that turns untrusted input into trusted custody authority or durable honest-user loss.",
       "playbookInputs": [
         "Escrow amount exceeds actual received tokens",
         "Invoice and escrow states diverge",
@@ -686,7 +1744,39 @@
       "passes": [
         "unprivileged reachability",
         "cross-invoice impact",
-        "mitigation and deployment-state falsification"
+        "mitigation and deployment-state falsification",
+        "Test sequencing and boundary differentials without assuming Arc-core behavior is itself a downstream defect."
+      ],
+      "checkIds": [
+        "ARC-DOWN-004",
+        "ARC-DOWN-006",
+        "ARC-DOWN-008",
+        "ARC-DOWN-010",
+        "ARC-DOWN-012",
+        "ARCORAPAY-TRUST-001",
+        "ARCORAPAY-TRUST-003",
+        "ARCORAPAY-TRUST-004",
+        "ARCORAPAY-TRUST-005"
+      ]
+    },
+    {
+      "hunter": "proxy-upgrade",
+      "goal": "Bind system proxy and initializer assumptions to the chosen genesis and code identities.",
+      "playbookInputs": [
+        "specificChecks"
+      ],
+      "checkIds": [
+        "ARC-DOWN-009"
+      ]
+    },
+    {
+      "hunter": "token-behavior",
+      "goal": "Separate native-value restrictions from token and wrapped-value behavior.",
+      "playbookInputs": [
+        "specificChecks"
+      ],
+      "checkIds": [
+        "ARC-DOWN-003"
       ]
     }
   ],
@@ -914,6 +2004,167 @@
           "invoices.status"
         ],
         "breaksInvariant": "Event-only off-chain refund evidence cannot fabricate or duplicate on-chain custody."
+      },
+      {
+        "id": "arcorapay-untrusted-intent-trusted-relayer",
+        "description": "Attacker-influenced authorization or queue data crosses the trusted relayer boundary before custody and terminal-state changes.",
+        "dispatchers": [
+          "checkout submit",
+          "claimNext",
+          "pullViaPermit2",
+          "settleInvoice",
+          "recordPayerRefund"
+        ],
+        "levers": [
+          "invoice commitment",
+          "Permit2 domain and nonce",
+          "queue identity",
+          "swap result binding",
+          "retry state"
+        ],
+        "crossContractSlots": [
+          "customer authorization",
+          "queue row",
+          "invoices.status",
+          "escrows"
+        ],
+        "breaksInvariant": "A correct trusted relayer cannot convert untrusted input into custody authority beyond the exact authenticated invoice intent."
+      },
+      {
+        "id": "arcorapay-admission-terminality",
+        "description": "Child role and lifecycle state compose with Arc transaction admission to determine whether honest escrow can terminate.",
+        "dispatchers": [
+          "refundInvoice",
+          "claim",
+          "adminRecoverEscrow",
+          "reactivateMerchant"
+        ],
+        "levers": [
+          "authorized actor",
+          "merchant active state",
+          "role rotation",
+          "Arc admission state"
+        ],
+        "crossContractSlots": [
+          "invoices.status",
+          "escrows",
+          "merchants",
+          "roles"
+        ],
+        "breaksInvariant": "No unprivileged child transition can remove every honest terminal path and permanently strand escrow."
+      },
+      {
+        "id": "ARC-DOWN-C01",
+        "description": "Arc integration path: caller attribution -> batch dispatch -> callback -> authorization or accounting",
+        "dispatchers": [],
+        "levers": [
+          "downstream entry point",
+          "Arc interface",
+          "post-callback state"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "The authenticated actor and charged actor remain intentionally identical or explicitly separated.",
+        "stages": [
+          "caller attribution",
+          "batch dispatch",
+          "callback",
+          "authorization or accounting"
+        ],
+        "requiredEvidence": [
+          "downstream entry point",
+          "Arc interface",
+          "post-callback state"
+        ]
+      },
+      {
+        "id": "ARC-DOWN-C02",
+        "description": "Arc integration path: value representation -> restriction layer -> downstream settlement",
+        "dispatchers": [],
+        "levers": [
+          "all value routes",
+          "Arc runtime enforcement",
+          "settlement invariant"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "No value route bypasses the restriction claimed by the product.",
+        "stages": [
+          "value representation",
+          "restriction layer",
+          "downstream settlement"
+        ],
+        "requiredEvidence": [
+          "all value routes",
+          "Arc runtime enforcement",
+          "settlement invariant"
+        ]
+      },
+      {
+        "id": "ARC-DOWN-C03",
+        "description": "Arc integration path: contract configuration -> runtime normalization -> time-sensitive downstream action",
+        "dispatchers": [],
+        "levers": [
+          "stored value",
+          "normalization path",
+          "downstream threshold"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "Economic safety uses the effective runtime domain.",
+        "stages": [
+          "contract configuration",
+          "runtime normalization",
+          "time-sensitive downstream action"
+        ],
+        "requiredEvidence": [
+          "stored value",
+          "normalization path",
+          "downstream threshold"
+        ]
+      },
+      {
+        "id": "ARC-DOWN-C04",
+        "description": "Arc integration path: precompile input -> runtime result -> decoder -> state mutation",
+        "dispatchers": [],
+        "levers": [
+          "activation identity",
+          "result semantics",
+          "mutation guard"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "Malformed, unavailable, or ambiguous results cannot commit trusted state.",
+        "stages": [
+          "precompile input",
+          "runtime result",
+          "decoder",
+          "state mutation"
+        ],
+        "requiredEvidence": [
+          "activation identity",
+          "result semantics",
+          "mutation guard"
+        ]
+      },
+      {
+        "id": "ARC-DOWN-C05",
+        "description": "Arc integration path: network genesis -> system proxy -> interface assumption -> product operation",
+        "dispatchers": [],
+        "levers": [
+          "genesis allocation",
+          "implementation identity",
+          "downstream dependency"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "The product binds to the intended system implementation and initialized state.",
+        "stages": [
+          "network genesis",
+          "system proxy",
+          "interface assumption",
+          "product operation"
+        ],
+        "requiredEvidence": [
+          "genesis allocation",
+          "implementation identity",
+          "downstream dependency"
+        ]
       }
     ],
     "ranking": {
@@ -931,6 +2182,265 @@
       }
     }
   },
+  "fixRegressionChecks": [
+    {
+      "issue": "Single claim-time fee after settlement excess",
+      "lesson": "The pinned gateway holds gross payout in escrow and accrues one fee at claim; older prose and event naming can mislead accounting checks toward a settle-time fee model.",
+      "attackerObjective": "Cause double fee accrual, fee omission, merchant underpayment, or escrow/fee liability commingling through excess settlement and mixed terminal paths.",
+      "targets": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/contracts/test/gateway/AuditCoverage.t.sol",
+        "docs/LITEPAPER.md"
+      ],
+      "probeIdeas": [
+        "Fuzz amountOut, grossPayout excess, minimum amounts, refunds, claims, and mixed-token fee withdrawal.",
+        "Assert zero accrual at settle and exactly one floor-rounded fee at claim."
+      ],
+      "falsifiesIf": [
+        "Every lifecycle ordering preserves gross escrow and produces at most one exact claim-time fee without touching live principal."
+      ]
+    },
+    {
+      "issue": "On-chain refund-window and terminal-state hardening",
+      "lesson": "Refund, claim, and recovery timing must be enforced by source state and timestamps, not by dashboard wording or off-chain convention.",
+      "attackerObjective": "Complete two terminal transfers or route value after the applicable refund/recovery authority expired.",
+      "targets": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/contracts/test/gateway/Refund.t.sol",
+        "packages/contracts/test/gateway/Claim.t.sol",
+        "packages/contracts/test/gateway/AdminRecovery.t.sol"
+      ],
+      "probeIdeas": [
+        "Run refund and claim at claimableAt in both orderings.",
+        "Interleave deactivation/reactivation and recovery at equality."
+      ],
+      "falsifiesIf": [
+        "One state transition wins at every equality boundary and all later terminal paths revert with custody unchanged."
+      ]
+    },
+    {
+      "issue": "Merchant reactivation and stored payout policy",
+      "lesson": "Admin-only reactivation preserves stored payout fields; token support and merchant activity can change independently while invoices and escrows remain live.",
+      "attackerObjective": "Reactivate a stale or unsupported payout configuration into a settlement, claim, or recovery path with unintended custody impact.",
+      "targets": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/contracts/test/gateway/Merchant.t.sol"
+      ],
+      "probeIdeas": [
+        "Disable the stored token before reactivation and exercise old/new invoices.",
+        "Rotate payout address before claim and around deactivation."
+      ],
+      "falsifiesIf": [
+        "Every configuration transition has explicit, intended behavior and cannot strand or redirect an honest live escrow unexpectedly."
+      ]
+    },
+    {
+      "issue": "Payer-refund pause and completion ordering",
+      "lesson": "recordPayerRefund is a relayer-attested state transition, not proof of token return, and it is intentionally blocked while the gateway is paused.",
+      "attackerObjective": "Mark an invoice Failed without completing the customer refund, or duplicate a return/record across crash recovery.",
+      "targets": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/contracts/test/gateway/PayerRefund.t.sol",
+        "ops/relayer/run.ts",
+        "ops/relayer/db.ts"
+      ],
+      "probeIdeas": [
+        "Inject crashes before/after token return and before/after chain receipt persistence.",
+        "Pause between return and record and verify retry semantics."
+      ],
+      "falsifiesIf": [
+        "The relayer persists a unique refund identity and records Failed only after a verifiable completed return, with safe resume after pause or crash."
+      ]
+    },
+    {
+      "issue": "Fund-moving reentrancy and exact-receipt regression",
+      "lesson": "nonReentrant coverage and CEI are necessary but do not make a whitelisted non-standard token deliver the requested gross amount.",
+      "attackerObjective": "Underfund one escrow or consume another invoice's backing using callback-equipped or fee-on-transfer behavior admitted by token configuration.",
+      "targets": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/contracts/test/gateway/Reentrancy.t.sol",
+        "packages/contracts/test/gateway/Settle.t.sol"
+      ],
+      "probeIdeas": [
+        "Use callback and fee-on-transfer mocks across settle, refund, claim, recovery, and fee withdrawal.",
+        "Reconcile balance deltas rather than requested amounts."
+      ],
+      "falsifiesIf": [
+        "Supported-token policy or exact balance-delta accounting guarantees each escrow is fully backed and callbacks cannot cross terminal paths."
+      ]
+    },
+    {
+      "issue": "Off-chain queue, indexer, and webhook idempotency",
+      "lesson": "On-chain terminality does not automatically make database leases, event replay, webhook attempts, or merchant-visible state exactly once.",
+      "attackerObjective": "Turn restart, replay, stale cursor, or retry exhaustion into duplicate custody action or misleading merchant settlement state.",
+      "targets": [
+        "ops/relayer/run.ts",
+        "ops/relayer/db.ts",
+        "ops/indexer/run.ts",
+        "ops/webhooks/run.ts",
+        "ops/webhooks/ssrf.ts"
+      ],
+      "probeIdeas": [
+        "Replay each terminal event and restart at every database commit boundary.",
+        "Exercise duplicate queue claims and webhook delivery after DNS or endpoint changes."
+      ],
+      "falsifiesIf": [
+        "Custody actions are exactly once and all derived views are replay-safe, monotonic, and recoverable from canonical chain state."
+      ]
+    }
+  ],
+  "postMortemAttackPlaybook": [
+    {
+      "incident": "Custody worker crash-between-effects analogue",
+      "source": "ops/relayer/README.md",
+      "attackLesson": "A durable queue can still duplicate or lose value when token pull, swap, refund, chain transaction, and database commit are not one atomic operation.",
+      "waysToBreak": [
+        "crash after Permit2 pull",
+        "crash after swap fill",
+        "crash after refund transfer",
+        "receipt succeeds before DB commit",
+        "lease expires during work"
+      ],
+      "entryPoints": [
+        "checkout submit",
+        "relayer queue claim",
+        "settleInvoice",
+        "recordPayerRefund"
+      ],
+      "validImpactShape": "Duplicate customer debit, missing refund, duplicate settlement attempt with secondary loss, or irreconcilable custody state."
+    },
+    {
+      "incident": "Authenticated message without value-conservation analogue",
+      "source": "packages/contracts/src/ArcFXGateway.sol",
+      "attackLesson": "RELAYER_ROLE authenticates the caller but does not independently prove the off-chain swap facts or exact ERC20 receipt; authorization and conservation are separate premises.",
+      "waysToBreak": [
+        "short-receipt token",
+        "misbound pay-in context",
+        "gross payout backed by shared gateway balance",
+        "replayed off-chain settlement context"
+      ],
+      "entryPoints": [
+        "settleInvoice",
+        "recordPayerRefund",
+        "withdrawFees"
+      ],
+      "validImpactShape": "An honest invoice escrow or customer refund becomes undercollateralized despite a role-authorized call."
+    },
+    {
+      "incident": "Derived-state replay and webhook confusion analogue",
+      "source": "ops/indexer/README.md",
+      "attackLesson": "Indexers and webhooks are projections of chain state; stale cursors, duplicate events, and finite retries must not become a second authority over invoice terminality.",
+      "waysToBreak": [
+        "event replay after restart",
+        "out-of-order terminal events",
+        "duplicate webhook with changed body",
+        "DNS change between validation and send"
+      ],
+      "entryPoints": [
+        "indexer replay",
+        "webhook delivery",
+        "merchant API reconciliation"
+      ],
+      "validImpactShape": "Merchant fulfills twice, misses a refund/claim, or accepts a forged/stale settlement notification with concrete economic impact."
+    },
+    {
+      "incident": "Future-control suppression analogue",
+      "source": "docs/ROADMAP.md",
+      "attackLesson": "Planned multisig, KYB, real compliance, HSM signing, oracle feeds, cross-chain routing, and V12 hardening do not mitigate the current testnet source or topology.",
+      "waysToBreak": [
+        "Noop provider selected unexpectedly",
+        "feature flag exposes unfinished route",
+        "single EOA or signer becomes sole control point",
+        "mock oracle treated as production"
+      ],
+      "entryPoints": [
+        "provider factory",
+        "cross-chain submit",
+        "admin role",
+        "relayer signer"
+      ],
+      "validImpactShape": "A current reachable path is incorrectly classified safe because a future gate was assumed active."
+    }
+  ],
+  "executableProbes": [
+    {
+      "name": "Arcorapay single claim-time fee",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/ArcorapayProfile.t.sol",
+        "--match-test",
+        "test_Profile_FeeAccruesExactlyOnceAtClaim",
+        "-vv"
+      ],
+      "reason": "Independently bind the canonical V13-style fee and gross-escrow behavior that conflicts with portions of the pinned prose.",
+      "surfaces": [
+        "settlement",
+        "escrow",
+        "fees"
+      ],
+      "invariantKeywords": [
+        "gross escrow",
+        "claim-time fee",
+        "single accrual"
+      ],
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol"
+      ],
+      "claimIds": [
+        "ARCORAPAY-ID-001",
+        "ARCORAPAY-ID-004",
+        "ARCORAPAY-KI-007"
+      ],
+      "expectedTests": [
+        "test_Profile_FeeAccruesExactlyOnceAtClaim"
+      ],
+      "assertionIds": [
+        "ARGUS_ASSERT_ARCORAPAY_NO_SETTLE_FEE",
+        "ARGUS_ASSERT_ARCORAPAY_GROSS_ESCROW",
+        "ARGUS_ASSERT_ARCORAPAY_SINGLE_CLAIM_FEE"
+      ],
+      "proofPolarity": "failure-proves-violation"
+    },
+    {
+      "name": "Arcorapay refund-claim terminal exclusivity",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/ArcorapayProfile.t.sol",
+        "--match-test",
+        "test_Profile_RefundAndClaimAreTerminallyExclusiveAtBoundary",
+        "-vv"
+      ],
+      "reason": "Exercise the equality boundary in an independently authored harness and require the second terminal action to fail.",
+      "surfaces": [
+        "refund",
+        "claim",
+        "timing",
+        "invoice-lifecycle"
+      ],
+      "invariantKeywords": [
+        "claimableAt",
+        "terminal exclusivity",
+        "refund window"
+      ],
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol"
+      ],
+      "claimIds": [
+        "ARCORAPAY-ID-003"
+      ],
+      "expectedTests": [
+        "test_Profile_RefundAndClaimAreTerminallyExclusiveAtBoundary"
+      ],
+      "assertionIds": [
+        "ARGUS_ASSERT_ARCORAPAY_TERMINAL_EXCLUSIVITY"
+      ],
+      "proofPolarity": "failure-proves-violation"
+    }
+  ],
   "deployedVsRepo": {
     "chainId": 5042002,
     "blockNumber": 58292092,

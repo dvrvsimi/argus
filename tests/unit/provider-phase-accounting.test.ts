@@ -561,6 +561,26 @@ describe('hunter empty-output classification (roadmap §2.4)', () => {
     );
     expect(parsed.outputStatus).toBe('ok');
   });
+
+  it('parseable JSON without the required findings collection is never clean', () => {
+    for (const text of ['{}', '"unexpected scalar"']) {
+      const parsed = parseDirectHunterFindings(text, 'logic', {
+        stopReason: 'stop', outputTokens: 10, toolCalls: 0,
+      });
+      expect(parsed.outputStatus).toBe('parse-failed');
+      expect(parsed.normalizationWarnings.join(' ')).toContain('required findings array');
+    }
+  });
+
+  it('an invalid optional candidates collection degrades otherwise clean JSON', () => {
+    const parsed = parseDirectHunterFindings(
+      JSON.stringify({ findings: [], candidates: 'none' }),
+      'logic',
+      { stopReason: 'stop', outputTokens: 10, toolCalls: 0 },
+    );
+    expect(parsed.outputStatus).toBe('partial-invalid');
+    expect(parsed.invalidCandidates).toBe(1);
+  });
 });
 
 // ─── §2.5: providerExecution aggregation ─────────────────────────────────────
@@ -821,7 +841,10 @@ describe('markdown coverage section (roadmap §2.5)', () => {
         }],
       },
     });
-    return summarizeAttemptLedger(ledger);
+    return summarizeAttemptLedger(ledger, {
+      defaultProvider: 'anthropic',
+      refusalFallbackProvider: 'codex',
+    });
   }
 
   it('renders Coverage & Provider Health when provider calls were refused/failed', () => {
@@ -845,6 +868,7 @@ describe('markdown coverage section (roadmap §2.5)', () => {
     expect(markdown).toContain('degraded coverage');
     expect(markdown).toContain('1 refused');
     expect(markdown).toContain('policy_refusal×1');
+    expect(markdown).toContain('refusal fallback=codex');
     expect(markdown).toContain('Degraded phases');
     expect(markdown).toContain('hunter (1 refused, 0 failed of 1 call(s))');
   });

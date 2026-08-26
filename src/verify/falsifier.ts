@@ -34,6 +34,11 @@ import { preserveForTrace, type Tracer } from '../trace/tracer.js';
 import { envPositiveInt } from '../utils/env.js';
 import type { AuditedSnapshotStatus, DeploymentStatus, FindingV2, FalsificationResult, FalsificationAttempt, ProofLevel } from '../types/index.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
+import {
+  promptBudgetComponent,
+  promptUsageCalibrationTokens,
+  type PromptBudgetDecision,
+} from '../context/prompt-budget.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import { buildValidatorContextBlock } from '../context/hunter-preamble.js';
 import {
@@ -67,6 +72,14 @@ import {
 import { formatLedgerModel, type LedgerModel } from './ledger.js';
 import { analyzeTaintTrace, type TaintTraceResult } from './taint.js';
 import { matchesExcludedAttackClass, type ExcludedAttackClass } from '../context/scope-detector.js';
+import {
+  projectProtocolContext,
+  bindProtocolContextPrompt,
+  type ProtocolContextProjection,
+  type ProtocolContextCatalog,
+  type ProtocolContextRoutingTracker,
+} from '../context/protocol-context-router.js';
+import type { PromptBudgetEstimator } from '../context/prompt-budget.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -78,6 +91,12 @@ export interface FalsificationContext {
   repoPath?: string;
   /** Protocol match from knowledge base. */
   protocolMatch?: ProtocolMatch | null;
+  protocolContextRouting?: {
+    mode: 'projected' | 'legacy-full';
+    catalog: ProtocolContextCatalog;
+    tracker: ProtocolContextRoutingTracker;
+    budgetEstimator: PromptBudgetEstimator;
+  };
   /** Recon-extracted invariants. */
   invariants?: Array<{
     property: string;
@@ -1418,7 +1437,30 @@ export async function falsifyFinding(
 
   const taintTrace = analyzeTaintTrace(finding, ctx.callGraph);
 
-  const prompt = buildFalsificationPrompt(finding, ctx);
+  const callName = `falsify_${finding.id}`;
+  const protocolProjection = ctx.protocolContextRouting?.mode === 'projected'
+    ? projectProtocolContext(ctx.protocolContextRouting.catalog, {
+        phase: 'validator',
+        hunter: 'validator',
+        batchFiles: [finding.file],
+        batchFunctions: finding.function ? [finding.function] : [],
+        candidates: [{
+          id: finding.id,
+          file: finding.file,
+          function: finding.function,
+          type: finding.type,
+          invariant: finding.brokenAssumption,
+          invariantTargetId: finding.invariantTargetId,
+          rootCause: finding.rootCauseKey,
+          impactAsset: finding.affectedAsset?.name,
+          hypothesis: finding.description,
+        }],
+      })
+    : undefined;
+  if (protocolProjection) {
+    ctx.protocolContextRouting?.tracker.recordProjection(callName, protocolProjection.manifest);
+  }
+  const prompt = buildFalsificationPrompt(finding, ctx, protocolProjection);
   const validatorPrompt = await loadValidatorPrompt();
   let lastProgressLine = '';
   const onProgress = (phase: string, progress: number, message?: string) => {
@@ -1433,16 +1475,38 @@ export async function falsifyFinding(
   };
 
   try {
+    const promptBudget = ctx.protocolContextRouting?.budgetEstimator.decision([
+      promptBudgetComponent('system_prompt', 'prose-xml', validatorPrompt),
+      promptBudgetComponent('output_schema', 'json-schema', JSON.stringify(VALIDATOR_OUTPUT_SCHEMA)),
+      promptBudgetComponent('cacheable_prefix', 'prose-xml', protocolProjection?.stableContent ?? ''),
+      promptBudgetComponent('variable_tail', 'prose-xml', prompt),
+    ]);
+    if (protocolProjection && promptBudget) {
+      bindProtocolContextPrompt(protocolProjection, protocolProjection.stableContent, promptBudget);
+    }
+    if (promptBudget && !promptBudget.admitted) {
+      throw Object.assign(
+        new Error(`protocol-context prompt budget exceeded: estimated ${promptBudget.estimatedTokens} tokens exceeds ${promptBudget.admissionTargetTokens}`),
+        { code: 'context-budget-exceeded', promptBudgetDecision: promptBudget },
+      );
+    }
     const result = await agentCallAuto(
       {
         prompt,
+        ...(protocolProjection?.stableContent
+          ? { cacheableUserPrefix: protocolProjection.stableContent }
+          : {}),
         model: resolveModelForRole('falsifier'),
         systemPrompt: validatorPrompt,
-        callName: `falsify_${finding.id}`,
+        callName,
         maxTurns: validatorMaxTurns(),
         effort: DEFAULT_EFFORT.falsifier,
         cwd: ctx.repoPath,
         outputSchema: VALIDATOR_OUTPUT_SCHEMA,
+        promptComponents: {
+          protocol_context_stable: protocolProjection?.stableContent ?? '',
+          protocol_context_variable: protocolProjection?.variableContent ?? '',
+        },
         onProgress,
       },
       tracer,
@@ -1455,6 +1519,7 @@ export async function falsifyFinding(
     // parse that partial payload into a verdict.
     const runnerRecord =
       getAttemptLedger()?.getAll().filter((r) => r.callName === `falsify_${finding.id}`).at(-1);
+    calibrateFalsifierPromptBudget(ctx, runnerRecord, promptBudget);
     if (runnerRecord?.outcome.kind === 'failed') {
       throw errorFromFailure(runnerRecord.outcome.failure);
     }
@@ -1514,6 +1579,16 @@ export async function falsifyFinding(
       deployment.auditedSnapshotStatus,
     );
     const validatedSeverity = mapValidatedSeverity(parsed.validatedSeverity);
+    const validatorOutputAccepted = ![
+      'validator-error',
+      'validator-parse-error',
+      'validator-inconclusive',
+    ].includes(parsed.status);
+    ctx.protocolContextRouting?.tracker.recordOutcome(
+      callName,
+      validatorOutputAccepted ? 'ok' : 'partial-invalid',
+      validatorOutputAccepted ? 1 : 0,
+    );
 
     tracer.endSpan(spanId, {
       finding_id: finding.id,
@@ -1562,9 +1637,7 @@ export async function falsifyFinding(
                 .filter((a) => a.result === 'disproved')
                 .map((a) => a.evidence),
             ],
-            resolution: parsed.survived
-              ? finding.reasoning.resolution
-              : 'rejected_by_falsifier',
+            resolution: parsed.survived ? 'reported' : 'rejected_by_falsifier',
             resolution_reason: parsed.survived
               ? finding.reasoning.resolution_reason
               : parsed.attempts
@@ -1575,6 +1648,7 @@ export async function falsifyFinding(
         : undefined,
     }, parsed, probeRecords));
   } catch (err) {
+    ctx.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
     const errorMsg = err instanceof Error ? err.message : String(err);
 
     // Roadmap §2.4: a provider REFUSAL (or typed provider/transport failure)
@@ -1638,6 +1712,30 @@ export async function falsifyFinding(
       ),
     ));
   }
+}
+
+function calibrateFalsifierPromptBudget(
+  ctx: FalsificationContext,
+  record: ReturnType<NonNullable<ReturnType<typeof getAttemptLedger>>['getAll']>[number] | undefined,
+  decision: PromptBudgetDecision | undefined,
+): void {
+  const estimator = ctx.protocolContextRouting?.budgetEstimator;
+  if (!estimator || !decision || !record) return;
+  const observed = record.outcome.attempts
+    .flatMap((attempt) => (attempt.requests ?? []).map((request) => ({ attempt, request })))
+    .find(({ request }) => request.visibility === 'direct' && (request.usage?.input_tokens ?? 0) > 0);
+  if (!observed?.request.usage) return;
+  const usage = observed.request.usage;
+  const calibrationTokens = promptUsageCalibrationTokens(usage);
+  estimator.queueCalibration(record.callName, {
+    provider: observed.attempt.provider,
+    model: observed.attempt.model,
+    lane: 'falsifier',
+    components: decision.components,
+    estimatedTokens: decision.estimatedTokens,
+    ...calibrationTokens,
+    basisCharsPerToken: decision.effectiveCharsPerToken,
+  });
 }
 
 /**
@@ -1762,12 +1860,18 @@ export async function falsifyAll(
 
 // ─── Prompt Building ─────────────────────────────────────────────────────────
 
-function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext): string {
+function buildFalsificationPrompt(
+  finding: FindingV2,
+  ctx: FalsificationContext,
+  protocolProjection?: ProtocolContextProjection,
+): string {
   const parts: string[] = [];
   const prerequisites = Array.isArray(finding.prerequisites) ? finding.prerequisites : [];
   const exploitScenario = Array.isArray(finding.exploitScenario) ? finding.exploitScenario : [];
 
-  if (ctx.protocolMatch) {
+  if (protocolProjection) {
+    if (protocolProjection.variableContent) parts.push(protocolProjection.variableContent);
+  } else if (ctx.protocolMatch) {
     parts.push(buildValidatorContextBlock(ctx.protocolMatch));
   }
 
@@ -1843,6 +1947,8 @@ function buildFalsificationPrompt(finding: FindingV2, ctx: FalsificationContext)
       exploitScenario,
       prerequisites,
       exploitPath: finding.hunterExploitPath,
+      supportingEvidence: finding.reasoning?.evidence_for ?? [],
+      disconfirmingEvidence: finding.reasoning?.evidence_against ?? [],
     },
     recommendation: finding.recommendation,
     references: finding.references,

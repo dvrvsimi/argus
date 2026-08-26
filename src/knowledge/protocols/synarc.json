@@ -6,8 +6,45 @@
     "repository": "https://github.com/kellycryptos/SynArc",
     "pinnedCommit": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
     "acquiredAt": "2026-08-22",
+    "platformRepository": "https://github.com/circlefin/arc-node",
+    "platformPinnedCommit": "90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+    "platformReviewedAt": "2026-08-24",
     "bindingRecord": "test/vulnerable-repos/Arc/ecosystem-research-2026-08-22/execution/synarc-sealed-hOhJXq/deployment-binding.json",
-    "profileBoundary": "Current checkout behavior and exact source-bound deployments only; divergent governor and older treasury deployments are not treated as matching source."
+    "profileBoundary": "Current checkout behavior and exact source-bound deployments only; divergent governor and older treasury deployments are not treated as matching source.",
+    "arcIntegration": {
+      "platformProfileId": "arc",
+      "asOf": "2026-08-22",
+      "behaviorClaimPrecedence": "pinned-source",
+      "sources": [
+        {
+          "kind": "pinned-source",
+          "reference": "src/knowledge/protocols/arc.json"
+        },
+        {
+          "kind": "pinned-source",
+          "reference": "test/vulnerable-repos/Arc/arc-node",
+          "pinnedRevision": "acquisition-index"
+        },
+        {
+          "kind": "program-scope",
+          "reference": "https://hackerone.com/circle-bbp?type=team"
+        }
+      ],
+      "integrationCheckIds": [
+        "ARC-DOWN-001",
+        "ARC-DOWN-002",
+        "ARC-DOWN-003",
+        "ARC-DOWN-004",
+        "ARC-DOWN-005",
+        "ARC-DOWN-006",
+        "ARC-DOWN-007",
+        "ARC-DOWN-008",
+        "ARC-DOWN-009",
+        "ARC-DOWN-010",
+        "ARC-DOWN-011",
+        "ARC-DOWN-012"
+      ]
+    }
   },
   "fingerprint": {
     "deps": [
@@ -42,7 +79,7 @@
       ]
     ]
   },
-  "trustModel": "Token ownership can mint voting power; the governor controls treasury withdrawals; the treasury owner can replace the governor, agent, delay, and pause state; the agent owner appoints an executor that can submit proposals and invoke approved strategy targets. Treat these roles as trusted only for explicitly authorized policy choices, not as evidence that accounting, voting, timelock, or lifecycle invariants may be violated.",
+  "trustModel": "Token ownership can mint voting power; the custom governor controls treasury withdrawals; the treasury owner can replace the governor and agent, change delay, pause, cancel queued withdrawals, and receive an instant governance-directed withdrawal; the agent owner appoints a hot-key executor that can submit proposals and invoke arbitrary strategy targets within a per-call amount limit. The autonomous scheduler, registry/listing team, SDK/frontend, Circle attestation service, and destination-chain submitter are operational actors, not on-chain guarantees. Treat privileged roles as trusted only for explicitly granted policy choices, never as evidence that accounting, voting, timelock, approval, or lifecycle invariants may be violated. A trusted-role premise ends where permissionless proposals, recipient identity, arbitrary strategy targets, callbacks, approvals, queue state, or mutable policy select the effect of a privileged call: if child composition lets an external actor choose a weaker execution branch, retain capability, resurrect reserved value, or remove every safe liability exit, treat it as a reachable child trust-model break. Arc integration boundaries: A downstream product's own contracts, operators, and deployment remain distinct from Arc core system contracts and operators. Contract-visible configuration and node-runtime normalization are separate evidence surfaces. Transaction admission, EVM execution, precompile execution, and consensus acceptance are separate validation layers. Arc program eligibility never transfers automatically to an independently operated downstream product.",
   "invariants": [
     "Every governance vote weight is taken from one immutable snapshot block and can be counted at most once per voter and proposal.",
     "A proposal cannot execute unless its applicable approval rule, voting window, and execution delay all hold at execution time.",
@@ -57,14 +94,34 @@
     "A failed campaign refund reduces each contributor's refundable balance exactly once without affecting another contributor.",
     "Agent per-operation limits, pause state, and caller authorization cover every external-value path, including low-level strategy calls and token approvals.",
     "Token approvals created for a campaign or strategy do not leave unintended reusable allowance after the intended operation.",
-    "Current-checkout conclusions about a deployment require an exact runtime binding; repository similarity alone cannot establish affected deployment."
+    "Documentation-labelled live, planned, simulated, and deployed features remain separate; a source file or UI flow does not establish runtime activation.",
+    "Cross-chain completion requires one source burn, one matching Circle attestation, and at most one destination mint to the intended recipient; the SynArc checkout contains no contract-level substitute for those external guarantees.",
+    "Current-checkout conclusions about a deployment require an exact runtime binding; repository similarity alone cannot establish affected deployment.",
+    "Arc native USDC value and ERC-20-interface USDC value must use one explicit denomination policy; native balance units and token-contract units cannot be conflated by treasury, UI, or accounting paths.",
+    "Sub-second Arc finality does not make block timestamps unique and does not replace idempotency across scheduler, attestation, relayer, or destination-submission retries.",
+    "Any dependency on an Arc precompile, system contract, or native linked interface is valid only for the bound chain configuration, activated runtime version, and genesis identity.",
+    "A deterministic-finality claim cannot be used as evidence that an off-chain operation was submitted, observed, or applied exactly once.",
+    "Platform source, downstream source, deployment configuration, genesis, and observed runtime identities remain separately bound premises.",
+    "Caller identity used for authorization or accounting must remain correct across direct, CallFrom, batch, and callback paths.",
+    "A downstream state transition must not rely on an Arc configuration value outside the range actually enforced by the consuming runtime.",
+    "Failure, return-data, and gas semantics assumed for an Arc precompile must match the activated runtime version.",
+    "Native-value and token-value restrictions must cover every route on which the downstream product claims they apply.",
+    "System-contract deployment, proxy initialization, and version assumptions must match the selected Arc network genesis.",
+    "Permissionless proposal fields, recipient identities, strategy targets, callbacks, or queue state cannot cause a trusted governor, owner, or executor to cross a stronger authorization, delay, or custody boundary than the approved policy.",
+    "No unprivileged child action may leave a treasury or agent liability without a safe execute, cancel, or recovery path while another value-moving branch remains available."
   ],
   "historicalExploitClasses": [],
   "notABug": [
     "A result that requires the token owner, treasury owner, governor, or agent owner/executor to deliberately violate an explicitly granted administrative policy is not an external exploit unless an unprivileged path acquires or bypasses that authority.",
     "Permissionless execution of a mature queued withdrawal is intentional when the recipient, amount, token, and delay were already fixed by an authorized queue action.",
     "Repository-only behavior in SynArcGovernor or the older treasury address is not proof of deployed impact because those runtimes diverge from this checkout.",
-    "Loss or accounting drift that exists only for an administrator-selected non-standard token requires evidence that the token is supported in the affected deployment or that the behavior also applies to the declared Arc stablecoins."
+    "Loss or accounting drift that exists only for an administrator-selected non-standard token requires evidence that the token is supported in the affected deployment or that the behavior also applies to the declared Arc stablecoins.",
+    "Do not report an Arc-core behavior as a downstream product defect without a reachable downstream reliance and impact.",
+    "Do not infer a runtime failure from a contract-stored out-of-range value when the pinned consumer normalizes or rejects it.",
+    "Do not treat an Arc operator-only action as an external downstream path without an independently reachable privilege transition.",
+    "Do not inherit Arc bounty eligibility, severity, deployment, or affected-version claims into the downstream target.",
+    "Do not treat documentation or a profile statement as stronger than pinned source, deployment configuration, or local executable evidence.",
+    "A sole owner, governor, or executor becoming unable to submit Arc transactions is an operational dependency, not a downstream vulnerability, unless an unprivileged child path causes that condition or converts it into permanent loss, unauthorized execution, or insolvent liabilities."
   ],
   "priorAuditCorpus": {
     "status": "unknown",
@@ -77,7 +134,227 @@
       }
     ]
   },
-  "knownIssueClaims": [],
+  "researchReferences": [
+    {
+      "title": "SynArc governance documentation at the pinned revision",
+      "source": "https://github.com/kellycryptos/SynArc/blob/ce84d14c7fe763ac8eccdff61b33094d1d2af876/docs/02-governance.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned SynArc checkout; deployment conclusions still require an exact source/runtime binding.",
+      "confidence": "high",
+      "takeaway": "Describes an OpenZeppelin-style proposal, quorum, threshold, and timelock lifecycle that must be checked against the custom SynArcGovernor implementation rather than accepted as runtime behavior.",
+      "offensiveUse": "Build a documentation-versus-source transition matrix for proposal creation, voting power, quorum, execution delay, cancellation, and treasury execution."
+    },
+    {
+      "title": "SynArc treasury documentation at the pinned revision",
+      "source": "https://github.com/kellycryptos/SynArc/blob/ce84d14c7fe763ac8eccdff61b33094d1d2af876/docs/03-treasury.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned SynArc checkout; treasury deployment assertions require component-specific runtime binding.",
+      "confidence": "high",
+      "takeaway": "Defines governance and agent treasury roles, milestone releases, and claimed absence of administrator overrides; each claim requires source and activation checks.",
+      "offensiveUse": "Trace owner, governor, agent, reservation, synchronization, instant-withdrawal, and campaign disposition paths against the stated custody model."
+    },
+    {
+      "title": "SynArc DAO registry documentation at the pinned revision",
+      "source": "https://github.com/kellycryptos/SynArc/blob/ce84d14c7fe763ac8eccdff61b33094d1d2af876/docs/05-dao-registry.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned SynArc registry and listing documentation; off-chain review claims remain unverified context.",
+      "confidence": "high",
+      "takeaway": "Registry admission and listing depend on core-team review outside the contracts.",
+      "offensiveUse": "Keep registry/listing authority separate from ERC-8004 registration and test whether either is incorrectly treated as authorization by an on-chain component."
+    },
+    {
+      "title": "SynArc bridge documentation at the pinned revision",
+      "source": "https://github.com/kellycryptos/SynArc/blob/ce84d14c7fe763ac8eccdff61b33094d1d2af876/docs/06-bridge.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Documented wallet/Circle bridge workflow only; it does not establish an active contract deployment.",
+      "confidence": "high",
+      "takeaway": "The bridge is a wallet, Circle attestation API, and destination-transmitter flow; it is not implemented by the SynArc contracts in this profile.",
+      "offensiveUse": "Separate UI orchestration from burn, attestation, replay protection, recipient binding, and destination mint guarantees; require activation evidence before claiming a live route."
+    },
+    {
+      "title": "SynArc smart-contract inventory at the pinned revision",
+      "source": "https://github.com/kellycryptos/SynArc/blob/ce84d14c7fe763ac8eccdff61b33094d1d2af876/docs/07-smart-contracts.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned inventory document; each claimed deployment must be bound independently to the acquired source.",
+      "confidence": "high",
+      "takeaway": "Lists claimed testnet deployments and privileged agent ownership/executor identities; local binding evidence shows that not every listed runtime matches the checkout.",
+      "offensiveUse": "Bind conclusions component-by-component and reject repository-only impact claims for source-divergent deployments."
+    },
+    {
+      "title": "SynArc technical reference at the pinned revision",
+      "source": "https://github.com/kellycryptos/SynArc/blob/ce84d14c7fe763ac8eccdff61b33094d1d2af876/docs/07b-technical-reference.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Pinned technical-reference intent; runtime behavior remains source- and configuration-dependent.",
+      "confidence": "high",
+      "takeaway": "States intended gated execution, treasury/agent separation, registry responsibilities, and per-campaign escrow behavior, with several claims broader than the pinned contracts.",
+      "offensiveUse": "Use each security-principle statement as a falsifiable claim tied to exact callers, targets, state transitions, and source-bound deployments."
+    },
+    {
+      "title": "SynArc roadmap at the pinned revision",
+      "source": "https://github.com/kellycryptos/SynArc/blob/ce84d14c7fe763ac8eccdff61b33094d1d2af876/docs/08-roadmap.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+      "acquiredAt": "2026-08-22",
+      "applicability": "Roadmap status at the pinned revision; planned or partial features are not treated as active controls.",
+      "confidence": "high",
+      "takeaway": "Marks escrow, delegation, cross-chain campaigns, workspace factory, and portions of the treasury guard as planned or in progress.",
+      "offensiveUse": "Prevent future or partially active functionality from being routed as deployed fact; require a source, configuration, and runtime activation triple."
+    },
+    {
+      "title": "Arc native-USDC and sub-second-finality description at the pinned platform revision",
+      "source": "https://github.com/circlefin/arc-node/blob/90d71dcb6e38c485b7f057fc42f45bff7bbc248f/README.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+      "acquiredAt": "2026-08-24",
+      "applicability": "Arc platform context only; downstream SynArc impact requires an exact deployment/runtime binding and a reachable reliance.",
+      "confidence": "high",
+      "takeaway": "The pinned Arc README describes USDC as the native gas asset, an ERC-20 linked interface for the same asset, and deterministic sub-second finality.",
+      "offensiveUse": "Check denomination conversions, shared-timestamp assumptions, and off-chain idempotency without treating platform marketing language as executable proof."
+    },
+    {
+      "title": "Arc custom-precompile architecture at the pinned platform revision",
+      "source": "https://github.com/circlefin/arc-node/blob/90d71dcb6e38c485b7f057fc42f45bff7bbc248f/docs/ARCHITECTURE.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+      "acquiredAt": "2026-08-24",
+      "applicability": "Platform interface inventory; availability and semantics require the selected Arc runtime and chain configuration.",
+      "confidence": "high",
+      "takeaway": "The pinned architecture lists native-coin authority/control, system-accounting, CallFrom, and signature-verification precompiles as custom execution-layer components.",
+      "offensiveUse": "Require version, activation, decoding, failure, and gas-semantics evidence before a downstream path relies on a platform precompile."
+    },
+    {
+      "title": "Arc v0.7 genesis and precompile activation record at the pinned platform revision",
+      "source": "https://github.com/circlefin/arc-node/blob/90d71dcb6e38c485b7f057fc42f45bff7bbc248f/CHANGELOG.md#v070",
+      "sourceClass": "release-changelog",
+      "pinnedRevision": "90d71dcb6e38c485b7f057fc42f45bff7bbc248f",
+      "acquiredAt": "2026-08-24",
+      "applicability": "Platform release record only; the active SynArc deployment must independently bind chain, genesis, fork, and runtime identities.",
+      "confidence": "high",
+      "takeaway": "The pinned release record distinguishes hardfork-gated precompiles, reserved genesis addresses, named mainnet configuration, and genesis-provisioned roles.",
+      "offensiveUse": "Reject source-only activation assumptions and bind every platform-dependent conclusion to the selected network genesis and runtime version."
+    }
+  ],
+  "knownIssueClaims": [
+    {
+      "id": "SYNARC-KI-001",
+      "title": "Governance documentation does not define the pinned runtime",
+      "claim": "The governance guide describes OpenZeppelin Governor, a 4% quorum, proposal threshold, and TimelockController lifecycle, while the pinned checkout implements a custom SynArcGovernor whose voting and execution rules must be derived from source.",
+      "status": "unknown",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "docs/02-governance.md",
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "governance-voting",
+        "proposal-execution",
+        "treasury-control"
+      ],
+      "applicability": "Documentation/source contradiction at the pinned checkout; deployment impact still requires component binding.",
+      "auditTreatment": "Do not treat documented quorum, proposal threshold, TimelockController, or signed-vote semantics as mitigations. Build the rules from SynArcGovernor.sol and classify the prose as an intended-design claim until reconciled.",
+      "regressionChecks": [
+        "propose caller threshold",
+        "state quorum and majority",
+        "executionDelay",
+        "cancel authorization",
+        "treasury execution target"
+      ]
+    },
+    {
+      "id": "SYNARC-KI-002",
+      "title": "Treasury administrator claims require contradiction checks",
+      "claim": "The treasury guide says there are no administrator overrides, while the pinned treasury retains an owner that can replace governor and agent, pause, change delay, cancel queues, and participate in an instant-withdrawal destination branch.",
+      "status": "unknown",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "docs/03-treasury.md",
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "treasury-roles",
+        "withdrawal-lifecycle",
+        "agent-operations"
+      ],
+      "applicability": "Pinned current source; whether a source-bound deployment uses the same owner/governor configuration is a separate premise.",
+      "auditTreatment": "Model owner and governor separately and verify every privileged transition. Do not suppress an authority-bypass candidate using the no-admin prose.",
+      "regressionChecks": [
+        "setGovernor",
+        "setAgentAddress",
+        "setWithdrawalDelay",
+        "pause",
+        "cancelWithdrawal",
+        "withdraw instant-recipient branch"
+      ]
+    },
+    {
+      "id": "SYNARC-KI-003",
+      "title": "Bridge activation status is internally inconsistent",
+      "claim": "The bridge and treasury guides label CCTP transfers and automated rebalancing live, while the roadmap labels cross-chain campaigns planned and portions of the treasury guard in progress.",
+      "status": "unknown",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "docs/06-bridge.md",
+        "additionalReferences": [
+          "docs/08-roadmap.md"
+        ],
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "bridge",
+        "agent-operations",
+        "feature-activation"
+      ],
+      "applicability": "Documentation status only; no runtime activation is inferred.",
+      "auditTreatment": "Require source, configuration, and runtime evidence for each route. Treat missing activation evidence as context loss, not as proof that the route is safe or absent.",
+      "regressionChecks": [
+        "source burn route",
+        "attestation poller",
+        "destination receiveMessage",
+        "agent scheduler",
+        "feature flag"
+      ]
+    },
+    {
+      "id": "SYNARC-KI-004",
+      "title": "Campaign escrow and factory features are roadmap-bounded",
+      "claim": "The repository contains a crowdfund contract, but the roadmap marks secure milestone escrows and one-click workspace deployment as planned.",
+      "status": "unknown",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "docs/08-roadmap.md",
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "date": "2026-08-22"
+      },
+      "affectedSurfaces": [
+        "crowdfund-accounting",
+        "deployment-factory",
+        "feature-activation"
+      ],
+      "applicability": "Current checkout analysis is valid; production/deployment impact is not established by source presence.",
+      "auditTreatment": "Audit source invariants independently, but label deployment status unknown unless an exact crowdfund runtime is bound.",
+      "regressionChecks": [
+        "campaign deployment identity",
+        "milestone release activation",
+        "refund activation",
+        "factory existence"
+      ]
+    }
+  ],
   "intendedDesignClaims": [
     {
       "id": "SYNARC-ID-001",
@@ -87,11 +364,13 @@
       "source": {
         "kind": "source-code",
         "reference": "contracts/SynArcGovernor.sol",
-        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "governance-voting"
       ],
+      "applicability": "Pinned SynArcGovernor source; deployment impact requires an exact source/runtime binding.",
       "auditTreatment": "Verify snapshot consistency and one-vote accounting; do not infer quorum or majority guarantees beyond the implemented state transition.",
       "verifyAgainst": [
         "propose",
@@ -107,12 +386,14 @@
       "source": {
         "kind": "source-code",
         "reference": "contracts/SynArcTreasury.sol",
-        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "treasury-accounting",
         "withdrawal-lifecycle"
       ],
+      "applicability": "Pinned SynArcTreasury source and source-bound components only.",
       "auditTreatment": "Treat queued amounts as reserved liabilities and test every function that can change internal or actual balances while a queue entry is live.",
       "verifyAgainst": [
         "withdrawUSDC",
@@ -130,11 +411,13 @@
       "source": {
         "kind": "source-code",
         "reference": "contracts/SynArcCrowdfund.sol",
-        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "crowdfund-accounting"
       ],
+      "applicability": "Pinned SynArcCrowdfund source; activation and deployment remain separate questions.",
       "auditTreatment": "Verify that goal equality also yields full disposition of actual contributions, including overfunding and non-standard transfer behavior.",
       "verifyAgainst": [
         "constructor",
@@ -151,11 +434,13 @@
       "source": {
         "kind": "source-code",
         "reference": "contracts/SynArcAgent.sol",
-        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "agent-execution"
       ],
+      "applicability": "Pinned SynArcAgent source; repeated-call and deployment behavior must be established independently.",
       "auditTreatment": "Check all value paths and repeated-call composition; a per-call ceiling is not a cumulative exposure limit.",
       "verifyAgainst": [
         "submitDAOProposal",
@@ -171,11 +456,13 @@
       "source": {
         "kind": "source-code",
         "reference": "contracts/SynArcAgent.sol",
-        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876"
+        "pinnedRevision": "ce84d14c7fe763ac8eccdff61b33094d1d2af876",
+        "date": "2026-08-22"
       },
       "affectedSurfaces": [
         "agent-withdrawals"
       ],
+      "applicability": "Pinned SynArcAgent source; deployment impact requires exact runtime identity.",
       "auditTreatment": "Verify timestamp boundaries and terminal-state exclusivity without treating owner authority as an external path.",
       "verifyAgainst": [
         "queueWithdrawal",
@@ -190,7 +477,12 @@
     "For crowdfunding, evaluate contribution, approval, later contribution, withdrawal, refund, and overfunding in different temporal orders.",
     "Trace governance configuration setters to a real self-call mechanism instead of assuming address(this)-gated methods are reachable.",
     "Treat agent low-level calls as a trusted-executor surface, then look for effects that remain exploitable by an untrusted counterparty after the authorized call returns.",
-    "Measure token balances before and after transfers when the candidate depends on exact received amounts."
+    "Measure token balances before and after transfers when the candidate depends on exact received amounts.",
+    "Keep Arc native-value units and token-contract units explicit at every treasury, bridge, and UI boundary.",
+    "Treat sub-second finality and second-granularity timestamp uniqueness as different claims; model scheduler and bridge retries independently.",
+    "Require activated-runtime and genesis evidence before relying on an Arc precompile or linked native-token interface.",
+    "For every governance or agent action, trace permissionless fields and untrusted target behavior into the exact privileged branch, then distinguish approved policy from a child-selected weakening of delay, authorization, or custody.",
+    "Enumerate every safe execute, cancel, and recovery path for live treasury and agent liabilities across pause, role rotation, and Arc admission states; promote only child-reachable terminality loss with concrete asset or governance impact."
   ],
   "entryPoints": [
     "SynArcGovernor.propose",
@@ -364,6 +656,24 @@
       "path": "SynArcToken.mint/delegate -> proposal snapshot -> castVote -> treasury execution",
       "check": "Confirm the snapshot blocks same-proposal post-creation minting while documenting the owner-controlled future-vote trust assumption.",
       "surface": "governance-token"
+    },
+    {
+      "name": "Permissionless proposal to privileged treasury branch",
+      "path": "proposal fields -> governor approval and execute -> treasury recipient classification -> immediate or queued transfer",
+      "check": "Prove untrusted proposal fields cannot select an identity-based branch with weaker delay or custody guarantees than the policy voters approved.",
+      "surface": "governor-treasury-trust-boundary"
+    },
+    {
+      "name": "Authorized agent call to persistent target capability",
+      "path": "executor input -> executeYieldStrategy/fundCampaign -> approval and external call -> callback or later token pull",
+      "check": "Bound total post-call capability, not only the immediate call amount, and prove an untrusted target cannot retain authority after the approved operation.",
+      "surface": "agent-capability"
+    },
+    {
+      "name": "Arc admission dependency to liability terminality",
+      "path": "live queued liability -> pause or role transition -> Arc transaction admission -> execute, cancel, or recovery",
+      "check": "Determine whether a child-reachable transition can make every safe terminal action unavailable while leaving value committed or another withdrawal branch usable.",
+      "surface": "liability-liveness"
     }
   ],
   "specificChecks": [
@@ -456,6 +766,444 @@
       "check": "Check pause asymmetry: queued treasury cancellations remain available while paused, but executions and most agent cancellation paths do not.",
       "surface": "lifecycle",
       "evidenceClass": "implementation"
+    },
+    {
+      "check": "Trace every conversion or comparison between Arc native USDC value and ERC-20-interface USDC value and record the denomination used at each boundary.",
+      "surface": "token-accounting",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "Test scheduler, attestation, and destination-submission retries without assuming sub-second finality yields unique timestamps or exactly-once off-chain processing.",
+      "surface": "timing",
+      "evidenceClass": "implementation"
+    },
+    {
+      "check": "For any Arc precompile, linked native-token interface, or system-contract reliance, bind the exact chain, genesis, fork activation, address, and runtime behavior before using it as a mitigation or impact premise.",
+      "surface": "deployment-provenance",
+      "evidenceClass": "config"
+    },
+    {
+      "id": "ARC-DOWN-001",
+      "title": "CallFrom attribution",
+      "check": "Trace the identity used by every authorization, accounting, signature-domain, and callback decision across direct calls and Arc caller-attribution interfaces.",
+      "surfaces": [
+        "authorization",
+        "accounting",
+        "callbacks"
+      ],
+      "hunters": [
+        "access-control",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-interface"
+      ],
+      "falsifiers": [
+        "The downstream path rejects attributed calls.",
+        "Every sensitive decision intentionally uses the same authenticated identity."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-002",
+      "title": "Batch failure and value semantics",
+      "check": "Verify atomicity, partial-failure, return-data, repeated-target, and native-value accounting assumptions for every Arc batch entry point the product exposes.",
+      "surfaces": [
+        "batching",
+        "value-flow",
+        "state-ordering"
+      ],
+      "hunters": [
+        "accounting-invariants",
+        "reentrancy",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-interface"
+      ],
+      "falsifiers": [
+        "The product makes no security decision from partial results.",
+        "The complete batch is deliberately atomic and locally asserted."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-003",
+      "title": "Native-value and denylist coverage",
+      "check": "Map native-value, wrapped/tokenized value, delegated execution, and administrative paths to the exact Arc restriction layer that governs each path.",
+      "surfaces": [
+        "native-value",
+        "token-value",
+        "denylist"
+      ],
+      "hunters": [
+        "token-behavior",
+        "access-control",
+        "accounting-invariants"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "The product does not claim restriction equivalence across these value forms.",
+        "Every reachable value path is covered by an independently verified control."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-004",
+      "title": "Precompile lifecycle and decoding",
+      "check": "Bind precompile address, activation, ABI, malformed-input handling, return-data decoding, revert behavior, and gas assumptions to the selected Arc runtime version.",
+      "surfaces": [
+        "precompiles",
+        "decoding",
+        "gas"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime",
+        "deployment-config"
+      ],
+      "falsifiers": [
+        "The precompile is not reachable on the selected network.",
+        "The product validates success and exact return shape before state mutation."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-005",
+      "title": "Configuration normalization",
+      "check": "Compare contract-stored protocol parameters with node-runtime bounds, defaults, unit conversions, and update timing before relying on them downstream.",
+      "surfaces": [
+        "protocol-config",
+        "runtime-normalization",
+        "timing"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "The downstream invariant uses the normalized runtime value.",
+        "The product independently constrains the parameter to a stricter valid domain."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-006",
+      "title": "Time and finality assumptions",
+      "check": "Validate expiry, auction, oracle, liquidation, and replay windows against Arc's effective block-time and finality behavior rather than a contract field alone.",
+      "surfaces": [
+        "time",
+        "finality",
+        "economic-windows"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "The mechanism uses timestamp-independent ordering.",
+        "The configured safety margin covers the pinned runtime bounds."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-007",
+      "title": "Memo attribution and ordering",
+      "check": "Treat Arc memo data and events as untrusted metadata unless the downstream source independently binds sender, payload, ordering, and replay domain.",
+      "surfaces": [
+        "memo",
+        "events",
+        "offchain-consumers"
+      ],
+      "hunters": [
+        "access-control",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-interface"
+      ],
+      "falsifiers": [
+        "Memo data is never authoritative.",
+        "The consumer verifies an independent authenticated commitment."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-008",
+      "title": "Post-quantum input and gas boundaries",
+      "check": "Measure size, parsing, failure, and gas behavior for every product path that delegates validation to Arc post-quantum interfaces.",
+      "surfaces": [
+        "post-quantum",
+        "input-bounds",
+        "gas"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime",
+        "local-reproduction"
+      ],
+      "falsifiers": [
+        "Inputs are bounded before the Arc interface call.",
+        "Failure cannot commit downstream state or strand an obligation."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-009",
+      "title": "Genesis and proxy identity",
+      "check": "Bind every system-contract address, implementation, admin, initializer state, storage namespace, and interface assumption to the chosen Arc genesis.",
+      "surfaces": [
+        "genesis",
+        "proxy",
+        "system-contracts"
+      ],
+      "hunters": [
+        "proxy-upgrade",
+        "access-control"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "deployment-config"
+      ],
+      "falsifiers": [
+        "The downstream product verifies code identity before use.",
+        "The integration is independent of the system proxy's mutable implementation behavior."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-010",
+      "title": "Delegated-account identity",
+      "check": "Review assumptions that classify an address by code presence, EOA status, caller origin, or signature authority under Arc-supported delegated-account behavior.",
+      "surfaces": [
+        "account-abstraction",
+        "identity",
+        "signatures"
+      ],
+      "hunters": [
+        "access-control",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "The product authenticates capabilities rather than address class.",
+        "Delegated-account behavior is unavailable at the pinned activation point."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-011",
+      "title": "Fee, gas, and denomination units",
+      "check": "Trace fee, gas, decimal, denomination, rounding, and min/max conversions across Arc configuration, RPC data, and downstream accounting.",
+      "surfaces": [
+        "fees",
+        "gas",
+        "units",
+        "rounding"
+      ],
+      "hunters": [
+        "precision-boundaries",
+        "accounting-invariants"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime"
+      ],
+      "falsifiers": [
+        "All values share an explicitly asserted unit and domain.",
+        "Rounding cannot alter solvency, authorization, or obligation settlement."
+      ]
+    },
+    {
+      "id": "ARC-DOWN-012",
+      "title": "Admission-to-consensus differential",
+      "check": "Trace an accepted product operation through Arc transaction admission, EVM execution, block construction, and consensus acceptance; identify validation present in only one layer.",
+      "surfaces": [
+        "admission",
+        "execution",
+        "consensus"
+      ],
+      "hunters": [
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "downstream-source",
+        "arc-runtime",
+        "local-reproduction"
+      ],
+      "falsifiers": [
+        "The relevant invariant is enforced identically at every reachable layer.",
+        "A later layer rejects before any externally observable downstream commitment."
+      ]
+    },
+    {
+      "id": "SYNARC-TRUST-001",
+      "title": "Governor-treasury authority collapse",
+      "check": "Trace permissionless proposal fields through governor execution into treasury recipient classification and prove no untrusted choice selects an immediate or otherwise weaker privileged transfer branch.",
+      "surfaces": [
+        "governance",
+        "treasury",
+        "recipient-identity",
+        "timelock"
+      ],
+      "hunters": [
+        "access-control",
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "proposal-field-origin",
+        "governor-execution",
+        "recipient-branch",
+        "asset-delta"
+      ],
+      "falsifiers": [
+        "Only a trusted governor or owner can select the weaker branch under explicit policy.",
+        "The recipient identity does not alter delay, authorization, or value disposition."
+      ]
+    },
+    {
+      "id": "SYNARC-TRUST-002",
+      "title": "Governance default reachability",
+      "check": "Bind every security-sensitive default to constructor state and prove the intended governance mechanism can actually update it before the default authorizes a value-moving action.",
+      "surfaces": [
+        "governance",
+        "configuration",
+        "timelock"
+      ],
+      "hunters": [
+        "access-control",
+        "precision-boundaries",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "initial-state",
+        "setter-guard",
+        "self-call-dispatch",
+        "execution-rule"
+      ],
+      "falsifiers": [
+        "The deployed value is safely initialized and source-bound.",
+        "A reachable governance path updates the parameter before it influences execution."
+      ]
+    },
+    {
+      "id": "SYNARC-TRUST-003",
+      "title": "Agent post-call capability",
+      "check": "Measure approvals, callbacks, target-controlled state, and repeated-call exposure after every authorized campaign or strategy call; compare total retained capability with the represented per-operation limit.",
+      "surfaces": [
+        "agent",
+        "approvals",
+        "callbacks",
+        "strategy-targets"
+      ],
+      "hunters": [
+        "access-control",
+        "reentrancy",
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "pre-and-post-allowance",
+        "callback-path",
+        "later-target-action",
+        "aggregate-exposure"
+      ],
+      "falsifiers": [
+        "The target consumes exact approval atomically and retains no callable capability.",
+        "Aggregate exposure remains bounded under retries and repeated authorized calls."
+      ]
+    },
+    {
+      "id": "SYNARC-TRUST-004",
+      "title": "Reserved-balance resurrection",
+      "check": "Reconcile actual balance, internal available balance, and every live queued liability across synchronization, a second queue, immediate privileged withdrawal, execution, and cancellation.",
+      "surfaces": [
+        "treasury-accounting",
+        "queued-liabilities",
+        "withdrawals"
+      ],
+      "hunters": [
+        "accounting-invariants",
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "balance-ledger",
+        "queue-state",
+        "transaction-ordering",
+        "asset-delta"
+      ],
+      "falsifiers": [
+        "Synchronization subtracts all live liabilities before increasing available balance.",
+        "Every ordering preserves assets sufficient for all queued recipients."
+      ]
+    },
+    {
+      "id": "SYNARC-TRUST-005",
+      "title": "Pause and admission terminality",
+      "check": "For each live treasury or agent liability, enumerate execute, cancel, and recovery paths across pause, role rotation, and Arc admission states; identify any child-reachable state that removes all safe exits.",
+      "surfaces": [
+        "lifecycle",
+        "pause",
+        "admission",
+        "recovery"
+      ],
+      "hunters": [
+        "access-control",
+        "accounting-invariants",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "terminal-path-inventory",
+        "role-and-pause-state",
+        "admission-state",
+        "asset-impact"
+      ],
+      "falsifiers": [
+        "At least one honest terminal path remains executable for every reachable state.",
+        "The blocking condition requires only trusted operational failure and cannot create permanent loss or unauthorized execution."
+      ]
+    },
+    {
+      "id": "SYNARC-TRUST-006",
+      "title": "Child trust-break promotion gate",
+      "check": "Promote a privileged-role hotspot only when evidence forms a complete chain from an unprivileged child input through a trusted governor, owner, or executor action to weaker authorization, persistent capability, insolvent liabilities, or concrete impact on honest users.",
+      "surfaces": [
+        "trust-boundary",
+        "candidate-promotion",
+        "impact"
+      ],
+      "hunters": [
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "unprivileged-entry",
+        "trusted-action",
+        "affected-honest-state",
+        "local-reproduction"
+      ],
+      "falsifiers": [
+        "The result depends solely on deliberate trusted-role misconduct or key loss.",
+        "The approved policy and all liabilities remain intact under a correct honest execution."
+      ]
     }
   ],
   "criticalBugPatterns": [
@@ -562,12 +1310,19 @@
       ]
     },
     {
-      "pattern": "Privileged recipient branch bypasses the general timelock",
-      "whyCritical": "Recipient identity, rather than proposal class, can choose immediate transfer semantics.",
-      "attackerGoal": "Route a governance-approved transfer through an identity with weaker delay guarantees.",
+      "pattern": "Governor-treasury authority collapses through recipient identity",
+      "whyCritical": "Permissionless proposal data can cross trusted governor execution and reach a treasury branch whose delay semantics depend on recipient identity rather than the policy voters approved.",
+      "attackerGoal": "Choose a recipient or composition that makes an otherwise delayed treasury disposition execute immediately or under weaker authority.",
+      "mustTrace": [
+        "proposal field origin",
+        "governor approval",
+        "execute calldata",
+        "treasury recipient classification",
+        "immediate versus queued asset delta"
+      ],
       "skepticalChecks": [
-        "Treat deliberate governance and owner behavior as trusted unless privilege is bypassed.",
-        "Still verify the branch matches explicit policy and emitted evidence."
+        "Treat deliberate trusted governance policy as trusted when it explicitly approves the weaker branch.",
+        "Require an unprivileged field or composition that selects semantics not established by the approved proposal policy."
       ]
     },
     {
@@ -582,21 +1337,43 @@
       ]
     },
     {
-      "pattern": "Approval or strategy target retains post-call capability",
-      "whyCritical": "An authorized one-time action can create a capability that survives the guarded call.",
-      "attackerGoal": "Use residual allowance or callback-controlled state after the executor's intended operation.",
+      "pattern": "Agent capability persists beyond the authorized call",
+      "whyCritical": "An authorized one-time action can create approval, callback, or target-controlled capability that survives the guarded call and exceeds a per-operation limit.",
+      "attackerGoal": "Use residual allowance, repeated calls, or callback-controlled state after the executor's intended operation.",
       "mustTrace": [
         "approve",
         "target call",
         "allowance consumption",
-        "later transferFrom"
+        "callback state",
+        "later transferFrom",
+        "aggregate repeated-call exposure"
+      ],
+      "skepticalChecks": [
+        "A malicious executor deliberately selecting a malicious target is within the explicit trust model.",
+        "Require a correct authorized call that leaves capability usable by an untrusted target beyond the intended operation."
+      ]
+    },
+    {
+      "pattern": "Admission failure removes every safe liability exit",
+      "whyCritical": "A child protocol can amplify an Arc actor-admission restriction when pause, role, and queue semantics leave no executable cancel, execute, or recovery path for committed value.",
+      "attackerGoal": "Permanently strand honest treasury or agent liabilities, or preserve a competing value-moving path after safe exits disappear.",
+      "mustTrace": [
+        "live liability",
+        "all terminal actors",
+        "pause and role transitions",
+        "Arc admission state",
+        "alternate recovery"
+      ],
+      "skepticalChecks": [
+        "Trusted operator key loss or deliberate use of an unusable account is operational risk.",
+        "Require a child-reachable trigger and concrete asset or governance impact after every honest terminal path is exhausted."
       ]
     }
   ],
   "hunterAssignments": [
     {
       "hunter": "access-control",
-      "goal": "Prove every owner, governor, executor, and self-call boundary, including whether configuration-only self calls are actually reachable.",
+      "goal": "Prove every owner, governor, executor, and self-call boundary, then trace whether permissionless proposal, recipient, target, or lifecycle input makes a correct trusted actor cross it.",
       "playbookInputs": [
         "SYNARC-ID-001",
         "SYNARC-ID-002",
@@ -606,7 +1383,18 @@
       "passes": [
         "role graph and setter reachability",
         "privileged-recipient branch",
-        "pause and terminal-state authority"
+        "pause and terminal-state authority",
+        "Resolve identity and privilege across Arc attribution, memo, proxy, and delegated-account boundaries."
+      ],
+      "checkIds": [
+        "ARC-DOWN-001",
+        "ARC-DOWN-007",
+        "ARC-DOWN-009",
+        "ARC-DOWN-010",
+        "SYNARC-TRUST-001",
+        "SYNARC-TRUST-002",
+        "SYNARC-TRUST-003",
+        "SYNARC-TRUST-005"
       ]
     },
     {
@@ -621,7 +1409,15 @@
       "passes": [
         "treasury conservation",
         "crowdfund terminal disposition",
-        "non-exact token transfer behavior"
+        "non-exact token transfer behavior",
+        "Resolve value, fee, and unit invariants across batches and native/token routes."
+      ],
+      "checkIds": [
+        "ARC-DOWN-002",
+        "ARC-DOWN-003",
+        "ARC-DOWN-011",
+        "SYNARC-TRUST-004",
+        "SYNARC-TRUST-005"
       ]
     },
     {
@@ -635,12 +1431,21 @@
       "passes": [
         "greater-than versus equality",
         "zero-duration and zero-delay",
-        "vote percentage arithmetic"
+        "vote percentage arithmetic",
+        "Resolve configuration, time, precompile, post-quantum, fee, and gas boundaries."
+      ],
+      "checkIds": [
+        "ARC-DOWN-004",
+        "ARC-DOWN-005",
+        "ARC-DOWN-006",
+        "ARC-DOWN-008",
+        "ARC-DOWN-011",
+        "SYNARC-TRUST-002"
       ]
     },
     {
       "hunter": "chain-hunter",
-      "goal": "Compose governance, treasury, crowdfunding, token, and agent paths rather than reviewing each contract in isolation.",
+      "goal": "Compose governance, treasury, crowdfunding, token, and agent paths, including permissionless inputs that cross trusted governor, owner, or executor boundaries.",
       "playbookInputs": [
         "Proposal to treasury disposition",
         "Queued reserve reconciliation",
@@ -651,7 +1456,20 @@
       "passes": [
         "governance-to-value path",
         "reserve resurrection sequence",
-        "early-vote-to-late-funding sequence"
+        "early-vote-to-late-funding sequence",
+        "Compose only source-supported cross-layer paths from attribution through runtime and consensus."
+      ],
+      "checkIds": [
+        "ARC-DOWN-001",
+        "ARC-DOWN-002",
+        "ARC-DOWN-005",
+        "ARC-DOWN-007",
+        "ARC-DOWN-012",
+        "SYNARC-TRUST-001",
+        "SYNARC-TRUST-002",
+        "SYNARC-TRUST-003",
+        "SYNARC-TRUST-004",
+        "SYNARC-TRUST-006"
       ]
     },
     {
@@ -665,7 +1483,12 @@
       "passes": [
         "checks-effects-interactions",
         "cross-contract callback",
-        "post-call capability"
+        "post-call capability",
+        "Review callback and partial-batch state ordering where Arc composition exposes an external call boundary."
+      ],
+      "checkIds": [
+        "ARC-DOWN-002",
+        "SYNARC-TRUST-003"
       ]
     },
     {
@@ -687,7 +1510,7 @@
     },
     {
       "hunter": "adversarial",
-      "goal": "Challenge each apparent mitigation with temporal and cross-contract sequences, while separating trusted-role policy from externally reachable impact.",
+      "goal": "Challenge each apparent mitigation with temporal and cross-contract sequences; distinguish trusted misconduct from a child path that turns untrusted input into weaker policy, persistent capability, insolvent liabilities, or durable honest-user loss.",
       "playbookInputs": [
         "Default policy parameter becomes permissive",
         "Reserved balance reclassified as free balance",
@@ -697,7 +1520,40 @@
       "passes": [
         "attacker reachability",
         "mitigation search",
-        "deployment binding and impact ceiling"
+        "deployment binding and impact ceiling",
+        "Test sequencing and boundary differentials without assuming Arc-core behavior is itself a downstream defect."
+      ],
+      "checkIds": [
+        "ARC-DOWN-004",
+        "ARC-DOWN-006",
+        "ARC-DOWN-008",
+        "ARC-DOWN-010",
+        "ARC-DOWN-012",
+        "SYNARC-TRUST-001",
+        "SYNARC-TRUST-003",
+        "SYNARC-TRUST-004",
+        "SYNARC-TRUST-005",
+        "SYNARC-TRUST-006"
+      ]
+    },
+    {
+      "hunter": "proxy-upgrade",
+      "goal": "Bind system proxy and initializer assumptions to the chosen genesis and code identities.",
+      "playbookInputs": [
+        "specificChecks"
+      ],
+      "checkIds": [
+        "ARC-DOWN-009"
+      ]
+    },
+    {
+      "hunter": "token-behavior",
+      "goal": "Separate native-value restrictions from token and wrapped-value behavior.",
+      "playbookInputs": [
+        "specificChecks"
+      ],
+      "checkIds": [
+        "ARC-DOWN-003"
       ]
     }
   ],
@@ -776,7 +1632,7 @@
     "compositeChains": [
       {
         "id": "synarc-governance-treasury",
-        "description": "Proposal approval and execution reaches a treasury reservation or immediate transfer.",
+        "description": "Permissionless proposal fields cross trusted governor approval and reach a treasury reservation or identity-selected immediate transfer.",
         "dispatchers": [
           "propose",
           "castVote",
@@ -788,7 +1644,8 @@
           "largeWithdrawalThreshold",
           "largeWithdrawalVotingThreshold",
           "executionDelay",
-          "agentAddress"
+          "proposal recipient",
+          "owner and agentAddress classification"
         ],
         "crossContractSlots": [
           "proposals",
@@ -796,7 +1653,7 @@
           "usdcBalance",
           "queuedWithdrawals"
         ],
-        "breaksInvariant": "Only a correctly approved and delayed proposal can dispose of treasury value."
+        "breaksInvariant": "Untrusted proposal fields cannot make a correctly approved operation execute under weaker recipient-selected delay or custody semantics."
       },
       {
         "id": "synarc-reserve-sync",
@@ -863,7 +1720,7 @@
       },
       {
         "id": "synarc-agent-allowance",
-        "description": "An authorized agent action creates an allowance and transfers control to a selected target.",
+        "description": "An authorized agent action creates an allowance and transfers control to a selected target that may retain capability after the guarded call.",
         "dispatchers": [
           "fundCampaign",
           "executeYieldStrategy"
@@ -878,7 +1735,7 @@
           "token allowance",
           "agent token balance"
         ],
-        "breaksInvariant": "A bounded operation cannot leave a larger or persistent target capability."
+        "breaksInvariant": "A correct authorized operation cannot leave an untrusted target with larger, persistent, callback, or repeated-call capability."
       },
       {
         "id": "synarc-mint-vote-execute",
@@ -923,6 +1780,30 @@
         "breaksInvariant": "Incident response leaves a safe terminal action for every live liability."
       },
       {
+        "id": "synarc-admission-terminality",
+        "description": "Child pause, role, and queue state compose with Arc transaction admission to determine whether committed treasury or agent liabilities can terminate safely.",
+        "dispatchers": [
+          "executeWithdrawal",
+          "cancelWithdrawal",
+          "pause",
+          "setGovernor",
+          "setAgent"
+        ],
+        "levers": [
+          "authorized actor",
+          "pause state",
+          "role rotation",
+          "Arc admission state"
+        ],
+        "crossContractSlots": [
+          "queuedWithdrawals",
+          "paused",
+          "governor",
+          "agentAddress"
+        ],
+        "breaksInvariant": "No unprivileged child transition can remove every safe liability exit while committed value or a competing withdrawal path remains."
+      },
+      {
         "id": "synarc-source-deployment-boundary",
         "description": "Repository logic and deployed runtime identity must remain distinct per address.",
         "dispatchers": [
@@ -941,6 +1822,119 @@
           "source identity"
         ],
         "breaksInvariant": "No deployment-specific finding is promoted from divergent source."
+      },
+      {
+        "id": "ARC-DOWN-C01",
+        "description": "Arc integration path: caller attribution -> batch dispatch -> callback -> authorization or accounting",
+        "dispatchers": [],
+        "levers": [
+          "downstream entry point",
+          "Arc interface",
+          "post-callback state"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "The authenticated actor and charged actor remain intentionally identical or explicitly separated.",
+        "stages": [
+          "caller attribution",
+          "batch dispatch",
+          "callback",
+          "authorization or accounting"
+        ],
+        "requiredEvidence": [
+          "downstream entry point",
+          "Arc interface",
+          "post-callback state"
+        ]
+      },
+      {
+        "id": "ARC-DOWN-C02",
+        "description": "Arc integration path: value representation -> restriction layer -> downstream settlement",
+        "dispatchers": [],
+        "levers": [
+          "all value routes",
+          "Arc runtime enforcement",
+          "settlement invariant"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "No value route bypasses the restriction claimed by the product.",
+        "stages": [
+          "value representation",
+          "restriction layer",
+          "downstream settlement"
+        ],
+        "requiredEvidence": [
+          "all value routes",
+          "Arc runtime enforcement",
+          "settlement invariant"
+        ]
+      },
+      {
+        "id": "ARC-DOWN-C03",
+        "description": "Arc integration path: contract configuration -> runtime normalization -> time-sensitive downstream action",
+        "dispatchers": [],
+        "levers": [
+          "stored value",
+          "normalization path",
+          "downstream threshold"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "Economic safety uses the effective runtime domain.",
+        "stages": [
+          "contract configuration",
+          "runtime normalization",
+          "time-sensitive downstream action"
+        ],
+        "requiredEvidence": [
+          "stored value",
+          "normalization path",
+          "downstream threshold"
+        ]
+      },
+      {
+        "id": "ARC-DOWN-C04",
+        "description": "Arc integration path: precompile input -> runtime result -> decoder -> state mutation",
+        "dispatchers": [],
+        "levers": [
+          "activation identity",
+          "result semantics",
+          "mutation guard"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "Malformed, unavailable, or ambiguous results cannot commit trusted state.",
+        "stages": [
+          "precompile input",
+          "runtime result",
+          "decoder",
+          "state mutation"
+        ],
+        "requiredEvidence": [
+          "activation identity",
+          "result semantics",
+          "mutation guard"
+        ]
+      },
+      {
+        "id": "ARC-DOWN-C05",
+        "description": "Arc integration path: network genesis -> system proxy -> interface assumption -> product operation",
+        "dispatchers": [],
+        "levers": [
+          "genesis allocation",
+          "implementation identity",
+          "downstream dependency"
+        ],
+        "crossContractSlots": [],
+        "breaksInvariant": "The product binds to the intended system implementation and initialized state.",
+        "stages": [
+          "network genesis",
+          "system proxy",
+          "interface assumption",
+          "product operation"
+        ],
+        "requiredEvidence": [
+          "genesis allocation",
+          "implementation identity",
+          "downstream dependency"
+        ]
       }
     ],
     "ranking": {
@@ -956,6 +1950,217 @@
       }
     }
   },
+  "fixRegressionChecks": [
+    {
+      "issue": "Governance documentation/runtime drift",
+      "lesson": "Named governance standards and UI states are not evidence that the pinned custom governor enforces the same threshold, quorum, cancellation, and timelock rules.",
+      "attackerObjective": "Reach proposal creation, passage, or execution under weaker rules than operators and voters believe apply.",
+      "targets": [
+        "contracts/SynArcGovernor.sol",
+        "contracts/SynArcTreasury.sol",
+        "docs/02-governance.md"
+      ],
+      "probeIdeas": [
+        "Construct the exact proposal-state matrix from source and compare every documented precondition.",
+        "Exercise zero/low participation, arbitrary votingDuration, cancellation, and execution-delay boundaries."
+      ],
+      "falsifiesIf": [
+        "Pinned source and bound runtime enforce each documented quorum, proposal-threshold, and execution-control claim through exact guards."
+      ]
+    },
+    {
+      "issue": "Treasury owner and instant-recipient authority",
+      "lesson": "The no-admin-override statement cannot substitute for the source role graph or the recipient-sensitive withdrawal branch.",
+      "attackerObjective": "Acquire or misuse owner/governor/agent configuration so custody bypasses the intended delayed community path.",
+      "targets": [
+        "contracts/SynArcTreasury.sol",
+        "docs/03-treasury.md"
+      ],
+      "probeIdeas": [
+        "Enumerate owner-only and governor-or-owner transitions.",
+        "Test recipient changes around agentAddress and owner destinations."
+      ],
+      "falsifiesIf": [
+        "Every value-moving path is both source-guarded and consistent with the disclosed authority model for the bound runtime."
+      ]
+    },
+    {
+      "issue": "Treasury ledger, reservation, and synchronization conservation",
+      "lesson": "Actual token balance, spendable internal balance, and queued liabilities are distinct quantities and must not be collapsed during synchronization.",
+      "attackerObjective": "Cause reserved value to become spendable twice or strand an otherwise valid queued withdrawal.",
+      "targets": [
+        "contracts/SynArcTreasury.sol"
+      ],
+      "probeIdeas": [
+        "Interleave deposit, direct transfer, queue, syncBalance, cancel, and execute for both tokens.",
+        "Assert actual custody covers spendable balance plus every live reservation after each step."
+      ],
+      "falsifiesIf": [
+        "Per-token spendable balance plus queued liabilities equals or is bounded by actual custody for every ordering."
+      ]
+    },
+    {
+      "issue": "Crowdfund snapshot and surplus disposition",
+      "lesson": "Milestone budgets equalling goal does not by itself dispose of overfunding or prove that milestone voting represents final contributors.",
+      "attackerObjective": "Freeze milestone approval with an earlier contribution base or leave successful-campaign surplus without a claim path.",
+      "targets": [
+        "contracts/SynArcCrowdfund.sol",
+        "docs/03-treasury.md",
+        "docs/08-roadmap.md"
+      ],
+      "probeIdeas": [
+        "Interleave approval votes and late contributions.",
+        "Fuzz totalRaised above goal and exhaust all milestone withdrawals and refund paths."
+      ],
+      "falsifiesIf": [
+        "Every contributed unit has one terminal disposition and approval thresholds use the intended funding snapshot."
+      ]
+    },
+    {
+      "issue": "Agent arbitrary-target approval and low-level call regression",
+      "lesson": "A per-call amount ceiling is not a target allowlist, cumulative exposure bound, or approval cleanup guarantee.",
+      "attackerObjective": "Compose repeated authorized calls, persistent allowances, or target-controlled calldata into value movement beyond the intended operation.",
+      "targets": [
+        "contracts/SynArcAgent.sol"
+      ],
+      "probeIdeas": [
+        "Inspect allowance after successful and reverting campaign/strategy calls.",
+        "Repeat max-sized calls and vary target behavior while pause and executor changes occur."
+      ],
+      "falsifiesIf": [
+        "Target authorization, allowance cleanup, and cumulative policy prevent any exposure beyond the declared agent mandate."
+      ]
+    }
+  ],
+  "postMortemAttackPlaybook": [
+    {
+      "incident": "Governance documentation/runtime guard drift analogue",
+      "source": "docs/02-governance.md",
+      "attackLesson": "A familiar Governor or Timelock label must never stand in for the exact quorum, threshold, delay, cancellation, and execution guards in the deployed code.",
+      "waysToBreak": [
+        "minimal-participation passage",
+        "arbitrary voting duration",
+        "unexpected cancellation or execution state"
+      ],
+      "entryPoints": [
+        "propose",
+        "castVote",
+        "state",
+        "execute",
+        "cancel"
+      ],
+      "validImpactShape": "Unauthorized or materially weaker control over treasury-directed execution on a source-bound component."
+    },
+    {
+      "incident": "Reserved-liability reconciliation analogue",
+      "source": "contracts/SynArcTreasury.sol",
+      "attackLesson": "Synchronizing an internal ledger to gross custody can re-credit assets already reserved for a pending withdrawal unless liabilities remain explicit.",
+      "waysToBreak": [
+        "queue then direct-transfer then synchronize",
+        "queue then synchronize then cancel",
+        "mixed-token queue ordering"
+      ],
+      "entryPoints": [
+        "withdrawUSDC",
+        "withdrawEURC",
+        "withdraw",
+        "syncBalance",
+        "cancelWithdrawal",
+        "executeWithdrawal"
+      ],
+      "validImpactShape": "Double-spendable treasury accounting, failed mature withdrawal, or cross-user loss against otherwise honest token behavior."
+    },
+    {
+      "incident": "Hot-key arbitrary-target and durable-allowance analogue",
+      "source": "contracts/SynArcAgent.sol",
+      "attackLesson": "Amount caps constrain one call but do not constrain target trust, calldata semantics, repeated calls, or residual allowance.",
+      "waysToBreak": [
+        "repeat capped operations",
+        "leave allowance after partial consumption",
+        "invoke an unexpected strategy selector"
+      ],
+      "entryPoints": [
+        "fundCampaign",
+        "executeYieldStrategy",
+        "setExecutor",
+        "setMaxRebalanceAmount"
+      ],
+      "validImpactShape": "Value leaves the agent outside the community-approved strategy or remains pullable after the intended operation."
+    }
+  ],
+  "executableProbes": [
+    {
+      "name": "SynArc treasury owner-control characterization",
+      "command": [
+        "forge",
+        "test",
+        "--match-test",
+        "test_Profile_TreasuryOwnerControlsRemainExplicit",
+        "-vv"
+      ],
+      "reason": "Bind the documentation contradiction to an independently authored harness without treating privileged control itself as an exploit.",
+      "surfaces": [
+        "treasury-roles",
+        "withdrawal-lifecycle"
+      ],
+      "invariantKeywords": [
+        "owner",
+        "governor",
+        "agent",
+        "delay",
+        "pause"
+      ],
+      "targetFiles": [
+        "contracts/SynArcTreasury.sol"
+      ],
+      "claimIds": [
+        "SYNARC-KI-002"
+      ],
+      "expectedTests": [
+        "test_Profile_TreasuryOwnerControlsRemainExplicit"
+      ],
+      "assertionIds": [
+        "ARGUS_ASSERT_SYNARC_OWNER_GOVERNOR",
+        "ARGUS_ASSERT_SYNARC_OWNER_AGENT",
+        "ARGUS_ASSERT_SYNARC_OWNER_DELAY",
+        "ARGUS_ASSERT_SYNARC_OWNER_PAUSE"
+      ],
+      "proofPolarity": "diagnostic-only"
+    },
+    {
+      "name": "SynArc supported-token deposit conservation",
+      "command": [
+        "forge",
+        "test",
+        "--match-test",
+        "test_Profile_DirectDepositsTrackExactSupportedTokenAmounts",
+        "-vv"
+      ],
+      "reason": "Exercise exact ledger/custody equality for direct supported-token deposits before composing queue and synchronization probes.",
+      "surfaces": [
+        "treasury-accounting"
+      ],
+      "invariantKeywords": [
+        "custody",
+        "ledger",
+        "USDC",
+        "EURC"
+      ],
+      "targetFiles": [
+        "contracts/SynArcTreasury.sol"
+      ],
+      "expectedTests": [
+        "test_Profile_DirectDepositsTrackExactSupportedTokenAmounts"
+      ],
+      "assertionIds": [
+        "ARGUS_ASSERT_SYNARC_USDC_LEDGER",
+        "ARGUS_ASSERT_SYNARC_EURC_LEDGER",
+        "ARGUS_ASSERT_SYNARC_USDC_CUSTODY",
+        "ARGUS_ASSERT_SYNARC_EURC_CUSTODY"
+      ],
+      "proofPolarity": "failure-proves-violation"
+    }
+  ],
   "deployedVsRepo": {
     "chainId": 5042002,
     "blockNumber": 58292092,

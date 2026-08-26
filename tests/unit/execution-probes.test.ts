@@ -156,6 +156,8 @@ describe('invariant execution probes', () => {
         forgePath: '/tool/forge', forgeSha256: hash,
         compilerPath: '/tool/solc', compilerSha256: hash,
       },
+      harnessFiles: ['test/Synthetic.t.sol'],
+      foundryTestContracts: ['SyntheticTest'],
       createRunRoots: async () => {
         const root = await mkdtemp(join(tmpdir(), 'argus-probe-empty-run-'));
         const buildRoot = join(root, 'build');
@@ -178,6 +180,17 @@ describe('invariant execution probes', () => {
       expect(result).toMatchObject({ status: 'failed', failureKind: 'no-test-work' });
       expect(result?.reason).toContain('no invariant work executed');
       expect(backendRun).toHaveBeenCalled();
+
+      sandboxHarness.harnessFiles = [];
+      const unmatched = await runInvariantExecutionProbes(repo, 'evm', [target], profile, {
+        allowTargetExecution: true,
+        executionContext,
+        sandboxHarness,
+        accessPolicy: policy,
+      });
+      expect(unmatched.results).toEqual([]);
+      expect(unmatched.executionSkippedReason).toContain('sealed execution harness contains no exact test');
+      expect(backendRun).toHaveBeenCalledTimes(1);
     } finally {
       await executionContext.dispose();
     }

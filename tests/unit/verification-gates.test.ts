@@ -58,6 +58,23 @@ describe('verification gates', () => {
     expect(result?.attempts[0].evidence).toContain('file not loaded');
   });
 
+  it('fails source ranges whose end exceeds the sealed file or uses fractional lines', () => {
+    const content = `${finding().codeSnippet}\nsecond line`;
+    const outsideEnd = runStaticFindingChecks(
+      finding({ lines: [1, 3] }),
+      { fileContentMap: new Map([['Vault.sol', content]]) },
+      'trace',
+    );
+    const fractional = runStaticFindingChecks(
+      finding({ lines: [1, 1.5] }),
+      { fileContentMap: new Map([['Vault.sol', content]]) },
+      'trace',
+    );
+
+    expect(outsideEnd?.attempts[0].evidence).toContain('end line 3 is outside');
+    expect(fractional?.attempts[0].evidence).toContain('must use integer line numbers');
+  });
+
   it('fails medium+ findings without concrete exploit path or scenario', () => {
     const result = runStaticFindingChecks(
       finding({ hunterExploitPath: undefined, exploitScenario: [] }),
@@ -76,7 +93,7 @@ describe('verification gates', () => {
     });
     const result = runStaticFindingChecks(
       concrete,
-      { fileContentMap: new Map([['Vault.sol', concrete.codeSnippet]]) },
+      { fileContentMap: new Map([['Vault.sol', `${concrete.codeSnippet}\n\n\n\n`]]) },
       'trace',
     );
 

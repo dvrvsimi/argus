@@ -20,12 +20,22 @@ import { Command, Option } from 'commander';
 import { resolve } from 'path';
 import { stat } from 'fs/promises';
 import chalk from 'chalk';
-import { AUDIT_EFFORTS, buildAuditOptions, PROVIDER_NAMES } from './cli-options.js';
+import {
+  AUDIT_EFFORTS,
+  buildAuditOptions,
+  CONCRETE_PROVIDER_NAMES,
+  PROTOCOL_CONTEXT_MODES,
+  PROVIDER_NAMES,
+} from './cli-options.js';
 
 const program = new Command();
 
 function providerOption(flags: string, description: string): Option {
   return new Option(flags, description).choices([...PROVIDER_NAMES]);
+}
+
+function concreteProviderOption(flags: string, description: string): Option {
+  return new Option(flags, description).choices([...CONCRETE_PROVIDER_NAMES]);
 }
 
 program
@@ -47,20 +57,25 @@ program
   .addOption(new Option('-e, --effort <level>', 'Audit depth profile')
     .choices([...AUDIT_EFFORTS])
     .default('balanced'))
+  .addOption(new Option('--protocol-context-mode <mode>', 'Protocol-profile context delivery mode')
+    .choices([...PROTOCOL_CONTEXT_MODES])
+    .default('legacy-full'))
   .option('-m, --model <name>', 'Override the default model for all phases')
   .option('--recon-model <name>', 'Override the recon model')
   .option('--hunter-model <name>', 'Override the standard hunter model')
   .option('--hunter-adversarial-model <name>', 'Override the adversarial hunter model')
   .option('--meta-hunter-model <name>', 'Override the chain/path meta-hunter model')
   .option('--falsifier-model <name>', 'Override the falsifier model')
-  .option('--validator-model <name>', 'Override the validator model')
+  .option('--validator-model <name>', 'Deprecated alias of --falsifier-model')
   .addOption(providerOption('--recon-provider <name>', 'Override the provider for recon'))
   .addOption(providerOption('--hunter-provider <name>', 'Override the provider for standard hunters'))
   .addOption(providerOption('--meta-hunter-provider <name>', 'Override the provider for all meta-hunters'))
   .addOption(providerOption('--falsifier-provider <name>', 'Override the provider for falsification'))
-  .addOption(providerOption('--validator-provider <name>', 'Override the provider for validation'))
+  .addOption(providerOption('--validator-provider <name>', 'Deprecated alias of --falsifier-provider'))
   .option('--refusal-fallback', 'Allow one cross-provider retry after a policy refusal')
+  .addOption(concreteProviderOption('--refusal-fallback-provider <name>', 'Pin and preflight the provider used after a policy refusal or unsalvaged platform filter'))
   .option('--provider-fallback', 'Allow fallback from an explicitly selected provider')
+  .addOption(concreteProviderOption('--provider-fallback-provider <name>', 'Pin and preflight the provider used after other fallback-eligible failures'))
   .option('--provider-attempts <number>', 'Maximum physical attempts per provider for retryable failures')
   .option('--rpc-url <url>', 'Reserved PoC option; currently rejected because the PoC sandbox runner is unavailable')
   .option('--fork-block <number>', 'Reserved PoC option; currently rejected because the PoC sandbox runner is unavailable')

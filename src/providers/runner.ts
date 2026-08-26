@@ -44,6 +44,7 @@ import type {
   ProviderAttempt,
   ProviderCallOutcome,
   ProviderFailure,
+  ConcreteProviderName,
   ProviderName,
 } from './types.js';
 import {
@@ -61,8 +62,6 @@ import { getAttemptLedger } from './attempt-ledger.js';
 import { buildPromptManifest } from './prompt-manifest.js';
 import type { ModelRouter } from './router.js';
 import type { Tracer } from '../trace/tracer.js';
-
-type ConcreteProviderName = Exclude<ProviderName, 'auto'>;
 
 /**
  * Return of runForResult(): the typed outcome plus the terminal attempt's raw
@@ -184,7 +183,7 @@ export class ProviderCallRunner {
     // ANY tool effect, replaying the task against another provider could
     // double-apply side effects (roadmap §2.3).
     let nonIdempotentEffectsCommitted = false;
-    let refusalForwarded = false;
+    let policyDenialForwarded = false;
 
     const finish = (outcome: ProviderCallOutcome, result?: ModelCallResult, error?: Error): ProviderRunResult => {
       const ledger = getAttemptLedger();
@@ -375,12 +374,17 @@ export class ProviderCallRunner {
           };
           const refusalFallbackAllowed =
             config.refusalFallback === true &&
-            !refusalForwarded &&
+            !policyDenialForwarded &&
             !nonIdempotentEffectsCommitted;
           if (refusalFallbackAllowed) {
-            const next = this.selectFallback(intent, options, triedProviders);
+            const next = this.selectFallback(
+              intent,
+              options,
+              triedProviders,
+              config.refusalFallbackProvider,
+            );
             if (next) {
-              refusalForwarded = true;
+              policyDenialForwarded = true;
               attemptsOnCurrentProvider = 0;
               selection = { ...next, routeReason: `refusal-fallback:${next.routeReason}` };
               continue;
@@ -434,17 +438,35 @@ export class ProviderCallRunner {
         }
 
         // ── fallback-selected ──
-        const failureFallbackAllowed =
-          intent.providerMode === 'auto' || config.providerFallback === true;
+        const pinnedFilterFallback =
+          failure.kind === 'content_filter' && config.refusalFallbackProvider
+            ? config.refusalFallbackProvider
+            : config.providerFallbackProvider;
+        const policyFilterFallback =
+          failure.kind === 'content_filter' && config.refusalFallbackProvider !== undefined;
+        const failureFallbackAllowed = policyFilterFallback
+          ? config.refusalFallback === true && !policyDenialForwarded
+          : intent.providerMode === 'auto' || config.providerFallback === true;
         if (
           failure.fallbackEligible &&
           failureFallbackAllowed &&
           !nonIdempotentEffectsCommitted
         ) {
-          const next = this.selectFallback(intent, options, triedProviders);
+          const next = this.selectFallback(
+            intent,
+            options,
+            triedProviders,
+            pinnedFilterFallback,
+          );
           if (next) {
+            if (policyFilterFallback) policyDenialForwarded = true;
             attemptsOnCurrentProvider = 0;
-            selection = { ...next, routeReason: `fallback-after-${failure.kind}:${next.routeReason}` };
+            selection = {
+              ...next,
+              routeReason: policyFilterFallback
+                ? `content-filter-fallback:${next.routeReason}`
+                : `fallback-after-${failure.kind}:${next.routeReason}`,
+            };
             continue;
           }
         }
@@ -487,6 +509,36 @@ export class ProviderCallRunner {
         const contentFilter = contentFilterFailureFromResult(providerName, attemptModel, result);
         if (contentFilter) {
           attempts.push({ ...attemptBase, outcome: 'failed', failure: contentFilter });
+          const salvagedMultiTurnWork = result.numTurns > 1 || result.toolCalls.length > 0;
+          const pinnedFilterFallback =
+            config.refusalFallbackProvider ?? config.providerFallbackProvider;
+          const policyFilterFallback = config.refusalFallbackProvider !== undefined;
+          const filterFallbackAllowed = policyFilterFallback
+            ? config.refusalFallback === true && !policyDenialForwarded
+            : intent.providerMode === 'auto' || config.providerFallback === true;
+          if (
+            !salvagedMultiTurnWork &&
+            filterFallbackAllowed &&
+            !nonIdempotentEffectsCommitted
+          ) {
+            const next = this.selectFallback(
+              intent,
+              options,
+              triedProviders,
+              pinnedFilterFallback,
+            );
+            if (next) {
+              if (policyFilterFallback) policyDenialForwarded = true;
+              attemptsOnCurrentProvider = 0;
+              selection = {
+                ...next,
+                routeReason: policyFilterFallback
+                  ? `content-filter-fallback:${next.routeReason}`
+                  : `fallback-after-content_filter:${next.routeReason}`,
+              };
+              continue;
+            }
+          }
           return finish({ kind: 'failed', failure: contentFilter, attempts }, result);
         }
 
@@ -497,12 +549,17 @@ export class ProviderCallRunner {
           attempts.push({ ...attemptBase, outcome: 'refused', failure: refusal });
           const refusalFallbackAllowed =
             config.refusalFallback === true &&
-            !refusalForwarded &&
+            !policyDenialForwarded &&
             !nonIdempotentEffectsCommitted;
           if (refusalFallbackAllowed) {
-            const next = this.selectFallback(intent, options, triedProviders);
+            const next = this.selectFallback(
+              intent,
+              options,
+              triedProviders,
+              config.refusalFallbackProvider,
+            );
             if (next) {
-              refusalForwarded = true;
+              policyDenialForwarded = true;
               attemptsOnCurrentProvider = 0;
               selection = { ...next, routeReason: `refusal-fallback:${next.routeReason}` };
               continue;
@@ -596,6 +653,7 @@ export class ProviderCallRunner {
             intent,
             options,
             new Set([intent.requestedProvider]),
+            config.providerFallbackProvider,
           );
           if (alternate) {
             return {
@@ -617,7 +675,12 @@ export class ProviderCallRunner {
         provider = this.router.getProviderForRole(intent.role);
       } catch (err) {
         if (intent.providerMode === 'auto' || config.providerFallback === true) {
-          const alternate = this.selectFallback(intent, options, new Set([configured]));
+          const alternate = this.selectFallback(
+            intent,
+            options,
+            new Set([configured]),
+            config.providerFallbackProvider,
+          );
           if (alternate) {
             return {
               ...alternate,
@@ -646,7 +709,12 @@ export class ProviderCallRunner {
       const fallbackAllowed =
         intent.providerMode === 'auto' || config.providerFallback === true;
       if (fallbackAllowed) {
-        const alternate = this.selectFallback(intent, options, new Set([provider.name]));
+        const alternate = this.selectFallback(
+          intent,
+          options,
+          new Set([provider.name]),
+          config.providerFallbackProvider,
+        );
         if (alternate) {
           return {
             ...alternate,
@@ -668,6 +736,7 @@ export class ProviderCallRunner {
           intent,
           options,
           new Set([provider.name]),
+          config.providerFallbackProvider,
         );
         if (alternate) {
           return {
@@ -696,8 +765,11 @@ export class ProviderCallRunner {
     intent: CallIntent,
     options: ModelCallOptions,
     triedProviders: Set<string>,
+    exactProvider?: ConcreteProviderName,
   ): RouteSelection | null {
-    const names = [...this.extraProviders.keys(), ...this.router.listProviders()];
+    const names = exactProvider
+      ? [exactProvider]
+      : [...this.extraProviders.keys(), ...this.router.listProviders()];
     const candidates: ModelProvider[] = [];
     for (const name of names) {
       if (triedProviders.has(name)) continue;
@@ -731,7 +803,11 @@ export class ProviderCallRunner {
       ? (intent.requestedModel ?? options.model)
       : (intent.fallbackModels?.[provider.name as ConcreteProviderName] ??
         provider.defaultModelForRole?.(intent.role) ?? options.model);
-    return { provider, model, routeReason: 'fallback-candidate' };
+    return {
+      provider,
+      model,
+      routeReason: exactProvider ? `pinned-fallback:${exactProvider}` : 'fallback-candidate',
+    };
   }
 
   private requirementFailure(

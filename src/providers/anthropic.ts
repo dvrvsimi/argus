@@ -597,15 +597,26 @@ export class AnthropicProvider implements ModelProvider {
               if (message.usage) {
                 // Surface cache tokens if the agent SDK ever populates them.
                 // Today this is usually undefined for OAuth-flow calls but
-                // the field is reserved in the result shape.
+                // the field is reserved in the result shape. Normalize the
+                // shared provider contract so input_tokens is total prompt
+                // input and the cache counters remain subsets.
+                const cacheCreationInputTokens =
+                  typeof message.usage.cache_creation_input_tokens === 'number'
+                    ? message.usage.cache_creation_input_tokens
+                    : 0;
+                const cacheReadInputTokens =
+                  typeof message.usage.cache_read_input_tokens === 'number'
+                    ? message.usage.cache_read_input_tokens
+                    : 0;
                 usage = {
-                  input_tokens: message.usage.input_tokens ?? 0,
+                  input_tokens: (message.usage.input_tokens ?? 0) +
+                    cacheCreationInputTokens + cacheReadInputTokens,
                   output_tokens: message.usage.output_tokens ?? 0,
-                  ...(typeof message.usage.cache_creation_input_tokens === 'number'
-                    ? { cache_creation_input_tokens: message.usage.cache_creation_input_tokens }
+                  ...(cacheCreationInputTokens > 0
+                    ? { cache_creation_input_tokens: cacheCreationInputTokens }
                     : {}),
-                  ...(typeof message.usage.cache_read_input_tokens === 'number'
-                    ? { cache_read_input_tokens: message.usage.cache_read_input_tokens }
+                  ...(cacheReadInputTokens > 0
+                    ? { cache_read_input_tokens: cacheReadInputTokens }
                     : {}),
                 };
               }

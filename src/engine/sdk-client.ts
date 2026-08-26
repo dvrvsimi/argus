@@ -31,6 +31,7 @@ import {
   type ModelCallOptions,
   type ModelCallResult,
   type ProviderRole,
+  type ConcreteProviderName,
   type ProviderName,
   type ProviderRunResult,
   type EffortLevel,
@@ -296,7 +297,18 @@ export function resolveModelForRole(role: ModelRole): string {
   }
 
   const router = getRouter();
-  const provider = router.getProviderForRole(modelRoleToProviderRole(role)).name;
+  const provider = router.getProviderForRole(modelRoleToProviderRole(role)).name as ConcreteProviderName;
+  return resolveModelForProvider(role, provider);
+}
+
+/** Resolve the model that a specific provider would receive for this role. */
+export function resolveModelForProvider(
+  role: ModelRole,
+  provider: ConcreteProviderName,
+): string {
+  const override = getModelOverride(role);
+  if (override) return override;
+
   if (provider === 'codex') {
     return pickSupportedCodexModel(role);
   }
@@ -662,9 +674,9 @@ function buildCallIntent(
         : {}),
       ...(hasCustomTools ? { customTools: true } : {}),
       ...(hasMcpServers ? { mcpServers: true } : {}),
-      ...(options.cwd && process.env.ARGUS_CODEX_NATIVE_MODE === 'true'
-        ? { nativeFileInspection: true }
-        : {}),
+      // ARGUS_CODEX_NATIVE_MODE is a Codex transport choice, not a portable
+      // requirement on the logical call. Cross-provider recovery still uses
+      // the same scoped cwd/access policy through brokered provider tools.
       // Normal pipeline effort is best-effort. The runner still records the
       // requested and provider-effective values (including effective=null),
       // but a model such as Claude Haiku must not fail recon merely because

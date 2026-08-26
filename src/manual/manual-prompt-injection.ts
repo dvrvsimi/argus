@@ -3,12 +3,6 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 
 import { buildConfig, type HunterType } from '../agents/hunters.js';
-import {
-  evaluateProtocolOverlayActivation,
-  loadProtocolOverlay,
-  renderProtocolOverlayForRole,
-  type ProtocolOverlayActivationInput,
-} from '../context/protocol-overlay.js';
 import type { ChainType } from '../types/index.js';
 import { buildPromptManifest, type PromptManifest } from '../providers/prompt-manifest.js';
 
@@ -47,10 +41,6 @@ export interface ManualPromptInjectionRequest {
   sourceBundleIdentity: string;
   role: ManualPromptRole;
   components: ManualPromptComponent[];
-  overlay?: {
-    id: string;
-    activation: ProtocolOverlayActivationInput;
-  };
 }
 
 export interface ManualPromptPacket {
@@ -64,7 +54,6 @@ export interface ManualPromptPacket {
   userPrompt: string;
   promptManifest: PromptManifest;
   sourceBundleIdentity: string;
-  overlayId?: string;
 }
 
 function promptRoot(): string {
@@ -144,16 +133,6 @@ export async function buildManualPromptPacket(
   ]);
   const systemPrompt = `${research.content.trim()}\n\n${rolePrompt.content}`;
 
-  let overlayText = '';
-  let overlayId: string | undefined;
-  if (request.overlay) {
-    const overlay = await loadProtocolOverlay(request.overlay.id);
-    const activation = evaluateProtocolOverlayActivation(overlay, request.overlay.activation);
-    if (!activation.active) throw new Error(`protocol overlay activation rejected: ${activation.reason}`);
-    overlayText = renderProtocolOverlayForRole(overlay, roleName);
-    overlayId = overlay.id;
-  }
-
   const componentPayload = components.map((component) => ({
     kind: component.kind,
     name: component.name,
@@ -168,7 +147,6 @@ export async function buildManualPromptPacket(
       sourceBundleIdentity: request.sourceBundleIdentity,
       proofBoundary: 'Model reasoning is static support; executable confirmation requires separate bound evidence.',
       components: componentPayload,
-      downstreamOverlay: overlayText.length > 0 ? JSON.parse(overlayText) : undefined,
     }),
   ].join('\n');
   const declaredComponents: Record<string, string> = {
@@ -177,7 +155,6 @@ export async function buildManualPromptPacket(
     source_bundle_identity: request.sourceBundleIdentity,
   };
   for (const component of components) declaredComponents[`current_run:${component.name}`] = component.content;
-  if (overlayText) declaredComponents.protocol_overlay = overlayText;
   const promptManifest = buildPromptManifest({
     systemPrompt,
     prompt: userPrompt,
@@ -194,7 +171,5 @@ export async function buildManualPromptPacket(
     userPrompt,
     promptManifest,
     sourceBundleIdentity: request.sourceBundleIdentity,
-    overlayId,
   };
 }
-

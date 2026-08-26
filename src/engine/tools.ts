@@ -233,7 +233,7 @@ const CandidateSchemaShape = {
     expectation: z.enum(['present', 'absent', 'equals', 'read', 'write']),
     expectedValue: z.string().optional(),
     snippet: z.string().optional(),
-  })).optional().describe('Machine-checkable source facts. Required for promotion in a scoped audit.'),
+  })).optional().describe('Machine-checkable source facts passed to falsification as supporting or disconfirming evidence.'),
 } as const;
 
 export const CandidateSchema = z.object(CandidateSchemaShape);

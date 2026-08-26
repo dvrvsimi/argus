@@ -705,15 +705,30 @@ describe('Kimi provider transport', () => {
       supportsStructuredOutput: () => true, supportsCustomTools: () => true,
       isAvailable: () => true, call: async () => partial,
     };
-    const router = new ModelRouter({ defaultProvider: 'kimi', maxAttemptsPerProvider: 1 });
+    const fallbackCall = vi.fn(async () => optionsResult());
+    const fallback: ModelProvider = {
+      name: 'codex', supportsModel: (model) => model === 'gpt-test',
+      supportsEffort: () => true, supportsBuiltInTools: () => true,
+      supportsStructuredOutput: () => true, supportsCustomTools: () => true,
+      isAvailable: () => true, call: fallbackCall,
+    };
+    const router = new ModelRouter({
+      defaultProvider: 'kimi',
+      refusalFallbackProvider: 'codex',
+      maxAttemptsPerProvider: 1,
+    });
     router.register(mock);
+    router.register(fallback);
     const intent: CallIntent = {
       role: 'hunter', providerMode: 'strict', requestedProvider: 'kimi',
-      requestedModel: 'kimi-k3', modelSource: 'explicit', requirements: {}, sideEffectClass: 'none',
+      requestedModel: 'kimi-k3', modelSource: 'role-default',
+      fallbackModels: { codex: 'gpt-test' },
+      requirements: {}, sideEffectClass: 'none',
     };
     const run = await new ProviderCallRunner(router).runForResult(intent, options());
     expect(run.outcome).toMatchObject({ kind: 'failed', failure: { kind: 'content_filter' } });
     expect(run.result).toBe(partial);
+    expect(fallbackCall).not.toHaveBeenCalled();
   });
 
   it('records a later transient interruption as degraded partial work without replay', async () => {
@@ -779,6 +794,48 @@ describe('Kimi provider transport', () => {
     expect(run.outcome.kind).toBe('completed');
     expect(run.outcome.attempts.map((attempt) => attempt.provider)).toEqual(['kimi', 'anthropic']);
     expect(fallbackCall).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes a first-turn filter only to the pinned refusal fallback provider', async () => {
+    const { client } = streamingClient([stream([
+      { choices: [{ delta: {}, finish_reason: 'content_filter' }] },
+    ])]);
+    const primary = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const unpinnedCall = vi.fn(async () => ({ ...optionsResult(), text: 'wrong fallback' }));
+    const pinnedCall = vi.fn(async () => ({ ...optionsResult(), text: 'pinned fallback' }));
+    const unpinned: ModelProvider = {
+      name: 'anthropic', supportsModel: (model) => model === 'claude-test',
+      supportsEffort: () => true, supportsBuiltInTools: () => true,
+      supportsStructuredOutput: () => true, supportsCustomTools: () => true,
+      isAvailable: () => true, call: unpinnedCall,
+    };
+    const pinned: ModelProvider = {
+      name: 'codex', supportsModel: (model) => model === 'gpt-test',
+      supportsEffort: () => true, supportsBuiltInTools: () => true,
+      supportsStructuredOutput: () => true, supportsCustomTools: () => true,
+      isAvailable: () => true, call: pinnedCall,
+    };
+    const router = new ModelRouter({
+      defaultProvider: 'kimi',
+      refusalFallbackProvider: 'codex',
+      providerFallback: true,
+      maxAttemptsPerProvider: 1,
+    });
+    router.register(primary);
+    router.register(unpinned);
+    router.register(pinned);
+    const intent: CallIntent = {
+      role: 'hunter', providerMode: 'strict', requestedProvider: 'kimi',
+      requestedModel: 'kimi-k3', modelSource: 'role-default',
+      fallbackModels: { anthropic: 'claude-test', codex: 'gpt-test' },
+      requirements: {}, sideEffectClass: 'none',
+    };
+    const run = await new ProviderCallRunner(router).runForResult(intent, options());
+    expect(run.outcome.kind).toBe('completed');
+    expect(run.outcome.attempts.map((attempt) => attempt.provider)).toEqual(['kimi', 'codex']);
+    expect(run.outcome.attempts[1].routeReason).toContain('content-filter-fallback');
+    expect(pinnedCall).toHaveBeenCalledTimes(1);
+    expect(unpinnedCall).not.toHaveBeenCalled();
   });
 });
 

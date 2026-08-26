@@ -15,6 +15,7 @@ import type {
   CallIntent,
   ProviderCallOutcome,
   ProviderFailureKind,
+  RouterConfig,
 } from './types.js';
 import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
 import type { PromptManifest } from './prompt-manifest.js';
@@ -105,6 +106,16 @@ export interface ProviderExecutionBucket {
  * attempt on a DIFFERENT provider failed or was refused.
  */
 export interface ProviderExecutionSummary {
+  /** Content-free audit-scoped routing policy used for this run. */
+  routingPolicy?: {
+    defaultProvider: RouterConfig['defaultProvider'];
+    providerOverrides: NonNullable<RouterConfig['providerOverrides']>;
+    refusalFallback: boolean;
+    refusalFallbackProvider: RouterConfig['refusalFallbackProvider'] | null;
+    providerFallback: boolean;
+    providerFallbackProvider: RouterConfig['providerFallbackProvider'] | null;
+    maxAttemptsPerProvider: number;
+  };
   calls: number;
   attempts: number;
   /** Adapter-observable request/session boundaries nested under attempts. */
@@ -142,6 +153,7 @@ export interface ProviderExecutionSummary {
       provider: string;
       model: string;
       outcome: 'completed' | 'refused' | 'failed' | 'cancelled';
+      routeReason: string;
       terminationStage?: import('./outcomes.js').ProviderFailure['terminationStage'];
       requestIds: string[];
     }>;
@@ -194,6 +206,7 @@ function addAttemptToProviderBucket(
 /** Aggregate the audit-scoped ledger into the §2.5 providerExecution block. */
 export function summarizeAttemptLedger(
   ledger: Pick<AttemptLedger, 'getAll'> | null,
+  routerConfig?: RouterConfig,
 ): ProviderExecutionSummary {
   const summary: ProviderExecutionSummary = {
     calls: 0,
@@ -218,6 +231,17 @@ export function summarizeAttemptLedger(
     byPhase: {},
     failuresByKind: {},
     logicalCalls: [],
+    ...(routerConfig ? {
+      routingPolicy: {
+        defaultProvider: routerConfig.defaultProvider,
+        providerOverrides: { ...(routerConfig.providerOverrides ?? {}) },
+        refusalFallback: routerConfig.refusalFallback === true,
+        refusalFallbackProvider: routerConfig.refusalFallbackProvider ?? null,
+        providerFallback: routerConfig.providerFallback === true,
+        providerFallbackProvider: routerConfig.providerFallbackProvider ?? null,
+        maxAttemptsPerProvider: routerConfig.maxAttemptsPerProvider ?? 4,
+      },
+    } : {}),
   };
   if (!ledger) return summary;
 
@@ -234,6 +258,7 @@ export function summarizeAttemptLedger(
         provider: attempt.provider,
         model: attempt.model,
         outcome: attempt.outcome,
+        routeReason: attempt.routeReason,
         terminationStage: attempt.failure?.terminationStage,
         requestIds: (attempt.requests ?? []).map((request) => request.requestId),
       })),

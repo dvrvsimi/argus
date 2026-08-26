@@ -77,9 +77,20 @@ export interface CriticalFlow {
 }
 
 export interface SpecificCheckEntry {
+  /** Stable authored identifier used by routing and profile parity checks. */
+  id?: string;
+  title?: string;
   check: string;
   /** Optional subsystem label for surface-conditioned injection/prompting. */
   surface?: string;
+  /** Multi-surface form used when one check crosses protocol/runtime boundaries. */
+  surfaces?: string[];
+  /** Hunters that should receive this check in projected-context mode. */
+  hunters?: string[];
+  /** Evidence classes that must be present before the check can be resolved. */
+  requiredEvidence?: string[];
+  /** Concrete conditions that disconfirm the suspected integration failure. */
+  falsifiers?: string[];
   /** Optional evidence class of this check's primary backing material. */
   evidenceClass?: 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';
 }
@@ -110,6 +121,16 @@ type ProfileStringList = string[] | string;
 export interface ResearchReferenceEntry {
   title: string;
   source?: string;
+  /** Source authority/classification, not a claim that the prose is correct. */
+  sourceClass?: ProtocolClaimSource['kind'];
+  /** Exact repository revision represented by the source URL or acquisition. */
+  pinnedRevision?: string;
+  /** ISO acquisition date for the local research review. */
+  acquiredAt?: string;
+  /** Exact component/version/deployment boundary to which the reference applies. */
+  applicability?: string;
+  /** Confidence in provenance/applicability, never proof of the source's assertions. */
+  confidence?: 'high' | 'medium' | 'low';
   takeaway: string;
   offensiveUse: string;
 }
@@ -127,6 +148,7 @@ export interface ProtocolClaimSource {
   kind: 'audit-report' | 'release-changelog' | 'architecture-decision-record' |
     'security-advisory' | 'project-documentation' | 'source-code';
   reference: string;
+  additionalReferences?: string[];
   pinnedRevision?: string;
   release?: string;
   date?: string;
@@ -206,6 +228,8 @@ export interface HunterAssignmentEntry {
   /** Authored as string[] OR a single delimited string — coerce on read. */
   playbookInputs?: ProfileStringList;
   passes?: ProfileStringList;
+  /** Stable specific-check identifiers assigned to this hunter. */
+  checkIds?: ProfileStringList;
 }
 
 export interface ExecutableProbeEntry {

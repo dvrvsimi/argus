@@ -159,7 +159,10 @@ const PROVIDER_FAILURE_KIND_DEFAULTS: Record<
   context_length: { retryableSameProvider: false, fallbackEligible: false },
   capability_mismatch: { retryableSameProvider: false, fallbackEligible: false },
   schema_contract: { retryableSameProvider: false, fallbackEligible: false },
-  output_parse: { retryableSameProvider: false, fallbackEligible: false },
+  // A terminal structured-output mismatch has no accepted result. It is safe
+  // to route elsewhere for replay-safe calls; the runner still blocks replay
+  // after non-idempotent effects.
+  output_parse: { retryableSameProvider: false, fallbackEligible: true },
   tool_execution: { retryableSameProvider: false, fallbackEligible: false },
   nonzero_exit: { retryableSameProvider: false, fallbackEligible: true },
   provider_internal: { retryableSameProvider: false, fallbackEligible: true },

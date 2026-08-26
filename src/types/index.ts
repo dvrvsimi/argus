@@ -770,7 +770,7 @@ export interface ReasoningChain {
   /** Concrete code references that could disprove it. */
   evidence_against: string[];
   /** How this hypothesis was resolved. */
-  resolution: 'reported' | 'rejected_by_hunter' | 'rejected_by_falsifier';
+  resolution: 'under_assessment' | 'reported' | 'rejected_by_hunter' | 'rejected_by_falsifier';
   /** Why it was reported or rejected. */
   resolution_reason: string;
 }
@@ -1071,8 +1071,18 @@ export interface AuditContext {
   sourceCode: string;
   /** Recon profile. */
   profile: CodebaseProfile;
-  /** Full protocol match from knowledge base — fed byte-for-byte into buildPathHunterPreamble(). */
+  /** Full protocol match from knowledge base; projected mode routes a typed catalog derived from it. */
   protocolMatch: import('../context/protocol-context.js').ProtocolMatch | null;
+  /**
+   * Audit-scoped protocol projection state. This is current-run orchestration
+   * state only; it is never persisted as memory or injected wholesale.
+   */
+  protocolContextRouting?: {
+    mode: 'projected' | 'legacy-full';
+    catalog: import('../context/protocol-context-router.js').ProtocolContextCatalog;
+    tracker: import('../context/protocol-context-router.js').ProtocolContextRoutingTracker;
+    budgetEstimator: import('../context/prompt-budget.js').PromptBudgetEstimator;
+  };
   /** Runtime protocol signals inferred from loaded code and deployment-facing structure. */
   protocolRuntimeSignals?: string[];
   /** Generic surface/evidence classification for the currently loaded scope. */
@@ -1081,12 +1091,6 @@ export interface AuditContext {
   hunterSurfaceIntents?: Record<string, HunterSurfaceIntent>;
   /** Lightweight notes about asymmetric or missing regression coverage in loaded tests. */
   testGapHints?: string[];
-  /** @deprecated Historical material is never injected into audit prompts. */
-  huntMemoryContext?: string;
-  /** @deprecated Historical material is never injected into audit prompts. */
-  attackMemoryContext?: string;
-  /** @deprecated Historical material never changes routing, severity, or suppression. */
-  memoryPolicy?: MemoryPolicy;
   /** Vulnerability hypotheses from semantic detector (graph-traversal). */
   hypotheses?: import('../context/semantic-detector.js').VulnerabilityHypothesis[];
   /** State dependency analysis from context expander. */
@@ -1147,8 +1151,7 @@ export interface AuditContext {
   relationalAvailable?: boolean;
   /**
    * Snapshot of the relational pre-flight's stats — node/edge counts,
-   * per-extractor file breakdown, per-hunter token counts, memory-seed
-   * boost/suppress prefix counts. Surfaced so run-summary writers can
+   * per-extractor file breakdown, and per-hunter token counts. Surfaced so run-summary writers can
    * pick the metrics up without re-invoking the pipeline.
    */
   relationalStats?: {
@@ -1161,13 +1164,6 @@ export interface AuditContext {
     extractionMs: number;
     quality?: RelationalQualitySummary;
     perHunterTokens: Record<string, number>;
-    memorySeeds?: {
-      confirmedRecords: number;
-      suppressedRecords: number;
-      skippedRecords: number;
-      confirmedPrefixes: number;
-      suppressedPrefixes: number;
-    };
   };
   /**
    * Pre-computed slot-graph context (Tier 2 static analysis).

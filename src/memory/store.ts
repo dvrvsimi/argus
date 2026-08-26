@@ -959,18 +959,6 @@ export class MemoryStore {
     return { findings, lessons, hunterStats, contextStats };
   }
 
-  /**
-   * Return every memory finding record whose `target` matches the given
-   * audit target. Used by the relational map's memory-seed builder to
-   * lift PageRank seeds at locations the previous audit produced findings
-   * (confirmed → boost) or rejected (false_positive / disproved → suppress).
-   * Returns an empty list if the snapshot file doesn't exist yet.
-   */
-  async findingsForTarget(target: string): Promise<MemoryFindingRecord[]> {
-    const snapshot = await this.loadSnapshot();
-    return snapshot.findings.filter((f) => f.target === target);
-  }
-
   async retrieveForHunt(query: MemoryQuery): Promise<MemoryRetrieval> {
     if (!this.enabled) return this.cleanRoomRetrieval(query);
     const snapshot = await this.loadSnapshot();

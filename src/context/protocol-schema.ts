@@ -18,6 +18,7 @@
  * Protocol-agnostic: references no protocol name; validates every profile uniformly.
  */
 import { z } from 'zod';
+import { coerceStringArray } from '../utils/coerce.js';
 
 /** A field hand-authored as string[] OR a single delimited string. Accept both. */
 const stringList = z.union([z.string(), z.array(z.string())]);
@@ -87,8 +88,14 @@ const executableProbeSchema = z
 const specificCheckSchema = z.union([
   z.string(),
   z.object({
+    id: z.string().min(1).optional(),
+    title: z.string().min(1).optional(),
     check: z.string(),
     surface: z.string().optional(),
+    surfaces: z.array(z.string().min(1)).optional(),
+    hunters: z.array(z.string().min(1)).optional(),
+    requiredEvidence: z.array(z.string().min(1)).optional(),
+    falsifiers: z.array(z.string().min(1)).optional(),
     evidenceClass: z.enum(['implementation', 'abi', 'subgraph', 'config', 'docs', 'tests', 'audit-history']).optional(),
   }).passthrough(),
 ]);
@@ -99,6 +106,7 @@ const hunterAssignmentSchema = z.object({
   focus: z.string().min(1).optional(),
   playbookInputs: stringList.optional(),
   passes: stringList.optional(),
+  checkIds: stringList.optional(),
 }).passthrough().superRefine((assignment, ctx) => {
   if (!assignment.goal && !assignment.focus) {
     ctx.addIssue({
@@ -242,7 +250,33 @@ export const ProtocolEntrySchema = z
     hunterAssignments: z.array(hunterAssignmentSchema).optional(),
     compositeAttackProfile: compositeAttackProfileSchema.optional(),
   })
-  .passthrough();
+  .passthrough()
+  .superRefine((profile, ctx) => {
+    const checkIds = new Set<string>();
+    for (const [index, check] of (profile.specificChecks ?? []).entries()) {
+      if (typeof check === 'string' || !check.id) continue;
+      if (checkIds.has(check.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['specificChecks', index, 'id'],
+          message: 'duplicate specific-check id',
+        });
+      }
+      checkIds.add(check.id);
+    }
+    for (const [assignmentIndex, assignment] of (profile.hunterAssignments ?? []).entries()) {
+      const assignedIds = coerceStringArray(assignment.checkIds);
+      for (const [checkIndex, checkId] of assignedIds.entries()) {
+        if (!checkIds.has(checkId)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['hunterAssignments', assignmentIndex, 'checkIds', checkIndex],
+            message: 'references an unknown specific-check id',
+          });
+        }
+      }
+    }
+  });
 
 export interface ProfileValidationResult {
   ok: boolean;
