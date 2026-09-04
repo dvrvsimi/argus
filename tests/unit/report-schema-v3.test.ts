@@ -72,6 +72,7 @@ describe('audit report schema v3', () => {
     const coverage = deriveAuditCoverage({ findings: [pending] });
     const report = buildAuditReportV3({
       auditId: 'audit', target: '/tmp/target', timestamp: '2026-08-17T00:00:00.000Z',
+      protocolContextMode: 'legacy-full',
       scopeResolution: {
         source: 'synthetic', platform: 'unknown', explicit: true,
         declaration_kind: 'caller-globs', in_scope: ['src/Vault.sol'],
@@ -80,16 +81,30 @@ describe('audit report schema v3', () => {
       body: { summary: { findings: 1 }, findings: ['legacy-value'] },
     });
     expect(report.schemaVersion).toBe('3.0');
+    expect(report.protocolContextMode).toBe('legacy-full');
     expect(report.coverageStatus).toBe('partial');
     expect(report.scopeResolution?.explicit).toBe(true);
     expect(report.proofCeiling).toMatchObject({
-      level: 'static', confirmationGradeEvidence: false, basis: 'normalized-proof-ledger',
+      level: 'none', confirmationGradeEvidence: false, basis: 'normalized-proof-ledger',
     });
     expect(report.findings[0].id).toBe('F-report');
     expect(report.proofLedger[0]).toMatchObject({
-      findingId: 'F-report', technicalStatus: 'candidate', proofLevel: 'static',
+      findingId: 'F-report', technicalStatus: 'candidate', proofLevel: 'none',
     });
     expect(report.proofLedger[0].attempts).toHaveLength(1);
+  });
+
+  it('does not count terminal negative findings as unresolved reportability coverage', () => {
+    const negative = finalizeFalsificationOutcome(finding(), {
+      finding_id: 'F-report', trace_id: 'trace', survived: false,
+      status: 'disproved', proofLevel: 'static', attempts: [],
+      reportabilityBlocker: 'The asserted path is blocked in the bound source.',
+    });
+
+    const coverage = deriveAuditCoverage({ findings: [negative] });
+
+    expect(coverage.findings.needsContext).toBe(0);
+    expect(coverage.gaps.map((gap) => gap.code)).not.toContain('finding-context-unresolved');
   });
 
   it('rejects invalid persisted report envelopes and scope metadata at runtime', () => {
@@ -114,6 +129,57 @@ describe('audit report schema v3', () => {
     expect(coverage.gaps.find((gap) => gap.code === 'invariant-probe-not-run')?.count).toBe(1);
     expect(coverage.gaps.find((gap) => gap.code === 'repository-execution-not-run')?.count).toBe(1);
     expect(coverage.status).toBe('partial');
+  });
+
+  it('does not call planner-runnable probes executable when the sealed harness admitted none', () => {
+    const plan = probePlan('probe-unbound');
+    const coverage = deriveAuditCoverage({
+      findings: [],
+      invariantProbePlans: [plan],
+      admittedInvariantProbePlanIds: [],
+      invariantProbeExecutionSkippedReason: 'sealed harness admitted no exact probe',
+    });
+
+    expect(coverage.invariantProbes).toMatchObject({ planned: 1, executable: 0, executed: 0 });
+    expect(coverage.gaps.find((gap) => gap.code === 'invariant-probe-not-run')).toMatchObject({
+      count: 1,
+      detail: 'sealed harness admitted no exact probe',
+    });
+  });
+
+  it('treats an attempted slot-graph extraction failure as blocking coverage loss', () => {
+    const coverage = deriveAuditCoverage({
+      findings: [],
+      slotGraphFailureReason: 'extractor-failed',
+    });
+
+    expect(coverage.status).toBe('degraded');
+    expect(coverage.gaps.find((gap) => gap.code === 'slot-graph-extraction-failed')).toMatchObject({
+      phase: 'verification',
+      blocking: true,
+      count: 1,
+    });
+  });
+
+  it('reports file-bound profile units filtered by an explicit scope', () => {
+    const coverage = deriveAuditCoverage({
+      findings: [],
+      protocolContextScope: {
+        schemaVersion: 1,
+        explicitlyScoped: true,
+        allowedFiles: ['src/Vault.sol'],
+        fileBoundProviderUnits: 3,
+        inScopeProviderUnits: 1,
+        excludedFromProvider: 2,
+        excludedUnitIds: ['search-area:2', 'specific-check:OFFCHAIN'],
+      },
+    });
+
+    expect(coverage.protocolScope?.excludedFromProvider).toBe(2);
+    expect(coverage.gaps.find((gap) => gap.code === 'protocol-context-scope-filtered')).toMatchObject({
+      blocking: false,
+      count: 2,
+    });
   });
 
   it('treats a skipped repository probe as no audit work', () => {
@@ -156,10 +222,12 @@ describe('audit report schema v3', () => {
     legacy.proofLevel = 'deterministic';
     const report = buildAuditReportV3({
       auditId: 'audit', target: '/tmp/target', timestamp: '2026-08-17T00:00:00.000Z',
+      protocolContextMode: 'projected',
       scopeResolution: null, coverage: deriveAuditCoverage({ findings: [legacy] }),
       findings: [legacy], body: {},
     });
     expect(report.proofCeiling.level).toBe('static');
+    expect(report.protocolContextMode).toBe('projected');
     expect(report.proofLedger[0]).toMatchObject({
       technicalStatus: 'candidate',
       proofLevel: 'static',

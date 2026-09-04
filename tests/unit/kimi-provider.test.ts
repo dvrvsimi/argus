@@ -235,7 +235,14 @@ describe('Kimi error, effort, cost, and loop guards', () => {
     expect(isKimiRetryable(classifyKimiError({ status: 429, message: 'rate limit' }))).toBe(true);
     expect(isKimiRetryable(classifyKimiError({ status: 503, message: 'unavailable' }))).toBe(true);
     expect(isKimiRetryable(classifyKimiError(new Error('Connection error.')))).toBe(true);
-    expect(isKimiRetryable(classifyKimiError(new Error('Request timed out.')))).toBe(true);
+    const timeout = classifyKimiError(new Error('Request timed out.'));
+    expect(timeout.kind).toBe('timeout');
+    expect(isKimiRetryable(timeout)).toBe(false);
+    expect(new KimiProvider().classifyError?.(timeout, 'k3')).toMatchObject({
+      kind: 'deadline_exceeded',
+      retryableSameProvider: false,
+      fallbackEligible: true,
+    });
   });
 
   it('classifies generic HTTP 400 responses as terminal invalid requests', () => {

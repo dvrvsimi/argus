@@ -80,6 +80,7 @@ export interface ResolvedScope {
  * before recon/model calls — never caught and downgraded to a fallback.
  */
 export class ScopeResolutionError extends Error {
+  readonly code = 'ARGUS_CONFIGURATION_ERROR';
   readonly declaration?: ScopeDeclaration;
   readonly diagnostics: ScopePatternDiagnostic[];
 
@@ -425,6 +426,27 @@ const CODE_FILE_EXTENSIONS = ['.sol', '.rs', '.vy'];
 /** True when a path is auditable contract source (vs docs/config evidence). */
 export function isPrimaryCodeFile(path: string): boolean {
   return CODE_FILE_EXTENSIONS.some((ext) => path.endsWith(ext));
+}
+
+/** Path segments that identify non-production source. These files may be
+ * useful evidence, but must not silently become primary audit material in a
+ * whole-repository audit merely because a hunter cited them. */
+const NON_PRODUCTION_SOURCE_SEGMENTS = new Set([
+  'test', 'tests', 'spec', 'specs',
+  'mock', 'mocks', 'fixture', 'fixtures',
+  'external', 'node_modules', 'lib', 'forge-std',
+  'build', 'artifacts', 'cache', 'cache_forge', 'dist', '.next', 'out',
+  'target', 'typechain', 'typechain-types',
+]);
+
+/** True when a source path is categorically evidence/non-production. */
+export function isCategoricallyNonProductionSourcePath(path: string): boolean {
+  const normalized = path.replace(/\\/g, '/');
+  if (isBuildArtifactOrDependencyPath(normalized)) return true;
+  return normalized
+    .split('/')
+    .filter(Boolean)
+    .some((segment) => NON_PRODUCTION_SOURCE_SEGMENTS.has(segment.toLowerCase()));
 }
 
 const ARTIFACT_OR_DEPENDENCY_SEGMENTS = new Set([

@@ -35,19 +35,34 @@ export interface SourceBundleIdentity {
   sha256: string;
   fileCount: number;
   totalBytes: number;
-  files: Array<{ path: string; sha256: string; bytes: number }>;
+  files: Array<{ path: string; corpusRole: SourceProvenance['corpusRole']; sha256: string; bytes: number }>;
 }
 
-/** Stable identity for the exact source corpus consumed by one audit arm. */
+/** Stable identity for every byte available to falsification in one audit. */
 export function buildSourceBundleIdentity(
-  files: ReadonlyArray<{ path: string; content: string }>,
+  primaryFiles: ReadonlyArray<{ path: string; content: string }>,
+  evidenceFiles: ReadonlyArray<{ path: string; content: string }> = [],
 ): SourceBundleIdentity {
-  const entries = files.map((file) => ({
-    path: file.path.replace(/\\/g, '/'),
-    sha256: hashFileContent(file.content),
-    bytes: Buffer.byteLength(file.content, 'utf8'),
-  })).sort((a, b) => a.path.localeCompare(b.path));
-  const canonical = entries.map((entry) => `${entry.path}\0${entry.sha256}\0${entry.bytes}`).join('\n');
+  const seen = new Set<string>();
+  const entries = ([
+    ...primaryFiles.map((file) => ({ file, corpusRole: 'primary' as const })),
+    ...evidenceFiles.map((file) => ({ file, corpusRole: 'evidence' as const })),
+  ]).map(({ file, corpusRole }) => {
+    const path = file.path.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (seen.has(path)) {
+      throw new Error(`Duplicate source path across audit corpora: ${path}`);
+    }
+    seen.add(path);
+    return {
+      path,
+      corpusRole,
+      sha256: hashFileContent(file.content),
+      bytes: Buffer.byteLength(file.content, 'utf8'),
+    };
+  }).sort((a, b) => a.path.localeCompare(b.path) || a.corpusRole.localeCompare(b.corpusRole));
+  const canonical = entries
+    .map((entry) => `${entry.corpusRole}\0${entry.path}\0${entry.sha256}\0${entry.bytes}`)
+    .join('\n');
   return {
     sha256: hashFileContent(canonical),
     fileCount: entries.length,

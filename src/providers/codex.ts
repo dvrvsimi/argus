@@ -1389,14 +1389,18 @@ export class CodexProvider implements ModelProvider {
       return result;
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
+      const failure = this.classifyError(err, options.model);
       if (spanId && tracer) {
         tracer.endSpan(spanId, {
           ...providerCorrelationAttributes(options),
+          provider: 'codex',
           error: errorMsg,
+          failure_kind: failure.kind,
+          timeout_occurred: failure.kind === 'deadline_exceeded' || failure.kind === 'startup_timeout',
         });
       }
       // Roadmap §2.1: thrown errors carry the typed classification.
-      throw attachProviderFailure(err, this.classifyError(err, options.model));
+      throw attachProviderFailure(err, failure);
     }
   }
 

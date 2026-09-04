@@ -45,6 +45,7 @@ import { buildRelationalContext } from './relational/rendering.js';
 import { type RankableHunter } from './relational-rank.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
 import type { SandboxedProcessInvoker } from '../static-analysis/slot-graph-loader.js';
+import { isAuditCancellation } from '../runtime/cancellation.js';
 
 export interface PipelineOptions {
   /** Absolute path to the repo root (for Slither cwd + cache key computation). */
@@ -178,6 +179,7 @@ export async function runRelationalPipeline(
         ? `overlay functions=${stats.functionsApplied} operations=${stats.operationsApplied} edges=${stats.edgesAdded} (${semantic.note})`
         : `not applied (${semantic.note})`;
     } catch (err) {
+      if (isAuditCancellation(err)) throw err;
       semanticNote = `error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
@@ -207,6 +209,7 @@ export async function runRelationalPipeline(
         merged.extractor = 'slither';
       }
     } catch (err) {
+      if (isAuditCancellation(err)) throw err;
       slitherNote = `error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }

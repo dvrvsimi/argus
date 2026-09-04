@@ -642,6 +642,24 @@ describe('evidence ledger: attempt recording per producer', () => {
     }));
     expect(passed.result.disposition).toBe('inconclusive');
   });
+
+  it('does not attach one file-bound probe as proof for multiple findings in that file', () => {
+    const first = finding({ id: 'F-first', file: 'Vault.sol', claimId: 'claim-first' });
+    const second = finding({ id: 'F-second', file: 'Vault.sol', claimId: 'claim-second' });
+    const fileBound = probe();
+    fileBound.plan.binding.findingIds = ['F-first'];
+    fileBound.plan.binding.targetFiles = ['Vault.sol'];
+
+    const firstRecord = invariantProbeAttemptRecord(first, fileBound);
+    const secondRecord = invariantProbeAttemptRecord(second, fileBound);
+
+    expect(firstRecord.result.disposition).toBe('proved');
+    expect(secondRecord.result.disposition).toBe('inconclusive');
+    expect(secondRecord.proofLevel).toBe('none');
+    if (secondRecord.result.disposition === 'inconclusive') {
+      expect(secondRecord.result.code).toBe('unbound-evidence');
+    }
+  });
 });
 
 describe('evidence ledger: reducer outcomes', () => {
@@ -661,7 +679,7 @@ describe('evidence ledger: reducer outcomes', () => {
     const derived = reduceFindingEvidence(f, attempts);
     expect(derived.technical).toBe('candidate');
     expect(derived.status).toBe('needs-poc');
-    expect(derived.proofLevel).toBe('static');
+    expect(derived.proofLevel).toBe('none');
     expect(derived.reportability).toBe('needs-context');
     expect(derived.survived).toBe(true);
     expect(derived.reportabilityBlocker).toContain('Executable proof');
@@ -1067,7 +1085,7 @@ describe('evidence ledger: compatibility adapter', () => {
 
     expect(out.falsification?.status).toBe('needs-poc');
     expect(out.proofStatus).toBe('needs-poc');
-    expect(out.proofLevel).toBe('static');
+    expect(out.proofLevel).toBe('none');
     expect(out.reportabilityBlocker).toBe('Executable proof required');
   });
 
@@ -1095,6 +1113,7 @@ describe('evidence ledger: artifact substance validation (C2)', () => {
       attemptId: hollow.id,
       code: 'invalid-artifact',
     });
+    expect(derived.proofLevel).not.toBe('poc');
   });
 
   it('rejects a fork-execution artifact without executionProof', () => {

@@ -395,7 +395,33 @@ export function enrichCandidatesWithInvariantLinks(
 ): CandidateV2[] {
   return candidates.map((candidate) => {
     const link = linkCandidateToInvariant(candidate, targets);
+    const authoredLiveTarget = candidate.invariantTargetId
+      ? targets.find((target) => target.id === candidate.invariantTargetId)
+      : undefined;
     if (!link.target) {
+      return {
+        ...candidate,
+        invariantScore: link.score,
+        lifecycleStage: link.lifecycleStage,
+        nextAction: link.nextAction,
+      };
+    }
+    // An invariant id and its rendered property are one canonical identity.
+    // Never retain an authored/live id while copying text from a different
+    // semantic rematch: that poisoned claim fingerprints and duplicate gates.
+    if (authoredLiveTarget) {
+      return {
+        ...candidate,
+        invariantTargetId: authoredLiveTarget.id,
+        invariantTarget: authoredLiveTarget.property,
+        invariantScore: link.score,
+        lifecycleStage: link.lifecycleStage,
+        nextAction: link.nextAction,
+      };
+    }
+    // Preserve an unknown model-authored pair as provenance. A live rematch
+    // may guide lifecycle scoring, but cannot silently rewrite half the pair.
+    if (candidate.invariantTargetId) {
       return {
         ...candidate,
         invariantScore: link.score,
@@ -405,7 +431,7 @@ export function enrichCandidatesWithInvariantLinks(
     }
     return {
       ...candidate,
-      invariantTargetId: candidate.invariantTargetId ?? link.target.id,
+      invariantTargetId: link.target.id,
       invariantTarget: link.target.property,
       invariantScore: link.score,
       lifecycleStage: link.lifecycleStage,
@@ -434,6 +460,7 @@ export function reannotateClaimRepresentatives(
   targets: InvariantTarget[],
 ): void {
   const liveTargetIds = new Set(targets.map((target) => target.id));
+  const liveTargets = new Map(targets.map((target) => [target.id, target]));
   for (const claim of claims) {
     const candidate = claim.candidate;
     const link = linkCandidateToInvariant(candidate, targets);
@@ -441,7 +468,8 @@ export function reannotateClaimRepresentatives(
     candidate.lifecycleStage = link.lifecycleStage;
     candidate.nextAction = link.nextAction;
     if (candidate.invariantTargetId && liveTargetIds.has(candidate.invariantTargetId)) {
-      continue; // live reference — keep it
+      candidate.invariantTarget = liveTargets.get(candidate.invariantTargetId)!.property;
+      continue; // live reference — keep the canonical pair
     }
     if (link.target) {
       candidate.invariantTargetId = link.target.id;

@@ -28,6 +28,7 @@ import type {
   TargetSandboxRequest,
   TargetSandboxResult,
 } from '../inspection/target-sandbox.js';
+import { combineAbortSignals, throwIfAuditCancelled } from '../runtime/cancellation.js';
 
 export type TargetRunner = 'foundry' | 'slither' | 'cargo' | 'npm' | 'anchor';
 
@@ -57,6 +58,8 @@ export interface TargetExecutionContext extends AsyncDisposable {
 
 export interface TargetExecutionContextOptions {
   sandboxBackend?: TargetSandboxBackend;
+  /** Audit-wide cancellation merged with every individual sandbox request. */
+  signal?: AbortSignal;
 }
 
 export class TargetSandboxUnavailableError extends Error {
@@ -176,10 +179,22 @@ export async function createTargetExecutionContext(
         throw new Error('TargetExecutionContext is disposed; refusing target execution');
       }
       if (!options.sandboxBackend) throw new TargetSandboxUnavailableError();
+      const signal = combineAbortSignals(options.signal, request.signal);
+      throwIfAuditCancelled(signal);
       const env = request.env ?? (request.runner === 'synthetic'
         ? sanitizedTargetEnvFor('npm', {}, source, homeDir)
         : context.envFor(request.runner));
-      return options.sandboxBackend.run({ ...request, env });
+      let result: TargetSandboxResult;
+      try {
+        result = await options.sandboxBackend.run({ ...request, env, signal });
+      } catch (error) {
+        // Normalize backend AbortError/DOMException failures into the audit's
+        // typed cancellation so optional analyzer catches cannot downgrade it.
+        throwIfAuditCancelled(signal);
+        throw error;
+      }
+      throwIfAuditCancelled(signal);
+      return result;
     },
 
     redact(text) {

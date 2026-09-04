@@ -247,6 +247,7 @@ describe('deterministic pipeline contract: scope to report', () => {
     expect(coverage.status).toBe('complete');
     const jsonReport = buildAuditReportV3({
       auditId: 'pipeline-contract', target: repo, timestamp: '2026-08-17T00:00:00.000Z',
+      protocolContextMode: 'legacy-full',
       scopeResolution: {
         source: scope.declaration.source,
         platform: scope.declaration.platform,

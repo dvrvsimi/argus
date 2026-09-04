@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -26,6 +26,16 @@ async function makeRepo(files: Record<string, string>): Promise<string> {
   return root;
 }
 
+function readerForRepo(root: string) {
+  return async (path: string, maxBytes: number) => {
+    const content = await readFile(join(root, path), 'utf8');
+    const bytes = Buffer.byteLength(content, 'utf8');
+    return bytes > maxBytes
+      ? { ok: false as const, reason: 'too-large' }
+      : { ok: true as const, content, bytes };
+  };
+}
+
 function emptyGraph(overrides: Partial<CallGraph> = {}): CallGraph {
   return { edges: [], stateAccesses: [], functions: [], guards: [], ...overrides };
 }
@@ -50,7 +60,7 @@ describe('expandContext materialization and bounds', () => {
     const result = await expandContext(
       [selected],
       ['src/A.sol', 'src/Commented.sol', 'manual-run/Injected.sol'],
-      repo,
+      readerForRepo(repo),
       emptyGraph(),
       'evm',
     );
@@ -68,7 +78,7 @@ describe('expandContext materialization and bounds', () => {
       'src/Large.sol': 'x'.repeat(65),
     });
     const result = await expandContext(
-      [selected], ['src/A.sol', 'src/Large.sol'], repo, emptyGraph(), 'evm',
+      [selected], ['src/A.sol', 'src/Large.sol'], readerForRepo(repo), emptyGraph(), 'evm',
       { maxAdditionalChars: 1000, maxAdditionalFileBytes: 64 },
     );
     expect(result.additionalFiles).toEqual([]);
@@ -90,7 +100,7 @@ describe('expandContext materialization and bounds', () => {
     const bounded = await expandContext(
       [selected],
       ['src/A.sol', 'src/B.sol'],
-      repo,
+      readerForRepo(repo),
       emptyGraph(),
       'evm',
       { maxAdditionalChars: dependency.length - 1 },
@@ -102,7 +112,7 @@ describe('expandContext materialization and bounds', () => {
     const accepted = await expandContext(
       [selected],
       ['src/A.sol', 'src/B.sol'],
-      repo,
+      readerForRepo(repo),
       emptyGraph(),
       'evm',
       { maxAdditionalChars: dependency.length },
@@ -140,12 +150,12 @@ describe('expandContext materialization and bounds', () => {
     });
 
     const depthOne = await expandContext(
-      [selected], Object.keys(files), repo, graph, 'evm', { maxRing3Depth: 1 },
+      [selected], Object.keys(files), readerForRepo(repo), graph, 'evm', { maxRing3Depth: 1 },
     );
     expect(depthOne.additionalFiles.map((file) => file.path)).toEqual(['src/B.sol']);
 
     const depthTwo = await expandContext(
-      [selected], Object.keys(files), repo, graph, 'evm', { maxRing3Depth: 2 },
+      [selected], Object.keys(files), readerForRepo(repo), graph, 'evm', { maxRing3Depth: 2 },
     );
     expect(depthTwo.additionalFiles.map((file) => file.path)).toEqual(['src/B.sol', 'src/C.sol']);
   });
@@ -185,7 +195,7 @@ describe('expandContext materialization and bounds', () => {
     };
 
     const result = await expandContext(
-      [selected], Object.keys(contents), repo, extractCallGraph([selected, c]), 'evm',
+      [selected], Object.keys(contents), readerForRepo(repo), extractCallGraph([selected, c]), 'evm',
       { maxRing3Depth: 2 },
     );
     expect(result.additionalFiles.map((file) => [file.path, file.ring])).toEqual([

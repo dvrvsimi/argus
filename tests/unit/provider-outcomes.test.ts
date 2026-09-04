@@ -436,6 +436,65 @@ describe('ProviderCallRunner state machine', () => {
     expect(openaiCalls).toBe(0);
   });
 
+  it('treats output-budget exhaustion as a failed attempt and falls back', async () => {
+    const anthropic = mockProvider('anthropic', async () =>
+      okResult({ text: '{"candidates":[', stopReason: 'max_tokens' }),
+    );
+    const openai = mockProvider('openai', async () => okResult({ text: 'complete fallback' }));
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai],
+      { providerFallback: true, providerFallbackProvider: 'openai' },
+    ));
+
+    const run = await runner.runForResult(callIntent(), callOptions());
+
+    expect(run.outcome.kind).toBe('completed');
+    expect(run.result?.text).toBe('complete fallback');
+    expect(run.outcome.attempts).toHaveLength(2);
+    expect(run.outcome.attempts[0]).toMatchObject({
+      provider: 'anthropic',
+      outcome: 'failed',
+      failure: {
+        kind: 'output_parse',
+        rawStopReason: 'max_tokens',
+        terminationStage: 'after_partial_output',
+      },
+    });
+    expect(run.outcome.attempts[1].routeReason).toContain('fallback-after-output_parse');
+  });
+
+  it('does not replay output-budget exhaustion after non-idempotent tool effects', async () => {
+    const anthropic = mockProvider('anthropic', async () => okResult({
+      text: '{"candidates":[',
+      stopReason: 'max_tokens',
+      toolCalls: [{ toolName: 'report_finding', input: { id: 'f1' } }],
+    }));
+    let openaiCalls = 0;
+    const openai = mockProvider('openai', async () => {
+      openaiCalls += 1;
+      return okResult();
+    });
+    const runner = new ProviderCallRunner(makeRouter(
+      [anthropic, openai],
+      { providerFallback: true, providerFallbackProvider: 'openai' },
+    ));
+
+    const run = await runner.runForResult(
+      callIntent({ sideEffectClass: 'non-idempotent' }),
+      callOptions(),
+    );
+
+    expect(run.outcome.kind).toBe('failed');
+    expect(run.outcome.attempts).toHaveLength(1);
+    expect(run.outcome.attempts[0]).toMatchObject({
+      outcome: 'failed',
+      toolEffectsCommitted: true,
+      failure: { kind: 'output_parse' },
+    });
+    expect(run.result?.text).toBe('{"candidates":[');
+    expect(openaiCalls).toBe(0);
+  });
+
   it('providerFallback recovers when the explicitly requested provider is unregistered', async () => {
     const savedKey = process.env.ANTHROPIC_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
@@ -1066,7 +1125,14 @@ describe('attempt ledger', () => {
       refusalFallback: false,
       refusalFallbackProvider: null,
     });
-    expect(summary.logicalCalls[0].attempts[0].routeReason).toBe('explicit-provider');
+    expect(summary.logicalCalls[0].attempts[0]).toMatchObject({
+      routeReason: 'explicit-provider',
+      durationMs: expect.any(Number),
+    });
+    expect(summary.logicalCalls[1].attempts[0]).toMatchObject({
+      failureKind: 'invalid_request',
+      durationMs: expect.any(Number),
+    });
   });
 
   it('clearAttemptLedger detaches the ledger; runs without one do not throw', async () => {

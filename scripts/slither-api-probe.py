@@ -65,8 +65,9 @@ except ImportError as e:  # noqa: BLE001
 
 
 # Fixture engineered so EVERY shape the extractor consumes appears.
-# Pragma is ^0.8.26 because that's when `transient` keyword became
-# stable. solc-select must have a compatible solc active.
+# Pragma is ^0.8.26 so the assembly TSTORE/TLOAD surface remains compatible
+# with pinned 0.8.26 projects. Typed transient state variables require 0.8.28+
+# and are inserted conditionally below.
 FIXTURE = r"""
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.26;
@@ -92,7 +93,7 @@ contract Probe {
 
     address public owner;
     address public admin;
-    uint256 private transient _lock;
+    __ARGUS_TRANSIENT_DECLARATION__
     mapping(uint256 => Pos) private positions;
 
     uint256 internal constant LOCK_SLOT = 0xabc;
@@ -162,6 +163,26 @@ contract Probe {
     }
 }
 """
+
+
+def _solc_version_tuple(version: str) -> tuple[int, int, int]:
+    """Parse the numeric Solidity release prefix, ignoring build metadata."""
+    try:
+        parts = version.split("+", 1)[0].split(".")
+        numbers = [int(part) for part in parts[:3]]
+        numbers.extend([0] * (3 - len(numbers)))
+        return numbers[0], numbers[1], numbers[2]
+    except (TypeError, ValueError):
+        return (0, 0, 0)
+
+
+def _supports_typed_transient(version: str) -> bool:
+    return _solc_version_tuple(version) >= (0, 8, 28)
+
+
+def _fixture_for_solc(version: str) -> str:
+    declaration = "uint256 private transient _lock;" if _supports_typed_transient(version) else ""
+    return FIXTURE.replace("__ARGUS_TRANSIENT_DECLARATION__", declaration)
 
 
 @dataclass
@@ -242,11 +263,15 @@ def _run_probe(fixture_path: str) -> ProbeReport:
         )
 
     # ── 1. State-variable inventory ─────────────────────────────────────
+    supports_typed_transient = _supports_typed_transient(report.solc_version)
+    expected_state_vars = {"owner", "admin", "positions"}
+    if supports_typed_transient:
+        expected_state_vars.add("_lock")
     state_var_names = {sv.name for sv in probe.state_variables_declared}
     _record(
         "state_variables_declared",
         "Probe.state_variables_declared lists declared slots",
-        {"owner", "admin", "_lock", "positions"}.issubset(state_var_names),
+        expected_state_vars.issubset(state_var_names),
         f"got {sorted(state_var_names)}",
     )
 
@@ -257,8 +282,14 @@ def _run_probe(fixture_path: str) -> ProbeReport:
     _record(
         "state_variable_is_transient",
         "StateVariable.is_transient flags Solidity `transient` keyword",
-        lock is not None and bool(getattr(lock, "is_transient", False)),
-        f"_lock.is_transient = {getattr(lock, 'is_transient', None)!r}",
+        not supports_typed_transient or (
+            lock is not None and bool(getattr(lock, "is_transient", False))
+        ),
+        (
+            f"_lock.is_transient = {getattr(lock, 'is_transient', None)!r}"
+            if supports_typed_transient
+            else f"not applicable for solc {report.solc_version}; typed transient requires 0.8.28+"
+        ),
     )
 
     # ── 2. Function.is_protected modeling msg.sender check ──────────────
@@ -480,8 +511,9 @@ def main(argv: list[str]) -> int:
     # Write fixture to a temp file slither can compile standalone.
     with tempfile.TemporaryDirectory(prefix="argus-probe-") as tmpdir:
         fixture_path = os.path.join(tmpdir, "Probe.sol")
+        compiler_version = _solc_version()
         with open(fixture_path, "w", encoding="utf-8") as f:
-            f.write(FIXTURE)
+            f.write(_fixture_for_solc(compiler_version))
         # Give crytic-compile an explicit offline project root. Without this,
         # its Foundry platform probe asserts on a standalone temp file before
         # it can honor the pinned compiler path.

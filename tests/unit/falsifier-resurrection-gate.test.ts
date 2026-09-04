@@ -217,13 +217,13 @@ describe('isFindingSpecificInvariantProbe (helper)', () => {
     expect(isFindingSpecificInvariantProbe(finding(), p)).toBe(false);
   });
 
-  it('accepts an exact target-file binding', () => {
+  it('rejects a target-file-only binding because one file can contain unrelated claims', () => {
     const p = proofProbe({
       targetIds: ['unrelated-target'],
       command: ['forge', 'test', '--match-test', 'test_claim'],
     });
     p.plan.binding.targetFiles = ['src/staking/HorizonStaking.sol'];
-    expect(isFindingSpecificInvariantProbe(finding(), p)).toBe(true);
+    expect(isFindingSpecificInvariantProbe(finding(), p)).toBe(false);
   });
 
   it('attaches an exact finding binding even without lexical or target overlap', () => {

@@ -783,241 +783,348 @@
       "name": "Merchant invoice to claimed payout",
       "path": "registerMerchant -> createInvoice/createInvoiceFor -> settleInvoice -> claim -> withdrawFees",
       "check": "Trace merchant configuration snapshots, relayer-funded custody, claim timing, live payout address, fee accrual, and final per-token conservation.",
-      "surface": "settlement"
+      "surface": "settlement",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Delegated invoice creation",
       "path": "authorizeDelegate -> createInvoiceFor -> _createInvoice -> revokeDelegate/expiry",
       "check": "Prove merchant identity, rights-mask isolation, expiry boundaries, and revocation before invoice creation.",
-      "surface": "delegation"
+      "surface": "delegation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Delegated escrow refund",
       "path": "authorizeDelegate(RIGHT_REFUND) -> settleInvoice -> refundInvoice",
       "check": "Verify exact authorization and that refund sends the complete escrow to the recorded payer exactly once.",
-      "surface": "refund"
+      "surface": "refund",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Refund-to-claim boundary",
       "path": "settleInvoice -> claimableAt equality -> refundInvoice or claim",
       "check": "Evaluate both calls at claimableAt and immediately around it; prove state exclusivity makes the race economically coherent.",
-      "surface": "timing"
+      "surface": "timing",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Inactive merchant recovery",
       "path": "settleInvoice -> deactivateMerchant -> claimableAt + ADMIN_RECOVERY_DELAY -> adminRecoverEscrow",
       "check": "Trace merchant reactivation and payout-address changes between each step and prove only one terminal transfer.",
-      "surface": "recovery"
+      "surface": "recovery",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Token-support lifecycle",
       "path": "setTokenSupport -> register/update merchant -> create invoice -> support removal -> settle/refund/claim",
       "check": "Determine where support is enforced, which fields are snapshotted, and whether removal blocks new exposure without stranding existing escrow.",
-      "surface": "token-policy"
+      "surface": "token-policy",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Escrow and fee conservation",
       "path": "multiple settleInvoice -> mixed refund/claim -> withdrawFees",
       "check": "Reconcile each token across live liabilities, claimed fees, and actual holdings after every terminal ordering.",
-      "surface": "accounting"
+      "surface": "accounting",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Batch claim atomicity",
       "path": "claim([valid, duplicate, invalid]) -> state and transfers",
       "check": "Prove a later revert restores prior loop iterations and that duplicate IDs cannot double claim.",
-      "surface": "batching"
+      "surface": "batching",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Batch recovery atomicity",
       "path": "adminRecoverEscrow([valid, duplicate, invalid], to) -> state and transfers",
       "check": "Prove transaction-wide rollback and exact recovery conditions for every element.",
-      "surface": "batching"
+      "surface": "batching",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Failed off-chain payment record",
       "path": "createInvoice -> recordPayerRefund -> attempted settle/refund/claim",
       "check": "Verify Failed is terminal on-chain and no escrow or fee liability is fabricated from event-only refund data.",
-      "surface": "off-chain-settlement"
+      "surface": "off-chain-settlement",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Payout configuration transition",
       "path": "createInvoice -> updatePayoutAddress/updatePayoutToken -> settleInvoice -> claim",
       "check": "Verify token remains the invoice snapshot while destination follows the intended live merchant setting, including deactivation.",
-      "surface": "merchant-configuration"
+      "surface": "merchant-configuration",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Non-exact ERC20 transfer",
       "path": "setTokenSupport -> settleInvoice safeTransferFrom -> escrow amount -> refund/claim/recovery",
       "check": "Compare actual received balance delta with grossPayout and determine whether one invoice can consume assets backing another.",
-      "surface": "token-accounting"
+      "surface": "token-accounting",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "name": "Permit2 authorization to terminal settlement",
       "path": "checkout authorize -> Permit2 witness signature -> submit queue -> relayer token pull -> swap -> settleInvoice",
       "check": "Bind domain, chain, invoice, relayer, amount, token, expiry, nonce, and queue identity; prove retries cannot consume or settle twice.",
-      "surface": "customer-authorization"
+      "surface": "customer-authorization",
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/app/app/api/checkout/authorize/route.ts",
+        "packages/app/app/api/checkout/submit/route.ts",
+        "ops/relayer/run.ts"
+      ]
     },
     {
       "name": "Failed swap refund reconciliation",
       "path": "relayer token pull -> swap shortfall/failure -> token return -> recordPayerRefund -> indexer -> invoice.failed webhook",
       "check": "Prove token return completes before Failed is recorded and every crash boundary is safely retryable without duplicate transfer or false completion.",
-      "surface": "refund-completion"
+      "surface": "refund-completion",
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "ops/relayer/run.ts",
+        "ops/indexer/run.ts"
+      ]
     },
     {
       "name": "Chain event to merchant webhook",
       "path": "gateway terminal event -> indexer cursor -> Postgres event row -> webhook lease -> SSRF-pinned delivery -> retry/API reconciliation",
       "check": "Preserve chain identity, event uniqueness, ordering, HMAC body bytes, destination validation, and recovery after the retry horizon.",
-      "surface": "off-chain-reconciliation"
+      "surface": "off-chain-reconciliation",
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "ops/indexer/run.ts",
+        "ops/webhooks/run.ts",
+        "ops/webhooks/ssrf.ts"
+      ]
     },
     {
       "name": "Current versus feature-flagged cross-chain payment",
       "path": "Arc-only checkout OR feature-flagged source-chain submit -> CCTP adapter -> Arc settlement",
       "check": "Require explicit feature activation and keep source-chain authorization, attestation, and destination settlement state separate from the current Arc-only path.",
-      "surface": "feature-activation"
+      "surface": "feature-activation",
+      "targetFiles": [
+        "packages/app/app/api/checkout/crosschain/prepare/route.ts",
+        "packages/app/app/api/checkout/crosschain/submit/route.ts",
+        "ops/relayer/crosschain-worker.ts",
+        "ops/relayer/cctp.ts"
+      ]
     },
     {
       "name": "Untrusted intent through trusted relayer",
       "path": "payer authorization/invoice -> queue claim and retry -> relayer custody -> settleInvoice or recordPayerRefund -> terminal state",
       "check": "Trace every relayer-controlled field to its authenticated origin and prove no attacker-controlled mismatch broadens custody authority, changes the beneficiary, or consumes authorization for another invoice.",
-      "surface": "relayer-confused-deputy"
+      "surface": "relayer-confused-deputy",
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/app/app/api/checkout/authorize/route.ts",
+        "packages/app/app/api/checkout/submit/route.ts",
+        "ops/relayer/run.ts"
+      ]
     },
     {
       "name": "Arc admission dependency to escrow terminality",
       "path": "Paid escrow -> actor or role transition -> Arc transaction admission -> refund, claim, or recovery",
       "check": "Enumerate all honest terminal actors and determine whether a child-reachable identity, role, or lifecycle transition can make every exit unavailable and leave durable user loss.",
-      "surface": "escrow-liveness"
+      "surface": "escrow-liveness",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     }
   ],
   "specificChecks": [
     {
       "check": "Build the complete InvoiceStatus transition matrix and reject every transition not represented by an exact function guard.",
       "surface": "invoice-lifecycle",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "For each Paid invoice, assert escrow amount and token are nonzero, correspond to that invoice, and disappear on exactly one terminal path.",
       "surface": "escrow",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Compare gateway token balance before and after settleInvoice with grossPayout; do not assume transferFrom delivers the requested amount.",
       "surface": "token-accounting",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Reconcile sum(live escrow amounts) + protocolFeesAccrued per token against actual holdings after mixed lifecycle operations.",
       "surface": "accounting",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Test invoice expiry at equality and one second after; distinguish creation-time expiry validation from settlement-time enforcement.",
       "surface": "timing",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Test delegate expiry at equality in createInvoiceFor and refundInvoice; record the different comparison operators if any.",
       "surface": "delegation",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Test refund and claim at claimableAt equality in both transaction orderings and prove the second action reverts without residual transfer.",
       "surface": "timing",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Verify rights outside RIGHT_CREATE_INVOICE | RIGHT_REFUND are rejected and rights zero cannot authorize an operation.",
       "surface": "delegation",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Track supportedTokens enforcement separately for merchant payout token, invoice payIn, snapshotted payout token, and already-live escrow.",
       "surface": "token-policy",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Check reactivation when a merchant's stored payout token has since been disabled; require concrete value impact before promotion.",
       "surface": "merchant-lifecycle",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Verify payout address and payout token update semantics against invoices created before and after each update.",
       "surface": "merchant-configuration",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Evaluate fee rounding for the smallest escrow amounts and confirm zero-fee claims do not break conservation.",
       "surface": "fees",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Prove withdrawFees cannot name a token whose accrued amount belongs to a different token or live escrow.",
       "surface": "fees",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Test duplicate global IDs inside claim and recovery arrays and an invalid tail element; assert complete rollback.",
       "surface": "batching",
-      "evidenceClass": "tests"
+      "evidenceClass": "tests",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Trace deactivation, admin recovery maturity, and reactivation in both orderings around the recovery call.",
       "surface": "recovery",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Treat payer, amountIn, and swapTxHash as relayer assertions; verify they cannot alter token custody outside the exact state transition.",
       "surface": "settlement",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Verify recordPayerRefund cannot modify Paid or terminal invoices and creates no escrow or fee accounting.",
       "surface": "off-chain-settlement",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"]
     },
     {
       "check": "Bind current deployment conclusions to 0xEaE914D53B2895c832dA83419a7687eF7D1d0142 and reject current-source claims about the retired address.",
       "surface": "deployment-provenance",
-      "evidenceClass": "config"
+      "evidenceClass": "config",
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/contracts/deployments/arc-mainnet.json",
+        "packages/contracts/deployments/arc-testnet.json"
+      ]
     },
     {
       "check": "Verify the Permit2 witness and signature domain bind the exact invoice, relayer, chain, pay-in token, amount, expiry, and nonce before a queue row is accepted.",
       "surface": "customer-authorization",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "packages/app/app/api/checkout/authorize/route.ts",
+        "packages/app/app/api/checkout/submit/route.ts",
+        "ops/relayer/run.ts"
+      ]
     },
     {
       "check": "Enumerate relayer crash points before and after token pull, swap fill, token return, gateway submission, receipt, and database commit; prove each retry is idempotent.",
       "surface": "relayer-custody",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "ops/relayer/run.ts",
+        "ops/relayer/db.ts",
+        "ops/relayer/vault-signer.ts"
+      ]
     },
     {
       "check": "Require evidence of the off-chain payer token return before recordPayerRefund can produce a terminal Failed record; the event alone is not transfer proof.",
       "surface": "refund-completion",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "ops/relayer/run.ts",
+        "ops/indexer/run.ts"
+      ]
     },
     {
       "check": "Verify indexer cursor and uniqueness rules cannot regress or duplicate terminal invoice state after restart, replay, or short reorg.",
       "surface": "indexer-reconciliation",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "ops/indexer/run.ts",
+        "ops/indexer/db.ts",
+        "ops/indexer/replay.ts"
+      ]
     },
     {
       "check": "Verify webhook HMAC covers the exact delivered bytes, DNS is re-resolved and pinned at use, redirects cannot escape validation, and duplicate delivery is safely identifiable.",
       "surface": "webhook-delivery",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "ops/webhooks/run.ts",
+        "ops/webhooks/ssrf.ts",
+        "ops/webhooks/db.ts"
+      ]
     },
     {
       "check": "Assert testnet Noop compliance, absent KYB, single relayer, future multisig, and feature-flagged cross-chain routes remain operator-visible configuration facts rather than assumed controls.",
       "surface": "feature-activation",
-      "evidenceClass": "config"
+      "evidenceClass": "config",
+      "targetFiles": [
+        "packages/app/lib/compliance/factory.ts",
+        "packages/app/app/api/checkout/crosschain/submit/route.ts",
+        "ops/relayer/crosschain-worker.ts"
+      ]
     },
     {
       "check": "Trace every conversion or comparison among Arc native USDC value, ERC-20-interface USDC value, quote amounts, gateway balances, fees, and off-chain ledger units.",
       "surface": "token-accounting",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/app/app/api/checkout/quote/route.ts",
+        "ops/relayer/run.ts"
+      ]
     },
     {
       "check": "Test queue, relayer, indexer, webhook, and reconciliation retries without assuming sub-second finality yields unique timestamps or exactly-once off-chain processing.",
       "surface": "timing",
-      "evidenceClass": "implementation"
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "ops/relayer/run.ts",
+        "ops/relayer/db.ts",
+        "ops/indexer/run.ts",
+        "ops/indexer/db.ts",
+        "ops/webhooks/run.ts",
+        "ops/webhooks/db.ts"
+      ]
     },
     {
       "check": "For any Arc precompile, linked native-token interface, or system-contract reliance, bind the exact chain, genesis, fork activation, address, and runtime behavior before using it as a mitigation or impact premise.",
@@ -1314,6 +1421,12 @@
         "custody-delta",
         "local-reproduction"
       ],
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/app/app/api/checkout/authorize/route.ts",
+        "packages/app/app/api/checkout/submit/route.ts",
+        "ops/relayer/run.ts"
+      ],
       "falsifiers": [
         "Every custody-changing field is recomputed from one authenticated invoice commitment.",
         "A mismatch fails before authorization consumption, custody movement, or terminal-state mutation."
@@ -1337,6 +1450,11 @@
         "caller-provenance",
         "signature-domain",
         "state-and-event-binding"
+      ],
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol",
+        "packages/app/app/api/checkout/authorize/route.ts",
+        "ops/relayer/run.ts"
       ],
       "falsifiers": [
         "Every path binds the same intended actor or records an explicit, authorized actor change.",
@@ -1363,6 +1481,7 @@
         "admission-state",
         "asset-impact"
       ],
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"],
       "falsifiers": [
         "At least one honest terminal path remains executable for every reachable state.",
         "The blocking condition requires only trusted operational failure and creates no permanent user loss."
@@ -1388,6 +1507,7 @@
         "destination-binding",
         "timing"
       ],
+      "targetFiles": ["packages/contracts/src/ArcFXGateway.sol"],
       "falsifiers": [
         "Only the trusted admin can create the disputed recovery condition and destination.",
         "Reactivation or another honest terminal action safely prevents unauthorized recovery."
@@ -1757,16 +1877,6 @@
         "ARCORAPAY-TRUST-003",
         "ARCORAPAY-TRUST-004",
         "ARCORAPAY-TRUST-005"
-      ]
-    },
-    {
-      "hunter": "proxy-upgrade",
-      "goal": "Bind system proxy and initializer assumptions to the chosen genesis and code identities.",
-      "playbookInputs": [
-        "specificChecks"
-      ],
-      "checkIds": [
-        "ARC-DOWN-009"
       ]
     },
     {
@@ -2400,6 +2510,45 @@
         "ARGUS_ASSERT_ARCORAPAY_NO_SETTLE_FEE",
         "ARGUS_ASSERT_ARCORAPAY_GROSS_ESCROW",
         "ARGUS_ASSERT_ARCORAPAY_SINGLE_CLAIM_FEE"
+      ],
+      "proofPolarity": "failure-proves-violation"
+    },
+    {
+      "name": "Arcorapay exact-floor fee deduction",
+      "command": [
+        "forge",
+        "test",
+        "--match-path",
+        "test/ArcorapayProfile.t.sol",
+        "--match-test",
+        "test_Profile_ExactFloorAppliesClaimFee",
+        "-vv"
+      ],
+      "reason": "Bind the current V13 contract: amountOut gates the gross settlement floor and claim deducts the immutable protocol fee from the merchant payout.",
+      "surfaces": [
+        "settlement",
+        "claim",
+        "fees",
+        "merchant-accounting"
+      ],
+      "invariantKeywords": [
+        "amountOut",
+        "gross settlement floor",
+        "merchant payout",
+        "claim-time fee deduction"
+      ],
+      "targetFiles": [
+        "packages/contracts/src/ArcFXGateway.sol"
+      ],
+      "claimIds": [
+        "ARCORAPAY-ID-001",
+        "ARCORAPAY-ID-004"
+      ],
+      "expectedTests": [
+        "test_Profile_ExactFloorAppliesClaimFee"
+      ],
+      "assertionIds": [
+        "ARGUS_ASSERT_ARCORAPAY_EXACT_FLOOR_FEE_DEDUCTION"
       ],
       "proofPolarity": "failure-proves-violation"
     },

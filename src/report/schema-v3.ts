@@ -5,9 +5,13 @@ import type { FindingV2, ProofLevel } from '../types/index.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from '../verify/execution.js';
 import { effectiveFindingExcluded, effectiveFindingStatus } from '../verify/evidence-ledger.js';
 import { z } from 'zod';
-import type { ProtocolContextRoutingCoverage } from '../context/protocol-context-router.js';
+import type {
+  ProtocolContextRoutingCoverage,
+  ProtocolContextScopeAlignment,
+} from '../context/protocol-context-router.js';
 
 export const AUDIT_REPORT_SCHEMA_VERSION = '3.0' as const;
+export type ProtocolContextMode = 'projected' | 'legacy-full';
 
 export type AuditCoverageStatus = 'complete' | 'partial' | 'degraded';
 
@@ -20,9 +24,11 @@ export interface AuditCoverageGap {
     | 'protocol-context-never-routed'
     | 'protocol-context-delivery-failed'
     | 'protocol-context-manifest-incomplete'
+    | 'protocol-context-scope-filtered'
     | 'finding-unassessed'
     | 'scope-resolution-diagnostic'
     | 'repository-execution-not-run'
+    | 'slot-graph-extraction-failed'
     | 'invariant-probe-not-run'
     | 'invariant-probe-no-work'
     | 'probe-identity-mismatch'
@@ -59,6 +65,7 @@ export interface AuditCoverageSummary {
     staleBindings: number;
   };
   protocolContext?: ProtocolContextRoutingCoverage;
+  protocolScope?: ProtocolContextScopeAlignment;
 }
 
 export interface DeriveAuditCoverageInput {
@@ -67,11 +74,16 @@ export interface DeriveAuditCoverageInput {
   protocolContextDegraded?: boolean;
   protocolContextRouting?: ProtocolContextRoutingCoverage;
   protocolContextRoutingExpected?: boolean;
+  protocolContextScope?: ProtocolContextScopeAlignment;
   scopeDiagnostics?: ResolvedScope['diagnostics'];
   repositoryExecutionProbe?: ExecutionProbeResult | null;
   invariantProbePlans?: readonly InvariantProbePlan[];
+  /** Exact plan ids admitted by the sealed harness for this run. */
+  admittedInvariantProbePlanIds?: readonly string[];
   invariantProbeResults?: readonly InvariantExecutionProbeResult[];
   invariantProbeExecutionSkippedReason?: string;
+  /** Set only when compiler-backed slot-graph extraction was attempted and failed. */
+  slotGraphFailureReason?: string;
   findings: readonly FindingV2[];
 }
 
@@ -83,7 +95,13 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
   const provider = input.providerExecution;
   const plans = input.invariantProbePlans ?? [];
   const results = input.invariantProbeResults ?? [];
-  const executablePlans = plans.filter((plan) => plan.executable && plan.artifactKind === 'executable-test');
+  const declaredExecutablePlans = plans.filter((plan) =>
+    plan.executable && plan.artifactKind === 'executable-test'
+  );
+  const admittedPlanIds = input.admittedInvariantProbePlanIds === undefined
+    ? new Set(declaredExecutablePlans.map((plan) => plan.id))
+    : new Set(input.admittedInvariantProbePlanIds);
+  const executablePlans = declaredExecutablePlans.filter((plan) => admittedPlanIds.has(plan.id));
   const executablePlanIds = new Set(executablePlans.map((plan) => plan.id));
   const executedPlanIds = new Set(
     results
@@ -95,9 +113,13 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
   const identityMismatch = results.filter((result) => result.verification?.verdict === 'identity-mismatch').length;
   const noWorkProbeExecutions = results.filter((result) => result.failureKind === 'no-test-work').length;
   const unassessed = input.findings.filter((finding) => effectiveFindingStatus(finding) === 'unassessed').length;
-  const needsContext = input.findings.filter((finding) =>
-    effectiveFindingStatus(finding) === 'needs-context' || finding.derived?.reportability === 'needs-context',
-  ).length;
+  const terminalNegativeStatuses = new Set(['disproved', 'excluded_notabug', 'failed-validation']);
+  const needsContext = input.findings.filter((finding) => {
+    const status = effectiveFindingStatus(finding);
+    if (effectiveFindingExcluded(finding) || finding.derived?.technical === 'disproved') return false;
+    if (status && terminalNegativeStatuses.has(status)) return false;
+    return status === 'needs-context' || finding.derived?.reportability === 'needs-context';
+  }).length;
   const invalidArtifacts = input.findings.reduce((sum, finding) => sum + (finding.derived?.invalidArtifacts.length ?? 0), 0);
   const staleBindings = input.findings.reduce((sum, finding) => sum + (finding.derived?.staleAttemptIds.length ?? 0), 0);
   const gaps: AuditCoverageGap[] = [];
@@ -143,6 +165,11 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
     detail: 'Projected protocol context was expected but no terminal catalog-bound routing aggregation was produced.',
   });
   pushGap(gaps, {
+    code: 'protocol-context-scope-filtered', phase: 'scope', blocking: false,
+    count: input.protocolContextScope?.excludedFromProvider ?? 0,
+    detail: 'File-bound protocol-profile units outside the explicit audit scope were excluded from provider prompts and retained as manual-only accounting.',
+  });
+  pushGap(gaps, {
     code: 'finding-unassessed', phase: 'verification', blocking: true, count: unassessed,
     detail: 'Findings remain unassessed because their falsification lane did not complete.',
   });
@@ -168,6 +195,13 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
   pushGap(gaps, {
     code: 'repository-execution-not-run', phase: 'verification', blocking: false, count: repositoryExecutionNotRun,
     detail: input.repositoryExecutionProbe?.reason ?? 'Repository execution was not run.',
+  });
+  pushGap(gaps, {
+    code: 'slot-graph-extraction-failed', phase: 'verification', blocking: true,
+    count: input.slotGraphFailureReason ? 1 : 0,
+    detail: input.slotGraphFailureReason
+      ? `Compiler-backed slot-graph extraction failed (${input.slotGraphFailureReason}); the empty slot-graph lane is not clean audit evidence.`
+      : 'Compiler-backed slot-graph extraction completed or was not requested.',
   });
   pushGap(gaps, {
     code: 'probe-identity-mismatch', phase: 'verification', blocking: false, count: identityMismatch,
@@ -215,6 +249,7 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
       staleBindings,
     },
     ...(input.protocolContextRouting ? { protocolContext: input.protocolContextRouting } : {}),
+    ...(input.protocolContextScope ? { protocolScope: input.protocolContextScope } : {}),
   };
 }
 
@@ -324,7 +359,7 @@ export function deriveReportProofCeiling(findings: readonly FindingV2[]): Report
     REPORT_PROOF_RANK[entry.proofLevel] > REPORT_PROOF_RANK[level]
       ? entry.proofLevel
       : level,
-  'static');
+  'none');
   const confirmationGradeEvidence = REPORT_PROOF_RANK[strongest] > REPORT_PROOF_RANK.static;
   return {
     level: strongest,
@@ -340,6 +375,7 @@ export interface BuildAuditReportV3Input<TBody extends Record<string, unknown>> 
   auditId: string;
   target: string;
   timestamp: string;
+  protocolContextMode: ProtocolContextMode;
   scopeResolution: ReportScopeResolution | null;
   coverage: AuditCoverageSummary;
   findings: readonly FindingV2[];
@@ -354,6 +390,7 @@ export function buildAuditReportV3<TBody extends Record<string, unknown>>(
   audit_id: string;
   target: string;
   timestamp: string;
+  protocolContextMode: ProtocolContextMode;
   scopeResolution: ReportScopeResolution | null;
   coverageStatus: AuditCoverageStatus;
   coverage: AuditCoverageSummary;
@@ -367,6 +404,7 @@ export function buildAuditReportV3<TBody extends Record<string, unknown>>(
     audit_id: input.auditId,
     target: input.target,
     timestamp: input.timestamp,
+    protocolContextMode: input.protocolContextMode,
     scopeResolution: input.scopeResolution,
     coverageStatus: input.coverage.status,
     coverage: input.coverage,
@@ -384,7 +422,9 @@ const auditCoverageGapSchema = z.object({
     'protocol-context-degraded', 'finding-unassessed',
     'protocol-context-never-routed', 'protocol-context-delivery-failed',
     'protocol-context-manifest-incomplete',
+    'protocol-context-scope-filtered',
     'scope-resolution-diagnostic', 'repository-execution-not-run',
+    'slot-graph-extraction-failed',
     'invariant-probe-not-run', 'invariant-probe-no-work', 'probe-identity-mismatch',
     'finding-context-unresolved', 'invalid-proof-artifact',
     'stale-proof-binding',
@@ -511,6 +551,15 @@ const auditCoverageSchema = z.object({
       omissionReasons: z.array(z.enum(['mandatory-core', 'hunter-assignment', 'surface-match', 'file-match', 'function-match', 'candidate-match', 'phase-fallback', 'consumer-excluded', 'lane-excluded', 'lifecycle-excluded', 'no-projection', 'no-routing-match'])),
     }).strict()),
   }).strict().optional(),
+  protocolScope: z.object({
+    schemaVersion: z.literal(1),
+    explicitlyScoped: z.literal(true),
+    allowedFiles: z.array(z.string()),
+    fileBoundProviderUnits: z.number().int().nonnegative(),
+    inScopeProviderUnits: z.number().int().nonnegative(),
+    excludedFromProvider: z.number().int().nonnegative(),
+    excludedUnitIds: z.array(z.string()),
+  }).strict().optional(),
 }).strict();
 
 const reportProofCeilingSchema = z.object({
@@ -525,6 +574,9 @@ export const auditReportV3Schema = z.object({
   audit_id: z.string().min(1),
   target: z.string().min(1),
   timestamp: z.string().datetime(),
+  // Optional only for backwards compatibility with already-persisted v3
+  // reports. Every new buildAuditReportV3 call writes the explicit mode.
+  protocolContextMode: z.enum(['projected', 'legacy-full']).optional(),
   scopeResolution: reportScopeResolutionSchema.nullable(),
   coverageStatus: z.enum(['complete', 'partial', 'degraded']),
   coverage: auditCoverageSchema,

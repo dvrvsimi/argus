@@ -103,7 +103,15 @@ export class PromptBudgetEstimator {
    */
   sourceBatchCharacterLimit(reservedTokens = 25_000): number {
     const sourceTokens = Math.max(1, 80_000 - Math.max(0, Math.floor(reservedTokens)));
-    return Math.max(1, Math.floor(sourceTokens * this.charsPerToken.source));
+    // Hunter source is currently embedded in the cacheable prefix, whose
+    // final admission component is classified as `unknown`. Use the stricter
+    // of the source and enclosing-prefix ratios so heuristic batching cannot
+    // allocate more bytes than the authoritative admission pass permits.
+    const effectiveSourceRatio = Math.min(
+      this.charsPerToken.source,
+      this.charsPerToken.unknown,
+    );
+    return Math.max(1, Math.floor(sourceTokens * effectiveSourceRatio));
   }
 
   calibrate(input: Omit<PromptBudgetCalibrationSample, 'priorSampleChainSha256' | 'sampleSha256'>): PromptBudgetCalibrationSample {

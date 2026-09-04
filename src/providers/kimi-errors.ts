@@ -8,6 +8,7 @@ export type KimiErrorKind =
   | 'quota_exhausted'
   | 'auth'
   | 'server'
+  | 'timeout'
   | 'network'
   | 'unknown';
 
@@ -171,10 +172,10 @@ export function classifyKimiError(err: unknown): KimiProviderError {
   if (status !== undefined && status >= 500) {
     return preservePartial(new KimiProviderError('server', message, status, requestId), err);
   }
-  if (
-    status === 408 ||
-    /ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|idle timeout|connection error|request timed out/i.test(message)
-  ) {
+  if (status === 408 || /ETIMEDOUT|idle timeout|request timed out|absolute timeout/i.test(message)) {
+    return preservePartial(new KimiProviderError('timeout', message, status, requestId), err);
+  }
+  if (/ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|connection error/i.test(message)) {
     return preservePartial(new KimiProviderError('network', message, status, requestId), err);
   }
   if (

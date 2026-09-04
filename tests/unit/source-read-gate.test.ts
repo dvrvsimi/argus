@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { runSourceReadGate, __test } from '../../src/verify/source-read-gate.js';
+import { detectSourceNotLoadedSelfAck, runSourceReadGate, __test } from '../../src/verify/source-read-gate.js';
 import type { FindingV2 } from '../../src/types/index.js';
 
 const { CLASSIFIERS, claimTextFor, checkSourceNotLoadedSelfAck, findPresence } = __test;
@@ -254,6 +254,20 @@ describe('source-read gate — selector collision', () => {
 });
 
 describe('source-read gate — self-acknowledgment', () => {
+  it.each([
+    ['source was loaded and reviewed', false],
+    ['I read the source implementation before assessing it', false],
+    ['source was not loaded', true],
+    ['the source file has never been inspected', true],
+    ['I could not read the source file', true],
+    ["I couldn't verify against the implementation", true],
+    ['the source could not be loaded', true],
+    ['contracts/Vault.sol cannot be read', true],
+    ['analysis proceeded without reading the source', true],
+  ])('classifies %j without matching affirmative source reads', (text, expected) => {
+    expect(detectSourceNotLoadedSelfAck(text) !== null).toBe(expected);
+  });
+
   it('kills when the candidate admits source was not loaded', () => {
     const finding = makeFinding({
       reasoning: {

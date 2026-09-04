@@ -245,15 +245,14 @@ const UNCHECKED_SIGNATURE_PRESENCE: RegExp[] = [
 ];
 
 const SOURCE_NOT_READ_CLAIM = makeClaimRegex(
-  // `source [was/has/etc.] [not] loaded/read/...` — allow 0-3 connecting
-  // tokens between "source" and the verb so phrasings like "source was not
-  // loaded", "source has not been loaded", "source wasn't read" all match.
-  String.raw`\bsource\s+(?:[a-z']+\s+){0,3}?(?:loaded|read|fetched|inspected|reviewed|consulted|verified)\b`,
-  String.raw`\bfile\s+(?:[a-z']+\s+){0,3}?(?:loaded|read|fetched|inspected)\b`,
-  String.raw`\bdid\s+not\s+(?:load|read|inspect|review|consult)\s+[\w./-]+\.(?:sol|rs|vy)\b`,
-  String.raw`\b(?:could|did)\s+not\s+verify\s+against\s+(?:the\s+)?(?:source|implementation|deployed)\b`,
+  String.raw`\b(?:source|source\s+file|file|implementation)\s+(?:(?:was|is|has|had)\s+)?(?:not|never)\s+(?:been\s+)?(?:loaded|read|fetched|inspected|reviewed|consulted|verified)\b`,
+  String.raw`\b(?:source|source\s+file|file|implementation)\s+(?:wasn't|isn't|hasn't|hadn't)\s+(?:been\s+)?(?:loaded|read|fetched|inspected|reviewed|consulted|verified)\b`,
+  String.raw`\b(?:could|can|did)\s+not\s+(?:load|read|fetch|inspect|review|consult|verify(?:\s+against)?)\s+(?:the\s+)?(?:source|source\s+file|file|implementation|[\w./-]+\.(?:sol|rs|vy))\b`,
+  String.raw`\b(?:couldn't|can't|didn't)\s+(?:load|read|fetch|inspect|review|consult|verify(?:\s+against)?)\s+(?:the\s+)?(?:source|source\s+file|file|implementation|[\w./-]+\.(?:sol|rs|vy))\b`,
+  String.raw`\b(?:source|source\s+file|file|implementation|[\w./-]+\.(?:sol|rs|vy))\s+(?:could|can)\s+not\s+be\s+(?:loaded|read|fetched|inspected|reviewed|consulted|verified)\b`,
+  String.raw`\b(?:source|source\s+file|file|implementation|[\w./-]+\.(?:sol|rs|vy))\s+(?:couldn't|can't|cannot)\s+be\s+(?:loaded|read|fetched|inspected|reviewed|consulted|verified)\b`,
   String.raw`\bwithout\s+reading\s+the\s+(?:source|file|implementation)\b`,
-  String.raw`\bunable\s+to\s+(?:load|fetch|verify\s+against)\s+source\b`,
+  String.raw`\bunable\s+to\s+(?:load|read|fetch|inspect|review|consult|verify(?:\s+against)?)\s+(?:the\s+)?(?:source|source\s+file|file|implementation)\b`,
   String.raw`\bnot\s+yet\s+(?:read|loaded|inspected)\s+(?:the\s+)?(?:source|file)\b`,
 );
 

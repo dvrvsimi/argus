@@ -8,8 +8,13 @@ import {
   maximumInlineEvidenceCorpusBytes,
   selectRelevantEvidenceFiles,
 } from '../../src/agents/coordinator-prompts.js';
-import { projectedSourceBatchCharacterLimit } from '../../src/agents/coordinator.js';
-import { batchFiles, MAX_CHARS_PER_BATCH } from '../../src/agents/hunters.js';
+import {
+  ensureProjectedSpecificCheckBundles,
+  fitProjectedBatchesToPromptBudget,
+  projectedSourceBatchCharacterLimit,
+  routePriorStateForBatch,
+} from '../../src/agents/coordinator.js';
+import { batchFiles, MAX_CHARS_PER_BATCH, type PriorCandidate } from '../../src/agents/hunters.js';
 import { loadProtocols, type ProtocolMatch } from '../../src/context/protocol-context.js';
 import { buildPathHunterPreamble } from '../../src/context/hunter-preamble.js';
 import {
@@ -17,6 +22,9 @@ import {
   bindProtocolContextPrompt,
   projectProtocolContext,
   ProtocolContextRoutingTracker,
+  scopeProtocolContextCatalog,
+  scopeProtocolContextCatalogToAvailableHunters,
+  scopeProtocolMatchForProvider,
 } from '../../src/context/protocol-context-router.js';
 import {
   PromptBudgetEstimator,
@@ -68,17 +76,33 @@ function protocolMatch(): ProtocolMatch {
         id: 'SYN-CHECK-1',
         title: 'Assigned settlement check',
         check: 'Verify the assigned settlement authorization path.',
+        targetFiles: ['src/Vault.sol'],
       }],
       knownIssueClaims: [{
         id: 'SYN-KI-1',
         title: 'Historical settlement behavior',
         claim: 'A prior settlement defect was fixed.',
         status: 'fixed',
-        source: { kind: 'source-code', reference: 'src/Vault.sol', pinnedRevision: 'abc123' },
+        source: { kind: 'project-documentation', reference: 'docs/KNOWN.md', pinnedRevision: 'abc123' },
         affectedSurfaces: ['claims'],
         auditTreatment: 'Run the regression check.',
         fixedIn: 'v2.0.0',
         regressionChecks: ['confirm the replacement guard'],
+      }],
+      intendedDesignClaims: [{
+        id: 'SYN-ID-1',
+        title: 'Settlement accounting is check-bound',
+        claim: 'Settlement is expected to preserve the assigned liability invariant.',
+        status: 'accepted',
+        source: {
+          kind: 'project-documentation',
+          reference: 'https://example.test/specification',
+          additionalReferences: ['docs/DESIGN.md'],
+          pinnedRevision: 'abc123',
+        },
+        affectedSurfaces: ['settlement'],
+        auditTreatment: 'Verify the claim against the assigned implementation check.',
+        verifyAgainst: ['SYN-CHECK-1'],
       }],
       postMortemAttackPlaybook: [{
         incident: 'Synthetic settlement incident',
@@ -88,6 +112,10 @@ function protocolMatch(): ProtocolMatch {
         entryPoints: ['settle'],
       }],
       compositeAttackProfile: {
+        highLeverageInvariants: [{
+          slot: 'Vault::liabilities',
+          claim: 'Recorded liabilities remain covered by held assets.',
+        }],
         compositeChains: [{ id: 'SYN-CHAIN-1', description: 'Synthetic chained settlement check.' }],
       },
       executableProbes: [{
@@ -107,6 +135,393 @@ function protocolMatch(): ProtocolMatch {
 }
 
 describe('protocol context routing', () => {
+  it('excludes file-bound profile units outside an explicit scope in both context modes', () => {
+    const match = protocolMatch();
+    const fullCatalog = buildProtocolContextCatalog(match);
+    const scoped = scopeProtocolContextCatalog(fullCatalog, ['src/Other.sol']);
+    const scopedLegacy = scopeProtocolMatchForProvider(match, ['src/Other.sol']);
+
+    expect(scoped.alignment).toMatchObject({
+      explicitlyScoped: true,
+      fileBoundProviderUnits: 4,
+      inScopeProviderUnits: 0,
+      excludedFromProvider: 4,
+    });
+    expect(scoped.catalog.units.find((unit) => unit.id === 'search-area:1')?.consumer).toBe('manual');
+    expect(scoped.catalog.units.find((unit) => unit.id === 'specific-check:SYN-CHECK-1')?.consumer).toBe('manual');
+    expect(scoped.catalog.units.find((unit) => unit.id === 'known-issue:SYN-KI-1')?.consumer).toBe('manual');
+    expect(scoped.catalog.units.find((unit) => unit.id === 'known-issue:SYN-KI-1')?.files).toEqual(['docs/KNOWN.md']);
+    expect(scoped.catalog.units.find((unit) => unit.id === 'intended-design:SYN-ID-1')?.files)
+      .toEqual(['docs/DESIGN.md', 'src/Vault.sol']);
+    expect(scoped.catalog.units.find((unit) => unit.id === 'core:protocol')?.consumer).toBe('provider');
+    expect(scopedLegacy.entry.aggressiveSearchAreas).toEqual([]);
+    expect(scopedLegacy.entry.specificChecks).toEqual([]);
+    expect(scopedLegacy.entry.knownIssueClaims).toEqual([]);
+    expect(scopedLegacy.entry.intendedDesignClaims).toEqual([]);
+  });
+
+  it('requires every declared specific-check file in projected scope without changing legacy filtering', () => {
+    const match = protocolMatch();
+    const check = match.entry.specificChecks?.[0];
+    if (typeof check === 'string' || !check) throw new Error('synthetic check missing');
+    check.targetFiles = ['src/Vault.sol', 'src/Policy.sol'];
+
+    const scoped = scopeProtocolContextCatalog(
+      buildProtocolContextCatalog(match),
+      ['src/Vault.sol'],
+    );
+    const scopedLegacy = scopeProtocolMatchForProvider(match, ['src/Vault.sol']);
+
+    expect(scoped.catalog.units.find((unit) =>
+      unit.id === 'specific-check:SYN-CHECK-1'
+    )?.consumer).toBe('manual');
+    expect(scopedLegacy.entry.specificChecks).toHaveLength(1);
+  });
+
+  it('routes compact high-leverage invariants as mandatory stable context', () => {
+    const catalog = buildProtocolContextCatalog(protocolMatch());
+    const projection = projectProtocolContext(catalog, {
+      phase: 'hunter', hunter: 'token-behavior', round: 1,
+    });
+
+    expect(catalog.units.find((unit) =>
+      unit.id === 'core:high-leverage-invariants'
+    )?.content).toContain('Vault::liabilities');
+    expect(projection.manifest.selected).toContainEqual(expect.objectContaining({
+      unitId: 'core:high-leverage-invariants',
+      reason: 'mandatory-core',
+      layer: 'stable',
+    }));
+  });
+
+  it('makes exclusively unavailable hunter assignments manual-only', () => {
+    const match = protocolMatch();
+    const check = match.entry.specificChecks?.[0];
+    if (typeof check === 'string' || !check) throw new Error('synthetic check missing');
+    check.hunters = ['slot-graph', 'access-control'];
+    match.entry.hunterAssignments!.push({
+      hunter: 'slot-graph',
+      goal: 'Inspect compiler-backed storage pairs.',
+      checkIds: ['SYN-CHECK-1'],
+    });
+    const scoped = scopeProtocolContextCatalogToAvailableHunters(
+      buildProtocolContextCatalog(match),
+      ['access-control'],
+    );
+
+    expect(scoped.units.find(({ id }) => id === 'assignment:slot-graph:3')?.consumer)
+      .toBe('manual');
+    expect(scoped.units.find(({ id }) => id === 'specific-check:SYN-CHECK-1')?.consumer)
+      .toBe('provider');
+    expect(scoped.units.find(({ id }) => id === 'assignment:access-control:1')?.consumer)
+      .toBe('provider');
+  });
+
+  it('routes file-bound specific checks only after explicit complete-bundle admission', () => {
+    const match = protocolMatch();
+    const check = match.entry.specificChecks?.[0];
+    if (typeof check === 'string' || !check) throw new Error('synthetic check missing');
+    check.targetFiles = ['src/Vault.sol', 'src/Policy.sol'];
+    const catalog = buildProtocolContextCatalog(match);
+    const withoutAdmission = projectProtocolContext(catalog, {
+      phase: 'hunter', hunter: 'access-control', round: 1,
+      batchFiles: ['src/Vault.sol', 'src/Policy.sol'],
+    });
+    const incompleteAdmission = projectProtocolContext(catalog, {
+      phase: 'hunter', hunter: 'access-control', round: 1,
+      batchFiles: ['src/Vault.sol'],
+      checkIds: ['SYN-CHECK-1'],
+    });
+    const admitted = projectProtocolContext(catalog, {
+      phase: 'hunter', hunter: 'access-control', round: 1,
+      batchFiles: ['src/Vault.sol', 'src/Policy.sol'],
+      checkIds: ['SYN-CHECK-1'],
+    });
+
+    expect(withoutAdmission.manifest.selected.map((item) => item.unitId))
+      .not.toContain('specific-check:SYN-CHECK-1');
+    expect(incompleteAdmission.manifest.selected.map((item) => item.unitId))
+      .not.toContain('specific-check:SYN-CHECK-1');
+    expect(admitted.manifest.selected).toContainEqual(expect.objectContaining({
+      unitId: 'specific-check:SYN-CHECK-1',
+      reason: 'hunter-assignment',
+    }));
+    expect(admitted.manifest.stableRoutingKeySha256)
+      .not.toBe(withoutAdmission.manifest.stableRoutingKeySha256);
+
+    const wrongHunter = projectProtocolContext(catalog, {
+      phase: 'hunter', hunter: 'reentrancy', round: 1,
+      batchFiles: ['src/Vault.sol', 'src/Policy.sol'],
+      checkIds: ['SYN-CHECK-1'],
+    });
+    expect(wrongHunter.manifest.selected.map((item) => item.unitId))
+      .not.toContain('specific-check:SYN-CHECK-1');
+  });
+
+  it('forms complete protocol-agnostic check bundles and refuses oversized bundles', () => {
+    const match = protocolMatch();
+    const check = match.entry.specificChecks?.[0];
+    if (typeof check === 'string' || !check) throw new Error('synthetic check missing');
+    check.targetFiles = ['src/Vault.sol', 'src/Policy.sol'];
+    const catalog = buildProtocolContextCatalog(match);
+    const files = [
+      { path: 'src/Vault.sol', content: 'v', chars: 40 },
+      { path: 'src/Policy.sol', content: 'p', chars: 40 },
+      { path: 'src/Other.sol', content: 'o', chars: 40 },
+    ];
+    const routing = {
+      mode: 'projected' as const,
+      catalog,
+      budgetEstimator: new PromptBudgetEstimator(),
+      tracker: new ProtocolContextRoutingTracker(catalog),
+    };
+    const context = { files, protocolContextRouting: routing } as unknown as AuditContext;
+
+    const complete = ensureProjectedSpecificCheckBundles(
+      context,
+      'access-control',
+      [[files[0]], [files[2]]],
+      100,
+    );
+    expect(complete.some((batch) => {
+      const paths = batch.files.map((file) => file.path);
+      return paths.includes('src/Vault.sol') && paths.includes('src/Policy.sol');
+    })).toBe(true);
+    expect(complete.every((batch) =>
+      batch.files.reduce((sum, file) => sum + file.chars, 0) <= 100
+    )).toBe(true);
+    expect(complete.filter((batch) => batch.checkIds.includes('SYN-CHECK-1')))
+      .toHaveLength(1);
+
+    const partialCandidate = projectProtocolContext(catalog, {
+      phase: 'hunter', hunter: 'access-control', round: 2,
+      batchFiles: ['src/Vault.sol'],
+      candidates: [{ id: 'candidate-1', file: 'src/Vault.sol' }],
+    });
+    const completeCandidate = projectProtocolContext(catalog, {
+      phase: 'hunter', hunter: 'access-control', round: 2,
+      batchFiles: ['src/Vault.sol', 'src/Policy.sol'],
+      candidates: [{ id: 'candidate-1', file: 'src/Vault.sol' }],
+    });
+    expect(partialCandidate.manifest.selected.map((item) => item.unitId))
+      .not.toContain('specific-check:SYN-CHECK-1');
+    expect(completeCandidate.manifest.selected).toContainEqual(expect.objectContaining({
+      unitId: 'specific-check:SYN-CHECK-1',
+      reason: 'candidate-match',
+      layer: 'variable',
+    }));
+
+    const oversizedFiles = files.map((file) => ({ ...file, chars: 60 }));
+    const oversizedContext = {
+      files: oversizedFiles,
+      protocolContextRouting: routing,
+    } as unknown as AuditContext;
+    const oversized = ensureProjectedSpecificCheckBundles(
+      oversizedContext,
+      'access-control',
+      [[oversizedFiles[0]], [oversizedFiles[1]]],
+      100,
+    );
+    expect(oversized.some((batch) => {
+      const paths = batch.files.map((file) => file.path);
+      return paths.includes('src/Vault.sol') && paths.includes('src/Policy.sol');
+    })).toBe(false);
+    expect(oversized.some((batch) => batch.checkIds.includes('SYN-CHECK-1')))
+      .toBe(false);
+
+    const missingContext = {
+      files: [files[0], files[2]],
+      protocolContextRouting: routing,
+    } as unknown as AuditContext;
+    const missing = ensureProjectedSpecificCheckBundles(
+      missingContext,
+      'access-control',
+      [[files[0]], [files[2]]],
+      100,
+    );
+    expect(missing.some((batch) => batch.checkIds.includes('SYN-CHECK-1')))
+      .toBe(false);
+
+    const missingTracker = new ProtocolContextRoutingTracker(catalog);
+    missing.forEach((batch, index) => {
+      const projection = projectProtocolContext(catalog, {
+        phase: 'hunter', hunter: 'access-control', round: 1,
+        batchFiles: batch.files.map((file) => file.path),
+        checkIds: batch.checkIds,
+      });
+      const callName = `missing-bundle-${index}`;
+      missingTracker.recordProjection(callName, projection.manifest);
+      missingTracker.recordOutcome(callName, 'ok', 1);
+    });
+    expect(missingTracker.coverage().units.find((unit) =>
+      unit.unitId === 'specific-check:SYN-CHECK-1'
+    )?.disposition).toBe('never-routed');
+  });
+
+  it('splits projected batches against the exact current-round prompt decision', () => {
+    const catalog = buildProtocolContextCatalog(protocolMatch());
+    const estimator = new PromptBudgetEstimator();
+    const files = [
+      { path: 'src/A.sol', content: '', chars: 150_000 },
+      { path: 'src/B.sol', content: '', chars: 150_000 },
+    ];
+    const context = {
+      files,
+      protocolContextRouting: {
+        mode: 'projected' as const,
+        catalog,
+        budgetEstimator: estimator,
+        tracker: new ProtocolContextRoutingTracker(catalog, estimator),
+      },
+    } as unknown as AuditContext;
+    const priorState = 'p'.repeat(60_000);
+    const decide = (batch: { files: typeof files }) => estimator.decision([
+      promptBudgetComponent(
+        'cacheable_prefix',
+        'unknown',
+        's'.repeat(batch.files.reduce((sum, file) => sum + file.chars, 0)),
+      ),
+      promptBudgetComponent('variable_tail', 'prose-xml', priorState),
+    ]);
+
+    const plan = fitProjectedBatchesToPromptBudget(
+      context,
+      [{ files, checkIds: [] }],
+      decide,
+    );
+
+    expect(plan.batches).toHaveLength(2);
+    expect(plan.batches.every((batch) => decide(batch).admitted)).toBe(true);
+    expect(plan.unsplittableBatches).toBe(0);
+  });
+
+  it('routes detailed prior state by source batch and retains compact pointers for the remainder', () => {
+    const catalog = buildProtocolContextCatalog(protocolMatch());
+    const estimator = new PromptBudgetEstimator();
+    const files = [
+      { path: 'src/A.sol', content: '', chars: 1 },
+      { path: 'src/B.sol', content: '', chars: 1 },
+    ];
+    const context = {
+      files,
+      protocolContextRouting: {
+        mode: 'projected' as const,
+        catalog,
+        budgetEstimator: estimator,
+        tracker: new ProtocolContextRoutingTracker(catalog, estimator),
+      },
+    } as unknown as AuditContext;
+    const candidates: PriorCandidate[] = Array.from({ length: 40 }, (_, index) => ({
+      id: `candidate-${index}`,
+      type: 'reentrancy',
+      status: 'needs-context',
+      severityGuess: 'low',
+      file: index < 10 ? 'src/A.sol' : 'src/B.sol',
+      function: `function${index}`,
+      hypothesis: index < 10 ? `A_DETAIL_${index}` : `B_ONLY_EVIDENCE_${index}`,
+      evidence: index < 10 ? `A_EVIDENCE_${index}` : `B_ONLY_EVIDENCE_${index}`,
+      nextProbe: 'Inspect the matching source batch.',
+      hunter: 'reentrancy',
+    }));
+
+    const routed = routePriorStateForBatch(
+      context,
+      'access-control',
+      [files[0]],
+      [],
+      [],
+      candidates,
+      1,
+    );
+
+    expect(routed.candidates).toHaveLength(10);
+    expect(routed.candidates.every((candidate) => candidate.file === 'src/A.sol')).toBe(true);
+    expect(routed.rendered).toContain('A_EVIDENCE_0');
+    expect(routed.rendered).toContain('candidate-39');
+    expect(routed.rendered).not.toContain('B_ONLY_EVIDENCE_39');
+  });
+
+  it('isolates fitting check bundles and reports bundles that cannot fit intact', () => {
+    const match = protocolMatch();
+    const check = match.entry.specificChecks?.[0];
+    if (typeof check === 'string' || !check) throw new Error('synthetic check missing');
+    check.targetFiles = ['src/Vault.sol', 'src/Policy.sol'];
+    const catalog = buildProtocolContextCatalog(match);
+    const estimator = new PromptBudgetEstimator();
+    const files = [
+      { path: 'src/Vault.sol', content: '', chars: 90_000 },
+      { path: 'src/Policy.sol', content: '', chars: 90_000 },
+      { path: 'src/Other.sol', content: '', chars: 90_000 },
+    ];
+    const context = {
+      files,
+      protocolContextRouting: {
+        mode: 'projected' as const,
+        catalog,
+        budgetEstimator: estimator,
+        tracker: new ProtocolContextRoutingTracker(catalog, estimator),
+      },
+    } as unknown as AuditContext;
+    const decide = (batch: { files: typeof files }) => estimator.decision([
+      promptBudgetComponent(
+        'cacheable_prefix',
+        'unknown',
+        's'.repeat(batch.files.reduce((sum, file) => sum + file.chars, 0)),
+      ),
+    ]);
+
+    const isolated = fitProjectedBatchesToPromptBudget(
+      context,
+      [{ files, checkIds: ['SYN-CHECK-1'] }],
+      decide,
+    );
+    expect(isolated.batches).toHaveLength(2);
+    expect(isolated.batches.find((batch) => batch.checkIds.includes('SYN-CHECK-1'))?.files)
+      .toEqual(files.slice(0, 2));
+    expect(isolated.omittedCheckIds).toEqual([]);
+    expect(isolated.batches.every((batch) => decide(batch).admitted)).toBe(true);
+
+    const constrained = fitProjectedBatchesToPromptBudget(
+      context,
+      [{ files: files.slice(0, 2), checkIds: ['SYN-CHECK-1'] }],
+      () => estimator.decision([
+        promptBudgetComponent('variable_tail', 'prose-xml', 'p'.repeat(310_000)),
+      ]),
+    );
+    expect(constrained.omittedCheckIds).toEqual(['SYN-CHECK-1']);
+    expect(constrained.batches.every((batch) => batch.checkIds.length === 0)).toBe(true);
+  });
+
+  it('preserves unassigned file-bound checks only for hunters that selected a required file', () => {
+    const match = protocolMatch();
+    match.entry.hunterAssignments = [];
+    const catalog = buildProtocolContextCatalog(match);
+    const files = [
+      { path: 'src/Vault.sol', content: 'v', chars: 20 },
+      { path: 'src/Other.sol', content: 'o', chars: 20 },
+    ];
+    const context = {
+      files,
+      protocolContextRouting: {
+        mode: 'projected',
+        catalog,
+        budgetEstimator: new PromptBudgetEstimator(),
+        tracker: new ProtocolContextRoutingTracker(catalog),
+      },
+    } as unknown as AuditContext;
+
+    const related = ensureProjectedSpecificCheckBundles(
+      context, 'access-control', [[files[0]]], 100,
+    );
+    const unrelated = ensureProjectedSpecificCheckBundles(
+      context, 'access-control', [[files[1]]], 100,
+    );
+
+    expect(related[0].checkIds).toContain('SYN-CHECK-1');
+    expect(unrelated.some((batch) => batch.checkIds.includes('SYN-CHECK-1')))
+      .toBe(false);
+  });
+
   it('confines historical material to adversarial/validator lanes and chain material to meta', () => {
     const catalog = buildProtocolContextCatalog(protocolMatch());
     expect(catalog.units.find((unit) => unit.id === 'search-area:1')?.content).toContain('settlementNonce');
@@ -118,6 +533,7 @@ describe('protocol context routing', () => {
       batchFiles: ['src/Vault.sol'],
       batchFunctions: ['Vault.settle'],
       surfaces: ['settlement'],
+      checkIds: ['SYN-CHECK-1'],
     });
     const meta = projectProtocolContext(catalog, {
       phase: 'meta',
@@ -136,6 +552,7 @@ describe('protocol context routing', () => {
     expect(ordinary.manifest.selected.map((item) => item.unitId)).not.toContain('post-mortem:1');
     expect(meta.manifest.selected.map((item) => item.unitId)).not.toContain('historical:1');
     expect(meta.manifest.selected.map((item) => item.unitId)).not.toContain('post-mortem:1');
+    expect(meta.manifest.selected.map((item) => item.unitId)).not.toContain('known-issue:SYN-KI-1');
     expect(meta.manifest.selected.map((item) => item.unitId)).toContain('composite-chain:SYN-CHAIN-1');
     expect(meta.manifest.selected).toContainEqual(expect.objectContaining({
       unitId: 'critical-flow:1', reason: 'phase-fallback',
@@ -143,12 +560,30 @@ describe('protocol context routing', () => {
     expect(meta.manifest.selected.map((item) => item.unitId)).not.toContain('assignment:adversarial:2');
     expect(adversarial.manifest.selected.map((item) => item.unitId)).toContain('historical:1');
     expect(adversarial.manifest.selected.map((item) => item.unitId)).toContain('post-mortem:1');
+    expect(adversarial.manifest.selected.map((item) => item.unitId)).toContain('known-issue:SYN-KI-1');
     expect(adversarial.manifest.selected.map((item) => item.unitId)).toContain('assignment:adversarial:2');
     expect(validator.manifest.selected.map((item) => item.unitId)).toContain('historical:1');
+    expect(validator.manifest.selected.map((item) => item.unitId)).toContain('known-issue:SYN-KI-1');
     expect(ordinary.manifest.selected).toEqual(expect.arrayContaining([
       expect.objectContaining({ unitId: 'search-area:1', reason: 'file-match' }),
       expect.objectContaining({ unitId: 'specific-check:SYN-CHECK-1', reason: 'hunter-assignment' }),
+      expect.objectContaining({ unitId: 'intended-design:SYN-ID-1', reason: 'file-match' }),
     ]));
+  });
+
+  it('binds intended-design claims to local references and verifyAgainst check files', () => {
+    const catalog = buildProtocolContextCatalog(protocolMatch());
+    const claim = catalog.units.find((unit) => unit.id === 'intended-design:SYN-ID-1');
+
+    expect(claim?.files).toEqual(['docs/DESIGN.md', 'src/Vault.sol']);
+    expect(claim?.claimIds).toEqual(['SYN-ID-1', 'SYN-CHECK-1']);
+    const projection = projectProtocolContext(catalog, {
+      phase: 'hunter', hunter: 'token-behavior', round: 1,
+      batchFiles: ['src/Vault.sol'],
+    });
+    expect(projection.manifest.selected).toContainEqual(expect.objectContaining({
+      unitId: 'intended-design:SYN-ID-1', reason: 'file-match', layer: 'stable',
+    }));
   });
 
   it('keeps each invariant source single-copy and gives legacy targeted calls their assignment', () => {
@@ -344,23 +779,23 @@ describe('protocol context routing', () => {
     });
     const active = projectProtocolContext(catalog, {
       phase: 'hunter', hunter: 'access-control', round: 2,
-      candidates: [{ id: 'candidate-active', status: 'needs-context', hypothesis: 'Recheck SYN-KI-1.' }],
+      candidates: [{ id: 'candidate-active', status: 'needs-context', hypothesis: 'Recheck SYN-ID-1.' }],
     });
     const falsified = projectProtocolContext(catalog, {
       phase: 'hunter', hunter: 'access-control', round: 3,
-      candidates: [{ id: 'candidate-dead', status: 'falsified', hypothesis: 'Recheck SYN-KI-1.' }],
+      candidates: [{ id: 'candidate-dead', status: 'falsified', hypothesis: 'Recheck SYN-ID-1.' }],
     });
 
-    expect(beforeCandidate.manifest.selected.map((item) => item.unitId)).not.toContain('known-issue:SYN-KI-1');
+    expect(beforeCandidate.manifest.selected.map((item) => item.unitId)).not.toContain('intended-design:SYN-ID-1');
     expect(beforeCandidate.manifest.omitted).toContainEqual({
-      unitId: 'known-issue:SYN-KI-1', reason: 'no-routing-match',
+      unitId: 'intended-design:SYN-ID-1', reason: 'no-routing-match',
     });
     expect(active.manifest.selected).toContainEqual(expect.objectContaining({
-      unitId: 'known-issue:SYN-KI-1', reason: 'candidate-match', layer: 'variable',
+      unitId: 'intended-design:SYN-ID-1', reason: 'candidate-match', layer: 'variable',
     }));
-    expect(falsified.manifest.selected.map((item) => item.unitId)).not.toContain('known-issue:SYN-KI-1');
+    expect(falsified.manifest.selected.map((item) => item.unitId)).not.toContain('intended-design:SYN-ID-1');
     expect(falsified.manifest.omitted).toContainEqual({
-      unitId: 'known-issue:SYN-KI-1', reason: 'lifecycle-excluded',
+      unitId: 'intended-design:SYN-ID-1', reason: 'lifecycle-excluded',
     });
   });
 
@@ -368,12 +803,12 @@ describe('protocol context routing', () => {
     const catalog = buildProtocolContextCatalog(protocolMatch());
     const roundOne = projectProtocolContext(catalog, {
       phase: 'hunter', hunter: 'access-control', round: 1,
-      batchFiles: ['src/Vault.sol'], surfaces: ['settlement'],
+      batchFiles: ['src/Other.sol'],
     });
     const roundThree = projectProtocolContext(catalog, {
       phase: 'hunter', hunter: 'access-control', round: 3,
-      batchFiles: ['src/Vault.sol'], surfaces: ['settlement'],
-      candidates: [{ id: 'candidate', status: 'needs-poc', hypothesis: 'SYN-KI-1 remains reachable.' }],
+      batchFiles: ['src/Other.sol'],
+      candidates: [{ id: 'candidate', status: 'needs-poc', hypothesis: 'SYN-ID-1 remains reachable.' }],
     });
 
     expect(roundThree.stableContent).toBe(roundOne.stableContent);
@@ -425,7 +860,7 @@ describe('protocol context routing', () => {
     });
     const changed = projectProtocolContext(catalog, {
       phase: 'hunter', hunter: 'access-control', round: 2,
-      candidates: [{ id: 'same-id', status: 'needs-context', hypothesis: 'Recheck SYN-KI-1.' }],
+      candidates: [{ id: 'same-id', status: 'needs-context', hypothesis: 'Recheck SYN-ID-1.' }],
     });
 
     expect(changed.manifest.stableRoutingKeySha256).toBe(first.manifest.stableRoutingKeySha256);
@@ -539,6 +974,7 @@ describe('protocol context routing', () => {
       auditId: 'routing-audit',
       target: '/synthetic/target',
       timestamp: '2026-08-24T00:00:00.000Z',
+      protocolContextMode: 'projected',
       scopeResolution: {
         source: 'synthetic',
         platform: 'unknown',

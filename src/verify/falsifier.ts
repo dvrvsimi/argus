@@ -61,6 +61,7 @@ import {
 } from './notabug-matcher.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from './execution.js';
 import type { InvariantProbePlan } from '../invariants/probe-planner.js';
+import { probeBindingMatchesFinding } from '../invariants/probe-binding.js';
 import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
 import { formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
 import {
@@ -80,6 +81,7 @@ import {
   type ProtocolContextRoutingTracker,
 } from '../context/protocol-context-router.js';
 import type { PromptBudgetEstimator } from '../context/prompt-budget.js';
+import { isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -87,6 +89,9 @@ import type { PromptBudgetEstimator } from '../context/prompt-budget.js';
 export interface FalsificationContext {
   /** File content map — keyed by file path, for targeted injection. */
   fileContentMap: Map<string, string>;
+  /** Exact broker/materialization blockers for unloaded cited sources. */
+  sourceReadFailures?: ReadonlyMap<string, string>;
+  signal?: AbortSignal;
   /** Preserved for compatibility with callers; not used in validator-style mode. */
   repoPath?: string;
   /** Protocol match from knowledge base. */
@@ -536,8 +541,9 @@ export function isInvariantProbeRelevantToFinding(
 /**
  * Stricter sibling of {@link isInvariantProbeRelevantToFinding}, used ONLY by
  * the probe-failure resurrection gate (enforceProofFirstStatus). Requires a
- * DIRECT binding between probe and finding — the cited file leaf or function
- * name appears in the probe command, or they share an invariant target id.
+ * DIRECT typed binding between probe and finding through an explicit finding,
+ * canonical claim, or invariant-target id. File/path similarity is routing
+ * context only because one source file can contain many unrelated claims.
  * Deliberately DROPS the `overlap >= 4` token-similarity path: generic
  * protocol-vocabulary overlap is enough to surface a probe NEXT TO a finding,
  * but must never be enough for that probe's failure to CONFIRM the finding.
@@ -549,11 +555,8 @@ export function isFindingSpecificInvariantProbe(
 ): boolean {
   const binding = probe.plan.binding;
   if (!binding) return false;
-  if (binding.findingIds.includes(finding.id)) return true;
-  if (finding.claimId && binding.claimIds.includes(finding.claimId)) return true;
-  if (binding.targetFiles.includes(finding.file)) return true;
-  const relevantTargetIds = invariantTargetIdsForFinding(finding, invariantTargets);
-  return relevantTargetIds.size > 0 && binding.targetIds.some((targetId) => relevantTargetIds.has(targetId));
+  void invariantTargets;
+  return probeBindingMatchesFinding(binding, finding);
 }
 
 function findingProbeText(finding: FindingV2): string {
@@ -595,22 +598,19 @@ function inferCoverageWarnings(
   finding: FindingV2,
   invariantProbePlans: InvariantProbePlan[] | undefined,
   invariantProbeResults: InvariantExecutionProbeResult[] | undefined,
+  invariantTargets: InvariantTarget[] | undefined,
 ): string[] {
   if (!invariantProbePlans || invariantProbePlans.length === 0) return [];
 
   const executed = new Set((invariantProbeResults ?? []).map((result) => result.plan.id));
-  const relevantTargetIds = new Set<string>();
-  if (finding.invariantTargetId) relevantTargetIds.add(finding.invariantTargetId);
-  const text = findingProbeText(finding);
-  const findingTokens = new Set(text.split(/[^a-z0-9]+/).filter((token) => token.length >= 5));
-
   const warnings: string[] = [];
   for (const plan of invariantProbePlans) {
     if (!plan.executable || executed.has(plan.id)) continue;
-    const targetMatched = plan.targetIds.some((targetId) => relevantTargetIds.has(targetId));
-    const probeText = plannedProbeText(plan);
-    const tokenOverlap = [...findingTokens].filter((token) => probeText.includes(token)).length;
-    if (targetMatched || tokenOverlap >= 2) {
+    if (isFindingSpecificInvariantProbe(
+      finding,
+      { targetIds: plan.targetIds, plan },
+      invariantTargets,
+    )) {
       warnings.push(`Relevant executable invariant probe was planned but not executed: ${plan.id} (${plan.command.join(' ')})`);
     }
   }
@@ -627,6 +627,7 @@ function applyProofState(
     finding,
     ctx.invariantProbePlans,
     ctx.invariantProbeResults,
+    ctx.invariantTargets,
   );
 
   if (proofObligations.length === 0 && coverageWarnings.length === 0) return parsed;
@@ -808,7 +809,7 @@ export function enforceProofFirstStatus(
   //      generic red test elsewhere in the suite is not a refutation of the
   //      validator's reasoning.
   //   2. The proof-backed failing probe must be FINDING-SPECIFIC (direct
-  //      file/function/target binding), not merely token-overlapping. A
+  //      finding/claim/target binding), not merely file- or token-overlapping. A
   //      generic `forge test --match-contract X` whose suite happens to have
   //      an unrelated failing test must not confirm this finding.
   if (
@@ -961,7 +962,7 @@ export async function falsifyFinding(
   // cited file lives (corpus role + content hash) whenever the bytes were
   // loaded. No scoped policy or unloaded bytes ⇒ no provenance, never a
   // disk read.
-  const provenance = ctx.accessPolicy?.scoped
+  const provenance = ctx.accessPolicy
     ? resolveCandidateProvenance(
         finding.file,
         ctx.accessPolicy,
@@ -981,15 +982,12 @@ export async function falsifyFinding(
     finding,
     {
       fileContentMap: ctx.fileContentMap,
+      sourceReadFailures: ctx.sourceReadFailures,
       callGraph: ctx.callGraph,
-      // Pass repoPath so the gate can accept findings whose cited file
-      // exists on disk but wasn't in the pre-loaded set (hunters follow
-      // transitive imports via the Read tool — the pre-loaded set is a
-      // subset of the audit-relevant surface, not the whole surface).
+      // repoPath is retained for compatibility and deployment metadata;
+      // source admission depends only on broker-materialized byte maps.
       repoPath: ctx.repoPath,
-      // Under a scoped policy the fail-open above applies only to
-      // primary-scoped files; evidence-only / out-of-scope citations
-      // become a typed needs-context outcome (roadmap §1.3).
+      // Scope classification determines primary/evidence reportability.
       accessPolicy: ctx.accessPolicy,
     },
     spanId,
@@ -1507,6 +1505,7 @@ export async function falsifyFinding(
           protocol_context_stable: protocolProjection?.stableContent ?? '',
           protocol_context_variable: protocolProjection?.variableContent ?? '',
         },
+        signal: ctx.signal,
         onProgress,
       },
       tracer,
@@ -1648,6 +1647,10 @@ export async function falsifyFinding(
         : undefined,
     }, parsed, probeRecords));
   } catch (err) {
+    if (isAuditCancellation(err, ctx.signal)) {
+      throwIfAuditCancelled(ctx.signal);
+      throw err;
+    }
     ctx.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
     const errorMsg = err instanceof Error ? err.message : String(err);
 
@@ -1669,7 +1672,7 @@ export async function falsifyFinding(
         survived: false,
         status: 'unassessed',
         unassessed_reason: unassessedReason,
-        provider_failure_kind: providerFailure?.kind ?? 'policy_refusal',
+        failure_kind: providerFailure?.kind ?? 'policy_refusal',
         attempts_count: attemptsCount,
         error: errorMsg,
       });
@@ -1760,6 +1763,7 @@ export async function falsifyAll(
   let nextIndex = 0;
   async function worker(): Promise<void> {
     while (nextIndex < findings.length) {
+      throwIfAuditCancelled(ctx.signal);
       const index = nextIndex++;
       try {
         settled[index] = {
@@ -1767,14 +1771,21 @@ export async function falsifyAll(
           value: await falsifyFinding(findings[index], ctx, tracer, phaseSpanId),
         };
       } catch (reason) {
+        if (isAuditCancellation(reason, ctx.signal)) {
+          throwIfAuditCancelled(ctx.signal);
+          throw reason;
+        }
         settled[index] = { status: 'rejected', reason };
       }
     }
   }
 
-  await Promise.all(
+  const workers = await Promise.allSettled(
     Array.from({ length: Math.min(concurrency, findings.length) }, () => worker()),
   );
+  throwIfAuditCancelled(ctx.signal);
+  const rejectedWorker = workers.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (rejectedWorker) throw rejectedWorker.reason;
 
   // Collect results — on rejection (shouldn't happen since falsifyFinding
   // catches internally), record a failed validation rather than letting it survive.
@@ -1783,7 +1794,7 @@ export async function falsifyAll(
     // Defensive: should never reach here, but if it does, finding is not confirmed.
     // Keep provenance attached even on the defensive error path when the
     // cited file's bytes were loaded under a scoped policy.
-    const provenance = ctx.accessPolicy?.scoped
+    const provenance = ctx.accessPolicy
       ? resolveCandidateProvenance(
           findings[i].file,
           ctx.accessPolicy,

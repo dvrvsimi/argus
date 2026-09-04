@@ -13,6 +13,7 @@ import {
   fetchImmunefiKnownIssues,
   type ExcludedAttackClass,
 } from '../context/scope-detector.js';
+import { isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
 
 export interface BuildFalsificationContextInput {
   repoPath: string;
@@ -49,6 +50,8 @@ export interface BuildFalsificationContextInput {
    */
   accessPolicy?: RepositoryAccessPolicy | null;
   evidenceFiles?: FileContent[];
+  sourceReadFailures?: ReadonlyMap<string, string>;
+  signal?: AbortSignal;
   logger?: (message: string) => void;
 }
 
@@ -73,7 +76,7 @@ export async function buildFalsificationContext(
   let excludedAttackClasses: ExcludedAttackClass[] = [];
   if (input.immunefiUrl) {
     try {
-      const exclusions = await fetchImmunefiKnownIssues(input.immunefiUrl);
+      const exclusions = await fetchImmunefiKnownIssues(input.immunefiUrl, input.signal);
       excludedAttackClasses = extractExcludedAttackClasses(exclusions);
       if (excludedAttackClasses.length > 0) {
         input.logger?.(
@@ -82,6 +85,10 @@ export async function buildFalsificationContext(
         );
       }
     } catch (err) {
+      if (isAuditCancellation(err, input.signal)) {
+        throwIfAuditCancelled(input.signal);
+        throw err;
+      }
       input.logger?.(`[FALSIFY] Out-of-scope class extraction failed (continuing): ${(err as Error).message}`);
     }
   }
@@ -106,6 +113,8 @@ export async function buildFalsificationContext(
     evidenceContentMap: input.evidenceFiles?.length
       ? new Map(input.evidenceFiles.map((file) => [file.path, file.content]))
       : undefined,
+    sourceReadFailures: input.sourceReadFailures,
+    signal: input.signal,
   };
 
   return {

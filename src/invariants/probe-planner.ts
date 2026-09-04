@@ -1,5 +1,5 @@
 import { existsSync } from 'fs';
-import { join } from 'path';
+import { isAbsolute, join, posix } from 'path';
 import type { ExecutableProbeEntry, ProtocolMatch } from '../context/protocol-context.js';
 import { classifyEvidenceClass } from '../context/surface-context.js';
 import type { ChainType, FileContent, Framework } from '../types/index.js';
@@ -10,6 +10,12 @@ import {
   type RepositoryAccessPolicy,
 } from '../context/repository-access-policy.js';
 import { normalizeContainedRepoPath } from '../context/scope-resolver.js';
+import {
+  hasExplicitVerdictBinding,
+  type ProbeBinding,
+} from './probe-binding.js';
+
+export type { ProbeBinding } from './probe-binding.js';
 
 export type ProbePlanKind =
   | 'profile-provided'
@@ -30,16 +36,6 @@ export type ProbeArtifactKind = 'executable-test' | 'non-executable-blueprint';
  * required identity is explicit; target/path similarity is discovery context,
  * not an evidence binding.
  */
-export interface ProbeBinding {
-  targetIds: string[];
-  targetFiles: string[];
-  claimIds: string[];
-  findingIds: string[];
-  expectedTests: string[];
-  assertionIds: string[];
-  polarity: ProbeProofPolarity;
-}
-
 export interface InvariantProbePlan {
   id: string;
   kind: ProbePlanKind;
@@ -76,12 +72,11 @@ export interface PlanInvariantProbesInput {
   protocolMatch?: ProtocolMatch | null;
   maxPlans?: number;
   accessPolicy?: RepositoryAccessPolicy | null;
+  /** Exact independently-authored paths sealed by the execution manifest. */
+  sealedHarnessFiles?: readonly string[];
 }
 
-function exactAuthorizedCommandPath(
-  plan: InvariantProbePlan,
-  policy: RepositoryAccessPolicy,
-): string | null {
+function exactCommandPath(plan: InvariantProbePlan): string | null {
   let candidate: string | undefined;
   if (plan.runner === 'foundry') {
     const index = plan.command.indexOf('--match-path');
@@ -94,6 +89,19 @@ function exactAuthorizedCommandPath(
     candidate = separator >= 0 ? plan.command[separator + 1] : undefined;
   }
   if (!candidate || /[*?{}[\]]/u.test(candidate)) return null;
+  const slashPath = candidate.replace(/\\/gu, '/').replace(/^\.\//u, '');
+  if (isAbsolute(slashPath)) return null;
+  const normalized = posix.normalize(slashPath);
+  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
+  return normalized;
+}
+
+function exactAuthorizedCommandPath(
+  plan: InvariantProbePlan,
+  policy: RepositoryAccessPolicy,
+): string | null {
+  const candidate = exactCommandPath(plan);
+  if (!candidate) return null;
   const normalized = normalizeContainedRepoPath(policy.root, candidate);
   if (!normalized || !isPolicyReadAllowed(policy, normalized)) return null;
   return normalized;
@@ -102,7 +110,27 @@ function exactAuthorizedCommandPath(
 function bindPlanToScope(
   plan: InvariantProbePlan,
   policy?: RepositoryAccessPolicy | null,
+  sealedHarnessFiles: readonly string[] = [],
 ): InvariantProbePlan {
+  const exactPath = exactCommandPath(plan);
+  const harnessPaths = new Set(sealedHarnessFiles.map((path) => path.replace(/^\.\//u, '')));
+  const targetBindingsAuthorized = !policy?.scoped || (
+    plan.binding.targetFiles.length > 0 &&
+    plan.binding.targetFiles.every((path) => {
+      const normalized = normalizeContainedRepoPath(policy.root, path);
+      return Boolean(normalized && isPolicyReadAllowed(policy, normalized));
+    })
+  );
+  if (
+    plan.kind === 'profile-provided' && exactPath && harnessPaths.has(exactPath) &&
+    targetBindingsAuthorized
+  ) {
+    return {
+      ...plan,
+      scopeStatus: 'bounded',
+      authorizedPaths: [exactPath],
+    };
+  }
   if (!policy?.scoped) {
     return {
       ...plan,
@@ -277,7 +305,15 @@ function profileBinding(probe: ExecutableProbeEntry): ProbeBinding {
     requestedPolarity === 'failure-proves-violation' &&
     expectedTests.length > 0 &&
     assertionIds.length > 0 &&
-    (targetIds.length > 0 || targetFiles.length > 0 || (probe.claimIds?.length ?? 0) > 0 || (probe.findingIds?.length ?? 0) > 0)
+    hasExplicitVerdictBinding({
+      targetIds,
+      targetFiles,
+      claimIds: probe.claimIds ?? [],
+      findingIds: probe.findingIds ?? [],
+      expectedTests,
+      assertionIds,
+      polarity: requestedPolarity,
+    })
       ? 'failure-proves-violation'
       : 'diagnostic-only';
   return {
@@ -461,7 +497,7 @@ export function planInvariantProbes(input: PlanInvariantProbesInput): InvariantP
     ...existingTestPlans(input.files ?? [], input.allRepoFiles ?? [], input.targets, runners),
   ]
     .sort((a, b) => b.confidence - a.confidence)
-    .map((plan) => bindPlanToScope(plan, input.accessPolicy));
+    .map((plan) => bindPlanToScope(plan, input.accessPolicy, input.sealedHarnessFiles));
 
   // Only a currently runnable, scope-bounded test covers a target. A disabled
   // or unbounded profile entry remains a useful blueprint, but must not
@@ -471,7 +507,7 @@ export function planInvariantProbes(input: PlanInvariantProbesInput): InvariantP
   );
   const uncoveredTargets = input.targets.filter((target) => !covered.has(target.id));
   const recipes = recipePlans(uncoveredTargets, runners)
-    .map((plan) => bindPlanToScope(plan, input.accessPolicy));
+    .map((plan) => bindPlanToScope(plan, input.accessPolicy, input.sealedHarnessFiles));
 
   // Keep runnable tests and target-specific fallback recipes ahead of stale
   // profile blueprints so the plan cap cannot turn uncovered targets into a

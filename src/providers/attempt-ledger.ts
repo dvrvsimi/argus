@@ -154,6 +154,8 @@ export interface ProviderExecutionSummary {
       model: string;
       outcome: 'completed' | 'refused' | 'failed' | 'cancelled';
       routeReason: string;
+      failureKind?: ProviderFailureKind;
+      durationMs: number;
       terminationStage?: import('./outcomes.js').ProviderFailure['terminationStage'];
       requestIds: string[];
     }>;
@@ -259,6 +261,8 @@ export function summarizeAttemptLedger(
         model: attempt.model,
         outcome: attempt.outcome,
         routeReason: attempt.routeReason,
+        failureKind: attempt.failure?.kind,
+        durationMs: attempt.durationMs,
         terminationStage: attempt.failure?.terminationStage,
         requestIds: (attempt.requests ?? []).map((request) => request.requestId),
       })),

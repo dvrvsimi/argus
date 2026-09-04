@@ -83,6 +83,7 @@ import type { SourcePremise, SourcePremiseValidationSummary } from '../verify/so
 import { inferReasoningFromRawFinding } from '../reasoning/chains.js';
 import { citedGraphNodes } from '../verify/static-checks.js';
 import { preserveForTrace } from '../trace/tracer.js';
+import { isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
 import {
   matchesHistoricalExploitClass,
   matchNotABugRules,
@@ -91,11 +92,15 @@ import {
 } from '../verify/notabug-matcher.js';
 import {
   canonicalizeDiscoveryClaims,
+  normalizeClaimPath,
   normalizeLineRange,
   type CanonicalDiscoveryClaim,
 } from '../phases/canonical-claims.js';
 import {
   buildProtocolContextCatalog,
+  scopeProtocolContextCatalog,
+  scopeProtocolContextCatalogToAvailableHunters,
+  scopeProtocolMatchForProvider,
   bindProtocolContextPrompt,
   normalizeProtocolRoutingPath,
   projectProtocolContext,
@@ -138,7 +143,9 @@ function protocolProjectionForCall(
   hunter: HunterType,
   round: number,
   batch: readonly FileContent[],
+  checkIds: readonly string[],
   candidates: readonly PriorCandidate[],
+  record = true,
 ): ProtocolContextProjection | undefined {
   const routing = context.protocolContextRouting;
   if (!routing || routing.mode !== 'projected') return undefined;
@@ -154,9 +161,10 @@ function protocolProjectionForCall(
     batchFiles: batch.map((file) => file.path),
     batchFunctions,
     surfaces: protocolSurfacesForFiles(context, hunter, batch.map((file) => file.path)),
+    checkIds,
     candidates,
   });
-  routing.tracker.recordProjection(callName, projection.manifest);
+  if (record) routing.tracker.recordProjection(callName, projection.manifest);
   return projection;
 }
 
@@ -173,6 +181,278 @@ function protocolSurfacesForFiles(
     return [...new Set(files.flatMap((file) => inferFileSurfaceFamilies(file.path)))];
   }
   return context.hunterSurfaceIntents?.[hunter]?.targetSurfaces ?? [];
+}
+
+function projectedSpecificCheckUnitsForHunter(
+  context: AuditContext,
+  hunter: HunterType,
+) {
+  const routing = context.protocolContextRouting;
+  if (!routing || routing.mode !== 'projected') return [];
+  const aliases = hunter === 'chain-hunter' || hunter === 'path-hunter'
+    ? new Set(['chain-hunter', 'path-hunter'])
+    : new Set([hunter]);
+  return routing.catalog.units.filter((unit) =>
+    unit.consumer === 'provider' &&
+    unit.kind === 'specific-check' &&
+    unit.files.length > 0 &&
+    (
+      unit.hunters.length === 0 ||
+      unit.hunters.some((assignedHunter) => aliases.has(assignedHunter))
+    ),
+  );
+}
+
+function projectedSpecificCheckIdsForHunter(
+  context: AuditContext,
+  hunter: HunterType,
+  selectedFiles: readonly FileContent[],
+): string[] {
+  const selectedPaths = new Set(selectedFiles.map((file) =>
+    normalizeProtocolRoutingPath(file.path)
+  ));
+  return [...new Set(projectedSpecificCheckUnitsForHunter(context, hunter)
+    .filter((unit) =>
+      unit.hunters.length > 0 || unit.files.some((file) => selectedPaths.has(file))
+    )
+    .flatMap((unit) => unit.claimIds.length > 0 ? unit.claimIds : [unit.id]))];
+}
+
+function projectedSpecificCheckFilesForHunter(
+  context: AuditContext,
+  hunter: HunterType,
+  selectedFiles: readonly FileContent[],
+): string[] {
+  const selectedPaths = new Set(selectedFiles.map((file) =>
+    normalizeProtocolRoutingPath(file.path)
+  ));
+  return [...new Set(projectedSpecificCheckUnitsForHunter(context, hunter)
+    .filter((unit) =>
+      unit.hunters.length > 0 || unit.files.some((file) => selectedPaths.has(file))
+    )
+    .flatMap((unit) => unit.files))];
+}
+
+export interface ProjectedHunterBatch {
+  files: FileContent[];
+  checkIds: string[];
+}
+
+/**
+ * Give every assigned, file-bound profile check one complete source bundle.
+ * Existing semantic batches are expanded when possible; otherwise a dedicated
+ * bundle is appended. A missing or individually over-budget bundle is not
+ * partially scheduled, so terminal routing coverage records the check as a gap.
+ */
+export function ensureProjectedSpecificCheckBundles(
+  context: AuditContext,
+  hunter: HunterType,
+  baseBatches: readonly FileContent[][],
+  maxChars: number | undefined,
+): ProjectedHunterBatch[] {
+  if (context.protocolContextRouting?.mode !== 'projected') {
+    return baseBatches.map((batch) => ({ files: [...batch], checkIds: [] }));
+  }
+
+  const limit = maxChars ?? Number.POSITIVE_INFINITY;
+  const sourceByPath = new Map(context.files.map((file) => [
+    normalizeProtocolRoutingPath(file.path),
+    file,
+  ]));
+  const batches: ProjectedHunterBatch[] = baseBatches.map((batch) => ({
+    files: [...batch],
+    checkIds: [],
+  }));
+  const initiallySelectedPaths = new Set(baseBatches
+    .flat()
+    .map((file) => normalizeProtocolRoutingPath(file.path)));
+
+  for (const unit of projectedSpecificCheckUnitsForHunter(context, hunter)) {
+    if (
+      unit.hunters.length === 0 &&
+      !unit.files.some((file) => initiallySelectedPaths.has(file))
+    ) continue;
+    const requiredFiles = unit.files.map((path) => sourceByPath.get(path));
+    if (requiredFiles.some((file) => file === undefined)) continue;
+    const completeFiles = requiredFiles as FileContent[];
+    const requiredChars = completeFiles.reduce((sum, file) => sum + file.chars, 0);
+    if (requiredChars > limit) continue;
+
+    let bestIndex = -1;
+    let bestOverlap = -1;
+    let bestMergedChars = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < batches.length; index++) {
+      const paths = new Set(batches[index].files.map((file) => normalizeProtocolRoutingPath(file.path)));
+      const missing = completeFiles.filter((file) => !paths.has(normalizeProtocolRoutingPath(file.path)));
+      const mergedChars = batches[index].files.reduce((sum, file) => sum + file.chars, 0) +
+        missing.reduce((sum, file) => sum + file.chars, 0);
+      if (mergedChars > limit) continue;
+      const overlap = completeFiles.length - missing.length;
+      if (
+        overlap > bestOverlap ||
+        (overlap === bestOverlap && mergedChars < bestMergedChars)
+      ) {
+        bestIndex = index;
+        bestOverlap = overlap;
+        bestMergedChars = mergedChars;
+      }
+    }
+
+    if (bestIndex === -1) {
+      batches.push({
+        files: [...completeFiles],
+        checkIds: unit.claimIds.length > 0 ? [...unit.claimIds] : [unit.id],
+      });
+      continue;
+    }
+    const present = new Set(batches[bestIndex].files.map((file) => normalizeProtocolRoutingPath(file.path)));
+    for (const file of completeFiles) {
+      const normalized = normalizeProtocolRoutingPath(file.path);
+      if (present.has(normalized)) continue;
+      batches[bestIndex].files.push(file);
+      present.add(normalized);
+    }
+    batches[bestIndex].checkIds = [...new Set([
+      ...batches[bestIndex].checkIds,
+      ...(unit.claimIds.length > 0 ? unit.claimIds : [unit.id]),
+    ])];
+  }
+
+  return batches;
+}
+
+export interface ProjectedBatchAdmissionPlan {
+  batches: ProjectedHunterBatch[];
+  omittedCheckIds: string[];
+  unsplittableBatches: number;
+}
+
+function splitFilesNearHalf(files: readonly FileContent[]): [FileContent[], FileContent[]] {
+  const target = files.reduce((sum, file) => sum + file.chars, 0) / 2;
+  const left: FileContent[] = [];
+  const right: FileContent[] = [];
+  let leftChars = 0;
+  for (const file of files) {
+    if (left.length === 0 || leftChars < target) {
+      left.push(file);
+      leftChars += file.chars;
+    } else {
+      right.push(file);
+    }
+  }
+  if (right.length === 0 && left.length > 1) right.unshift(left.pop()!);
+  return [left, right];
+}
+
+function specificCheckFilesForIds(
+  context: AuditContext,
+  checkIds: readonly string[],
+): Map<string, FileContent[]> {
+  const catalog = context.protocolContextRouting?.catalog;
+  if (!catalog || checkIds.length === 0) return new Map();
+  const sourceByPath = new Map(context.files.map((file) => [
+    normalizeProtocolRoutingPath(file.path),
+    file,
+  ]));
+  const result = new Map<string, FileContent[]>();
+  for (const checkId of checkIds) {
+    const unit = catalog.units.find((candidate) =>
+      candidate.kind === 'specific-check' &&
+      (candidate.id === checkId || candidate.claimIds.includes(checkId))
+    );
+    if (!unit) continue;
+    const files = unit.files
+      .map((path) => sourceByPath.get(path))
+      .filter((file): file is FileContent => file !== undefined);
+    if (files.length === unit.files.length) result.set(checkId, files);
+  }
+  return result;
+}
+
+/**
+ * Refine heuristic source batches using the exact prompt assembled for the
+ * current round. Specific-check bundles stay intact whenever they fit; a
+ * bundle that cannot fit is deliberately de-selected so terminal routing
+ * coverage reports it instead of silently sending a partial check.
+ */
+export function fitProjectedBatchesToPromptBudget(
+  context: AuditContext,
+  initialBatches: readonly ProjectedHunterBatch[],
+  decide: (batch: ProjectedHunterBatch, batchIndex: number) => PromptBudgetDecision | undefined,
+): ProjectedBatchAdmissionPlan {
+  if (context.protocolContextRouting?.mode !== 'projected') {
+    return { batches: [...initialBatches], omittedCheckIds: [], unsplittableBatches: 0 };
+  }
+
+  const queue = initialBatches.map((batch) => ({
+    files: [...batch.files],
+    checkIds: [...batch.checkIds],
+  }));
+  const admitted: ProjectedHunterBatch[] = [];
+  const omittedCheckIds = new Set<string>();
+  let unsplittableBatches = 0;
+
+  while (queue.length > 0) {
+    const batch = queue.shift()!;
+    const decision = decide(batch, admitted.length + queue.length);
+    if (!decision || decision.admitted) {
+      admitted.push(batch);
+      continue;
+    }
+
+    if (batch.checkIds.length > 0) {
+      const checkFiles = specificCheckFilesForIds(context, batch.checkIds);
+      const requiredPaths = new Set(
+        [...checkFiles.values()].flat().map((file) => normalizeProtocolRoutingPath(file.path)),
+      );
+      const required = batch.files.filter((file) =>
+        requiredPaths.has(normalizeProtocolRoutingPath(file.path))
+      );
+      const optional = batch.files.filter((file) =>
+        !requiredPaths.has(normalizeProtocolRoutingPath(file.path))
+      );
+
+      if (required.length > 0 && optional.length > 0) {
+        queue.unshift(
+          { files: required, checkIds: [...batch.checkIds] },
+          { files: optional, checkIds: [] },
+        );
+        continue;
+      }
+
+      const groups = new Map<string, ProjectedHunterBatch>();
+      for (const [checkId, files] of checkFiles) {
+        const signature = files.map((file) => normalizeProtocolRoutingPath(file.path)).sort().join('\0');
+        const existing = groups.get(signature);
+        if (existing) existing.checkIds.push(checkId);
+        else groups.set(signature, { files: [...files], checkIds: [checkId] });
+      }
+      if (groups.size > 1) {
+        queue.unshift(...groups.values());
+        continue;
+      }
+
+      for (const checkId of batch.checkIds) omittedCheckIds.add(checkId);
+      batch.checkIds = [];
+    }
+
+    if (batch.files.length <= 1) {
+      admitted.push(batch);
+      unsplittableBatches++;
+      continue;
+    }
+    const [left, right] = splitFilesNearHalf(batch.files);
+    queue.unshift(
+      { files: left, checkIds: [] },
+      { files: right, checkIds: [] },
+    );
+  }
+
+  return {
+    batches: admitted,
+    omittedCheckIds: [...omittedCheckIds].sort(),
+    unsplittableBatches,
+  };
 }
 
 export function projectedSourceBatchCharacterLimit(
@@ -193,9 +473,13 @@ export function projectedSourceBatchCharacterLimit(
     phase,
     hunter,
     round: 0,
-    batchFiles: selectedFiles.map((file) => file.path),
+    batchFiles: [...new Set([
+      ...selectedFiles.map((file) => file.path),
+      ...projectedSpecificCheckFilesForHunter(context, hunter, selectedFiles),
+    ])],
     batchFunctions,
     surfaces,
+    checkIds: projectedSpecificCheckIdsForHunter(context, hunter, selectedFiles),
   });
   const projectedProfileBytes = projection.manifest.stableBytes + projection.manifest.variableBytes;
   const inlineEvidenceBytes = maximumInlineEvidenceCorpusBytes(context);
@@ -1468,6 +1752,144 @@ function buildRootCauseContext(
   return lines.join('\n');
 }
 
+const MAX_DETAILED_PRIOR_FINDINGS = 16;
+const MAX_DETAILED_PRIOR_REJECTIONS = 16;
+const MAX_DETAILED_PRIOR_CANDIDATES = 24;
+const MAX_PRIOR_INDEX_ITEMS = 256;
+
+export interface RoutedPriorState {
+  findings: PriorFinding[];
+  rejections: PriorRejection[];
+  candidates: PriorCandidate[];
+  rendered: string;
+}
+
+function priorItemMatchesBatch(file: string | undefined, batchPaths: ReadonlySet<string>): boolean {
+  return Boolean(file && batchPaths.has(normalizeProtocolRoutingPath(file)));
+}
+
+function severityPriority(value: string | undefined): number {
+  switch ((value ?? '').toLowerCase()) {
+    case 'critical': return 4;
+    case 'high': return 3;
+    case 'medium': return 2;
+    case 'low': return 1;
+    default: return 0;
+  }
+}
+
+function renderPriorStateIndex(
+  allFindings: readonly PriorFinding[],
+  allRejections: readonly PriorRejection[],
+  allCandidates: readonly PriorCandidate[],
+  detailedIds: ReadonlySet<string>,
+): string {
+  const items = [
+    ...allFindings.map((item) => ({ kind: 'finding', item })),
+    ...allCandidates.map((item) => ({ kind: 'candidate', item })),
+    ...allRejections.map((item) => ({ kind: 'rejection', item })),
+  ].filter(({ item }) => !detailedIds.has(item.id));
+  if (items.length === 0) return '';
+
+  const shown = items.slice(0, MAX_PRIOR_INDEX_ITEMS);
+  const lines = [
+    `<prior_audit_index total="${items.length}" shown="${shown.length}" omitted="${items.length - shown.length}">`,
+    '  <instruction>Compact pointers only. Detailed evidence is routed with its matching source batch; do not treat an index entry as confirmation.</instruction>',
+  ];
+  for (const { kind, item } of shown) {
+    const status = 'status' in item ? ` status="${escapeXml(item.status)}"` : '';
+    const severity = 'severity' in item
+      ? ` severity="${escapeXml(item.severity)}"`
+      : 'severityGuess' in item && item.severityGuess
+        ? ` severity="${escapeXml(item.severityGuess)}"`
+        : '';
+    lines.push(
+      `  <${kind} id="${escapeXml(item.id)}" type="${escapeXml(item.type)}" ` +
+      `file="${escapeXml(item.file)}"${item.function ? ` function="${escapeXml(item.function)}"` : ''}` +
+      `${status}${severity} />`,
+    );
+  }
+  lines.push('</prior_audit_index>');
+  return lines.join('\n');
+}
+
+/**
+ * Keep detailed prior evidence next to the source that can verify it while
+ * retaining a bounded audit-wide index for cross-batch composition. This
+ * prevents cumulative state from being copied in full into every later call.
+ */
+export function routePriorStateForBatch(
+  context: AuditContext,
+  hunter: HunterType,
+  batch: readonly FileContent[],
+  findings: readonly PriorFinding[],
+  rejections: readonly PriorRejection[],
+  candidates: readonly PriorCandidate[],
+  completedRounds: number,
+): RoutedPriorState {
+  if (context.protocolContextRouting?.mode !== 'projected') {
+    return {
+      findings: [...findings],
+      rejections: [...rejections],
+      candidates: [...candidates],
+      rendered: formatPriorRoundContext(
+        [...findings],
+        [...rejections],
+        [...candidates],
+        completedRounds,
+      ),
+    };
+  }
+
+  const batchPaths = new Set(batch.map((file) => normalizeProtocolRoutingPath(file.path)));
+  const selectedFindings = [...findings]
+    .sort((left, right) => {
+      const leftMatch = priorItemMatchesBatch(left.file, batchPaths) ? 1 : 0;
+      const rightMatch = priorItemMatchesBatch(right.file, batchPaths) ? 1 : 0;
+      return rightMatch - leftMatch || severityPriority(right.severity) - severityPriority(left.severity);
+    })
+    .filter((finding) =>
+      priorItemMatchesBatch(finding.file, batchPaths) || severityPriority(finding.severity) >= 3
+    )
+    .slice(0, MAX_DETAILED_PRIOR_FINDINGS);
+  const selectedRejections = [...rejections]
+    .filter((rejection) => priorItemMatchesBatch(rejection.file, batchPaths))
+    .slice(0, MAX_DETAILED_PRIOR_REJECTIONS);
+  const selectedCandidates = [...candidates]
+    .sort((left, right) => {
+      const leftFileMatch = priorItemMatchesBatch(left.file, batchPaths) ? 2 : 0;
+      const rightFileMatch = priorItemMatchesBatch(right.file, batchPaths) ? 2 : 0;
+      const leftHunterMatch = left.hunter === hunter ? 1 : 0;
+      const rightHunterMatch = right.hunter === hunter ? 1 : 0;
+      return (rightFileMatch + rightHunterMatch) - (leftFileMatch + leftHunterMatch) ||
+        severityPriority(right.severityGuess) - severityPriority(left.severityGuess);
+    })
+    .filter((candidate) =>
+      priorItemMatchesBatch(candidate.file, batchPaths) ||
+      candidate.hunter === hunter ||
+      severityPriority(candidate.severityGuess) >= 3
+    )
+    .slice(0, MAX_DETAILED_PRIOR_CANDIDATES);
+  const detailedIds = new Set([
+    ...selectedFindings.map(({ id }) => id),
+    ...selectedRejections.map(({ id }) => id),
+    ...selectedCandidates.map(({ id }) => id),
+  ]);
+  const detailed = formatPriorRoundContext(
+    selectedFindings,
+    selectedRejections,
+    selectedCandidates,
+    completedRounds,
+  );
+  const index = renderPriorStateIndex(findings, rejections, candidates, detailedIds);
+  return {
+    findings: selectedFindings,
+    rejections: selectedRejections,
+    candidates: selectedCandidates,
+    rendered: [detailed, index].filter(Boolean).join('\n\n'),
+  };
+}
+
 function normalizeTypeToken(value: string): string {
   return value
     .toLowerCase()
@@ -1635,6 +2057,7 @@ export function variantAwareFindingKey(f: FindingV2): string {
 async function runWithConcurrencyLimit<T>(
   tasks: Array<() => Promise<T>>,
   limit: number,
+  signal?: AbortSignal,
 ): Promise<PromiseSettledResult<T>[]> {
   if (tasks.length === 0) return [];
 
@@ -1643,6 +2066,7 @@ async function runWithConcurrencyLimit<T>(
 
   async function worker(): Promise<void> {
     while (nextIndex < tasks.length) {
+      throwIfAuditCancelled(signal);
       const current = nextIndex++;
       try {
         results[current] = {
@@ -1650,6 +2074,10 @@ async function runWithConcurrencyLimit<T>(
           value: await tasks[current](),
         };
       } catch (error) {
+        if (isAuditCancellation(error, signal)) {
+          throwIfAuditCancelled(signal);
+          throw error;
+        }
         results[current] = {
           status: 'rejected',
           reason: error,
@@ -1659,7 +2087,12 @@ async function runWithConcurrencyLimit<T>(
   }
 
   const workerCount = Math.min(limit, tasks.length);
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  const workers = await Promise.allSettled(
+    Array.from({ length: workerCount }, () => worker()),
+  );
+  throwIfAuditCancelled(signal);
+  const rejectedWorker = workers.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (rejectedWorker) throw rejectedWorker.reason;
   return results;
 }
 
@@ -1687,19 +2120,25 @@ export async function runCoordinator(
   const phaseSpanId = tracer.startSpan('phase', 'hunt', parentSpanId);
   const effortProfile = options.effortProfile ?? 'balanced';
   const protocolContextMode = options.protocolContextMode ?? 'legacy-full';
-  if (context.protocolMatch && protocolContextMode === 'projected') {
-    const catalog = buildProtocolContextCatalog(context.protocolMatch);
-    const budgetEstimator = new PromptBudgetEstimator();
-    context.protocolContextRouting = {
-      mode: 'projected',
-      catalog,
-      tracker: new ProtocolContextRoutingTracker(catalog, budgetEstimator),
-      budgetEstimator,
-    };
+  let providerCatalog = context.protocolMatch
+    ? buildProtocolContextCatalog(context.protocolMatch)
+    : undefined;
+  if (context.protocolMatch && context.protocolScopeFiles) {
+    const scoped = scopeProtocolContextCatalog(providerCatalog!, context.protocolScopeFiles);
+    providerCatalog = scoped.catalog;
+    context.protocolContextScope = scoped.alignment;
+    if (scoped.alignment.excludedFromProvider > 0) {
+      console.error(
+        `[PROTOCOL CONTEXT] Explicit scope excluded ${scoped.alignment.excludedFromProvider} ` +
+        `file-bound profile unit(s) from provider prompts; retained as manual-only coverage accounting.`,
+      );
+    }
+    context.protocolMatch = scopeProtocolMatchForProvider(
+      context.protocolMatch,
+      context.protocolScopeFiles,
+    );
   } else {
-    // A controlled legacy-full comparison must retain the historical batching
-    // and admission behavior, including when an AuditContext is reused in a test.
-    delete context.protocolContextRouting;
+    delete context.protocolContextScope;
   }
   const roundsToRun = effortProfile === 'fast' ? 2 : HUNTER_ROUNDS;
   const runMetaHunters = effortProfile !== 'fast';
@@ -1712,9 +2151,39 @@ export async function runCoordinator(
   const { pattern, meta: _meta } = partitionHunters(allConfigs);
   const metaConfigs = _meta;
   const reconSelectedHunters = new Set(context.recon.hunters);
+  if (context.protocolMatch && protocolContextMode === 'projected') {
+    const scheduledConfigs = runMetaHunters ? allConfigs : pattern;
+    const providerUnitIds = new Set(providerCatalog!.units
+      .filter(({ consumer }) => consumer === 'provider')
+      .map(({ id }) => id));
+    const catalog = scopeProtocolContextCatalogToAvailableHunters(
+      providerCatalog!,
+      scheduledConfigs.map(({ type }) => type),
+    );
+    const unavailableHunterUnitIds = catalog.units
+      .filter(({ id, consumer }) => providerUnitIds.has(id) && consumer === 'manual')
+      .map(({ id }) => id);
+    if (unavailableHunterUnitIds.length > 0) {
+      console.error(
+        `[PROTOCOL CONTEXT] ${unavailableHunterUnitIds.length} unit(s) assigned only to unavailable hunters ` +
+        `were retained as manual-only: ${unavailableHunterUnitIds.join(', ')}`,
+      );
+    }
+    const budgetEstimator = new PromptBudgetEstimator();
+    context.protocolContextRouting = {
+      mode: 'projected',
+      catalog,
+      tracker: new ProtocolContextRoutingTracker(catalog, budgetEstimator),
+      budgetEstimator,
+    };
+  } else {
+    // A controlled legacy-full comparison must retain the historical batching
+    // and admission behavior, including when an AuditContext is reused in a test.
+    delete context.protocolContextRouting;
+  }
 
   // 2. Batch source files per hunter using surface-aware narrowing
-  const hunterBatches = new Map<string, FileContent[][]>();
+  const hunterBatches = new Map<string, ProjectedHunterBatch[]>();
   const hunterSelectedFiles = new Map<string, FileContent[]>();
   const hunterSurfaceIntents = new Map<string, ReturnType<typeof buildHunterSurfaceIntent>>();
   const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
@@ -1739,11 +2208,17 @@ export async function runCoordinator(
       selectedFiles,
       surfaceIntent.targetSurfaces,
     );
+    const semanticBatches = selectedFiles.length > 0
+      ? batchFilesSemantically(selectedFiles, callGraph, sourceBatchLimit)
+      : [];
     hunterBatches.set(
       config.type,
-      selectedFiles.length > 0
-        ? batchFilesSemantically(selectedFiles, callGraph, sourceBatchLimit)
-        : [],
+      ensureProjectedSpecificCheckBundles(
+        context,
+        config.type as HunterType,
+        semanticBatches,
+        sourceBatchLimit,
+      ),
     );
     hunterSurfaceIntents.set(config.type, surfaceIntent);
     // Log top-3 files by size so operators can see at a glance whether the
@@ -1866,7 +2341,7 @@ export async function runCoordinator(
       );
     }
 
-    const targetedResults = await runWithConcurrencyLimit(taskFns, targetedParallelism);
+    const targetedResults = await runWithConcurrencyLimit(taskFns, targetedParallelism, context.signal);
     let targetedFindingsCount = 0;
     let targetedCandidatesCount = 0;
     for (let i = 0; i < targetedResults.length; i++) {
@@ -1921,6 +2396,7 @@ export async function runCoordinator(
             file: f.file,
             function: f.function,
             description: f.description,
+            identityKey: variantAwareFindingKey(f),
           });
         }
         for (const candidate of r.candidates) {
@@ -1973,20 +2449,12 @@ export async function runCoordinator(
     context.protocolContextRouting?.budgetEstimator.flushCalibration();
     const roundSpanId = tracer.startSpan('phase', `hunt_round_${roundNum}`, phaseSpanId);
 
-    // Build prior-round context XML (empty for round 1)
-    const priorContext = formatPriorRoundContext(
-      cumulativeFindings,
-      cumulativeRejections,
-      cumulativeCandidates,
-      roundNum - 1,
-    );
-
     let skippedCount = 0;
 
     // Recompute batch admission from the recorded calibration sequence.
     // Underestimation can therefore split a later round conservatively; it
     // never merges prior batches because estimator calibration only tightens.
-    for (const config of allConfigs) {
+    for (const config of pattern) {
       const selectedFiles = hunterSelectedFiles.get(config.type) ?? [];
       const surfaceIntent = hunterSurfaceIntents.get(config.type);
       const roundSourceBatchLimit = projectedSourceBatchCharacterLimit(
@@ -1996,12 +2464,58 @@ export async function runCoordinator(
         selectedFiles,
         surfaceIntent?.targetSurfaces ?? [],
       );
-      hunterBatches.set(
-        config.type,
-        selectedFiles.length > 0
-          ? batchFilesSemantically(selectedFiles, callGraph, roundSourceBatchLimit)
-          : [],
+      const semanticBatches = selectedFiles.length > 0
+        ? batchFilesSemantically(selectedFiles, callGraph, roundSourceBatchLimit)
+        : [];
+      const initialRoundBatches = ensureProjectedSpecificCheckBundles(
+        context,
+        config.type as HunterType,
+        semanticBatches,
+        roundSourceBatchLimit,
       );
+      const roundConfig = buildRoundConfigs(config)[roundNum - 1];
+      const admissionPlan = fitProjectedBatchesToPromptBudget(
+        context,
+        initialRoundBatches,
+        (batch, batchIndex) => {
+          const routedPrior = routePriorStateForBatch(
+            context,
+            config.type as HunterType,
+            batch.files,
+            cumulativeFindings,
+            cumulativeRejections,
+            cumulativeCandidates,
+            roundNum - 1,
+          );
+          const prepared = prepareSingleHunterPrompt(
+            config,
+            roundConfig,
+            batchIndex,
+            batch.files,
+            batch.checkIds,
+            systemPrompts.get(config.type)!,
+            routedPrior.rendered,
+            cumulativeCandidates,
+            context,
+            false,
+          );
+          return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload);
+        },
+      );
+      hunterBatches.set(config.type, admissionPlan.batches);
+      if (admissionPlan.omittedCheckIds.length > 0) {
+        console.error(
+          `[PROTOCOL CONTEXT] ${config.type} round ${roundNum}: ` +
+          `${admissionPlan.omittedCheckIds.length} specific check(s) could not fit as complete bundles; ` +
+          `retained as blocking routing gaps: ${admissionPlan.omittedCheckIds.join(', ')}`,
+        );
+      }
+      if (admissionPlan.unsplittableBatches > 0) {
+        console.error(
+          `[HUNT] ${config.type} round ${roundNum}: ${admissionPlan.unsplittableBatches} ` +
+          'single-file batch(es) remain over the projected prompt budget',
+        );
+      }
     }
 
     console.error(
@@ -2040,7 +2554,7 @@ export async function runCoordinator(
         // Only kicks in for round 3+ — round 2 always runs because the prior
         // context from other hunters/batches might reveal new angles.
         const batchKey = `${config.type}::${batchIdx}`;
-        const cleanKey = `${config.type}::${batches[batchIdx].map((file) => file.path).join('\0')}`;
+        const cleanKey = `${config.type}::${batches[batchIdx].files.map((file) => file.path).join('\0')}`;
         const hunterIntent = context.hunterSurfaceIntents?.[config.type];
         const earlySkipForThinScope =
           roundNum > 1 &&
@@ -2054,14 +2568,24 @@ export async function runCoordinator(
 
         promiseBatchKeys.push(batchKey);
         promiseCleanKeys.push(cleanKey);
+        const routedPrior = routePriorStateForBatch(
+          context,
+          config.type as HunterType,
+          batches[batchIdx].files,
+          cumulativeFindings,
+          cumulativeRejections,
+          cumulativeCandidates,
+          roundNum - 1,
+        );
         roundTasks.push(() =>
           runSingleHunterCall(
             config,
             rc,
             batchIdx,
-            batches[batchIdx],
+            batches[batchIdx].files,
+            batches[batchIdx].checkIds,
             systemPrompts.get(config.type)!,
-            priorContext,
+            routedPrior.rendered,
             cumulativeCandidates,
             context,
             tracer,
@@ -2075,7 +2599,7 @@ export async function runCoordinator(
       console.error(`[HUNT] Round ${roundNum}: skipped ${skippedCount} clean batch(es) from prior round`);
     }
 
-    const roundResults = await runWithConcurrencyLimit(roundTasks, Math.max(1, perRoundParallelism));
+    const roundResults = await runWithConcurrencyLimit(roundTasks, Math.max(1, perRoundParallelism), context.signal);
 
     // Collect this round's results
     let roundFindingsCount = 0;
@@ -2133,6 +2657,7 @@ export async function runCoordinator(
             file: f.file,
             function: f.function,
             description: f.description,
+            identityKey: variantAwareFindingKey(f),
           });
         }
         for (const rej of r.rejections) {
@@ -2320,12 +2845,48 @@ export async function runCoordinator(
       selectedFiles,
       hunterSurfaceIntents.get(config.type)?.targetSurfaces ?? [],
     );
-    hunterBatches.set(
-      config.type,
-      selectedFiles.length > 0
-        ? batchFilesSemantically(selectedFiles, callGraph, metaSourceBatchLimit)
-        : [],
+    const semanticBatches = selectedFiles.length > 0
+      ? batchFilesSemantically(selectedFiles, callGraph, metaSourceBatchLimit)
+      : [];
+    const initialMetaBatches = ensureProjectedSpecificCheckBundles(
+      context,
+      config.type as HunterType,
+      semanticBatches,
+      metaSourceBatchLimit,
     );
+    const admissionPlan = fitProjectedBatchesToPromptBudget(
+      context,
+      initialMetaBatches,
+      (batch, batchIndex) => {
+        const prepared = prepareMetaHunterPrompt(
+          config,
+          batchIndex,
+          batch.files,
+          batch.checkIds,
+          systemPrompts.get(config.type)!,
+          cumulativeFindings,
+          cumulativeRejections,
+          cumulativeCandidates,
+          context,
+          false,
+        );
+        return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload);
+      },
+    );
+    hunterBatches.set(config.type, admissionPlan.batches);
+    if (admissionPlan.omittedCheckIds.length > 0) {
+      console.error(
+        `[PROTOCOL CONTEXT] ${config.type} meta: ` +
+        `${admissionPlan.omittedCheckIds.length} specific check(s) could not fit as complete bundles; ` +
+        `retained as blocking routing gaps: ${admissionPlan.omittedCheckIds.join(', ')}`,
+      );
+    }
+    if (admissionPlan.unsplittableBatches > 0) {
+      console.error(
+        `[HUNT] ${config.type} meta: ${admissionPlan.unsplittableBatches} ` +
+        'single-file batch(es) remain over the projected prompt budget',
+      );
+    }
   }
 
   // 4. Run meta-hunters (chain-hunter / path-hunter) with cumulative context.
@@ -2376,13 +2937,48 @@ export async function runCoordinator(
       const tasks: Array<() => Promise<SingleRunResult>> = [];
       const owners: PromiseMeta[] = [];
       for (const metaConfig of configs) {
-        const batches = hunterBatches.get(metaConfig.type) ?? [];
+        const currentBatches = hunterBatches.get(metaConfig.type) ?? [];
+        const admissionPlan = fitProjectedBatchesToPromptBudget(
+          context,
+          currentBatches,
+          (batch, batchIndex) => {
+            const prepared = prepareMetaHunterPrompt(
+              metaConfig,
+              batchIndex,
+              batch.files,
+              batch.checkIds,
+              systemPrompts.get(metaConfig.type)!,
+              priorFindings,
+              priorRejections,
+              priorCandidates,
+              context,
+              false,
+            );
+            return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload);
+          },
+        );
+        const batches = admissionPlan.batches;
+        hunterBatches.set(metaConfig.type, batches);
+        if (admissionPlan.omittedCheckIds.length > 0) {
+          console.error(
+            `[PROTOCOL CONTEXT] ${metaConfig.type} meta wave: ` +
+            `${admissionPlan.omittedCheckIds.length} specific check(s) could not fit as complete bundles; ` +
+            `retained as blocking routing gaps: ${admissionPlan.omittedCheckIds.join(', ')}`,
+          );
+        }
+        if (admissionPlan.unsplittableBatches > 0) {
+          console.error(
+            `[HUNT] ${metaConfig.type} meta wave: ${admissionPlan.unsplittableBatches} ` +
+            'single-file batch(es) remain over the projected prompt budget',
+          );
+        }
         for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
           tasks.push(
             () => runMetaHunterCall(
               metaConfig,
               batchIdx,
-              batches[batchIdx],
+              batches[batchIdx].files,
+              batches[batchIdx].checkIds,
               systemPrompts.get(metaConfig.type)!,
               priorFindings,
               priorRejections,
@@ -2399,6 +2995,7 @@ export async function runCoordinator(
       const settledList = await runWithConcurrencyLimit(
         tasks,
         metaParallelism,
+        context.signal,
       );
       const waveCandidates: CandidateV2[] = [];
 
@@ -2527,7 +3124,8 @@ export async function runCoordinator(
           () => runMetaHunterCall(
             metaConfig,
             batchIdx,
-            batches[batchIdx],
+            batches[batchIdx].files,
+            batches[batchIdx].checkIds,
             systemPrompts.get(metaConfig.type)!,
             [],
             [],
@@ -2541,7 +3139,7 @@ export async function runCoordinator(
       }
     }
 
-    const metaResults = await runWithConcurrencyLimit(metaTasks, metaParallelism);
+    const metaResults = await runWithConcurrencyLimit(metaTasks, metaParallelism, context.signal);
     let metaFindingsCount = 0;
 
     for (let i = 0; i < metaResults.length; i++) {
@@ -2778,6 +3376,120 @@ export async function runCoordinator(
 
 // ─── Meta-Hunter Call ────────────────────────────────────────────────────────
 
+interface PreparedMetaHunterPrompt {
+  payload: ReturnType<typeof buildHunterPayload>;
+  protocolProjection?: ProtocolContextProjection;
+  directSystemPrompt: string;
+  priorContext: string;
+  codeContent: string;
+  relationalSlice: string;
+  synthesisDirective: string;
+}
+
+function prepareMetaHunterPrompt(
+  config: HunterConfig,
+  batchIdx: number,
+  batch: FileContent[],
+  checkIds: readonly string[],
+  systemPrompt: string,
+  priorFindings: PriorFinding[],
+  priorRejections: PriorRejection[],
+  priorCandidates: PriorCandidate[],
+  context: AuditContext,
+  recordProjection = true,
+): PreparedMetaHunterPrompt {
+  const callName = `hunter_${config.type}_meta_b${batchIdx}`;
+  const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
+  const routedPrior = routePriorStateForBatch(
+    context,
+    config.type as HunterType,
+    batch,
+    priorFindings,
+    priorRejections,
+    priorCandidates,
+    HUNTER_ROUNDS,
+  );
+  const priorFindingSummary = routedPrior.findings.map((finding) => ({
+    id: finding.id,
+    type: finding.type,
+    location: { file: finding.file, function: finding.function },
+  }));
+  let preamble = '';
+  const isChainOrPath = config.type === 'chain-hunter' || config.type === 'path-hunter';
+  if (isChainOrPath && context.protocolMatch && callGraph) {
+    preamble = buildPathHunterPreamble(
+      context.protocolMatch,
+      callGraph,
+      context.valueLocations ?? [],
+      priorFindingSummary,
+      context.hypotheses,
+      context.invariants,
+      context.profile.chain,
+      context.stateDependencies,
+      context.unresolvedDependencies,
+      { includeProtocolProfileContext: context.protocolContextRouting?.mode !== 'projected' },
+    );
+    preamble = stripLegacyGraphBlocks(preamble);
+  }
+
+  const { directive: unavailableDirective, slice: relationalSlice } =
+    buildChainHunterRelationalSegment(config.type, context);
+  const invariantsSegment = buildProtocolInvariantsSegment(config.type, context, {
+    includeProfile: context.protocolContextRouting?.mode !== 'projected' && !preamble,
+    includeRecon: !preamble,
+  });
+  const slotGraphSegment = buildSlotGraphSegment(config.type, context);
+  const slotGraphSeedsSegment = buildSlotGraphCompositionSeedsSegment(config.type, routedPrior.candidates);
+  const priorContext = [
+    buildRootCauseContext(routedPrior.findings, routedPrior.rejections),
+    routedPrior.rendered,
+  ].filter(Boolean).join('\n\n');
+  const codeContent = formatBatchCode(batch, context.profile.language);
+  const synthesisDirective = buildMetaHunterSynthesisDirective(config.type);
+  const protocolProjection = protocolProjectionForCall(
+    context,
+    callName,
+    'meta',
+    config.type as HunterType,
+    0,
+    batch,
+    checkIds,
+    priorCandidates,
+    recordProjection,
+  );
+  const payload = buildHunterPayload(
+    priorContext,
+    context,
+    config.type as HunterType,
+    [
+      context.protocolContextRouting?.mode === 'projected' ? '' : synthesisDirective,
+      unavailableDirective,
+      invariantsSegment,
+      slotGraphSegment,
+      slotGraphSeedsSegment,
+      relationalSlice,
+      preamble,
+      codeContent,
+    ].filter(Boolean).join('\n\n'),
+    {
+      protocolProjection,
+      protocolContextMode: context.protocolContextRouting?.mode ?? 'legacy-full',
+      roundDirective: context.protocolContextRouting?.mode === 'projected'
+        ? synthesisDirective
+        : undefined,
+    },
+  );
+  return {
+    payload,
+    protocolProjection,
+    directSystemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
+    priorContext,
+    codeContent,
+    relationalSlice,
+    synthesisDirective,
+  };
+}
+
 /**
  * Run a meta-hunter after all pattern rounds complete.
  * Path-hunter receives a call-graph-driven preamble; adversarial gets
@@ -2787,6 +3499,7 @@ async function runMetaHunterCall(
   config: HunterConfig,
   batchIdx: number,
   batch: FileContent[],
+  checkIds: readonly string[],
   systemPrompt: string,
   priorFindings: PriorFinding[],
   priorRejections: PriorRejection[],
@@ -2837,103 +3550,25 @@ async function runMetaHunterCall(
     console.log(line);
   };
 
-  // Chain-hunter (and legacy path-hunter alias) get the same call-graph-driven
-  // preamble. Both consume the relational graph injected below, but the
-  // preamble adds the legacy `<call_graph>` view + value-locations + role
-  // map + prior findings so the model has multiple complementary lenses.
-  const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
-  const priorFindingSummary = priorFindings.map(f => ({
-    id: f.id,
-    type: f.type,
-    location: { file: f.file, function: f.function },
-  }));
-
-  let preamble = '';
-  const isChainOrPath = config.type === 'chain-hunter' || config.type === 'path-hunter';
-  if (isChainOrPath && context.protocolMatch && callGraph) {
-    preamble = buildPathHunterPreamble(
-      context.protocolMatch,
-      callGraph,
-      context.valueLocations ?? [],
-      priorFindingSummary,
-      context.hypotheses,
-      context.invariants,
-      context.profile.chain,
-      context.stateDependencies,
-      context.unresolvedDependencies,
-      { includeProtocolProfileContext: context.protocolContextRouting?.mode !== 'projected' },
-    );
-    // D4: strip the legacy <call_graph>/<state_dependencies> blocks for
-    // chain-hunter/path-hunter — they already get the same content (and
-    // more) via the personalized <relational_context> slice. Other hunters
-    // keep the legacy blocks intact.
-    preamble = stripLegacyGraphBlocks(preamble);
-  }
-
-  // Splice the pre-computed relational-graph slice (personalized for this
-  // hunter type) ABOVE the preamble. Chain-hunter relies on it, but pattern
-  // hunters also benefit (cross-contract context the per-file batch wouldn't
-  // otherwise see).
-  //
-  // D3: when the relational graph is unavailable (pre-flight failed OR
-  // empty), DROP the empty `<relational_context>` slice for chain-hunter
-  // and instead inject `<relational_context_unavailable>` so the prompt
-  // doesn't keep claiming the graph is ground truth.
-  const { directive: unavailableDirective, slice: relationalSlice } =
-    buildChainHunterRelationalSegment(config.type, context);
-  const invariantsSegment = buildProtocolInvariantsSegment(config.type, context, {
-    includeProfile: context.protocolContextRouting?.mode !== 'projected' && !preamble,
-    includeRecon: !preamble,
-  });
-  const slotGraphSegment = buildSlotGraphSegment(config.type, context);
-  // Slot-graph composition seeds — chain-hunter only, only meaningful when
-  // slot-graph ran first and produced surviving candidates in the same meta
-  // phase. Empty for any other hunter or when no slot-graph candidates
-  // exist in priorCandidates yet.
-  const slotGraphSeedsSegment = buildSlotGraphCompositionSeedsSegment(
-    config.type,
-    priorCandidates,
-  );
-
-  const priorContext = [
-    buildRootCauseContext(priorFindings, priorRejections),
-    formatPriorRoundContext(priorFindings, priorRejections, priorCandidates, HUNTER_ROUNDS),
-  ].filter(Boolean).join('\n\n');
-
-  const codeContent = formatBatchCode(batch, context.profile.language);
-  const synthesisDirective = buildMetaHunterSynthesisDirective(config.type);
-  const protocolProjection = protocolProjectionForCall(
-    context,
-    callName,
-    'meta',
-    config.type as HunterType,
-    0,
-    batch,
-    priorCandidates,
-  );
-  const payload = buildHunterPayload(
+  const {
+    payload,
+    protocolProjection,
+    directSystemPrompt,
     priorContext,
+    codeContent,
+    relationalSlice,
+    synthesisDirective,
+  } = prepareMetaHunterPrompt(
+    config,
+    batchIdx,
+    batch,
+    checkIds,
+    systemPrompt,
+    priorFindings,
+    priorRejections,
+    priorCandidates,
     context,
-    config.type as HunterType,
-    [
-      context.protocolContextRouting?.mode === 'projected' ? '' : synthesisDirective,
-      unavailableDirective,
-      invariantsSegment,
-      slotGraphSegment,
-      slotGraphSeedsSegment,
-      relationalSlice,
-      preamble,
-      codeContent,
-    ].filter(Boolean).join('\n\n'),
-    {
-      protocolProjection,
-      protocolContextMode: context.protocolContextRouting?.mode ?? 'legacy-full',
-      roundDirective: context.protocolContextRouting?.mode === 'projected'
-        ? synthesisDirective
-        : undefined,
-    },
   );
-  const directSystemPrompt = buildDirectOutputSystemPrompt(systemPrompt);
 
   try {
     const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, payload);
@@ -3269,6 +3904,94 @@ interface SingleRunResult {
   taskId?: string;
 }
 
+interface PreparedSingleHunterPrompt {
+  payload: ReturnType<typeof buildHunterPayload>;
+  protocolProjection?: ProtocolContextProjection;
+  directSystemPrompt: string;
+  codeContent: string;
+  relationalSlice: string;
+}
+
+function prepareSingleHunterPrompt(
+  config: HunterConfig,
+  roundConfig: RoundConfig,
+  batchIdx: number,
+  batch: FileContent[],
+  checkIds: readonly string[],
+  systemPrompt: string,
+  priorContext: string,
+  routingCandidates: PriorCandidate[],
+  context: AuditContext,
+  recordProjection = true,
+): PreparedSingleHunterPrompt {
+  const callName = `hunter_${config.type}_round${roundConfig.round}_b${batchIdx}`;
+  const codeContent = formatBatchCode(batch, context.profile.language);
+  const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
+  const isChainOrPath = config.type === 'chain-hunter' || config.type === 'path-hunter';
+  let preamble =
+    isChainOrPath && context.protocolMatch && callGraph
+      ? buildPathHunterPreamble(
+          context.protocolMatch,
+          callGraph,
+          context.valueLocations ?? [],
+          [],
+          context.hypotheses,
+          context.invariants,
+          context.profile.chain,
+          context.stateDependencies,
+          context.unresolvedDependencies,
+          { includeProtocolProfileContext: context.protocolContextRouting?.mode !== 'projected' },
+        )
+      : '';
+  if (isChainOrPath && preamble) preamble = stripLegacyGraphBlocks(preamble);
+
+  const { directive: unavailableDirective, slice: relationalSlice } =
+    buildChainHunterRelationalSegment(config.type, context);
+  const invariantsSegment = buildProtocolInvariantsSegment(config.type, context, {
+    includeProfile: context.protocolContextRouting?.mode !== 'projected' && !preamble,
+    includeRecon: !preamble,
+  });
+  const slotGraphSegment = buildSlotGraphSegment(config.type, context);
+  const protocolProjection = protocolProjectionForCall(
+    context,
+    callName,
+    'hunter',
+    config.type as HunterType,
+    roundConfig.round,
+    batch,
+    checkIds,
+    routingCandidates,
+    recordProjection,
+  );
+  const payload = buildHunterPayload(
+    priorContext,
+    context,
+    config.type as HunterType,
+    [
+      unavailableDirective,
+      invariantsSegment,
+      slotGraphSegment,
+      relationalSlice,
+      preamble,
+      codeContent,
+    ].filter(Boolean).join('\n\n'),
+    {
+      protocolProjection,
+      protocolContextMode: context.protocolContextRouting?.mode ?? 'legacy-full',
+      roundDirective: context.protocolContextRouting?.mode === 'projected'
+        ? roundConfig.directive
+        : undefined,
+    },
+  );
+  return {
+    payload,
+    protocolProjection,
+    directSystemPrompt: buildDirectOutputSystemPrompt(systemPrompt),
+    codeContent,
+    relationalSlice,
+  };
+}
+
 /**
  * Execute one hunter call: one type, one round, one batch.
  *
@@ -3282,6 +4005,7 @@ async function runSingleHunterCall(
   roundConfig: RoundConfig,
   batchIdx: number,
   batch: FileContent[],
+  checkIds: readonly string[],
   systemPrompt: string,
   priorContext: string,
   routingCandidates: PriorCandidate[],
@@ -3309,73 +4033,23 @@ async function runSingleHunterCall(
     `hunter_${config.type}_round${round}_b${batchIdx}`,
     parentSpanId,
   );
-
-  const codeContent = formatBatchCode(batch, context.profile.language);
-  const callGraph = context.deterministic?.callGraph as CallGraph | undefined;
-  const isChainOrPathSingle = config.type === 'chain-hunter' || config.type === 'path-hunter';
-  let preamble =
-    isChainOrPathSingle && context.protocolMatch && callGraph
-      ? buildPathHunterPreamble(
-          context.protocolMatch,
-          callGraph,
-          context.valueLocations ?? [],
-          [],
-          context.hypotheses,
-          context.invariants,
-          context.profile.chain,
-          context.stateDependencies,
-          context.unresolvedDependencies,
-          { includeProtocolProfileContext: context.protocolContextRouting?.mode !== 'projected' },
-        )
-      : '';
-  // D4: strip the legacy <call_graph>/<state_dependencies> blocks for
-  // chain-hunter/path-hunter — they get the same content via the
-  // personalized <relational_context> slice.
-  if (isChainOrPathSingle && preamble) {
-    preamble = stripLegacyGraphBlocks(preamble);
-  }
-  // Pull pre-computed relational-graph slice (per-hunter personalized).
-  //
-  // D3: when the graph is unavailable for chain-hunter/path-hunter, drop
-  // the empty slice and inject the unavailable directive instead so the
-  // prompt knows it must fall back to source-reading.
-  const { directive: unavailableDirectiveSingle, slice: relationalSliceSingle } =
-    buildChainHunterRelationalSegment(config.type, context);
-  const invariantsSegmentSingle = buildProtocolInvariantsSegment(config.type, context, {
-    includeProfile: context.protocolContextRouting?.mode !== 'projected' && !preamble,
-    includeRecon: !preamble,
-  });
-  const slotGraphSegmentSingle = buildSlotGraphSegment(config.type, context);
-  const protocolProjection = protocolProjectionForCall(
-    context,
-    callName,
-    'hunter',
-    config.type as HunterType,
-    round,
+  const {
+    payload,
+    protocolProjection,
+    directSystemPrompt,
+    codeContent,
+    relationalSlice: relationalSliceSingle,
+  } = prepareSingleHunterPrompt(
+    config,
+    roundConfig,
+    batchIdx,
     batch,
-    routingCandidates,
-  );
-  const payload = buildHunterPayload(
+    checkIds,
+    systemPrompt,
     priorContext,
+    routingCandidates,
     context,
-    config.type as HunterType,
-    [
-      unavailableDirectiveSingle,
-      invariantsSegmentSingle,
-      slotGraphSegmentSingle,
-      relationalSliceSingle,
-      preamble,
-      codeContent,
-    ].filter(Boolean).join('\n\n'),
-    {
-      protocolProjection,
-      protocolContextMode: context.protocolContextRouting?.mode ?? 'legacy-full',
-      roundDirective: context.protocolContextRouting?.mode === 'projected'
-        ? roundConfig.directive
-        : undefined,
-    },
   );
-  const directSystemPrompt = buildDirectOutputSystemPrompt(systemPrompt);
 
   try {
     const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, payload);
@@ -3513,7 +4187,7 @@ function rawFindingToV2(
     severity: raw.severity as FindingV2['severity'],
     confidence: 0, // deprecated in v2 — use reasoning chain instead
     chain: context.profile.chain,
-    file: raw.location.file,
+    file: normalizeClaimPath(raw.location.file),
     lines: [raw.location.line ?? 0, raw.location.endLine ?? raw.location.line ?? 0],
     function: raw.location.function,
     codeSnippet: raw.evidence.codeSnippet,
@@ -3591,7 +4265,7 @@ function rawCandidateToV2(
     type: raw.type,
     status: raw.status,
     severityGuess: raw.severityGuess,
-    file: raw.location.file,
+    file: normalizeClaimPath(raw.location.file),
     function: raw.location.function,
     lines: range ? [range.start, range.end] : undefined,
     hypothesis: raw.hypothesis,
@@ -3609,7 +4283,10 @@ function rawCandidateToV2(
     runtimeDependency: raw.runtimeDependency,
     severityRationale: raw.severityRationale,
     duplicateRisk: raw.duplicateRisk,
-    sourcePremises: raw.sourcePremises,
+    sourcePremises: raw.sourcePremises?.map((premise) => ({
+      ...premise,
+      file: normalizeClaimPath(premise.file),
+    })),
     hunter: hunterType,
     round,
     batch,
@@ -3667,7 +4344,7 @@ function candidateToPriorCandidate(candidate: CandidateV2): PriorCandidate {
     hunter: candidate.hunter,
     sourcePremises: candidate.sourcePremises?.map((premise) => ({
       kind: premise.kind,
-      file: premise.file,
+      file: normalizeClaimPath(premise.file),
       line: premise.line,
       endLine: premise.endLine,
       subject: premise.subject,
@@ -3697,10 +4374,11 @@ function ensureUniqueFindingIds(findings: FindingV2[]): FindingV2[] {
  * Dedup prior findings so the context injected into subsequent rounds
  * isn't bloated with duplicates from parallel hunter calls in the same round.
  */
-function deduplicatePriorFindings(findings: PriorFinding[]): PriorFinding[] {
+export function deduplicatePriorFindings(findings: PriorFinding[]): PriorFinding[] {
   const seen = new Map<string, { finding: PriorFinding; count: number }>();
   for (const f of findings) {
-    const key = `${f.file}::${f.function ?? ''}::${f.type}`;
+    const key = f.identityKey ??
+      `${f.file}::${f.function ?? ''}::${f.type}::${normalizeIdentifier(f.description).slice(0, 160)}`;
     const existing = seen.get(key);
     if (!existing) {
       seen.set(key, { finding: f, count: f.corroborationCount ?? 1 });
@@ -3872,133 +4550,7 @@ export function deduplicateFindings(findings: FindingV2[]): FindingV2[] {
       : undefined,
   })));
 
-  // Location-based fallback merge: two findings that share (file, function) and
-  // have overlapping line ranges describe the same bug even when
-  // `classifyMechanismFamily` puts them in different families (e.g., F1 was
-  // emitted twice as `accounting-invariant-break` AND
-  // `logic-error-reward-inflation` — same file, same function, overlapping
-  // lines, different mechanism token → different rootCauseKey → primary dedup
-  // missed them). This second pass closes that hole without weakening the
-  // primary key.
-  return mergeFindingsByLocation(primaryDeduped, severityOrder);
-}
-
-/**
- * Merge findings that the primary rootCauseKey dedup missed because the
- * mechanism family classifier produced different keys for the same bug.
- * Groups by (file, function); within a group, merges findings whose line
- * ranges overlap or are adjacent (within 4 lines) AND whose asset/actor
- * variant tokens agree (so we don't accidentally collapse same-location
- * findings about distinct assets — e.g., USDC and WETH withdraw paths).
- * The merged finding keeps the higher-evidence version (same tiebreaker
- * as primary dedup) and accumulates all source ids + perspectives.
- */
-function findingAssetActorSignature(f: FindingV2): string {
-  const text = [
-    f.description,
-    f.brokenAssumption ?? '',
-    f.exploitScenario?.join(' ') ?? '',
-    f.prerequisites?.join(' ') ?? '',
-    f.hunterExploitPath?.sinkOperation ?? '',
-  ].join(' ').toLowerCase();
-  const actor = extractVariantToken(text, [
-    /\b(actor|attacker|caller|user|owner|admin|keeper|liquidator|borrower|depositor|staker)\s*[:=]\s*([a-z0-9_\-]{2,48})\b/i,
-    /\b(anyone|owner|admin|keeper|liquidator|borrower|depositor|staker|attacker)\b/i,
-  ]);
-  const asset = extractVariantToken(text, [
-    /\b(asset|token|collateral|debt|reward|share|underlying)\s*[:=]\s*([a-z0-9_\-]{2,48})\b/i,
-    /\b(usdc|usdt|dai|weth|eth|wbtc|share|reward|collateral|debt)\b/i,
-  ]);
-  return `${actor}|${asset}`;
-}
-
-function mergeFindingsByLocation(
-  findings: FindingV2[],
-  severityOrder: Record<string, number>,
-): FindingV2[] {
-  if (findings.length <= 1) return findings;
-
-  const byLocation = new Map<string, FindingV2[]>();
-  for (const f of findings) {
-    if (!f.file || !f.function) {
-      byLocation.set(`__nolocation::${f.id}`, [f]);
-      continue;
-    }
-    const key = `${f.file}::${f.function}`;
-    const list = byLocation.get(key) ?? [];
-    list.push(f);
-    byLocation.set(key, list);
-  }
-
-  const overlaps = (a: [number, number] | undefined, b: [number, number] | undefined): boolean => {
-    if (!a || !b) return false;
-    const aStart = Math.min(a[0], a[1]);
-    const aEnd = Math.max(a[0], a[1]);
-    const bStart = Math.min(b[0], b[1]);
-    const bEnd = Math.max(b[0], b[1]);
-    return aStart <= bEnd + 4 && bStart <= aEnd + 4; // overlap or within 4 lines
-  };
-
-  const out: FindingV2[] = [];
-  for (const [, group] of byLocation) {
-    if (group.length === 1) {
-      out.push(group[0]);
-      continue;
-    }
-    // Cluster within the group by line-range overlap.
-    const used = new Set<number>();
-    for (let i = 0; i < group.length; i++) {
-      if (used.has(i)) continue;
-      const cluster: FindingV2[] = [group[i]];
-      used.add(i);
-      const sigI = findingAssetActorSignature(group[i]);
-      for (let j = i + 1; j < group.length; j++) {
-        if (used.has(j)) continue;
-        // Same location AND overlapping lines AND matching asset/actor signature
-        // (so we don't fold a USDC-withdraw finding into a WETH-withdraw one
-        // just because they share file+function).
-        if (
-          overlaps(group[i].lines, group[j].lines) &&
-          findingAssetActorSignature(group[j]) === sigI
-        ) {
-          cluster.push(group[j]);
-          used.add(j);
-        }
-      }
-      if (cluster.length === 1) {
-        out.push(cluster[0]);
-        continue;
-      }
-      // Pick best-evidenced as primary, merge corroboration metadata from rest.
-      cluster.sort((a, b) => {
-        const ea = evidenceScore(a);
-        const eb = evidenceScore(b);
-        if (ea !== eb) return eb - ea;
-        return (severityOrder[b.severity] ?? 0) - (severityOrder[a.severity] ?? 0);
-      });
-      const primary = cluster[0];
-      const allIds = new Set<string>([primary.id, ...(primary.mergedFindingIds ?? [])]);
-      const allPerspectives = new Set<string>([primary.perspective, ...(primary.sourcePerspectives ?? [])]);
-      const allTypes = new Set<string>([primary.type, ...(primary.variantTypes ?? [])]);
-      for (let k = 1; k < cluster.length; k++) {
-        const sec = cluster[k];
-        allIds.add(sec.id);
-        (sec.mergedFindingIds ?? []).forEach((id) => allIds.add(id));
-        allPerspectives.add(sec.perspective);
-        (sec.sourcePerspectives ?? []).forEach((p) => allPerspectives.add(p));
-        allTypes.add(sec.type);
-        (sec.variantTypes ?? []).forEach((t) => allTypes.add(t));
-      }
-      out.push({
-        ...primary,
-        corroborationCount: allPerspectives.size,
-        mergedFindingIds: [...allIds].sort(),
-        sourcePerspectives: [...allPerspectives].sort(),
-        variantTypes: [...allTypes].sort(),
-      });
-    }
-  }
-  return out;
+  return primaryDeduped;
 }
 
 /**

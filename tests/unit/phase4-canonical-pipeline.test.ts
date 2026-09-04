@@ -170,4 +170,68 @@ describe('enrichment → canonicalization → promotion chain (behavioral)', () 
     expect(recall.v2.candidateArtifactFamilies['oracle-boundary']).toBe(3);
     expect(recall.v2.canonicalCandidateFamilies['oracle-boundary']).toBe(1);
   });
+
+  it('keeps invariant target id and property atomic before canonicalization', () => {
+    const targets = buildInvariantTargets({
+      profile,
+      valueLocations: ['payout tokens'],
+      reconInvariants: [
+        {
+          property: 'Settlement must only consume fresh finalized oracle data.',
+          type: 'oracle-boundary', components: ['Vault.settle'], critical: true,
+        },
+        {
+          property: 'Payout arithmetic must preserve the recipient amount floor.',
+          type: 'accounting', components: ['Vault.settle'], critical: true,
+        },
+      ],
+      hypotheses: [],
+    });
+    const candidate = rawCandidate({
+      invariantTargetId: targets[1].id,
+      invariantTarget: targets[0].property,
+      hypothesis: targets[0].property,
+      rootCause: 'freshness is not checked before settlement',
+    });
+
+    const [enriched] = enrichCandidatesWithInvariantLinks([candidate], targets);
+
+    expect(enriched.invariantTargetId).toBe(targets[1].id);
+    expect(enriched.invariantTarget).toBe(targets[1].property);
+  });
+
+  it('collapses duplicate falsifier inputs after canonical invariant-pair repair', () => {
+    const targets = buildInvariantTargets({
+      profile,
+      valueLocations: ['payout tokens'],
+      reconInvariants: [
+        {
+          property: 'Settlement must only consume fresh finalized oracle data.',
+          type: 'oracle-boundary', components: ['Vault.settle'], critical: true,
+        },
+        {
+          property: 'Payout arithmetic must preserve the recipient amount floor.',
+          type: 'accounting', components: ['Vault.settle'], critical: true,
+        },
+      ],
+      hypotheses: [],
+    });
+    const first = rawCandidate({ id: 'CAND-A', invariantTargetId: targets[0].id });
+    const second = rawCandidate({
+      id: 'CAND-B',
+      hunter: 'adversarial',
+      invariantTargetId: targets[0].id,
+      invariantTarget: targets[1].property,
+    });
+
+    const claims = canonicalizeDiscoveryClaims(
+      enrichCandidatesWithInvariantLinks([first, second], targets),
+      { primaryContents: new Map(files.map((file) => [file.path, file.content])) },
+    );
+    const promotion = prepareCandidatesForFalsification(claims, [], context, files);
+
+    expect(claims).toHaveLength(1);
+    expect(claims[0].mergedCandidateIds.sort()).toEqual(['CAND-A', 'CAND-B']);
+    expect(promotion.assessmentFindings).toHaveLength(1);
+  });
 });

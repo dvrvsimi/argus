@@ -1,0 +1,2500 @@
+{
+  "id": "aerodrome",
+  "displayName": "Aerodrome V2 Basic Pools (Pinned Current Source)",
+  "type": "solidly-derived constant-product AMM with vote-escrow governance and gauge emissions",
+  "fingerprint": {
+    "deps": [
+      "@openzeppelin/contracts",
+      "opengsn"
+    ],
+    "symbols": [
+      "Aero",
+      "Pool",
+      "PoolFees",
+      "PoolFactory",
+      "FactoryRegistry",
+      "Router",
+      "VotingEscrow",
+      "Voter",
+      "Gauge",
+      "Minter",
+      "RewardsDistributor",
+      "ProtocolGovernor",
+      "EpochGovernor",
+      "ProtocolTimeLibrary"
+    ],
+    "symbolGroups": [
+      [
+        "Pool",
+        "PoolFactory",
+        "PoolFees",
+        "Router"
+      ],
+      [
+        "VotingEscrow",
+        "Voter",
+        "Gauge",
+        "Minter"
+      ],
+      [
+        "VotingReward",
+        "FeesVotingReward",
+        "BribeVotingReward"
+      ],
+      [
+        "ManagedReward",
+        "LockedManagedReward",
+        "FreeManagedReward"
+      ]
+    ]
+  },
+  "trustModel": "Immutable core and child contracts with additive factory-version governance. PoolFactory deploys deterministic clones of one immutable Pool implementation; FactoryRegistry owner controls which pool/gauge/voting-reward factory triplets are approved and may replace the managed-reward factory. Distinct runtime authorities include the AERO minter, Minter team, Voter governor/epochGovernor/emergencyCouncil/minter, VotingEscrow team/allowedManager/voter/distributor, PoolFactory pauser/feeManager/voter, ProtocolGovernor vetoer, and factory-propagated Voter or VotingEscrow authority in child reward contracts. ERC-2771 sender semantics apply only to the contracts that explicitly inherit ERC2771Context.",
+  "notABug": [],
+  "scopeBoundary": {
+    "included": "Pinned Aerodrome basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82, limited to contracts/**/*.sol.",
+    "excluded": [
+      "Slipstream and concentrated-liquidity contracts",
+      "Superchain, bridge, relay, and interoperability contracts",
+      "Pool Launcher, locker, and playground-migration contracts",
+      "deployment-specific state and deployed-bytecode equivalence",
+      "vendored dependency internals",
+      "historical findings whose mechanism is absent from current basic-pool source"
+    ],
+    "sourceMap": "test/vulnerable-repos/Aerodrome/v2-audit-research/CURRENT-CODE-MAP.md",
+    "scopeFile": "src/knowledge/scopes/aerodrome-v2.scope"
+  },
+  "invariants": [
+    "For each PoolFactory, a pool identity is unique by sorted token pair and stable flag, and Router.poolFor must derive the same deterministic clone address as PoolFactory.createPool (contracts/factories/PoolFactory.sol:127; contracts/Router.sol:70).",
+    "A Pool may be initialized only once; initialization binds its factory, token order, curve type, PoolFees vault, and the factory's then-current voter (contracts/Pool.sol:79).",
+    "Post-swap balances after fee removal must satisfy the selected stable or volatile invariant before reserves are updated (contracts/Pool.sol:353; contracts/Pool.sol:480).",
+    "Trading fees are excluded from Pool reserves by transfer to the one-to-one PoolFees vault, and only the associated Pool may instruct that vault to pay (contracts/Pool.sol:161; contracts/PoolFees.sol:26).",
+    "LP fee entitlement is settled against global fee indices before every LP balance movement and before a claim (contracts/Pool.sol:143; contracts/Pool.sol:186; contracts/Pool.sol:505).",
+    "VotingEscrow raw AERO custody supply, per-token LockedBalance, time-decaying UserPoint/GlobalPoint history, permanentLockBalance, and delegation checkpoints must change coherently on every lock transition (contracts/VotingEscrow.sol:591; contracts/VotingEscrow.sol:760).",
+    "A veNFT has one EscrowType: NORMAL, LOCKED, or MANAGED; a LOCKED child has exactly one managed parent and zero direct LockedBalance until withdrawal restores it as NORMAL (contracts/interfaces/IVotingEscrow.sol:51; contracts/VotingEscrow.sol:144; contracts/VotingEscrow.sol:182).",
+    "Only the current Voter may perform managed deposit/withdraw transitions or change VotingEscrow.voted, and only the current distributor may deposit rewards directly into a MANAGED veNFT (contracts/VotingEscrow.sol:144; contracts/VotingEscrow.sol:182; contracts/VotingEscrow.sol:807; contracts/VotingEscrow.sol:1111).",
+    "VotingEscrow protocol-governance votes are timestamp-snapshot votes bound to tokenId ownership and delegation checkpoints, distinct from gauge-voting balance checkpoints (contracts/libraries/DelegationLogicLibrary.sol:154; contracts/libraries/BalanceLogicLibrary.sol:90).",
+    "A Voter vote allocation must keep pool weights, tokenId votes, usedWeights, totalWeight, fee/bribe reward checkpoint balances, and VotingEscrow.voted mutually consistent (contracts/Voter.sol:168; contracts/Voter.sol:211).",
+    "The same lastVoted epoch gate makes ordinary voting and managed deposit mutually exclusive within an epoch, with the first-hour distribution window and final-hour privileged voting window determined by ProtocolTimeLibrary (contracts/Voter.sol:100; contracts/Voter.sol:251; contracts/Voter.sol:270).",
+    "Gauge emission entitlement is the gauge's pool weight times the Voter global-index delta; a dead gauge must not accrue distributable claimable AERO and its settled share is returned to Minter (contracts/Voter.sol:381; contracts/Voter.sol:439).",
+    "Gauge reward debt is settled before LP gauge balance changes, and a new AERO notification streams through the next epoch while preserving unfinished reward (contracts/gauges/Gauge.sol:155; contracts/gauges/Gauge.sol:170; contracts/gauges/Gauge.sol:213).",
+    "Reward descendants distribute only from completed epoch buckets using the last per-token and aggregate supply checkpoint in each epoch; checkpoint authority is Voter for voting rewards and VotingEscrow for managed rewards (contracts/rewards/Reward.sol:122; contracts/rewards/Reward.sol:160; contracts/rewards/VotingReward.sol:10; contracts/rewards/ManagedReward.sol:10).",
+    "Minter advances activePeriod at most once per current week, funds team/rebase/gauge destinations, and EpochGovernor may nudge the tail rate at most once per activePeriod within configured bounds (contracts/Minter.sol:143; contracts/Minter.sol:166).",
+    "ProtocolGovernor votes are per tokenId at a timestamp snapshot; execution requires quorum and a strict for majority, while veto and cancellation are terminal proposal states (contracts/governance/VetoGovernor.sol:150; contracts/governance/VetoGovernorCountingSimple.sol:58).",
+    "EpochGovernor proposals are limited to one next-epoch Minter.nudge call, and execution must deliver one of increase, decrease, or tie/hold results to Minter (contracts/governance/GovernorSimple.sol:273; contracts/governance/GovernorSimple.sol:330)."
+  ],
+  "criticalFlows": [
+    {
+      "name": "Deterministic pool creation and initialization",
+      "path": "user -> PoolFactory.createPool -> Clones.cloneDeterministic -> Pool.initialize -> PoolFees constructor",
+      "check": "Reconcile pair sorting, salt construction, one-shot initialization, reverse mappings, and Router prediction across the exact factory generation.",
+      "surface": "amm.factory.pool-identity",
+      "targetFiles": [
+        "contracts/factories/PoolFactory.sol",
+        "contracts/Pool.sol",
+        "contracts/PoolFees.sol",
+        "contracts/Router.sol"
+      ]
+    },
+    {
+      "name": "Swap, fee segregation, and invariant enforcement",
+      "path": "user -> Router swap wrapper or direct Pool.swap -> optional hook -> fee transfer to PoolFees -> curve check -> reserve update",
+      "check": "Trace pre/post balances, inferred input, factory-selected fee, stable/volatile invariant, and reserve/oracle update ordering.",
+      "surface": "amm.swap.accounting",
+      "targetFiles": [
+        "contracts/Router.sol",
+        "contracts/Pool.sol",
+        "contracts/PoolFees.sol",
+        "contracts/factories/PoolFactory.sol"
+      ]
+    },
+    {
+      "name": "LP fee entitlement and gauge fee redirection",
+      "path": "Pool fee indices -> LP transfer hooks -> Pool.claimFees -> PoolFees payout -> Gauge._claimFees -> FeesVotingReward",
+      "check": "Verify entitlement is checkpointed on all LP balance changes and gauge-held LP fees enter the correct next-epoch reward contract.",
+      "surface": "amm.fees.voting-rewards",
+      "targetFiles": [
+        "contracts/Pool.sol",
+        "contracts/PoolFees.sol",
+        "contracts/gauges/Gauge.sol",
+        "contracts/rewards/FeesVotingReward.sol",
+        "contracts/rewards/Reward.sol"
+      ]
+    },
+    {
+      "name": "Gauge and voting-reward family creation",
+      "path": "caller -> Voter.createGauge -> FactoryRegistry triplet -> VotingRewardsFactory + GaugeFactory -> Voter mappings",
+      "check": "Bind pool-factory approval, immutable companion-factory association, caller-dependent pool/token checks, child constructor authorities, and Voter reverse mappings.",
+      "surface": "factories.gauge-family",
+      "targetFiles": [
+        "contracts/Voter.sol",
+        "contracts/factories/FactoryRegistry.sol",
+        "contracts/factories/PoolFactory.sol",
+        "contracts/factories/GaugeFactory.sol",
+        "contracts/factories/VotingRewardsFactory.sol",
+        "contracts/gauges/Gauge.sol",
+        "contracts/rewards/VotingReward.sol"
+      ]
+    },
+    {
+      "name": "veNFT lock and checkpoint lifecycle",
+      "path": "AERO holder -> create/add/extend/permanent/merge/split/withdraw -> VotingEscrow._checkpoint -> balance and ownership histories",
+      "check": "For each transition, reconcile raw custody, LockedBalance, permanent aggregate, user/global history, ownership, voted guard, and delegation side effects.",
+      "surface": "ve.lock-state",
+      "targetFiles": [
+        "contracts/VotingEscrow.sol",
+        "contracts/interfaces/IVotingEscrow.sol",
+        "contracts/libraries/BalanceLogicLibrary.sol",
+        "contracts/libraries/DelegationLogicLibrary.sol"
+      ]
+    },
+    {
+      "name": "Managed veNFT deposit and withdrawal",
+      "path": "owner/operator -> Voter.depositManaged or withdrawManaged -> VotingEscrow privileged transition -> managed reward checkpoints -> managed vote repoke/reset",
+      "check": "Reconcile type, parent mapping, weight, permanent/delegated balance, paired reward balances, restored child lock, and Voter epoch/vote state.",
+      "surface": "ve.managed-state",
+      "targetFiles": [
+        "contracts/Voter.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/factories/ManagedRewardsFactory.sol",
+        "contracts/rewards/ManagedReward.sol",
+        "contracts/rewards/LockedManagedReward.sol",
+        "contracts/rewards/FreeManagedReward.sol"
+      ]
+    },
+    {
+      "name": "Vote allocation and weekly gauge emission",
+      "path": "veNFT owner/operator -> Voter.vote -> voting reward checkpoints -> Minter.updatePeriod -> Voter emission index -> Voter.distribute -> Gauge stream",
+      "check": "Trace epoch gates, allocation normalization, reset symmetry, liveness, global/per-gauge indices, claimable thresholds, and gauge stream rollover.",
+      "surface": "voter.emissions",
+      "targetFiles": [
+        "contracts/Voter.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/Minter.sol",
+        "contracts/gauges/Gauge.sol",
+        "contracts/rewards/Reward.sol",
+        "contracts/libraries/ProtocolTimeLibrary.sol"
+      ]
+    },
+    {
+      "name": "Rebase funding and claim",
+      "path": "Minter.updatePeriod -> RewardsDistributor.checkpointToken -> weekly buckets -> claim -> VotingEscrow.depositFor or owner transfer",
+      "check": "Bind distributor balance deltas, cursors, end-of-week ve snapshots, locked-child exclusion, active-period freshness, and compound-versus-unlocked payout branch.",
+      "surface": "emissions.rebase",
+      "targetFiles": [
+        "contracts/Minter.sol",
+        "contracts/RewardsDistributor.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/libraries/BalanceLogicLibrary.sol"
+      ]
+    },
+    {
+      "name": "Protocol governance lifecycle",
+      "path": "veNFT owner/delegate -> ProtocolGovernor.propose -> timestamp snapshot votes -> quorum/majority -> execute or cancel/veto",
+      "check": "Verify proposal identity includes proposer, snapshot ownership/delegation, per-tokenId one-vote counting, threshold/quorum histories, and terminal-state gating.",
+      "surface": "governance.protocol",
+      "targetFiles": [
+        "contracts/ProtocolGovernor.sol",
+        "contracts/governance/VetoGovernor.sol",
+        "contracts/governance/VetoGovernorCountingSimple.sol",
+        "contracts/governance/VetoGovernorVotes.sol",
+        "contracts/governance/VetoGovernorVotesQuorumFraction.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/libraries/DelegationLogicLibrary.sol"
+      ]
+    },
+    {
+      "name": "Epoch governance tail-rate decision",
+      "path": "veNFT owner/delegate -> EpochGovernor proposal/votes -> GovernorSimple.execute -> Minter.nudge",
+      "check": "Verify the single next-epoch proposal identity, fixed Minter.nudge target, three-way result mapping, execution timing, and once-per-period Minter guard.",
+      "surface": "governance.epoch-emissions",
+      "targetFiles": [
+        "contracts/EpochGovernor.sol",
+        "contracts/governance/GovernorSimple.sol",
+        "contracts/governance/GovernorCountingMajority.sol",
+        "contracts/governance/GovernorSimpleVotes.sol",
+        "contracts/Minter.sol",
+        "contracts/libraries/ProtocolTimeLibrary.sol"
+      ]
+    }
+  ],
+  "criticalBugPatterns": [
+    {
+      "pattern": "Managed veNFT conservation failure across custody, lock, delegation, vote, and reward ledgers",
+      "whyCritical": "A single managed deposit or withdrawal crosses VotingEscrow, Voter, and paired managed-reward state. Divergence can create unsupported voting or reward entitlement, strand a child lock, or duplicate value across the managed parent and child.",
+      "attackerGoal": "Use an ordinary veNFT transition sequence to retain, duplicate, redirect, or prematurely recover AERO-backed voting or reward value.",
+      "mustTrace": [
+        "Voter.depositManaged and Voter.withdrawManaged",
+        "VotingEscrow.depositManaged and VotingEscrow.withdrawManaged",
+        "VotingEscrow._locked, supply, permanentLockBalance, idToManaged, and weights",
+        "Voter vote/reset/repoke and both managed reward descendants"
+      ],
+      "invariantsToBreak": [
+        "Managed parent plus child accounting never represents more AERO or voting power than escrow custody",
+        "Each child belongs to at most one managed parent and receives each reward entitlement at most once"
+      ],
+      "skepticalChecks": [
+        "Require the complete cross-contract transition bundle before resolving the claim",
+        "Separate bounded rounding dust from repeatable value creation",
+        "Disprove paths that require an unavailable privileged role or a deployment assumption"
+      ]
+    },
+    {
+      "pattern": "Gauge identity or liveness drift causes emission duplication, diversion, or permanent stranding",
+      "whyCritical": "Weekly AERO passes through global and per-gauge indices, claimable balances, liveness state, and the Gauge stream. A stale identity or asymmetric kill/revive transition can break conservation across otherwise valid gauges.",
+      "attackerGoal": "Make one emission allocation fund the wrong gauge, fund more than once, or become irrecoverable through a permissionless distribution path.",
+      "mustTrace": [
+        "Voter.notifyRewardAmount, _updateFor, _distribute, killGauge, and reviveGauge",
+        "Voter.index, supplyIndex, claimable, isAlive, weights, and totalWeight",
+        "Gauge.notifyRewardAmount and unfinished-stream rollover"
+      ],
+      "invariantsToBreak": [
+        "Claimable emissions remain backed and attached to the canonical gauge for one pool",
+        "Kill, revive, update, and distribute transitions neither duplicate nor strand conserved emissions"
+      ],
+      "skepticalChecks": [
+        "Distinguish emergency-council policy choices from unprivileged reachability",
+        "Account for intentional return of dead-gauge emissions to Minter",
+        "Require a value consequence beyond a stale view or temporary distribution delay"
+      ]
+    },
+    {
+      "pattern": "Epoch checkpoint or cursor divergence duplicates, skips, or redirects funded rewards and rebases",
+      "whyCritical": "Reward descendants and RewardsDistributor combine same-epoch checkpoint replacement, bounded historical loops, external funding, and mutable claim cursors. Boundary disagreement can silently alter who receives already-funded value.",
+      "attackerGoal": "Cause a completed epoch bucket to be claimed twice, skipped permanently, or credited to an ineligible current owner or managed child.",
+      "mustTrace": [
+        "Reward checkpoint writers, earned iteration, tokenRewardsPerEpoch, and lastEarn",
+        "RewardsDistributor._checkpointToken, _claimable, claim, claimMany, tokensPerWeek, and timeCursorOf",
+        "Minter funding and VotingEscrow ownership/lock state at the relevant epoch boundary"
+      ],
+      "invariantsToBreak": [
+        "Total claims from an epoch do not exceed the amount actually received for that epoch",
+        "Cursor advancement cannot duplicate or permanently skip a claimable completed bucket"
+      ],
+      "skepticalChecks": [
+        "Treat bounded loops as operational batching unless value can actually be lost or duplicated",
+        "Reconcile final same-epoch checkpoints rather than intermediate observations",
+        "Require all concrete descendant authorization and recipient rules"
+      ]
+    },
+    {
+      "pattern": "veNFT mutation and governance snapshot disagree on ownership, delegation, or single-use vote identity",
+      "whyCritical": "Transfer, merge, split, burn, delegation, and managed-lock transitions mutate several checkpoint histories consumed by two governor families. A snapshot mismatch can create unsupported proposal or voting power.",
+      "attackerGoal": "Reuse or preserve historical veNFT voting power after a state transition so one economic position influences governance more than once.",
+      "mustTrace": [
+        "VotingEscrow ownership and delegation checkpoints for transfer, merge, split, burn, and managed transitions",
+        "VotingEscrow.getPastVotes, balanceOfNFTAt, totalSupplyAt, _checkpoints, and numCheckpoints",
+        "ProtocolGovernor and EpochGovernor proposal identity, _castVote, quorum, and terminal-state rules"
+      ],
+      "invariantsToBreak": [
+        "A tokenId contributes at most its checkpointed snapshot weight once per proposal",
+        "Mutation cannot leave the same underlying lock represented by multiple eligible snapshot identities"
+      ],
+      "skepticalChecks": [
+        "Use the proposal snapshot timestamp rather than current ownership",
+        "Separate intended delegation from duplicated voting power",
+        "Require an executable proposal-state consequence, not only a view discrepancy"
+      ]
+    },
+    {
+      "pattern": "AMM reserves, segregated fees, LP fee indices, or callback balances cease to conserve pool value",
+      "whyCritical": "Pool.swap permits a callback before its final balance and invariant checks, while fees are moved to PoolFees and LP entitlements are tracked through global and per-account indices. An ordering or accounting mismatch can expose pooled assets.",
+      "attackerGoal": "Use a public liquidity, swap, fee-claim, or callback path to withdraw more token value than supplied or to redirect another LP's accrued fees.",
+      "mustTrace": [
+        "Pool.swap balance inference, fee movement, invariant check, and reserve update",
+        "Pool index0, index1, supplyIndex0, supplyIndex1, claimable0, and claimable1",
+        "Pool.claimFees, PoolFees payout, LP transfer hooks, and Router zap paths"
+      ],
+      "invariantsToBreak": [
+        "Post-swap balances net of segregated fees satisfy the selected curve and back recorded reserves",
+        "Aggregate LP fee claims do not exceed fees received and cannot cross account ownership"
+      ],
+      "skepticalChecks": [
+        "Prove the callback cannot bypass the final balance and curve checks before treating reentrancy as impact",
+        "Model stable-pool decimal normalization and integer rounding exactly",
+        "Distinguish permissionless skim of unsolicited surplus from reserve theft"
+      ]
+    },
+    {
+      "pattern": "Factory generation or child-authority split creates a valid-looking but noncanonical value path",
+      "whyCritical": "Pool, gauge, voting-reward, and managed-reward instances derive identity and immutable authority across multiple factories plus a mutable registry. Generation drift can make one component trust a different child family than another.",
+      "attackerGoal": "Create or route value through a child that one subsystem treats as canonical while another binds to different authority, token, pool, or reward companions.",
+      "mustTrace": [
+        "FactoryRegistry approve, unapprove, fallback, and companion-factory bindings",
+        "PoolFactory deterministic identity and Router pool prediction",
+        "Voter.createGauge plus GaugeFactory, VotingRewardsFactory, and ManagedRewardsFactory constructor arguments"
+      ],
+      "invariantsToBreak": [
+        "Every admitted pool and gauge family has one consistent identity and immutable authority chain",
+        "Registry generation changes cannot reinterpret an already-created child or its assets"
+      ],
+      "skepticalChecks": [
+        "Do not treat owner-approved migration alone as an attacker path",
+        "Prove a caller can reach the divergent child and that a value-bearing consumer accepts it",
+        "Keep deployment-specific registry state unresolved until separately evidenced"
+      ]
+    }
+  ],
+  "compositeAttackProfile": {
+    "valueBearingSlots": [
+      "Pool::reserve0",
+      "Pool::reserve1",
+      "Pool::index0",
+      "Pool::index1",
+      "Pool::claimable0",
+      "Pool::claimable1",
+      "VotingEscrow::_locked",
+      "VotingEscrow::supply",
+      "VotingEscrow::permanentLockBalance",
+      "VotingEscrow::idToManaged",
+      "VotingEscrow::weights",
+      "VotingEscrow::_checkpoints",
+      "Voter::weights",
+      "Voter::totalWeight",
+      "Voter::usedWeights",
+      "Voter::index",
+      "Voter::supplyIndex",
+      "Voter::claimable",
+      "Voter::isAlive",
+      "Gauge::rewardRate",
+      "Gauge::rewardPerTokenStored",
+      "Gauge::rewards",
+      "Reward::tokenRewardsPerEpoch",
+      "Reward::lastEarn",
+      "RewardsDistributor::tokensPerWeek",
+      "RewardsDistributor::tokenLastBalance",
+      "RewardsDistributor::timeCursorOf",
+      "Minter::weekly",
+      "Minter::tailEmissionRate",
+      "Minter::activePeriod"
+    ],
+    "callbackInterfaceMethods": [
+      "hook"
+    ],
+    "dispatcherFunctions": [
+      "Pool::swap",
+      "Router::zapIn",
+      "Router::zapOut",
+      "Voter::createGauge",
+      "Voter::depositManaged",
+      "Voter::withdrawManaged",
+      "Voter::distribute",
+      "Minter::updatePeriod",
+      "RewardsDistributor::claim",
+      "VetoGovernor::propose",
+      "GovernorSimple::propose"
+    ],
+    "snapshotBoundFunctions": [
+      "VotingEscrow::getPastVotes",
+      "VotingEscrow::balanceOfNFTAt",
+      "VotingEscrow::totalSupplyAt",
+      "VetoGovernor::castVote",
+      "VetoGovernor::castVoteWithReason",
+      "VetoGovernor::castVoteWithReasonAndParams",
+      "VetoGovernor::castVoteBySig",
+      "VetoGovernor::castVoteWithReasonAndParamsBySig",
+      "GovernorSimple::castVote",
+      "GovernorSimple::castVoteWithReason",
+      "GovernorSimple::castVoteWithReasonAndParams",
+      "GovernorSimple::castVoteBySig",
+      "GovernorSimple::castVoteWithReasonAndParamsBySig"
+    ],
+    "highLeverageInvariants": [
+      {
+        "slot": "VotingEscrow::_locked",
+        "claim": "Child and managed-parent lock representations, permanent balance, and raw AERO custody conserve one underlying position through every transition."
+      },
+      {
+        "slot": "Voter::claimable",
+        "claim": "Per-gauge claimable emissions remain backed, canonical, and consumable no more than once across liveness transitions."
+      },
+      {
+        "slot": "Reward::tokenRewardsPerEpoch",
+        "claim": "Aggregate claims from a completed epoch bucket cannot exceed the amount funded into that bucket."
+      },
+      {
+        "slot": "RewardsDistributor::tokensPerWeek",
+        "claim": "Weekly rebase allocation and claims remain bounded by the distributor's actual received-token delta."
+      },
+      {
+        "slot": "Pool::reserve0",
+        "claim": "Recorded reserves remain backed by pool balances after fee segregation and the selected curve invariant check."
+      },
+      {
+        "slot": "Voter::totalWeight",
+        "claim": "Global gauge weight equals the live per-pool allocation after each vote, reset, poke, and managed transition."
+      }
+    ],
+    "compositeChains": [
+      {
+        "id": "aero-managed-lock-vote-reward",
+        "description": "Managed deposit or withdrawal crosses escrow custody, delegation, managed rewards, and Voter allocation state.",
+        "dispatchers": [
+          "Voter::depositManaged",
+          "Voter::withdrawManaged"
+        ],
+        "levers": [
+          "Voter::poke",
+          "Voter::reset"
+        ],
+        "crossContractSlots": [
+          "VotingEscrow::_locked",
+          "VotingEscrow::idToManaged",
+          "VotingEscrow::weights",
+          "Voter::usedWeights",
+          "Reward::balanceOf"
+        ],
+        "breaksInvariant": "One escrowed position must not survive as duplicated voting or reward value across its child and managed parent."
+      },
+      {
+        "id": "aero-emission-gauge-lifecycle",
+        "description": "Weekly funding crosses Minter, Voter indices and liveness, then the Gauge stream.",
+        "dispatchers": [
+          "Minter::updatePeriod",
+          "Voter::distribute"
+        ],
+        "levers": [
+          "Voter::distribute"
+        ],
+        "crossContractSlots": [
+          "Minter::weekly",
+          "Voter::index",
+          "Voter::supplyIndex",
+          "Voter::claimable",
+          "Voter::isAlive",
+          "Gauge::rewardRate"
+        ],
+        "breaksInvariant": "One conserved weekly allocation reaches only its canonical live gauge and is neither duplicated nor stranded."
+      },
+      {
+        "id": "aero-rebase-funding-claim",
+        "description": "Minter rebase funding becomes weekly distributor buckets and advances per-token claim cursors against escrow snapshots.",
+        "dispatchers": [
+          "Minter::updatePeriod",
+          "RewardsDistributor::claim"
+        ],
+        "levers": [
+          "RewardsDistributor::claim",
+          "RewardsDistributor::claimMany"
+        ],
+        "crossContractSlots": [
+          "Minter::weekly",
+          "RewardsDistributor::tokenLastBalance",
+          "RewardsDistributor::tokensPerWeek",
+          "RewardsDistributor::timeCursorOf",
+          "VotingEscrow::_locked"
+        ],
+        "breaksInvariant": "Each actually received rebase token is allocated and claimed at most once by an eligible escrow position."
+      },
+      {
+        "id": "aero-governance-nft-mutation",
+        "description": "veNFT ownership and delegation mutations feed timestamped voting power into both governor families.",
+        "dispatchers": [
+          "VetoGovernor::propose",
+          "GovernorSimple::propose"
+        ],
+        "levers": [
+          "VotingEscrow::delegateBySig",
+          "VotingEscrow::merge",
+          "VotingEscrow::split"
+        ],
+        "crossContractSlots": [
+          "VotingEscrow::_locked",
+          "VotingEscrow::_checkpoints",
+          "VotingEscrow::numCheckpoints"
+        ],
+        "breaksInvariant": "One underlying veNFT position contributes no more than its checkpointed snapshot weight once per proposal."
+      },
+      {
+        "id": "aero-router-pool-callback-accounting",
+        "description": "Router liquidity and zap orchestration reaches Pool accounting, while swap may invoke a caller-selected callback before final checks.",
+        "dispatchers": [
+          "Router::zapIn",
+          "Router::zapOut",
+          "Pool::swap"
+        ],
+        "levers": [
+          "Pool::swap"
+        ],
+        "crossContractSlots": [
+          "Pool::reserve0",
+          "Pool::reserve1",
+          "Pool::index0",
+          "Pool::index1",
+          "Pool::claimable0",
+          "Pool::claimable1"
+        ],
+        "breaksInvariant": "Callback and router composition cannot withdraw reserve or LP-fee value without satisfying the final balance and curve checks."
+      }
+    ]
+  },
+  "aggressiveSearchAreas": [
+    {
+      "file": "contracts/Pool.sol",
+      "functions": [
+        "initialize",
+        "mint",
+        "burn",
+        "swap",
+        "_update",
+        "_updateFor",
+        "_beforeTokenTransfer",
+        "_k",
+        "_get_y"
+      ],
+      "vulnerabilities": [
+        "reserve/balance divergence",
+        "fee-index divergence",
+        "stable-curve rounding boundary",
+        "callback-state ordering"
+      ],
+      "surface": "amm.pool",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/Router.sol",
+      "functions": [
+        "poolFor",
+        "getAmountsOut",
+        "addLiquidity",
+        "removeLiquidity",
+        "_swap",
+        "_swapSupportingFeeOnTransferTokens",
+        "zapIn",
+        "zapOut",
+        "_returnAssets"
+      ],
+      "vulnerabilities": [
+        "factory identity mismatch",
+        "route discontinuity",
+        "minimum-output boundary",
+        "residual-asset attribution"
+      ],
+      "surface": "amm.router",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/factories/FactoryRegistry.sol",
+      "functions": [
+        "approve",
+        "unapprove",
+        "setManagedRewardsFactory",
+        "factoriesToPoolFactory"
+      ],
+      "vulnerabilities": [
+        "factory-generation confusion",
+        "companion-factory rebinding",
+        "fallback-path inconsistency"
+      ],
+      "surface": "factories.registry",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/VotingEscrow.sol",
+      "functions": [
+        "_checkpoint",
+        "_depositFor",
+        "depositManaged",
+        "withdrawManaged",
+        "merge",
+        "split",
+        "lockPermanent",
+        "unlockPermanent",
+        "_delegate",
+        "delegateBySig"
+      ],
+      "vulnerabilities": [
+        "lock/checkpoint divergence",
+        "managed-state asymmetry",
+        "permanent-balance divergence",
+        "delegation ownership mismatch",
+        "same-block snapshot inconsistency"
+      ],
+      "surface": "ve.core",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/Voter.sol",
+      "functions": [
+        "_reset",
+        "_vote",
+        "vote",
+        "depositManaged",
+        "withdrawManaged",
+        "createGauge",
+        "killGauge",
+        "notifyRewardAmount",
+        "_updateFor",
+        "_distribute"
+      ],
+      "vulnerabilities": [
+        "vote-weight accounting divergence",
+        "epoch-window bypass",
+        "gauge-family misbinding",
+        "dead-gauge emission leakage"
+      ],
+      "surface": "voter.core",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/gauges/Gauge.sol",
+      "functions": [
+        "_claimFees",
+        "_depositFor",
+        "withdraw",
+        "_updateRewards",
+        "notifyRewardAmount",
+        "notifyRewardWithoutClaim",
+        "_notifyRewardAmount"
+      ],
+      "vulnerabilities": [
+        "reward-debt ordering",
+        "stream rollover misaccounting",
+        "fee-forwarding mismatch",
+        "liveness-boundary mismatch"
+      ],
+      "surface": "gauge.rewards",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/rewards/Reward.sol",
+      "functions": [
+        "getPriorBalanceIndex",
+        "getPriorSupplyIndex",
+        "_writeCheckpoint",
+        "_writeSupplyCheckpoint",
+        "earned",
+        "_deposit",
+        "_withdraw",
+        "_getReward",
+        "_notifyRewardAmount"
+      ],
+      "vulnerabilities": [
+        "epoch checkpoint selection",
+        "claim cursor divergence",
+        "authorized-balance mutation",
+        "reward-token accounting mismatch"
+      ],
+      "surface": "rewards.base",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/Minter.sol",
+      "functions": [
+        "initialize",
+        "calculateGrowth",
+        "nudge",
+        "updatePeriod"
+      ],
+      "vulnerabilities": [
+        "epoch transition inconsistency",
+        "emission-allocation mismatch",
+        "tail-rate result mismatch",
+        "initialization authority drift"
+      ],
+      "surface": "emissions.minter",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/RewardsDistributor.sol",
+      "functions": [
+        "_checkpointToken",
+        "_claimable",
+        "claim",
+        "claimMany",
+        "setMinter"
+      ],
+      "vulnerabilities": [
+        "weekly bucket drift",
+        "claim cursor boundary",
+        "compound/payout branch mismatch",
+        "token balance accounting divergence"
+      ],
+      "surface": "emissions.rebase",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/governance/VetoGovernor.sol",
+      "functions": [
+        "hashProposal",
+        "state",
+        "propose",
+        "execute",
+        "cancel",
+        "_veto",
+        "_cancel",
+        "_castVote",
+        "relay"
+      ],
+      "vulnerabilities": [
+        "proposal identity mismatch",
+        "terminal-state inconsistency",
+        "snapshot vote attribution",
+        "execution authorization mismatch"
+      ],
+      "surface": "governance.protocol",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/governance/GovernorSimple.sol",
+      "functions": [
+        "hashProposal",
+        "state",
+        "propose",
+        "execute",
+        "_castVote"
+      ],
+      "vulnerabilities": [
+        "epoch proposal collision",
+        "fixed-target enforcement drift",
+        "three-way result mismatch",
+        "execution-window inconsistency"
+      ],
+      "surface": "governance.epoch",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/libraries/DelegationLogicLibrary.sol",
+      "functions": [
+        "checkpointDelegator",
+        "checkpointDelegatee",
+        "getPastVotesIndex",
+        "getPastVotes"
+      ],
+      "vulnerabilities": [
+        "owner checkpoint mismatch",
+        "delegated-balance divergence",
+        "same-timestamp overwrite inconsistency",
+        "historical lookup boundary"
+      ],
+      "surface": "governance.delegation",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "specificChecks": [
+    {
+      "id": "aero-pool-identity",
+      "title": "Pool clone identity agreement",
+      "check": "Prove that PoolFactory.createPool and Router.poolFor use identical token ordering, stable-bit encoding, implementation address, salt, and deployer address for every supported path.",
+      "surface": "amm.factory.pool-identity",
+      "hunters": [
+        "proxy-upgrade",
+        "slot-graph"
+      ],
+      "requiredEvidence": [
+        "constructor-bound implementation",
+        "createPool derivation",
+        "poolFor derivation",
+        "registered-pool predicate"
+      ],
+      "falsifiers": [
+        "Any compared path uses a different sort order, salt encoding, implementation, or factory deployer",
+        "The predicted address is not required to be a registered pool where registration is security-relevant"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/factories/PoolFactory.sol",
+        "contracts/Router.sol",
+        "contracts/Pool.sol"
+      ]
+    },
+    {
+      "id": "aero-pool-init-binding",
+      "title": "One-shot pool initialization and captured roles",
+      "check": "Trace the exact caller and state precondition for Pool.initialize and record which factory/voter/token/curve values are permanently captured by each clone.",
+      "surface": "amm.factory.initialization",
+      "hunters": [
+        "proxy-upgrade",
+        "access-control"
+      ],
+      "requiredEvidence": [
+        "initial factory sentinel",
+        "factory caller at clone creation",
+        "voter lookup during initialization",
+        "all later role reads"
+      ],
+      "falsifiers": [
+        "A second successful initialization path exists",
+        "A supposedly dynamic role is actually stored per clone or a supposedly captured role is read dynamically"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Pool.sol",
+        "contracts/factories/PoolFactory.sol",
+        "contracts/Voter.sol"
+      ]
+    },
+    {
+      "id": "aero-swap-invariant-fees",
+      "title": "Swap invariant after fee segregation",
+      "check": "Do not resolve this accounting path from a partial source batch: require the complete listed source bundle. For stable and volatile pools, trace optimistic output, callback, inferred input, configured fee transfer, refreshed balances, invariant comparison, and reserve update in order.",
+      "surface": "amm.swap.accounting",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "token-behavior",
+        "reentrancy",
+        "flash-loan"
+      ],
+      "requiredEvidence": [
+        "balance equations",
+        "fee source and denominator",
+        "stable normalization",
+        "post-fee invariant",
+        "callback boundary"
+      ],
+      "falsifiers": [
+        "Every reachable swap ordering preserves the selected invariant over post-fee balances",
+        "Any suspected mismatch is limited to documented stable-curve rounding without a state or value-accounting consequence"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Pool.sol",
+        "contracts/PoolFees.sol",
+        "contracts/factories/PoolFactory.sol",
+        "contracts/interfaces/IPoolCallee.sol"
+      ]
+    },
+    {
+      "id": "aero-lp-fee-checkpoints",
+      "title": "LP fee checkpoint completeness",
+      "check": "Enumerate every LP mint, burn, transfer, and claim path and show that fee indices are settled for all balance endpoints before entitlement changes.",
+      "surface": "amm.fees.lp",
+      "hunters": [
+        "accounting-invariants",
+        "token-behavior",
+        "reentrancy"
+      ],
+      "requiredEvidence": [
+        "ERC20 transfer hook",
+        "mint and burn hook behavior",
+        "claim settlement",
+        "PoolFees payout authority"
+      ],
+      "falsifiers": [
+        "All LP balance-changing paths invoke the inherited transfer hook with both affected endpoints",
+        "A proposed discrepancy cannot increase or redirect claimable fees"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Pool.sol",
+        "contracts/PoolFees.sol"
+      ]
+    },
+    {
+      "id": "aero-router-factory-boundaries",
+      "title": "Default versus approved factory routing",
+      "check": "Do not resolve this routing path from a partial source batch: require the complete listed source bundle. Then classify each Router entry point by default-only or caller-selected approved factory and verify every route hop, zap pool, liquidity quote, and optional gauge lookup stays in its intended family.",
+      "surface": "amm.router.factories",
+      "hunters": [
+        "proxy-upgrade",
+        "token-behavior",
+        "slot-graph",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "entry-point factory argument flow",
+        "registry approval checks",
+        "pool registration checks",
+        "zap gauge mapping"
+      ],
+      "falsifiers": [
+        "Every value-moving caller-selected factory path reaches only a registry-approved factory and the intended pool",
+        "A difference is only a documented default-factory interface distinction with no trust or asset consequence"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Router.sol",
+        "contracts/factories/FactoryRegistry.sol",
+        "contracts/factories/PoolFactory.sol",
+        "contracts/Voter.sol"
+      ]
+    },
+    {
+      "id": "aero-factory-triplet-binding",
+      "title": "Registry companion-factory immutability",
+      "check": "Do not resolve this cross-contract check from a partial source batch: require the complete listed source bundle. Then verify first approval, unapproval, reapproval, fallback protection, and Voter.createGauge preserve one companion gauge/reward factory pair per pool factory.",
+      "surface": "factories.registry",
+      "hunters": [
+        "proxy-upgrade",
+        "access-control"
+      ],
+      "requiredEvidence": [
+        "registry mapping writes",
+        "approved-set transitions",
+        "fallback guard",
+        "Voter factory resolution"
+      ],
+      "falsifiers": [
+        "Reapproval cannot bind different companion factories",
+        "Any alternative factory selection is explicitly keyed by a different pool factory and reflected in Voter mappings"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/factories/FactoryRegistry.sol",
+        "contracts/Voter.sol",
+        "contracts/factories/GaugeFactory.sol",
+        "contracts/factories/VotingRewardsFactory.sol"
+      ]
+    },
+    {
+      "id": "aero-gauge-child-authorities",
+      "title": "Factory-propagated child authority",
+      "check": "Do not resolve this cross-contract check from a partial source batch: require the complete listed source bundle. Then follow msg.sender and constructor arguments through Voter, GaugeFactory, VotingRewardsFactory, and ManagedRewardsFactory to prove the immutable authorized caller of each child.",
+      "surface": "factories.child-authority",
+      "hunters": [
+        "proxy-upgrade",
+        "access-control",
+        "slot-graph"
+      ],
+      "requiredEvidence": [
+        "factory caller identity",
+        "child constructor assignment",
+        "authorized endpoint guards",
+        "Voter/ve reverse mappings"
+      ],
+      "falsifiers": [
+        "Each child authority resolves to the intended Voter or VotingEscrow instance",
+        "No public factory input controls an authority field intended to be protocol-bound"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Voter.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/factories/GaugeFactory.sol",
+        "contracts/factories/VotingRewardsFactory.sol",
+        "contracts/factories/ManagedRewardsFactory.sol",
+        "contracts/gauges/Gauge.sol",
+        "contracts/rewards/VotingReward.sol",
+        "contracts/rewards/ManagedReward.sol"
+      ]
+    },
+    {
+      "id": "aero-ve-transition-accounting",
+      "title": "Normal and permanent veNFT transition accounting",
+      "check": "Do not resolve this escrow transition from a partial source batch: require the complete listed source bundle. For create, add, extend, withdraw, merge, split, lockPermanent, and unlockPermanent, reconcile LockedBalance, raw supply, permanentLockBalance, UserPoint/GlobalPoint history, ownership, and delegation changes.",
+      "surface": "ve.lock-state",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "slot-graph"
+      ],
+      "requiredEvidence": [
+        "preconditions per EscrowType",
+        "old/new lock values",
+        "checkpoint ordering",
+        "token transfers",
+        "delegation checkpoint deltas"
+      ],
+      "falsifiers": [
+        "For every reachable transition the summed custody and checkpoint deltas reconcile",
+        "A mismatch exists only in presentation metadata and cannot affect custody or voting power"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/VotingEscrow.sol",
+        "contracts/interfaces/IVotingEscrow.sol",
+        "contracts/libraries/BalanceLogicLibrary.sol",
+        "contracts/libraries/DelegationLogicLibrary.sol"
+      ]
+    },
+    {
+      "id": "aero-ve-checkpoint-history",
+      "title": "Timestamp checkpoint overwrite and lookup consistency",
+      "check": "Compare same-timestamp overwrite, week-by-week global advancement, binary-search bounds, and decay reconstruction across user, global, and delegation histories.",
+      "surface": "ve.checkpoints",
+      "hunters": [
+        "precision-boundaries",
+        "accounting-invariants"
+      ],
+      "requiredEvidence": [
+        "checkpoint append/overwrite predicates",
+        "epoch-zero semantics",
+        "binary-search boundaries",
+        "255-week loop behavior",
+        "timestamp clock"
+      ],
+      "falsifiers": [
+        "Every history writer and reader agrees on first-index and same-timestamp semantics",
+        "An edge condition is unreachable under the writer's monotonic timestamp constraints"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/VotingEscrow.sol",
+        "contracts/libraries/BalanceLogicLibrary.sol",
+        "contracts/libraries/DelegationLogicLibrary.sol"
+      ]
+    },
+    {
+      "id": "aero-managed-deposit-withdraw",
+      "title": "Managed veNFT transition symmetry",
+      "check": "Do not resolve this cross-contract check from a partial source batch: require the complete listed source bundle. Then compare managed deposit and withdrawal field-by-field across child lock, managed lock, permanent aggregate, delegation, membership mappings, paired rewards, and Voter repoke/reset behavior.",
+      "surface": "ve.managed-state",
+      "hunters": [
+        "accounting-invariants",
+        "slot-graph",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "deposit state delta",
+        "withdraw state delta",
+        "locked reward inclusion",
+        "reward checkpoint mutation",
+        "managed vote refresh"
+      ],
+      "falsifiers": [
+        "Withdrawal reverses deposit accounting except for explicitly earned reward and max-lock restoration",
+        "A proposed asymmetry is an intended one-way state change documented and enforced by current code"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/VotingEscrow.sol",
+        "contracts/Voter.sol",
+        "contracts/rewards/ManagedReward.sol",
+        "contracts/rewards/LockedManagedReward.sol",
+        "contracts/rewards/FreeManagedReward.sol",
+        "contracts/rewards/Reward.sol"
+      ]
+    },
+    {
+      "id": "aero-managed-reward-authority",
+      "title": "Managed reward custody and claim authority",
+      "check": "Do not resolve this managed-reward check from a partial source batch: require the complete listed source bundle. Then verify only VotingEscrow changes managed reward balances, only VotingEscrow funds/claims locked AERO, and free reward claims/funding resolve to the intended child owner and whitelist policy.",
+      "surface": "ve.managed-rewards",
+      "hunters": [
+        "access-control",
+        "reentrancy",
+        "token-behavior",
+        "slot-graph"
+      ],
+      "requiredEvidence": [
+        "authorized assignment",
+        "caller guards",
+        "reward token checks",
+        "recipient derivation",
+        "whitelist lookup"
+      ],
+      "falsifiers": [
+        "All locked reward value paths require the bound VotingEscrow",
+        "All free reward payouts resolve to the current owner of the depositing child tokenId"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/VotingEscrow.sol",
+        "contracts/rewards/ManagedReward.sol",
+        "contracts/rewards/LockedManagedReward.sol",
+        "contracts/rewards/FreeManagedReward.sol",
+        "contracts/rewards/Reward.sol",
+        "contracts/Voter.sol"
+      ]
+    },
+    {
+      "id": "aero-vote-reset-symmetry",
+      "title": "Vote and reset accounting symmetry",
+      "check": "For multi-pool votes, prove allocation normalization and exact symmetry among pool weights, totalWeight, per-token votes, usedWeights, poolVote list, both voting reward balances, and VotingEscrow.voted.",
+      "surface": "voter.vote-accounting",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries"
+      ],
+      "requiredEvidence": [
+        "_vote writes",
+        "_reset writes",
+        "duplicate pool handling",
+        "reward deposit/withdraw",
+        "voted flag calls"
+      ],
+      "falsifiers": [
+        "Every successful _vote allocation can be fully removed by _reset without residue",
+        "Any rounding remainder remains consistently excluded from both usedWeights and totalWeight"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Voter.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/rewards/Reward.sol"
+      ]
+    },
+    {
+      "id": "aero-voter-epoch-windows",
+      "title": "Voting and managed-action epoch gates",
+      "check": "Build the boundary table at epoch start, first-hour end, final-hour start, and epoch end for vote, reset, poke, depositManaged, and withdrawManaged, including privileged NFT behavior.",
+      "surface": "voter.epoch-gates",
+      "hunters": [
+        "precision-boundaries",
+        "access-control",
+        "flash-loan"
+      ],
+      "requiredEvidence": [
+        "ProtocolTimeLibrary outputs",
+        "onlyNewEpoch predicate",
+        "lastVoted writes",
+        "special-window conditions",
+        "whitelisted NFT branch"
+      ],
+      "falsifiers": [
+        "All boundary timestamps enforce the documented single-action and distribution windows",
+        "A divergent boundary has no reachable state-changing effect on vote or managed balances"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Voter.sol",
+        "contracts/libraries/ProtocolTimeLibrary.sol",
+        "contracts/VotingEscrow.sol"
+      ]
+    },
+    {
+      "id": "aero-gauge-liveness-emissions",
+      "title": "Dead-gauge emission disposition",
+      "check": "Trace kill, revive, global-index settlement, claimable clearing, subsequent settlement, deposit rejection, and distribution to ensure dead-gauge AERO returns to Minter and cannot be streamed while dead.",
+      "surface": "voter.gauge-liveness",
+      "hunters": [
+        "accounting-invariants",
+        "slot-graph",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "kill transfer",
+        "_updateFor liveness branch",
+        "Gauge deposit liveness guard",
+        "_distribute behavior",
+        "revive transition"
+      ],
+      "falsifiers": [
+        "All already accrued and later settled dead-gauge emissions are returned to Minter",
+        "No distribution path can fund a dead gauge under the mapped liveness state"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Voter.sol",
+        "contracts/gauges/Gauge.sol",
+        "contracts/Minter.sol"
+      ]
+    },
+    {
+      "id": "aero-gauge-stream-rollover",
+      "title": "Gauge reward stream rollover",
+      "check": "Reconcile rewardPerToken debt, leftover calculation, next-epoch duration, physical AERO transfer, rewardRateByEpoch, and reward claims across consecutive notifications.",
+      "surface": "gauge.streaming",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "reentrancy"
+      ],
+      "requiredEvidence": [
+        "pre-notification settlement",
+        "remaining reward equation",
+        "balance/rate bound",
+        "period finish",
+        "claim state clearing"
+      ],
+      "falsifiers": [
+        "Consecutive notifications conserve funded plus leftover rewards subject only to integer dust",
+        "Any dust cannot be redirected and remains within the gauge reward balance"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/gauges/Gauge.sol",
+        "contracts/Voter.sol",
+        "contracts/libraries/ProtocolTimeLibrary.sol"
+      ]
+    },
+    {
+      "id": "aero-reward-epoch-checkpoints",
+      "title": "Reward epoch checkpoint and claim cursor",
+      "check": "Do not resolve this inheritance-wide check from a partial source batch: require Reward and every listed concrete descendant. Then trace same-epoch checkpoint replacement, prior-index lookup, completed-epoch iteration, tokenRewardsPerEpoch funding, lastEarn advancement, and recipient selection.",
+      "surface": "rewards.epoch-accounting",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "reentrancy",
+        "token-behavior"
+      ],
+      "requiredEvidence": [
+        "checkpoint writer predicates",
+        "binary searches",
+        "earned loop boundaries",
+        "concrete notify guards",
+        "concrete claim guards and recipient"
+      ],
+      "falsifiers": [
+        "Each completed epoch uses the intended final balance and supply checkpoints exactly once",
+        "A suspected cursor discrepancy cannot duplicate, skip, or redirect a funded reward bucket"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/rewards/Reward.sol",
+        "contracts/rewards/VotingReward.sol",
+        "contracts/rewards/FeesVotingReward.sol",
+        "contracts/rewards/BribeVotingReward.sol",
+        "contracts/rewards/ManagedReward.sol",
+        "contracts/rewards/LockedManagedReward.sol",
+        "contracts/rewards/FreeManagedReward.sol"
+      ]
+    },
+    {
+      "id": "aero-minter-allocation",
+      "title": "Weekly emission allocation conservation",
+      "check": "Do not resolve this cross-contract check from a partial source batch: require the complete listed source bundle. Then, for growth and tail modes, reconcile activePeriod, weekly schedule, growth, team amount, minted shortfall, transfers, approvals, and Voter/RewardsDistributor accounting.",
+      "surface": "emissions.minter",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "slot-graph",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "mode condition",
+        "all arithmetic inputs",
+        "minted requirement",
+        "destination balance changes",
+        "downstream checkpoint/notify calls"
+      ],
+      "falsifiers": [
+        "Total newly required AERO equals the intended team, rebase, and gauge allocations for the active mode",
+        "Any arithmetic difference is bounded integer dust with no repeatable allocation or supply consequence"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Minter.sol",
+        "contracts/Aero.sol",
+        "contracts/Voter.sol",
+        "contracts/RewardsDistributor.sol",
+        "contracts/VotingEscrow.sol"
+      ]
+    },
+    {
+      "id": "aero-rebase-week-cursors",
+      "title": "Rebase weekly bucket and claim cursor consistency",
+      "check": "Do not resolve this rebase path from a partial source batch: require the complete listed source bundle. Then reconcile checkpointToken's proportional week allocation with claimable's completed-week snapshots, bounded loops, per-token cursor, tokenLastBalance, and compound/payout selection.",
+      "surface": "emissions.rebase",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "reentrancy"
+      ],
+      "requiredEvidence": [
+        "inflow balance delta",
+        "week allocation loop",
+        "claim loop",
+        "ve snapshot timestamps",
+        "cursor and tokenLastBalance writes"
+      ],
+      "falsifiers": [
+        "Every distributed token amount is assigned to a bucket and can be claimed at most once",
+        "Loop bounds merely require multiple calls and do not strand or duplicate accounting"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/RewardsDistributor.sol",
+        "contracts/Minter.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/libraries/BalanceLogicLibrary.sol"
+      ]
+    },
+    {
+      "id": "aero-protocol-governance-snapshot",
+      "title": "Protocol governance proposal and vote identity",
+      "check": "Do not resolve this governance check from a partial source batch: require the complete listed source bundle. Then bind proposal hash including proposer, tokenId ownership/delegation at snapshot, per-tokenId hasVoted, historical proposer threshold/quorum, majority, and all terminal states.",
+      "surface": "governance.protocol",
+      "hunters": [
+        "access-control",
+        "precision-boundaries",
+        "flash-loan",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "hash inputs",
+        "proposal core state",
+        "snapshot vote adapter",
+        "delegation lookup",
+        "counting and quorum",
+        "cancel/veto/execute predicates"
+      ],
+      "falsifiers": [
+        "No two materially different proposal identities share an executable proposalId",
+        "A tokenId cannot contribute voting power more than once and only its checkpointed owner receives that power"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/ProtocolGovernor.sol",
+        "contracts/governance/VetoGovernor.sol",
+        "contracts/governance/VetoGovernorCountingSimple.sol",
+        "contracts/governance/VetoGovernorVotes.sol",
+        "contracts/governance/VetoGovernorVotesQuorumFraction.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/libraries/DelegationLogicLibrary.sol"
+      ]
+    },
+    {
+      "id": "aero-epoch-governor-result",
+      "title": "Epoch governance result-to-nudge binding",
+      "check": "Do not resolve this governance-to-emissions check from a partial source batch: require the complete listed source bundle. Then trace next-epoch proposal identity, exact Minter.nudge selector restriction, plurality result, executable completed states, Minter caller check, tail-mode guard, and proposals[activePeriod] guard.",
+      "surface": "governance.epoch-emissions",
+      "hunters": [
+        "access-control",
+        "precision-boundaries",
+        "accounting-invariants"
+      ],
+      "requiredEvidence": [
+        "proposal restrictions",
+        "epoch hash input",
+        "vote result mapping",
+        "execute status set",
+        "Minter nudge guards and rate bounds"
+      ],
+      "falsifiers": [
+        "Each activePeriod can consume at most one authorized result",
+        "Succeeded, Defeated, and Expired deterministically map to bounded increase, decrease, and hold outcomes"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/EpochGovernor.sol",
+        "contracts/governance/GovernorSimple.sol",
+        "contracts/governance/GovernorCountingMajority.sol",
+        "contracts/governance/GovernorSimpleVotes.sol",
+        "contracts/Minter.sol",
+        "contracts/Voter.sol",
+        "contracts/libraries/ProtocolTimeLibrary.sol"
+      ]
+    },
+    {
+      "id": "aero-role-transition-graph",
+      "title": "Core bootstrap and runtime role-transition graph",
+      "check": "Do not resolve this core authority check from a partial source batch: require the complete listed source bundle. Then build the deployer-to-runtime authority graph for the listed core contracts and verify each direct or two-step handoff, renunciation path, and dynamic cross-contract role lookup. Child-factory propagation is resolved separately by aero-gauge-child-authorities and aero-factory-triplet-binding.",
+      "surface": "access-control.roles",
+      "hunters": [
+        "access-control",
+        "proxy-upgrade",
+        "slot-graph"
+      ],
+      "requiredEvidence": [
+        "constructor assignments",
+        "setter caller guards",
+        "zero-address restrictions",
+        "two-step acceptance",
+        "cross-contract lookups"
+      ],
+      "falsifiers": [
+        "Every privileged endpoint is reachable only by the mapped current role or intended governance execution",
+        "A role difference is solely deployment-state dependent and cannot be decided from pinned source without deployment evidence"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Aero.sol",
+        "contracts/AirdropDistributor.sol",
+        "contracts/Minter.sol",
+        "contracts/Pool.sol",
+        "contracts/ProtocolGovernor.sol",
+        "contracts/RewardsDistributor.sol",
+        "contracts/Voter.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/factories/FactoryRegistry.sol",
+        "contracts/factories/PoolFactory.sol"
+      ]
+    },
+    {
+      "id": "aero-forwarder-sender-boundaries",
+      "title": "ERC-2771 and ordinary sender boundary",
+      "check": "Do not resolve this sender-boundary check from a partial source batch: require the complete listed source bundle. Then enumerate privileged and user-facing sender reads in forwarder-aware contracts and their calls into ordinary-sender contracts, preserving which identity is expected at each boundary.",
+      "surface": "access-control.meta-transactions",
+      "hunters": [
+        "access-control",
+        "chain-hunter",
+        "adversarial"
+      ],
+      "requiredEvidence": [
+        "ERC2771 inheritance",
+        "_msgSender uses",
+        "msg.sender uses",
+        "governor sender model"
+      ],
+      "falsifiers": [
+        "Every forwarded entry point uses the intended effective sender for its authorization",
+        "An ordinary msg.sender use intentionally identifies an intermediate protocol contract rather than the forwarded user"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/ProtocolForwarder.sol",
+        "contracts/Router.sol",
+        "contracts/Voter.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/gauges/Gauge.sol",
+        "contracts/rewards/Reward.sol",
+        "contracts/governance/GovernorSimple.sol",
+        "contracts/governance/VetoGovernor.sol",
+        "contracts/ProtocolGovernor.sol"
+      ]
+    }
+  ],
+  "intendedDesignClaims": [
+    {
+      "id": "aero-design-versioned-factories",
+      "title": "Upgrades are additive factory versions",
+      "claim": "The basic-pool system does not mutate Pool child implementations through a proxy upgrade; new pool/gauge/reward versions are introduced through newly approved factory paths while existing children remain immutable.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/factories/PoolFactory.sol",
+        "additionalReferences": [
+          "contracts/factories/FactoryRegistry.sol"
+        ],
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "factories.registry",
+        "amm.factory.pool-identity"
+      ],
+      "auditTreatment": "Bind every historical observation to the exact pool factory implementation and companion-factory triplet; do not infer proxy-style replacement.",
+      "verifyAgainst": [
+        "aero-pool-identity",
+        "aero-factory-triplet-binding"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-fee-segregation",
+      "title": "Trading fees are outside AMM reserves",
+      "claim": "Each basic Pool sends token-in fees to a dedicated PoolFees contract so fee value is not included in the post-fee curve reserves, while LP ownership is represented by indices and claimable balances.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/Pool.sol",
+        "additionalReferences": [
+          "contracts/PoolFees.sol"
+        ],
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "amm.swap.accounting",
+        "amm.fees.lp"
+      ],
+      "auditTreatment": "Treat Pool balance, recorded reserve, PoolFees custody, and LP fee index as one accounting boundary.",
+      "verifyAgainst": [
+        "aero-swap-invariant-fees",
+        "aero-lp-fee-checkpoints"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-stable-rounding",
+      "title": "Stable-pool invariant ratio may temporarily decrease",
+      "claim": "The stable curve uses decimal-normalized x*y*(x^2+y^2), and design documentation accepts negligible temporary decreases in K-to-LP-supply ratio from rounding during ordinary action sequences.",
+      "status": "accepted",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "https://github.com/aerodrome-finance/contracts/blob/1ba30815bba620f7e9faa34769ffd00c214c9b82/SPECIFICATION.md",
+        "additionalReferences": [
+          "contracts/Pool.sol"
+        ],
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "amm.pool",
+        "amm.swap.accounting"
+      ],
+      "auditTreatment": "Do not report the documented rounding property alone; require a bounded, material accounting or value consequence against the current implementation.",
+      "verifyAgainst": [
+        "aero-swap-invariant-fees"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-three-ve-states",
+      "title": "veNFTs use NORMAL, LOCKED, and MANAGED states",
+      "claim": "A deposited child becomes LOCKED with its balance represented in one MANAGED permanent lock; withdrawal restores it as a NORMAL max-duration lock and may include earned locked AERO reward.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/interfaces/IVotingEscrow.sol",
+        "additionalReferences": [
+          "contracts/VotingEscrow.sol"
+        ],
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "ve.core",
+        "ve.lock-state",
+        "ve.managed-state",
+        "ve.managed-rewards"
+      ],
+      "auditTreatment": "Judge managed-state behavior across VotingEscrow, Voter, and both managed rewards rather than from one mapping or balance in isolation.",
+      "verifyAgainst": [
+        "aero-ve-transition-accounting",
+        "aero-managed-deposit-withdraw",
+        "aero-managed-reward-authority"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-distinct-vote-ledgers",
+      "title": "Gauge and protocol governance use distinct vote ledgers",
+      "claim": "Gauge weight derives from VotingEscrow UserPoint/GlobalPoint balances, while protocol governance derives owner-bound tokenId votes from separate delegation checkpoints.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/VotingEscrow.sol",
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "ve.checkpoints",
+        "voter.vote-accounting",
+        "governance.protocol"
+      ],
+      "auditTreatment": "Do not substitute raw lock amount, current gauge balance, or address-level ownership for the exact historical ledger used by the consumer.",
+      "verifyAgainst": [
+        "aero-ve-checkpoint-history",
+        "aero-vote-reset-symmetry",
+        "aero-protocol-governance-snapshot"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-voting-windows",
+      "title": "First and final epoch hours have special action rules",
+      "claim": "Voting and managed actions are disabled during the first epoch hour; ordinary voting and managed deposit are disabled in the last hour, while whitelisted veNFTs retain the special final-hour voting path.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/libraries/ProtocolTimeLibrary.sol",
+        "additionalReferences": [
+          "contracts/Voter.sol"
+        ],
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "voter.core",
+        "voter.epoch-gates",
+        "ve.managed-state"
+      ],
+      "auditTreatment": "Evaluate exact timestamp inequalities at all four boundary timestamps and distinguish privileged-NFT voting from managed deposit.",
+      "verifyAgainst": [
+        "aero-voter-epoch-windows"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-completed-epoch-rewards",
+      "title": "Voting and managed rewards settle completed epochs",
+      "claim": "Reward inflows are assigned to the current epoch and later distributed using the final tokenId and aggregate supply checkpoints for completed epochs.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/rewards/Reward.sol",
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "rewards.epoch-accounting",
+        "amm.fees.voting-rewards"
+      ],
+      "auditTreatment": "A current-epoch reward that is not immediately claimable is intended; test for checkpoint or cursor divergence rather than instant payout.",
+      "verifyAgainst": [
+        "aero-reward-epoch-checkpoints"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-dead-gauge-return",
+      "title": "Dead-gauge emissions return to Minter",
+      "claim": "A killed gauge receives no new distributable entitlement: already claimable AERO and later settled index share are returned to Minter.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/Voter.sol",
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "voter.gauge-liveness",
+        "voter.emissions"
+      ],
+      "auditTreatment": "Trace both the immediate kill balance and lazy future index settlement before concluding emissions are stranded or delivered.",
+      "verifyAgainst": [
+        "aero-gauge-liveness-emissions"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-rebase-branch",
+      "title": "Expired normal locks receive unlocked rebases",
+      "claim": "Rebase claims compound through VotingEscrow.depositFor for active or permanent eligible veNFTs, but an expired non-permanent normal lock pays unlocked AERO to its current owner.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/RewardsDistributor.sol",
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "emissions.rebase",
+        "ve.lock-state"
+      ],
+      "auditTreatment": "Treat the payout-versus-compound branch as intended and verify eligibility, recipient, and balance accounting rather than requiring uniform compounding.",
+      "verifyAgainst": [
+        "aero-rebase-week-cursors"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-governor-proposer-hash",
+      "title": "Protocol proposal identity includes proposer",
+      "claim": "ProtocolGovernor proposal identity includes the proposer in addition to call arrays and description hash, and execution requires that proposer as an input.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/governance/VetoGovernor.sol",
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "governance.protocol"
+      ],
+      "auditTreatment": "Construct proposal identity with the current five-part hash; do not apply a stock OpenZeppelin hash assumption.",
+      "verifyAgainst": [
+        "aero-protocol-governance-snapshot"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-epoch-three-way-execution",
+      "title": "EpochGovernor executes all completed vote outcomes",
+      "claim": "EpochGovernor execution accepts Succeeded, Defeated, or Expired so Minter.nudge can translate the three-way plurality result into bounded increase, decrease, or hold behavior.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/governance/GovernorSimple.sol",
+        "additionalReferences": [
+          "contracts/governance/GovernorCountingMajority.sol",
+          "contracts/Minter.sol"
+        ],
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "governance.epoch-emissions",
+        "emissions.minter"
+      ],
+      "auditTreatment": "Do not classify execution of a defeated or tied proposal as success-policy bypass; verify the result-to-rate mapping and once-per-period guard.",
+      "verifyAgainst": [
+        "aero-epoch-governor-result"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    },
+    {
+      "id": "aero-design-router-factory-split",
+      "title": "Router entry points have different factory breadth",
+      "claim": "Basic add/remove-liquidity wrappers use defaultFactory, while routed swaps and zaps may select any currently registry-approved pool factory.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/Router.sol",
+        "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82"
+      },
+      "affectedSurfaces": [
+        "amm.router.factories",
+        "factories.registry"
+      ],
+      "auditTreatment": "Evaluate factory choice per entry point and do not assume all Router operations are default-only or all are multi-factory.",
+      "verifyAgainst": [
+        "aero-router-factory-boundaries"
+      ],
+      "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Reconcile basic-pool reserves, fees, ve custody, vote weights, reward balances, emissions, and rebase conservation.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas"
+      ],
+      "passes": [
+        "AMM and LP fee accounting",
+        "ve and vote-state conservation",
+        "gauge/reward/emission conservation"
+      ],
+      "checkIds": [
+        "aero-swap-invariant-fees",
+        "aero-lp-fee-checkpoints",
+        "aero-ve-transition-accounting",
+        "aero-ve-checkpoint-history",
+        "aero-managed-deposit-withdraw",
+        "aero-vote-reset-symmetry",
+        "aero-gauge-liveness-emissions",
+        "aero-gauge-stream-rollover",
+        "aero-reward-epoch-checkpoints",
+        "aero-minter-allocation",
+        "aero-rebase-week-cursors",
+        "aero-epoch-governor-result"
+      ]
+    },
+    {
+      "hunter": "precision-boundaries",
+      "goal": "Inspect stable-curve arithmetic, timestamp and epoch edges, checkpoint lookup/overwrite rules, stream rollover, and governance snapshot boundaries.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "stable math",
+        "epoch and cursor edges",
+        "checkpoint and snapshot boundaries"
+      ],
+      "checkIds": [
+        "aero-swap-invariant-fees",
+        "aero-ve-transition-accounting",
+        "aero-ve-checkpoint-history",
+        "aero-vote-reset-symmetry",
+        "aero-voter-epoch-windows",
+        "aero-gauge-stream-rollover",
+        "aero-reward-epoch-checkpoints",
+        "aero-minter-allocation",
+        "aero-rebase-week-cursors",
+        "aero-protocol-governance-snapshot",
+        "aero-epoch-governor-result"
+      ]
+    },
+    {
+      "hunter": "token-behavior",
+      "goal": "Trace ERC-20 transfers, fee-on-transfer routing, approvals, PoolFees custody, reward-token admission, and payout recipient assumptions.",
+      "playbookInputs": [
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks"
+      ],
+      "passes": [
+        "pool and router transfer behavior",
+        "reward token movement",
+        "managed reward transfers"
+      ],
+      "checkIds": [
+        "aero-swap-invariant-fees",
+        "aero-lp-fee-checkpoints",
+        "aero-router-factory-boundaries",
+        "aero-managed-reward-authority",
+        "aero-reward-epoch-checkpoints"
+      ]
+    },
+    {
+      "hunter": "proxy-upgrade",
+      "goal": "Treat additive factory generations as the upgrade topology and bind pools, gauges, rewards, registry state, and captured roles to exact implementations.",
+      "playbookInputs": [
+        "criticalFlows",
+        "trustModel",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "clone identity",
+        "factory triplet transitions",
+        "child implementation and authority binding"
+      ],
+      "checkIds": [
+        "aero-pool-identity",
+        "aero-pool-init-binding",
+        "aero-router-factory-boundaries",
+        "aero-factory-triplet-binding",
+        "aero-gauge-child-authorities",
+        "aero-role-transition-graph"
+      ]
+    },
+    {
+      "hunter": "access-control",
+      "goal": "Map bootstrap/runtime roles, meta-transaction sender boundaries, child permissions, managed-reward authority, and both governance lifecycles.",
+      "playbookInputs": [
+        "trustModel",
+        "criticalFlows",
+        "specificChecks",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "role transition graph",
+        "factory and managed child authority",
+        "governance and ERC-2771 authorization"
+      ],
+      "checkIds": [
+        "aero-pool-init-binding",
+        "aero-factory-triplet-binding",
+        "aero-gauge-child-authorities",
+        "aero-managed-reward-authority",
+        "aero-voter-epoch-windows",
+        "aero-protocol-governance-snapshot",
+        "aero-epoch-governor-result",
+        "aero-role-transition-graph",
+        "aero-forwarder-sender-boundaries"
+      ]
+    },
+    {
+      "hunter": "reentrancy",
+      "goal": "Review Pool callbacks and external token/reward calls at state-update boundaries across AMM fees, gauges, reward claims, and rebases.",
+      "playbookInputs": [
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks"
+      ],
+      "passes": [
+        "pool callback ordering",
+        "gauge and reward external calls",
+        "rebase and managed reward callbacks"
+      ],
+      "checkIds": [
+        "aero-swap-invariant-fees",
+        "aero-lp-fee-checkpoints",
+        "aero-managed-reward-authority",
+        "aero-gauge-stream-rollover",
+        "aero-reward-epoch-checkpoints",
+        "aero-rebase-week-cursors"
+      ]
+    },
+    {
+      "hunter": "flash-loan",
+      "goal": "Assess same-transaction AMM callback composition and transient voting-power or ownership economics at vote-window and governance snapshots.",
+      "playbookInputs": [
+        "criticalFlows",
+        "invariants",
+        "specificChecks"
+      ],
+      "passes": [
+        "same-transaction swap/callback state",
+        "vote-window composition",
+        "governance snapshot economics"
+      ],
+      "checkIds": [
+        "aero-swap-invariant-fees",
+        "aero-voter-epoch-windows",
+        "aero-protocol-governance-snapshot"
+      ]
+    },
+    {
+      "hunter": "slot-graph",
+      "goal": "Trace storage-slot dependencies and cross-contract state edges for factory identity, managed veNFTs, gauge liveness, and emission allocation.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "specificChecks"
+      ],
+      "passes": [
+        "factory and child slots",
+        "managed state slots",
+        "gauge and emission slots"
+      ],
+      "checkIds": [
+        "aero-pool-identity",
+        "aero-router-factory-boundaries",
+        "aero-gauge-child-authorities",
+        "aero-ve-transition-accounting",
+        "aero-managed-deposit-withdraw",
+        "aero-managed-reward-authority",
+        "aero-gauge-liveness-emissions",
+        "aero-minter-allocation",
+        "aero-role-transition-graph"
+      ]
+    },
+    {
+      "hunter": "chain-hunter",
+      "goal": "Compose bounded cross-contract paths across Router/factories, managed veNFTs, gauge liveness, emissions, and sender boundaries using the mapped relational graph.",
+      "playbookInputs": [
+        "criticalFlows",
+        "invariants",
+        "specificChecks"
+      ],
+      "passes": [
+        "factory routing chains",
+        "managed transition chains",
+        "emission chains",
+        "meta-transaction chains"
+      ],
+      "checkIds": [
+        "aero-router-factory-boundaries",
+        "aero-managed-deposit-withdraw",
+        "aero-gauge-liveness-emissions",
+        "aero-minter-allocation",
+        "aero-forwarder-sender-boundaries"
+      ]
+    },
+    {
+      "hunter": "adversarial",
+      "goal": "Skeptically synthesize bounded protocol-governance and sender-boundary failure conditions from established current-source premises only.",
+      "playbookInputs": [
+        "criticalFlows",
+        "specificChecks",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "protocol governance premise composition",
+        "forwarder boundary premise composition"
+      ],
+      "checkIds": [
+        "aero-protocol-governance-snapshot",
+        "aero-forwarder-sender-boundaries"
+      ]
+    }
+  ],
+  "_provenance": "Built from the pinned Aerodrome source architecture and bounded audit reconciliations dated 2026-09-04. The February 2023 Velodrome V2 Spearbit snapshot is ancestral, but ancestry is provenance rather than coverage of the substantial descendant delta. Historical families below are review inputs, not current findings, proof, or blanket exclusions.",
+  "auditorHeuristics": [
+    "Bind every conclusion to the exact factory generation, implementation identity, and current repository path; source ancestry alone is not audit or deployment coverage.",
+    "Treat historical items as hypotheses for a current-source regression check. Require current implementation evidence and an independently reachable security impact before promoting a candidate.",
+    "Reconcile time-indexed state at exact epoch boundaries and after delayed or repeated mutations; distinguish current-epoch accrual from completed-epoch claimability.",
+    "For every veNFT transition, reconcile AERO custody, lock type, gauge voting power, protocol-governance delegation, ownership history, and managed-reward checkpoints.",
+    "Preserve the sender model per contract: ERC-2771 awareness is explicit and must not be assumed across ordinary msg.sender boundaries.",
+    "Separate immutable child code identity from mutable registry admission, role rotation, and deployment configuration.",
+    "Treat imported OpenZeppelin/OpenGSN behavior, nonstandard tokens, role holders, registry approvals, and deployed bytecode as unresolved unless separately evidenced."
+  ],
+  "entryPoints": [
+    "PoolFactory.createPool",
+    "Pool.swap",
+    "Pool.claimFees",
+    "Router.addLiquidity",
+    "Router.getAmountsOut",
+    "Router.zapIn",
+    "Router.zapOut",
+    "FactoryRegistry.approve",
+    "VotingEscrow.createLock",
+    "VotingEscrow.depositFor",
+    "VotingEscrow.lockPermanent",
+    "VotingEscrow.unlockPermanent",
+    "VotingEscrow.delegateBySig",
+    "VotingEscrow.merge",
+    "VotingEscrow.split",
+    "Voter.createGauge",
+    "Voter.vote",
+    "Voter.reset",
+    "Voter.poke",
+    "Voter.depositManaged",
+    "Voter.withdrawManaged",
+    "Voter.killGauge",
+    "Voter.reviveGauge",
+    "Voter.notifyRewardAmount",
+    "Voter.distribute",
+    "Gauge.notifyRewardAmount",
+    "BribeVotingReward.notifyRewardAmount",
+    "FeesVotingReward.notifyRewardAmount",
+    "FreeManagedReward.notifyRewardAmount",
+    "LockedManagedReward.notifyRewardAmount",
+    "VotingReward.getReward",
+    "FreeManagedReward.getReward",
+    "LockedManagedReward.getReward",
+    "Minter.nudge",
+    "Minter.updatePeriod",
+    "RewardsDistributor.claim",
+    "RewardsDistributor.claimMany",
+    "ProtocolGovernor.propose",
+    "EpochGovernor.propose"
+  ],
+  "programContext": {
+    "platform": "Aerodrome public security disclosure",
+    "programUrl": "https://aerodrome.finance/security",
+    "acquiredAt": "2026-09-04",
+    "asset": {
+      "identifier": "aerodrome-finance/contracts@1ba30815bba620f7e9faa34769ffd00c214c9b82",
+      "assetType": "pinned source repository",
+      "eligibleForSubmission": false,
+      "eligibleForBounty": false,
+      "maxSeverity": "none"
+    },
+    "attackerModel": [
+      "Unprivileged callers and ordinary token holders interacting with the pinned basic-pool contracts are in the defensive review model.",
+      "Privileged-role behavior is reportable only when an unprivileged path bypasses the documented authority or a role exceeds its source-defined boundary."
+    ],
+    "validationBoundary": [
+      "Public security disclosure is available, but no current bounty program or asset-level bounty eligibility was verified.",
+      "Validation is limited to local static and synthetic evidence against the pinned source; no provider call, target execution, chain interaction, or deployed-state claim is authorized by this profile.",
+      "Slipstream, Superchain, bridge, relay, interoperability, and Pool Launcher mechanisms are excluded."
+    ],
+    "policySources": [
+      {
+        "kind": "program-policy",
+        "reference": "https://aerodrome.finance/security",
+        "priority": 1,
+        "appliesTo": "Public security disclosure channel and project security statements; not proof of bounty eligibility."
+      },
+      {
+        "kind": "asset-scope",
+        "reference": "test/vulnerable-repos/Aerodrome/v2-audit-research/CURRENT-CODE-MAP.md",
+        "priority": 2,
+        "appliesTo": "Pinned basic-pool source boundary at 1ba30815bba620f7e9faa34769ffd00c214c9b82."
+      }
+    ],
+    "conflictRule": "Pinned source determines behavior; the narrow current basic-pool boundary controls applicability; public disclosure language must not be interpreted as verified bounty eligibility.",
+    "behaviorClaimPrecedence": "pinned-source"
+  },
+  "priorAuditCorpus": {
+    "status": "partial",
+    "asOf": "2026-09-04",
+    "limitation": "The Spearbit V2 snapshot 80dd33824a51fd2b2162311ac3c44512e151bcff is an ancestor of 1ba30815bba620f7e9faa34769ffd00c214c9b82, but later Velodrome and Aerodrome changes are not covered by ancestry. Sibling Slipstream, Superchain, bridge/interoperability, and Pool Launcher reviews provide only explicitly matched lessons and no direct current basic-pool coverage. No target tests, build, deployed bytecode, deployment configuration, imported dependency internals, or live state were validated.",
+    "sourcesChecked": [
+      {
+        "reference": "Code4rena Velodrome V1 — https://code4rena.com/reports/2022-05-velodrome",
+        "result": "Predecessor-only review; not V2 or current Aerodrome coverage. Only independently matched generic lessons were considered."
+      },
+      {
+        "reference": "Spearbit Velodrome V2 — https://cdn.cantina.xyz/reports/Velodrome-Spearbit-Security-Review.pdf",
+        "result": "Direct ancestral V2 core review at 80dd33824a51fd2b2162311ac3c44512e151bcff; all 119 items received terminal static reconciliation and were reduced to seven grouped regression families."
+      },
+      {
+        "reference": "Spearbit Slipstream / Universal Router — https://cantina.xyz/portfolio/dee3928c-2a74-46ec-a89b-baf0d61fba9b",
+        "result": "Post-fork sibling review; concentrated-liquidity and Universal Router mechanisms are excluded, with only independently matched basic-pool lessons retained."
+      },
+      {
+        "reference": "ChainSecurity Superchain Diff — https://www.chainsecurity.com/security-audit/superchain-diff",
+        "result": "Post-fork Superchain sibling; no direct current basic-pool coverage."
+      },
+      {
+        "reference": "ChainSecurity Superchain Interoperability — https://www.chainsecurity.com/security-audit/velodrome-superchain-interoperability",
+        "result": "Bridge/interoperability mechanisms are absent and excluded; only independently matched epoch/liveness prompts were retained."
+      },
+      {
+        "reference": "ChainSecurity Superchain Slipstream — https://www.chainsecurity.com/security-audit/velodrome-superchain-slipstream",
+        "result": "Superchain and concentrated-liquidity mechanisms are absent and excluded; first-liquidity overlap is only a basic-pool regression prompt."
+      },
+      {
+        "reference": "Sherlock Velodrome Superchain — https://github.com/sherlock-protocol/sherlock-reports/raw/main/audits/2024.11.13%20-%20Final%20-%20Velodrome.pdf",
+        "result": "Post-fork Superchain sibling; additive factory-version overlap is architectural only and not current coverage."
+      },
+      {
+        "reference": "MixBytes Velodrome Pool Launcher — https://github.com/mixbytes/audits_public/tree/master/Velodrome/Pool%20Launcher",
+        "result": "Pool Launcher and locker mechanisms are absent and excluded; generic fee-transfer overlap is not inherited coverage."
+      },
+      {
+        "reference": "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-CORE.md",
+        "result": "All 119 Spearbit V2 items received terminal static reconciliation; grouped current-code regression lessons retained without item-per-claim expansion."
+      },
+      {
+        "reference": "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-SIBLINGS.md",
+        "result": "All cataloged sibling items were classified; only current basic-pool analogues were retained, while absent component families remain excluded."
+      },
+      {
+        "reference": "test/vulnerable-repos/Aerodrome/v2-audit-research/VERSION-MAP.md",
+        "result": "Direct ancestry and fork boundaries were pinned; ancestry explicitly does not establish descendant audit coverage."
+      }
+    ]
+  },
+  "knownIssueClaims": [
+    {
+      "id": "aero-history-epoch-boundary-accounting",
+      "title": "Historical epoch-boundary accounting family",
+      "claim": "The ancestral review identified reward numerator/denominator, expiry, empty-supply, and multi-week cursor boundary failures across reward and distribution paths.",
+      "status": "unknown",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://cdn.cantina.xyz/reports/Velodrome-Spearbit-Security-Review.pdf",
+        "additionalReferences": [
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-CORE.md",
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-SIBLINGS.md"
+        ],
+        "pinnedRevision": "80dd33824a51fd2b2162311ac3c44512e151bcff",
+        "date": "2023-07-17"
+      },
+      "affectedSurfaces": [
+        "rewards.epoch-accounting",
+        "emissions.rebase",
+        "gauge.streaming"
+      ],
+      "auditTreatment": "Regression prior only. Do not suppress a current candidate; bind its exact current writer, reader, epoch, and value consequence.",
+      "applicability": "The audited revision is ancestral to 1ba30815bba620f7e9faa34769ffd00c214c9b82; current applicability is limited to independently matched mechanisms and remains unproven by ancestry alone.",
+      "regressionChecks": [
+        "Use the same completed-epoch timestamp for reward numerator and denominator.",
+        "Exercise equality at the boundary, delayed updates, empty supply, expiry, and multi-week cursors."
+      ]
+    },
+    {
+      "id": "aero-history-managed-venft-conservation",
+      "title": "Historical managed-veNFT transition family",
+      "claim": "The ancestral review exposed failure modes where managed deposit or withdrawal did not update every custody, permanent-balance, delegation, reward, membership, and vote domain coherently.",
+      "status": "unknown",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://cdn.cantina.xyz/reports/Velodrome-Spearbit-Security-Review.pdf",
+        "additionalReferences": [
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-CORE.md",
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-SIBLINGS.md"
+        ],
+        "pinnedRevision": "80dd33824a51fd2b2162311ac3c44512e151bcff",
+        "date": "2023-07-17"
+      },
+      "affectedSurfaces": [
+        "ve.core",
+        "voter.core",
+        "rewards.base",
+        "ve.managed-state",
+        "ve.managed-rewards",
+        "voter.vote-accounting"
+      ],
+      "auditTreatment": "Require a current state-machine regression over deposit and withdrawal; retained as a positive review obligation, not a not-a-bug rule.",
+      "applicability": "The audited revision is ancestral to 1ba30815bba620f7e9faa34769ffd00c214c9b82; current applicability is limited to independently matched mechanisms and remains unproven by ancestry alone.",
+      "regressionChecks": [
+        "Reconcile child lock, managed permanent balance, delegatee balance, both managed-reward checkpoints, escrow type, membership, and managed gauge vote.",
+        "Include same-block and approved-operator compositions."
+      ]
+    },
+    {
+      "id": "aero-history-delegation-checkpoint-identity",
+      "title": "Historical delegation, ownership, and checkpoint identity family",
+      "claim": "The ancestral review identified stale or duplicated governance balance risk around same-timestamp mutations, NFT lifecycle changes, signatures, and historical lookup boundaries.",
+      "status": "unknown",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://cdn.cantina.xyz/reports/Velodrome-Spearbit-Security-Review.pdf",
+        "additionalReferences": [
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-CORE.md",
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-SIBLINGS.md"
+        ],
+        "pinnedRevision": "80dd33824a51fd2b2162311ac3c44512e151bcff",
+        "date": "2023-07-17"
+      },
+      "affectedSurfaces": [
+        "ve.checkpoints",
+        "governance.delegation",
+        "governance.protocol"
+      ],
+      "auditTreatment": "Exercise current checkpoint writers/readers and signature domain rules. Historical remediation status is not current executable evidence.",
+      "applicability": "The audited revision is ancestral to 1ba30815bba620f7e9faa34769ffd00c214c9b82; current applicability is limited to independently matched mechanisms and remains unproven by ancestry alone.",
+      "regressionChecks": [
+        "Cover transfer, burn, split, merge, same-timestamp overwrite, current versus historical reads, signer nonce, low-s enforcement, and replay boundaries.",
+        "Prove no stale or duplicated delegated voting power."
+      ]
+    },
+    {
+      "id": "aero-history-gauge-liveness-settlement",
+      "title": "Historical gauge liveness and reward-settlement family",
+      "claim": "The ancestral review identified liveness, passive-vote resynchronization, distribution ordering, threshold dust, and zero-supply reward failure modes.",
+      "status": "unknown",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://cdn.cantina.xyz/reports/Velodrome-Spearbit-Security-Review.pdf",
+        "additionalReferences": [
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-CORE.md",
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-SIBLINGS.md"
+        ],
+        "pinnedRevision": "80dd33824a51fd2b2162311ac3c44512e151bcff",
+        "date": "2023-07-17"
+      },
+      "affectedSurfaces": [
+        "voter.core",
+        "gauge.rewards",
+        "rewards.base",
+        "voter.gauge-liveness",
+        "voter.emissions",
+        "gauge.streaming",
+        "rewards.epoch-accounting"
+      ],
+      "auditTreatment": "Trace current live/dead transitions and settlement ordering; canonical gauge identity and current emissions must be proven.",
+      "applicability": "The audited revision is ancestral to 1ba30815bba620f7e9faa34769ffd00c214c9b82; current applicability is limited to independently matched mechanisms and remains unproven by ancestry alone.",
+      "regressionChecks": [
+        "Cover kill and revive before and after global-index settlement, including returned emissions and zero-supply intervals.",
+        "Bind revive operations to canonical gauge identity and compose poke, vote/reset, managed actions, and epoch windows."
+      ]
+    },
+    {
+      "id": "aero-history-pool-router-factory-binding",
+      "title": "Historical pool initialization, oracle, and router/factory family",
+      "claim": "The ancestral and sibling reviews identified first-liquidity, reserve/oracle, stable-solver, quote/execution, caller-minimum, token-behavior, and factory-generation binding risks.",
+      "status": "unknown",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://cdn.cantina.xyz/reports/Velodrome-Spearbit-Security-Review.pdf",
+        "additionalReferences": [
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-CORE.md",
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-SIBLINGS.md"
+        ],
+        "pinnedRevision": "80dd33824a51fd2b2162311ac3c44512e151bcff",
+        "date": "2023-07-17"
+      },
+      "affectedSurfaces": [
+        "amm.factory.pool-identity",
+        "amm.pool",
+        "amm.swap.accounting",
+        "amm.router.factories"
+      ],
+      "auditTreatment": "Bind the exact basic-pool implementation and factory generation. Slipstream mechanisms are excluded; only independently matched basic-pool behavior is relevant.",
+      "applicability": "The audited revision is ancestral to 1ba30815bba620f7e9faa34769ffd00c214c9b82; current applicability is limited to independently matched mechanisms and remains unproven by ancestry alone.",
+      "regressionChecks": [
+        "Exercise first stable liquidity, decimal normalization, reserve/oracle windows, solver extremes, caller minima, and hostile or nonstandard token behavior.",
+        "Require quote helpers to fail closed on an unregistered hop and preserve quote/execution consistency."
+      ]
+    },
+    {
+      "id": "aero-history-governance-roles-epochs",
+      "title": "Historical governance, roles, and epoch-decision family",
+      "claim": "The ancestral review identified proposal identity, snapshot, veto, nudge, and deliberately separate administrative-role lifecycle risks.",
+      "status": "unknown",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://cdn.cantina.xyz/reports/Velodrome-Spearbit-Security-Review.pdf",
+        "additionalReferences": [
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-CORE.md",
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-SIBLINGS.md"
+        ],
+        "pinnedRevision": "80dd33824a51fd2b2162311ac3c44512e151bcff",
+        "date": "2023-07-17"
+      },
+      "affectedSurfaces": [
+        "governance.protocol",
+        "governance.epoch-emissions",
+        "access-control.roles",
+        "emissions.minter"
+      ],
+      "auditTreatment": "Verify each current role and governance lifecycle separately; lack of late-quorum protection or role separation is not automatically a defect without a violated source-defined invariant.",
+      "applicability": "The audited revision is ancestral to 1ba30815bba620f7e9faa34769ffd00c214c9b82; current applicability is limited to independently matched mechanisms and remains unproven by ancestry alone.",
+      "regressionChecks": [
+        "Bind proposal identity to proposer and timestamp snapshot; test quorum units/history, majority, veto, and late-quorum behavior.",
+        "Cover nudge saturation, once-per-period execution, and role-specific rotation or terminal zero-address semantics."
+      ]
+    },
+    {
+      "id": "aero-history-sender-allowance-boundaries",
+      "title": "Historical sender and allowance boundary family",
+      "claim": "The ancestral review identified forwarder-awareness, ordinary-sender, exact allowance, reward notifier, and role-specific zero-address boundary mistakes.",
+      "status": "unknown",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://cdn.cantina.xyz/reports/Velodrome-Spearbit-Security-Review.pdf",
+        "additionalReferences": [
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-CORE.md",
+          "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-SIBLINGS.md"
+        ],
+        "pinnedRevision": "80dd33824a51fd2b2162311ac3c44512e151bcff",
+        "date": "2023-07-17"
+      },
+      "affectedSurfaces": [
+        "access-control.meta-transactions",
+        "gauge.rewards",
+        "rewards.base",
+        "access-control.roles"
+      ],
+      "auditTreatment": "Check the exact current use site and caller chain. Do not generalize ERC-2771 support or zero-address policy across all contracts.",
+      "applicability": "The audited revision is ancestral to 1ba30815bba620f7e9faa34769ffd00c214c9b82; current applicability is limited to independently matched mechanisms and remains unproven by ancestry alone.",
+      "regressionChecks": [
+        "Use _msgSender only in forwarder-aware contracts and ordinary msg.sender where the intermediate protocol contract is the intended authority.",
+        "Check exact-value allowance reset, authorized reward notifier, actual received reward amount, and zero-address policy per role."
+      ]
+    }
+  ],
+  "historicalExploitClasses": [
+    "Epoch-boundary reward numerator/denominator or cursor mismatch in an otherwise valid completed-epoch claim.",
+    "Managed veNFT transition updates only a subset of custody, permanent balance, delegation, reward, membership, and vote state.",
+    "Same-timestamp ownership or delegation checkpoint mutation creates stale or duplicated governance voting power.",
+    "Gauge kill/revive or index-settlement ordering strands, redirects, or double-streams emissions.",
+    "Pool or router logic binds the wrong factory generation, pool identity, initial-liquidity rule, or quote/execution assumption.",
+    "Governance proposal, snapshot, quorum, veto, or epoch-nudge identity permits unintended execution.",
+    "Forwarder-aware and ordinary sender semantics diverge across a privileged cross-contract call."
+  ],
+  "fixRegressionChecks": [
+    {
+      "issue": "Epoch-boundary accounting regression group",
+      "lesson": "All reward numerators, denominators, bucket writes, and claim cursors must agree on the same completed epoch. Sibling evidence adds first-participation, same-epoch replacement, delayed-claim, actual-receipt, and zero-supply checks.",
+      "attackerObjective": "Cause a funded reward bucket to be skipped, duplicated, redirected, or calculated with inconsistent state.",
+      "targets": [
+        "contracts/rewards/Reward.sol",
+        "contracts/RewardsDistributor.sol",
+        "contracts/gauges/Gauge.sol",
+        "contracts/libraries/ProtocolTimeLibrary.sol"
+      ],
+      "probeIdeas": [
+        "Boundary equality at epoch rollover",
+        "first participation and repeated same-epoch balance changes",
+        "empty supply, expiry, delayed update, delayed claim, and multi-week cursor advancement",
+        "requested reward amount versus actual token receipt"
+      ],
+      "falsifiesIf": [
+        "Each funded bucket uses one coherent completed-epoch snapshot and advances its cursor once",
+        "integer dust remains bounded and cannot be redirected or repeatedly claimed"
+      ]
+    },
+    {
+      "issue": "Managed-veNFT transition conservation regression group",
+      "lesson": "Deposit and withdrawal are multi-contract state transitions. The redesigned current mechanism still requires a synthetic state machine, especially for same-block, approved-operator, and epoch-window compositions.",
+      "attackerObjective": "Retain or duplicate voting/reward entitlement while moving a child into or out of a managed veNFT.",
+      "targets": [
+        "contracts/VotingEscrow.sol",
+        "contracts/Voter.sol",
+        "contracts/rewards/LockedManagedReward.sol",
+        "contracts/rewards/FreeManagedReward.sol"
+      ],
+      "probeIdeas": [
+        "Field-by-field deposit/withdraw delta comparison",
+        "same-block deposit, vote, poke, reset, and withdrawal compositions",
+        "owner and approved-operator parity"
+      ],
+      "falsifiesIf": [
+        "Withdrawal reverses deposit across custody, lock type, permanent and delegated balance, membership, both rewards, and managed vote except explicitly earned rewards",
+        "the current guards reject every inconsistent composition"
+      ]
+    },
+    {
+      "issue": "Delegation, ownership, and checkpoint identity regression group",
+      "lesson": "Ownership, user/global ve balance, and protocol-governance delegation use distinct histories whose same-timestamp and lifecycle semantics must remain coherent. Sibling evidence adds EIP-712 signer interoperability and replay checks.",
+      "attackerObjective": "Create stale, duplicated, or replayable governance voting power after an NFT or signature state transition.",
+      "targets": [
+        "contracts/VotingEscrow.sol",
+        "contracts/libraries/BalanceLogicLibrary.sol",
+        "contracts/libraries/DelegationLogicLibrary.sol",
+        "contracts/governance/VetoGovernorVotes.sol"
+      ],
+      "probeIdeas": [
+        "Multiple mutations in one timestamp",
+        "transfer, burn, split, merge, permanent lock and unlock",
+        "current versus historical lookup at index zero and exact timestamp",
+        "standard signer domain/type-field comparison, nonce replay, and low-s rejection"
+      ],
+      "falsifiesIf": [
+        "All readers resolve the intended writer checkpoint exactly once",
+        "no lifecycle or signature path leaves stale or duplicated delegated balance"
+      ]
+    },
+    {
+      "issue": "Gauge liveness and reward settlement regression group",
+      "lesson": "Gauge liveness must be applied before and after index settlement, while reward refills must honor leftovers, actual emissions, duration, balance, and zero-rate behavior. Passive vote decay is corrected through current poke/reset transitions.",
+      "attackerObjective": "Stream emissions to a dead or noncanonical gauge, strand returned emissions, or misstate refill obligations.",
+      "targets": [
+        "contracts/Voter.sol",
+        "contracts/gauges/Gauge.sol",
+        "contracts/Minter.sol",
+        "contracts/rewards/Reward.sol"
+      ],
+      "probeIdeas": [
+        "Kill and revive around global-index settlement",
+        "canonical gauge identity on revive",
+        "first-hour distribution ordering",
+        "zero-supply and threshold-dust intervals",
+        "refill with leftover obligations and actual current emission amount"
+      ],
+      "falsifiesIf": [
+        "Dead-gauge accrued and subsequently settled emissions return to Minter",
+        "only the canonical live gauge receives a fully balance-backed next-epoch stream"
+      ]
+    },
+    {
+      "issue": "Pool initialization, oracle, and router/factory binding regression group",
+      "lesson": "Every AMM conclusion must bind the exact basic-pool implementation and factory generation. First stable liquidity, normalization, oracle windows, solver edges, token behavior, and multi-hop registration remain current checks; Slipstream logic is excluded.",
+      "attackerObjective": "Route value through a mismatched or unregistered pool/factory path or exploit divergent quote, initialization, fee, or invariant assumptions.",
+      "targets": [
+        "contracts/Pool.sol",
+        "contracts/PoolFees.sol",
+        "contracts/Router.sol",
+        "contracts/factories/PoolFactory.sol",
+        "contracts/factories/FactoryRegistry.sol"
+      ],
+      "probeIdeas": [
+        "First stable liquidity and decimal-normalization edges",
+        "reserve/oracle observation windows and stable solver extremes",
+        "quote versus execution with caller minima",
+        "fee-on-transfer, reverting, paused, or blocklisted token behavior",
+        "unregistered intermediate hop in getAmountsOut"
+      ],
+      "falsifiesIf": [
+        "Every value-moving path uses the intended registered pool and factory generation",
+        "quotes fail closed or exactly match executable route semantics",
+        "post-fee balances preserve the selected invariant"
+      ]
+    },
+    {
+      "issue": "Governance, roles, and epoch decisions regression group",
+      "lesson": "Proposal identity, timestamp snapshots, quorum units/history, veto, nudge result delivery, and deliberately separate role planes require independent lifecycle checks. Historical fixes and ancestry do not establish current deployment configuration.",
+      "attackerObjective": "Execute a materially different proposal, count unintended voting power, repeat an epoch decision, or cross a role boundary.",
+      "targets": [
+        "contracts/ProtocolGovernor.sol",
+        "contracts/EpochGovernor.sol",
+        "contracts/governance/VetoGovernor.sol",
+        "contracts/governance/GovernorSimple.sol",
+        "contracts/Minter.sol",
+        "contracts/Voter.sol",
+        "contracts/VotingEscrow.sol"
+      ],
+      "probeIdeas": [
+        "Proposal hash collision attempts across proposers and calls",
+        "snapshot, quorum history/unit, majority, veto, and late-quorum boundary table",
+        "increase, decrease, tie, saturation, and once-per-activePeriod nudge",
+        "constructor and setter role-transition matrix"
+      ],
+      "falsifiesIf": [
+        "Materially distinct proposals cannot share executable identity",
+        "each tokenId contributes once at the intended timestamp snapshot",
+        "each active period consumes at most one bounded authorized result",
+        "privileged endpoints stay within the mapped current role"
+      ]
+    },
+    {
+      "issue": "Sender and allowance boundaries regression group",
+      "lesson": "ERC-2771 identity is local to explicit inheritors; ordinary msg.sender can intentionally identify an intermediate protocol contract. Allowance, notifier, actual-receipt, and zero-address policy must be checked at each exact boundary.",
+      "attackerObjective": "Substitute an unintended effective sender, retain excess allowance, overcredit token receipts, or acquire a role through an inconsistent address policy.",
+      "targets": [
+        "contracts/ProtocolForwarder.sol",
+        "contracts/Router.sol",
+        "contracts/Voter.sol",
+        "contracts/VotingEscrow.sol",
+        "contracts/gauges/Gauge.sol",
+        "contracts/rewards/Reward.sol",
+        "contracts/Aero.sol",
+        "contracts/ProtocolGovernor.sol"
+      ],
+      "probeIdeas": [
+        "Forwarded and direct calls through each privileged boundary",
+        "ordinary-sender intermediate-contract calls",
+        "exact allowance consume/reset",
+        "requested versus actual reward receipt",
+        "per-role constructor and setter zero-address matrix"
+      ],
+      "falsifiesIf": [
+        "Authorization resolves to the intended effective or intermediate sender at every boundary",
+        "no reusable excess allowance or unbacked reward credit remains",
+        "each role's zero-address behavior matches its explicit terminal policy"
+      ]
+    }
+  ],
+  "researchReferences": [
+    {
+      "title": "Pinned Aerodrome V2 current-code architecture and trust map",
+      "source": "test/vulnerable-repos/Aerodrome/v2-audit-research/CURRENT-CODE-MAP.md",
+      "sourceClass": "source-code",
+      "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82",
+      "acquiredAt": "2026-09-04",
+      "applicability": "Directly describes the pinned basic-pool source only; deployment and dependency behavior remain unresolved.",
+      "confidence": "high",
+      "takeaway": "The system uses immutable children and additive factory generations across AMM, veNFT, voting, rewards, emissions, and two governance planes.",
+      "offensiveUse": "Use as a routing and invariant map; verify every candidate against the exact current contract path and role boundary."
+    },
+    {
+      "title": "Velodrome V2 to Aerodrome ancestry and fork map",
+      "source": "test/vulnerable-repos/Aerodrome/v2-audit-research/VERSION-MAP.md",
+      "sourceClass": "release-changelog",
+      "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82",
+      "acquiredAt": "2026-09-04",
+      "applicability": "Pins the ancestral review revision 80dd33824a51fd2b2162311ac3c44512e151bcff, the v2.1 fork base, and the descendant delta through 1ba30815bba620f7e9faa34769ffd00c214c9b82.",
+      "confidence": "high",
+      "takeaway": "The February 2023 V2 review is ancestrally relevant, but later source changes are outside that review unless independently matched.",
+      "offensiveUse": "Use ancestry to locate regression families, never to claim current coverage or remediation."
+    },
+    {
+      "title": "Bounded Velodrome and Aerodrome audit catalog",
+      "source": "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-CATALOG.md",
+      "sourceClass": "audit-report",
+      "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82",
+      "acquiredAt": "2026-09-04",
+      "applicability": "Catalog-level provenance only; each engagement remains limited to its named repository, revision, component, and date.",
+      "confidence": "high",
+      "takeaway": "The core Spearbit review is a direct ancestor; later Slipstream, Superchain, bridge/interoperability, and Pool Launcher work is sibling evidence rather than current basic-pool coverage.",
+      "offensiveUse": "Use only the grouped, independently matched current-code lessons in this profile."
+    },
+    {
+      "title": "Spearbit V2 current-core reconciliation",
+      "source": "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-CORE.md",
+      "sourceClass": "audit-report",
+      "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82",
+      "acquiredAt": "2026-09-04",
+      "applicability": "Static reconciliation of all 119 ancestral items to current basic-pool source; no test, build, invariant run, local reproduction, dependency validation, or deployment check was performed.",
+      "confidence": "medium",
+      "takeaway": "Seven current-code regression families remain useful. Static fix-present or acknowledged-design classifications do not raise proof level.",
+      "offensiveUse": "Drive targeted synthetic regressions and require current implementation evidence before candidate promotion."
+    },
+    {
+      "title": "Current-applicable sibling-audit lessons",
+      "source": "test/vulnerable-repos/Aerodrome/v2-audit-research/AUDIT-RECONCILIATION-SIBLINGS.md",
+      "sourceClass": "audit-report",
+      "pinnedRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82",
+      "acquiredAt": "2026-09-04",
+      "applicability": "Only basic-pool analogues explicitly folded into the seven regression groups apply. Slipstream, Superchain, bridge, interoperability, and Pool Launcher mechanisms are absent and excluded.",
+      "confidence": "medium",
+      "takeaway": "Useful current checks include exact factory identity, reward boundary/receipt behavior, EIP-712 replay boundaries, canonical gauge revival, first stable liquidity, actual emissions, governance units, and fail-closed multi-hop quotes.",
+      "offensiveUse": "Use these as scoped falsifiable checks, not inherited findings or component coverage."
+    }
+  ]
+}

@@ -14,7 +14,7 @@ import { analyzeTaintTrace } from '../../src/verify/taint.js';
 import type { InvariantExecutionProbeResult } from '../../src/verify/execution.js';
 import type { InvariantTarget } from '../../src/invariants/targets.js';
 import { selectEvidencePaths } from '../../src/orchestrator-v2.js';
-import { deduplicateFindings, selectRelevantEvidenceFiles, variantAwareFindingKey } from '../../src/agents/coordinator.js';
+import { deduplicateFindings, deduplicatePriorFindings, selectRelevantEvidenceFiles, variantAwareFindingKey } from '../../src/agents/coordinator.js';
 
 function finding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
@@ -54,8 +54,8 @@ describe('verification gates', () => {
       'trace',
     );
 
-    expect(result?.status).toBe('failed-validation');
-    expect(result?.attempts[0].evidence).toContain('file not loaded');
+    expect(result?.status).toBe('needs-context');
+    expect(result?.attempts[0].evidence).toContain('not materialized');
   });
 
   it('fails source ranges whose end exceeds the sealed file or uses fractional lines', () => {
@@ -483,5 +483,22 @@ describe('verification gates', () => {
     const deduped = deduplicateFindings([usdc, weth, duplicateUsdc]);
     expect(deduped).toHaveLength(2);
     expect(deduped.flatMap((item) => item.mergedFindingIds ?? [])).toContain('F-USDC-DUP');
+  });
+
+  it('preserves distinct mechanisms at the same function and overlapping lines', () => {
+    const accounting = finding({ id: 'F-ACCOUNT', type: 'oracle-staleness', rootCauseKey: 'accounting-root', lines: [10, 14] });
+    const authorization = finding({ id: 'F-AUTH', type: 'access-control-missing', rootCauseKey: 'authorization-root', lines: [11, 15] });
+    expect(deduplicateFindings([accounting, authorization]).map((item) => item.id)).toEqual(['F-ACCOUNT', 'F-AUTH']);
+  });
+
+  it('preserves distinct prior-round mechanisms while merging identical identities', () => {
+    const base = { severity: 'high', file: 'Vault.sol', function: 'withdraw' };
+    const result = deduplicatePriorFindings([
+      { ...base, id: 'A', type: 'accounting', description: 'stale debt accounting', identityKey: 'root-a' },
+      { ...base, id: 'B', type: 'authorization', description: 'missing caller authorization', identityKey: 'root-b' },
+      { ...base, id: 'A2', type: 'accounting', description: 'longer stale debt accounting evidence', identityKey: 'root-a' },
+    ]);
+    expect(result).toHaveLength(2);
+    expect(result.find((item) => item.identityKey === 'root-a')?.corroborationCount).toBe(2);
   });
 });

@@ -74,6 +74,8 @@ export interface CriticalFlow {
   check: string;
   /** Optional subsystem label for surface-conditioned injection/prompting. */
   surface?: string;
+  /** Exact repository-relative implementation/evidence paths required by this flow. */
+  targetFiles?: string[];
 }
 
 export interface SpecificCheckEntry {
@@ -93,6 +95,8 @@ export interface SpecificCheckEntry {
   falsifiers?: string[];
   /** Optional evidence class of this check's primary backing material. */
   evidenceClass?: 'implementation' | 'abi' | 'subgraph' | 'config' | 'docs' | 'tests' | 'audit-history';
+  /** Exact repository-relative implementation/evidence paths required by this check. */
+  targetFiles?: string[];
 }
 
 export interface PostMortemAttackPlaybookEntry {
@@ -252,7 +256,7 @@ export interface ExecutableProbeEntry {
   targetIds?: string[];
   claimIds?: string[];
   findingIds?: string[];
-  /** Legacy profile fields retained as binding hints. */
+  /** Routing/scope hints only; file overlap never binds proof to a finding. */
   invariantToAssert?: string;
   targetFiles?: string[];
 }

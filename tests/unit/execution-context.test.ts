@@ -214,6 +214,41 @@ describe('TargetExecutionContext', () => {
     }
   });
 
+  it('merges audit-wide cancellation into every sandbox request', async () => {
+    const controller = new AbortController();
+    const run = vi.fn<(request: TargetSandboxRequest) => Promise<TargetSandboxResult>>(async () => {
+      throw new Error('backend should not run after cancellation');
+    });
+    const backend: TargetSandboxBackend = { platform: 'darwin-sandbox-exec', run };
+    const ctx = await createTargetExecutionContext(ambient, {
+      sandboxBackend: backend,
+      signal: controller.signal,
+    });
+    try {
+      controller.abort();
+      await expect(ctx.run(sandboxRequest())).rejects.toMatchObject({ code: 'ARGUS_AUDIT_CANCELLED' });
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
+  it('normalizes an active sandbox abort to typed audit cancellation', async () => {
+    const controller = new AbortController();
+    const run = vi.fn<(request: TargetSandboxRequest) => Promise<TargetSandboxResult>>(async (request) =>
+      new Promise((_resolve, reject) => request.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))),
+    );
+    const backend: TargetSandboxBackend = { platform: 'darwin-sandbox-exec', run };
+    const ctx = await createTargetExecutionContext(ambient, { sandboxBackend: backend, signal: controller.signal });
+    try {
+      const pending = ctx.run(sandboxRequest());
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ code: 'ARGUS_AUDIT_CANCELLED' });
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
   it('disposal succeeds even when a writable root was removed underneath', async () => {
     const ctx = await createTargetExecutionContext(ambient);
     // Fault injection: a target build deleted/emptied part of the context.

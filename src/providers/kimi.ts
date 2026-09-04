@@ -357,7 +357,7 @@ export async function accumulateKimiStream(
         idleTimer = setTimeout(() => {
           controller.abort();
           reject(new KimiProviderError(
-            'network',
+            'timeout',
             `idle timeout: no Kimi stream event for ${idleTimeoutMs}ms`,
           ));
         }, idleTimeoutMs);
@@ -520,6 +520,9 @@ export class KimiProvider implements ModelProvider {
           apiKey: config.apiKey,
           baseURL: config.baseUrl,
           maxRetries: 0,
+          // The provider-owned deadline must be the physical request deadline;
+          // otherwise the SDK's shorter default silently wins first.
+          timeout: config.absoluteTimeoutMs,
           defaultHeaders: { 'User-Agent': ARGUS_USER_AGENT },
         }) as unknown as KimiClientLike;
       }),
@@ -587,6 +590,7 @@ export class KimiProvider implements ModelProvider {
       auth: { kind: 'authentication', retryableSameProvider: false, fallbackEligible: true },
       rate_limit: { kind: 'rate_limit', retryableSameProvider: true, fallbackEligible: true },
       server: { kind: 'provider_unavailable', retryableSameProvider: true, fallbackEligible: true },
+      timeout: { kind: 'deadline_exceeded', retryableSameProvider: false, fallbackEligible: true },
       network: { kind: 'transport', retryableSameProvider: true, fallbackEligible: true },
       unknown: { kind: 'provider_internal', retryableSameProvider: false, fallbackEligible: true },
     };
@@ -683,6 +687,7 @@ export class KimiProvider implements ModelProvider {
           call_name: options.callName,
           error: failure.message,
           failure_kind: failure.kind,
+          timeout_occurred: failure.kind === 'deadline_exceeded' || failure.kind === 'startup_timeout',
           request_id: failure.diagnostics?.request_id ?? null,
           completion_id: failure.diagnostics?.completion_id ?? null,
           partial_content_chars: failure.diagnostics?.partial_content_chars ?? 0,
@@ -741,7 +746,7 @@ export class KimiProvider implements ModelProvider {
         absoluteTimedOut = true;
         controller.abort();
         reject(new KimiProviderError(
-          'network',
+          'timeout',
           `absolute timeout: Kimi call exceeded ${config.absoluteTimeoutMs}ms`,
         ));
       }, config.absoluteTimeoutMs);
@@ -905,7 +910,7 @@ export class KimiProvider implements ModelProvider {
           }
           if (absoluteTimedOut) {
             throw new KimiProviderError(
-              'network',
+              'timeout',
               `absolute timeout: Kimi call exceeded ${config.absoluteTimeoutMs}ms`,
             );
           }

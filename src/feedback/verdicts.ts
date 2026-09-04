@@ -11,15 +11,12 @@
 
 // ─── Verdict Status ──────────────────────────────────────────────────────────
 
-export type VerdictStatus =
-  | 'true_positive'    // finding was real and exploitable
-  | 'true_but_known'   // real but already known/documented
-  | 'false_positive'   // not actually exploitable
-  | 'not_applicable'   // valid finding but out of scope
-  | 'submitted'        // submitted to bug bounty
-  | 'accepted'         // bounty accepted
-  | 'rejected'         // bounty rejected (with reason)
-  | 'pending';         // not yet reviewed
+export const VERDICT_STATUS_VALUES = [
+  'true_positive', 'true_but_known', 'false_positive', 'not_applicable',
+  'submitted', 'accepted', 'rejected', 'pending',
+] as const;
+
+export type VerdictStatus = (typeof VERDICT_STATUS_VALUES)[number];
 
 // ─── Verdict Record ──────────────────────────────────────────────────────────
 
@@ -67,10 +64,7 @@ export interface TypeStats {
 
 // ─── Stat Computation ────────────────────────────────────────────────────────
 
-const ALL_STATUSES: VerdictStatus[] = [
-  'true_positive', 'true_but_known', 'false_positive', 'not_applicable',
-  'submitted', 'accepted', 'rejected', 'pending',
-];
+const ALL_STATUSES: VerdictStatus[] = [...VERDICT_STATUS_VALUES];
 
 /**
  * Statuses that count as "confirmed real vulnerability."

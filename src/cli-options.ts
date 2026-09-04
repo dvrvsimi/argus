@@ -3,6 +3,8 @@ import { resolve } from 'path';
 import type { AuditOptions } from './orchestrator-v2.js';
 import type { ModelRole } from './engine/sdk-client.js';
 import type { ConcreteProviderName, ProviderName, ProviderRole } from './providers/index.js';
+import { validateAuditScopeOptions } from './audit-options-validation.js';
+import { CliUsageError } from './cli-errors.js';
 
 export const PROVIDER_NAMES = ['auto', 'anthropic', 'claude-direct', 'openai', 'codex', 'kimi'] as const;
 export const CONCRETE_PROVIDER_NAMES = ['anthropic', 'claude-direct', 'openai', 'codex', 'kimi'] as const;
@@ -15,7 +17,7 @@ function requiredChoice<T extends string>(
   choices: readonly T[],
 ): T {
   if (typeof value === 'string' && choices.includes(value as T)) return value as T;
-  throw new Error(`${name} must be one of: ${choices.join(', ')}`);
+  throw new CliUsageError(`${name} must be one of: ${choices.join(', ')}`);
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -53,7 +55,7 @@ function stringArray(value: unknown): string[] | undefined {
 function parseRequiredInteger(value: unknown, name: string, minimum: number): number {
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < minimum) {
-    throw new Error(`${name} must be a safe integer greater than or equal to ${minimum}`);
+    throw new CliUsageError(`${name} must be a safe integer greater than or equal to ${minimum}`);
   }
   return parsed;
 }
@@ -103,12 +105,12 @@ export function buildAuditOptions(options: unknown): AuditOptions {
   const executionManifest = optionalString(opts.executionManifest);
   if (opts.executeTarget === true) {
     if (!executionManifest) {
-      throw new Error('--execution-manifest is required with --execute-target');
+      throw new CliUsageError('--execution-manifest is required with --execute-target');
     }
     auditOptions.allowTargetExecution = true;
     auditOptions.targetExecutionManifestPath = resolve(executionManifest);
   } else if (executionManifest) {
-    throw new Error('--execution-manifest requires --execute-target');
+    throw new CliUsageError('--execution-manifest requires --execute-target');
   }
   const verdictStorePath = optionalString(opts.verdictStore);
   if (verdictStorePath) auditOptions.verdictStorePath = resolve(verdictStorePath);
@@ -129,7 +131,7 @@ export function buildAuditOptions(options: unknown): AuditOptions {
     ? undefined
     : requiredChoice(opts.validatorProvider, '--validator-provider', PROVIDER_NAMES);
   if (falsifierProvider && validatorProvider && falsifierProvider !== validatorProvider) {
-    throw new Error('--validator-provider is a deprecated alias of --falsifier-provider; their values must match');
+    throw new CliUsageError('--validator-provider is a deprecated alias of --falsifier-provider; their values must match');
   }
   const effectiveFalsifierProvider = falsifierProvider ?? validatorProvider;
   if (effectiveFalsifierProvider) providerOverrides.falsifier = effectiveFalsifierProvider;
@@ -142,7 +144,7 @@ export function buildAuditOptions(options: unknown): AuditOptions {
         CONCRETE_PROVIDER_NAMES,
       ) as ConcreteProviderName;
   if (refusalFallbackProvider && opts.refusalFallback === false) {
-    throw new Error('--refusal-fallback-provider cannot be combined with disabled refusal fallback');
+    throw new CliUsageError('--refusal-fallback-provider cannot be combined with disabled refusal fallback');
   }
   const providerFallbackProvider = opts.providerFallbackProvider === undefined
     ? undefined
@@ -152,7 +154,7 @@ export function buildAuditOptions(options: unknown): AuditOptions {
         CONCRETE_PROVIDER_NAMES,
       ) as ConcreteProviderName;
   if (providerFallbackProvider && opts.providerFallback === false) {
-    throw new Error('--provider-fallback-provider cannot be combined with disabled provider fallback');
+    throw new CliUsageError('--provider-fallback-provider cannot be combined with disabled provider fallback');
   }
   if (
     opts.refusalFallback === true ||
@@ -193,7 +195,7 @@ export function buildAuditOptions(options: unknown): AuditOptions {
   const falsifierModel = optionalString(opts.falsifierModel);
   const validatorModel = optionalString(opts.validatorModel);
   if (falsifierModel && validatorModel && falsifierModel !== validatorModel) {
-    throw new Error('--validator-model is a deprecated alias of --falsifier-model; their values must match');
+    throw new CliUsageError('--validator-model is a deprecated alias of --falsifier-model; their values must match');
   }
   const effectiveFalsifierModel = falsifierModel ?? validatorModel ?? globalModel;
   if (effectiveFalsifierModel) modelOverrides.falsifier = effectiveFalsifierModel;
@@ -206,8 +208,9 @@ export function buildAuditOptions(options: unknown): AuditOptions {
 
   const hasPocOption = opts.rpcUrl !== undefined || opts.forkBlock !== undefined || opts.chainId !== undefined || opts.pocWorkDir !== undefined;
   if (hasPocOption) {
-    throw new Error('PoC execution is unavailable until Forge/fork subprocesses use a separately authorized sandbox runner');
+    throw new CliUsageError('PoC execution is unavailable until Forge/fork subprocesses use a separately authorized sandbox runner');
   }
 
+  validateAuditScopeOptions(auditOptions);
   return auditOptions;
 }

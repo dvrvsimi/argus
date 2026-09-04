@@ -1,7 +1,7 @@
 /** Prepare an explicitly pinned, native-sandboxed target execution harness. */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -242,11 +242,64 @@ export async function hashExecutionHarnessTree(harnessRoot: string, targetRoot: 
   return hash.digest('hex');
 }
 
-async function inventoryExecutionHarness(harnessRoot: string): Promise<{
+/** Derive Solidity declaration names without treating comments or strings as code. */
+function solidityDeclarationNames(source: string): string[] {
+  let code = '';
+  let state: 'code' | 'line-comment' | 'block-comment' | 'single-string' | 'double-string' = 'code';
+  let escaped = false;
+
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index]!;
+    const next = source[index + 1];
+    if (state === 'line-comment') {
+      if (char === '\n') {
+        code += '\n';
+        state = 'code';
+      } else code += ' ';
+      continue;
+    }
+    if (state === 'block-comment') {
+      if (char === '*' && next === '/') {
+        code += '  ';
+        index++;
+        state = 'code';
+      } else code += char === '\n' ? '\n' : ' ';
+      continue;
+    }
+    if (state === 'single-string' || state === 'double-string') {
+      code += char === '\n' ? '\n' : ' ';
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if ((state === 'single-string' && char === "'") || (state === 'double-string' && char === '"')) {
+        state = 'code';
+      }
+      continue;
+    }
+    if (char === '/' && next === '/') {
+      code += '  ';
+      index++;
+      state = 'line-comment';
+    } else if (char === '/' && next === '*') {
+      code += '  ';
+      index++;
+      state = 'block-comment';
+    } else {
+      code += char;
+      if (char === "'") state = 'single-string';
+      else if (char === '"') state = 'double-string';
+    }
+  }
+
+  const declaration = /(?:abstract\s+)?(?:contract|library|interface)\s+([A-Za-z_]\w*)/gu;
+  return [...code.matchAll(declaration)].map((match) => match[1]!);
+}
+
+async function inventoryExecutionHarness(harnessRoot: string, targetRoot: string): Promise<{
   files: string[];
   foundryTestContracts: string[];
 }> {
   const canonicalHarness = await realpath(harnessRoot);
+  const canonicalTarget = await realpath(targetRoot);
   const files: string[] = [];
   const contracts = new Set<string>();
   let entriesSeen = 0;
@@ -259,7 +312,20 @@ async function inventoryExecutionHarness(harnessRoot: string): Promise<{
       const path = join(directory, entry.name);
       const display = relative(canonicalHarness, path).split(sep).join('/');
       const info = await lstat(path);
-      if (info.isSymbolicLink()) continue;
+      if (info.isSymbolicLink()) {
+        const resolvedLink = await realpath(path).catch(() => '');
+        if (!resolvedLink || (!containedBy(resolvedLink, canonicalHarness) && !containedBy(resolvedLink, canonicalTarget))) {
+          throw new Error(`execution harness symlink escapes its declared roots: ${display}`);
+        }
+        const resolvedInfo = await stat(resolvedLink);
+        if (!resolvedInfo.isFile() || !display.endsWith('.sol')) continue;
+        if (resolvedInfo.size > MAX_HARNESS_FILE_BYTES) {
+          throw new Error(`execution harness source link exceeds the byte limit: ${display}`);
+        }
+        const source = await readFile(resolvedLink, 'utf8');
+        for (const name of solidityDeclarationNames(source)) contracts.add(name);
+        continue;
+      }
       if (info.isDirectory()) {
         await visit(path);
         continue;
@@ -268,9 +334,7 @@ async function inventoryExecutionHarness(harnessRoot: string): Promise<{
       files.push(display);
       if (!display.endsWith('.sol')) continue;
       const source = await readFile(path, 'utf8');
-      const declaration = /(?:abstract\s+)?(?:contract|library|interface)\s+([A-Za-z_]\w*)/gu;
-      let match: RegExpExecArray | null;
-      while ((match = declaration.exec(source)) !== null) contracts.add(match[1]!);
+      for (const name of solidityDeclarationNames(source)) contracts.add(name);
     }
   };
 
@@ -617,7 +681,7 @@ export async function prepareTargetExecution(
   if (!backend) throw new Error('native macOS target sandbox is unavailable; refusing target execution');
 
   const disposableRoots = new Set<string>();
-  const harnessInventory = await inventoryExecutionHarness(harnessRoot);
+  const harnessInventory = await inventoryExecutionHarness(harnessRoot, targetRoot);
   const harness: SandboxExecutionHarness = {
     targetRoot,
     targetIdentity: { expectedSha256: expectedTargetSha256, verifySha256: verifyTargetSha256 },
@@ -663,11 +727,30 @@ export async function prepareTargetExecution(
           const scriptsBefore = await Promise.all(Object.entries(analyzer!.scriptPins).map(async ([path, expected]) => ({
             path, expected, observed: await hashRegularFile(path),
           })));
-          const args = request.args.map((arg) => {
+          const canonicalAnalyzerArgs = await Promise.all(request.args.map(async (arg) =>
+            arg.startsWith('/') ? realpath(resolve(arg)).catch(() => resolve(arg)) : null
+          ));
+          const analyzerTargetPrefixes = request.args.flatMap((arg, index) => {
+            if (!arg.startsWith('/')) return [];
+            const absolute = canonicalAnalyzerArgs[index] ?? resolve(arg);
+            if (!containedBy(absolute, harness.targetRoot)) return [];
+            const targetRelative = relative(harness.targetRoot, absolute).replaceAll('\\', '/');
+            if (!targetRelative || analyzer!.scopePathMappings.some(({ targetPrefix }) =>
+              targetPrefix === targetRelative || targetPrefix.startsWith(`${targetRelative}/`)
+            )) return [targetRelative];
+            return [];
+          });
+          const args = request.args.map((arg, index) => {
             if (!arg.startsWith('/')) return arg;
-            const absolute = resolve(arg);
+            const absolute = canonicalAnalyzerArgs[index] ?? resolve(arg);
             if (!containedBy(absolute, harness.targetRoot)) return arg;
-            return join(analyzer!.projectRoot, relative(harness.targetRoot, absolute));
+            const targetRelative = relative(harness.targetRoot, absolute).replaceAll('\\', '/');
+            const mapped = mapScopePath(targetRelative, analyzer!.scopePathMappings);
+            if (mapped) return join(analyzer!.projectRoot, mapped);
+            if (!targetRelative || analyzerTargetPrefixes.includes(targetRelative)) {
+              return analyzer!.projectRoot;
+            }
+            return join(analyzer!.projectRoot, targetRelative);
           });
           // Crytic Compile imports solc-select even when Slither receives an
           // exact `solc` path. Seed the pinned compiler under the fresh
@@ -688,7 +771,17 @@ export async function prepareTargetExecution(
             if (!Array.isArray(parsedScope) || !parsedScope.every((entry): entry is string => typeof entry === 'string')) {
               throw new Error('analyzer scope sidecar must contain a string array');
             }
-            const mappedScope = parsedScope.map((entry) => mapScopePath(entry, analyzer!.scopePathMappings));
+            const mappedScope = parsedScope.map((entry) => {
+              const candidates = [
+                entry,
+                ...analyzerTargetPrefixes
+                  .filter(Boolean)
+                  .map((prefix) => `${prefix}/${entry}`),
+              ];
+              return candidates
+                .map((candidate) => mapScopePath(candidate, analyzer!.scopePathMappings))
+                .find((candidate): candidate is string => candidate !== undefined);
+            });
             if (mappedScope.some((entry) => entry === undefined)) {
               throw new Error('analyzer scope sidecar contains a path outside the manifest mapping');
             }
@@ -723,6 +816,7 @@ export async function prepareTargetExecution(
               PATH: [dirname(analyzer!.solcPath), dirname(harness.foundry.forgePath), dirname(analyzer!.pythonPath), dirname(analyzer!.slitherPath)].join(':')
             },
             timeoutMs: request.timeoutMs,
+            signal: request.signal,
             targetIdentity: harness.targetIdentity,
             harnessIdentity: harness.harnessIdentity,
             seedFiles,

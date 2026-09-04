@@ -53,6 +53,7 @@ import {
   contentFilterFailureFromResult,
   errorFromFailure,
   interruptedFailureFromResult,
+  outputLimitFailureFromResult,
   providerFailureKindDefaults,
   refusalFailureFromResult,
   sanitizeProviderFailure,
@@ -149,6 +150,11 @@ export class ProviderCallRunner {
     for (const provider of options.extraProviders ?? []) {
       this.extraProviders.set(provider.name, provider);
     }
+  }
+
+  /** Read-only routing policy snapshot for bounded higher-level lane preflight. */
+  getConfigSnapshot(): Readonly<ReturnType<ModelRouter['getConfig']>> {
+    return Object.freeze(this.router.getConfig());
   }
 
   /**
@@ -566,6 +572,35 @@ export class ProviderCallRunner {
             }
           }
           return finish({ kind: 'refused', failure: refusal, attempts }, result);
+        }
+
+        // A normal transport return with stopReason=max_tokens is still an
+        // incomplete logical call. Preserve the partial result for triage and
+        // use the general provider fallback only when replay is explicitly
+        // enabled and no non-idempotent tool effects were committed.
+        const outputLimit = outputLimitFailureFromResult(providerName, attemptModel, result);
+        if (outputLimit) {
+          attempts.push({ ...attemptBase, outcome: 'failed', failure: outputLimit });
+          const fallbackAllowed =
+            (intent.providerMode === 'auto' || config.providerFallback === true) &&
+            !nonIdempotentEffectsCommitted;
+          if (fallbackAllowed) {
+            const next = this.selectFallback(
+              intent,
+              options,
+              triedProviders,
+              config.providerFallbackProvider,
+            );
+            if (next) {
+              attemptsOnCurrentProvider = 0;
+              selection = {
+                ...next,
+                routeReason: `fallback-after-output_parse:${next.routeReason}`,
+              };
+              continue;
+            }
+          }
+          return finish({ kind: 'failed', failure: outputLimit, attempts }, result);
         }
 
         // ── completed ──

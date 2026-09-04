@@ -6,16 +6,21 @@ import { buildAuditOptions } from '../../src/cli-options.js';
 describe('cli audit options', () => {
   it('normalizes include and exclude globs into audit options', () => {
     const options = buildAuditOptions({
-      scope: 'scope.txt',
       include: ['src/**/*.sol', 'contracts/**/*.vy'],
       exclude: ['test/**', 'mocks/**'],
       effort: 'thorough',
     });
 
-    expect(options.scopeFile).toBe(resolve('scope.txt'));
     expect(options.scope).toEqual(['src/**/*.sol', 'contracts/**/*.vy']);
     expect(options.exclude).toEqual(['test/**', 'mocks/**']);
     expect(options.effortProfile).toBe('thorough');
+  });
+
+  it('rejects multiple authoritative scope sources', () => {
+    expect(() => buildAuditOptions({ scope: 'scope.txt', include: ['src/**/*.sol'] }))
+      .toThrow('exactly one authoritative scope source');
+    expect(() => buildAuditOptions({ scope: 'scope.txt', immunefi: 'https://immunefi.com/bug-bounty/example/scope/' }))
+      .toThrow('exactly one authoritative scope source');
   });
 
   it('rejects legacy PoC runtime options before audit execution', () => {

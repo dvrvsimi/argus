@@ -22,6 +22,7 @@ import {
   type ScopeDeclaration,
   type ScopePlatform,
 } from './scope-resolver.js';
+import { isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
 
 export type { ScopePlatform } from './scope-resolver.js';
 
@@ -433,7 +434,7 @@ function parseScopeMd(content: string): ParsedScopeFile {
  * @param immunefiUrl - Full Immunefi URL (e.g., https://immunefi.com/bug-bounty/layerzero/scope/)
  * @returns Array of contract names from the scope
  */
-export async function fetchImmunefiAssets(immunefiUrl: string): Promise<ImmunefiProgramAsset[]> {
+export async function fetchImmunefiAssets(immunefiUrl: string, signal?: AbortSignal): Promise<ImmunefiProgramAsset[]> {
   // Extract program ID: immunefi.com/bug-bounty/{id}/... → {id}
   const match = immunefiUrl.match(/bug-bounty\/([^\/]+)/);
   if (!match) {
@@ -446,7 +447,7 @@ export async function fetchImmunefiAssets(immunefiUrl: string): Promise<Immunefi
 
   console.log(`[SCOPE] Fetching Immunefi scope for '${programId}' from mirror...`);
 
-  const response = await fetch(jsonUrl);
+  const response = await fetch(jsonUrl, { signal });
   if (!response.ok) {
     throw new Error(`Immunefi program not found: ${programId}. URL: ${jsonUrl} (status: ${response.status})`);
   }
@@ -483,8 +484,8 @@ export async function fetchImmunefiAssets(immunefiUrl: string): Promise<Immunefi
   return assets;
 }
 
-export async function fetchImmunefiScope(immunefiUrl: string): Promise<string[]> {
-  const assets = await fetchImmunefiAssets(immunefiUrl);
+export async function fetchImmunefiScope(immunefiUrl: string, signal?: AbortSignal): Promise<string[]> {
+  const assets = await fetchImmunefiAssets(immunefiUrl, signal);
   return unique(assets.flatMap((asset) => asset.contractNames));
 }
 
@@ -524,7 +525,7 @@ export interface ImmunefiPublicExclusions {
  * Same mirror, same URL pattern, same protocol-agnostic design as
  * fetchImmunefiAssets — just pulling different fields.
  */
-export async function fetchImmunefiKnownIssues(immunefiUrl: string): Promise<ImmunefiPublicExclusions> {
+export async function fetchImmunefiKnownIssues(immunefiUrl: string, signal?: AbortSignal): Promise<ImmunefiPublicExclusions> {
   const match = immunefiUrl.match(/bug-bounty\/([^\/]+)/);
   if (!match) {
     throw new Error(`Invalid Immunefi URL: ${immunefiUrl}. Expected format: https://immunefi.com/bug-bounty/{program}/...`);
@@ -536,8 +537,12 @@ export async function fetchImmunefiKnownIssues(immunefiUrl: string): Promise<Imm
 
   let response: Response;
   try {
-    response = await fetch(jsonUrl);
+    response = await fetch(jsonUrl, { signal });
   } catch (err) {
+    if (isAuditCancellation(err, signal)) {
+      throwIfAuditCancelled(signal);
+      throw err;
+    }
     console.warn(`[KNOWN-ISSUES] Network error for '${programId}': ${(err as Error).message}. Returning empty exclusions.`);
     return emptyExclusions(programId);
   }
@@ -1476,8 +1481,9 @@ export async function createImmunefiScope(
   immunefiUrl: string,
   repoPath: string,
   inventory?: SealedScopeInventory,
+  signal?: AbortSignal,
 ): Promise<DetectedScope> {
-  const contractNames = await fetchImmunefiScope(immunefiUrl);
+  const contractNames = await fetchImmunefiScope(immunefiUrl, signal);
   const matchedFiles = await matchContractNamesToFiles(contractNames, repoPath, inventory);
   const completedFiles = await completeScopedContractFamilies(contractNames, matchedFiles, repoPath, inventory);
   const files = await expandArtifactBackedScope(completedFiles, repoPath, inventory);

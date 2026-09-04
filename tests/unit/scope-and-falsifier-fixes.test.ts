@@ -366,7 +366,7 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
     repo = undefined;
   });
 
-  it('accepts findings whose cited file exists on disk but is not in pre-loaded map (whole-repo, no scoped policy)', async () => {
+  it('requires broker-materialized bytes even when an unscoped citation exists on disk', async () => {
     // Recreate the F1 scenario: hunter read AllocationHandler.sol via the
     // Read tool, cited a real bug in it, but the file wasn't in the
     // pre-loaded fileContentMap. Pre-fix this auto-rejected at the static
@@ -395,7 +395,8 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
 
     // Pre-fix: would return failed-validation with 'file not loaded' blocker.
     // Post-fix: returns null (no static failure) so the LLM falsifier runs.
-    expect(result).toBeNull();
+    expect(result?.status).toBe('needs-context');
+    expect(result?.reportabilityBlocker).toContain('inspection broker');
   });
 
   it('under a scoped policy, an undeclared-cited finding becomes needs-context (not reportable, visible as scope risk)', async () => {
@@ -484,7 +485,7 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
     expect(result?.reportabilityBlocker).toContain(allocHandler);
   });
 
-  it('still rejects findings whose cited file truly does not exist on disk', async () => {
+  it('routes an unmaterialized citation to needs-context without probing disk', async () => {
     repo = await mkdtemp(join(tmpdir(), 'argus-falsifier-bug3-missing-'));
     await mkdir(join(repo, 'contracts'), { recursive: true });
     await writeFile(join(repo, 'contracts/Real.sol'), 'contract Real {}', 'utf-8');
@@ -498,8 +499,8 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
       'trace',
     );
 
-    expect(result?.status).toBe('failed-validation');
-    expect(result?.attempts[0].evidence).toContain('not present on disk');
+    expect(result?.status).toBe('needs-context');
+    expect(result?.attempts[0].evidence).toContain('inspection broker');
   });
 
   it('still rejects findings in categorically out-of-scope paths (tests/, mocks/, build/)', async () => {
@@ -523,6 +524,18 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
 
     // Categorical reject even though the file exists — test/ is always
     // out of scope for auto-detected declarations.
+    expect(result?.status).toBe('failed-validation');
+    expect(result?.attempts[0].evidence).toContain('categorically out-of-scope');
+  });
+
+  it('rejects a categorically excluded test source even when its bytes are loaded', () => {
+    const testPath = 'test/T.sol';
+    const result = runStaticFindingChecks(
+      finding({ file: testPath }),
+      { fileContentMap: new Map([[testPath, 'contract T {}']]) },
+      'trace',
+    );
+
     expect(result?.status).toBe('failed-validation');
     expect(result?.attempts[0].evidence).toContain('categorically out-of-scope');
   });
@@ -575,7 +588,7 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
     expect(result?.attempts[0].evidence).toContain('categorically out-of-scope');
   });
 
-  it('preserves legacy behavior when no repoPath is provided', async () => {
+  it('uses the same typed materialization blocker when no repoPath is provided', async () => {
     // Old call sites (unit tests, fixtures) that don't thread repoPath
     // should still see the pre-loaded-set rejection — we can't verify
     // on-disk existence without a repo root, so the conservative legacy
@@ -588,8 +601,8 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
       'trace',
     );
 
-    expect(result?.status).toBe('failed-validation');
-    expect(result?.attempts[0].evidence).toContain('file not loaded');
+    expect(result?.status).toBe('needs-context');
+    expect(result?.attempts[0].evidence).toContain('not materialized');
   });
 
   it('does not reject solely on the function-not-in-callgraph warning', async () => {
@@ -609,9 +622,14 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
     );
 
     const result = runStaticFindingChecks(
-      finding({ file: allocHandler, function: 'presentPOI' }),
+      finding({
+        file: allocHandler,
+        function: 'presentPOI',
+        lines: [1, 1],
+        codeSnippet: 'function presentPOI() external {}',
+      }),
       {
-        fileContentMap: new Map(),
+        fileContentMap: new Map([[allocHandler, 'library AllocationHandler { function presentPOI() external {} }']]),
         repoPath: repo,
         // Call graph KNOWS about a different function, not the one cited.
         // Pre-fix this surfaced as part of the reasons blob alongside the
@@ -707,8 +725,8 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     );
 
     expect(status.status).toBe('unknown');
-    expect(status.auditedSnapshotStatus).toBe('repository-only');
-    expect(status.evidence).toContain('not included in the audited snapshot');
+    expect(status.auditedSnapshotStatus).toBe('unknown');
+    expect(status.evidence).toContain('could not be determined');
     expect(status.evidence).toContain(allocHandler);
   });
 
@@ -736,7 +754,7 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     );
 
     expect(status.status).toBe('unknown');
-    expect(status.auditedSnapshotStatus).toBe('repository-only');
+    expect(status.auditedSnapshotStatus).toBe('unknown');
 
     const verifiedMismatch = detectDeploymentStatus(
       finding({ file: allocHandler }),
@@ -746,7 +764,7 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
         deploymentVerification: { status: 'verified-mismatch', evidence: 'synthetic deployed hash mismatch' },
       },
     );
-    expect(verifiedMismatch.status).toBe('local-only');
+    expect(verifiedMismatch.status).toBe('unknown');
   });
 
   it('under a scoped policy, NEVER launders evidence/undeclared citations through `local-only`', async () => {
@@ -842,7 +860,7 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     // Snapshot membership is known, but deployed identity remains unknown
     // until a source/bytecode comparison is supplied.
     expect(deploymentResult.status).toBe('unknown');
-    expect(deploymentResult.auditedSnapshotStatus).toBe('repository-only');
+    expect(deploymentResult.auditedSnapshotStatus).toBe('unknown');
   });
 
   it('under a scoped policy, an undeclared citation gets needs-context from the static gate AND `unknown` deployment tag', async () => {

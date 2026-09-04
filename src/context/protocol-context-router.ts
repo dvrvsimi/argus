@@ -82,6 +82,16 @@ export interface ProtocolContextCatalog {
   units: ProtocolContextUnit[];
 }
 
+export interface ProtocolContextScopeAlignment {
+  schemaVersion: 1;
+  explicitlyScoped: true;
+  allowedFiles: string[];
+  fileBoundProviderUnits: number;
+  inScopeProviderUnits: number;
+  excludedFromProvider: number;
+  excludedUnitIds: string[];
+}
+
 export interface ProtocolRoutingCandidate {
   id: string;
   status?: string;
@@ -103,6 +113,8 @@ export interface ProtocolContextRequest {
   batchFiles?: readonly string[];
   batchFunctions?: readonly string[];
   surfaces?: readonly string[];
+  /** File-bound specific checks whose complete declared source bundle is present. */
+  checkIds?: readonly string[];
   candidates?: readonly ProtocolRoutingCandidate[];
 }
 
@@ -373,6 +385,22 @@ export function buildProtocolContextCatalog(match: ProtocolMatch): ProtocolConte
     keywords: terms([entry.id, entry.type, entry.trustModel]),
   }));
 
+  const highLeverageInvariants = entry.compositeAttackProfile?.highLeverageInvariants ?? [];
+  if (highLeverageInvariants.length > 0) {
+    units.push(unit({
+      id: 'core:high-leverage-invariants',
+      kind: 'core',
+      content: `<high_leverage_invariants>${highLeverageInvariants.map((invariant) =>
+        `<invariant slot="${xml(invariant.slot)}"${invariant.field ? ` field="${xml(invariant.field)}"` : ''}>${xml(invariant.claim)}</invariant>`,
+      ).join('')}</high_leverage_invariants>`,
+      keywords: terms(highLeverageInvariants.flatMap((invariant) => [
+        invariant.slot,
+        invariant.field,
+        invariant.claim,
+      ])),
+    }));
+  }
+
   if (generic) {
     units.push(unit({
       id: `generic-core:${generic.id}`,
@@ -409,6 +437,7 @@ export function buildProtocolContextCatalog(match: ProtocolMatch): ProtocolConte
     units.push(unit({ id: `assignment:${assignment.hunter}:${index + 1}`, kind: 'hunter-assignment', content: `<profile_hunter_assignment hunter="${xml(assignment.hunter)}" check_ids="${checkIds.map(xml).join(' | ')}">${xml(content)}</profile_hunter_assignment>`, hunters: [assignment.hunter], claimIds: checkIds, keywords: terms([content]) }));
   }
   const assignedHuntersByCheck = new Map<string, string[]>();
+  const filesBySpecificCheck = new Map<string, string[]>();
   for (const assignment of entry.hunterAssignments ?? []) {
     for (const checkId of coerceStringArray(assignment.checkIds)) {
       assignedHuntersByCheck.set(
@@ -417,11 +446,15 @@ export function buildProtocolContextCatalog(match: ProtocolMatch): ProtocolConte
       );
     }
   }
+  for (const value of entry.specificChecks ?? []) {
+    if (typeof value === 'string' || !value.id) continue;
+    filesBySpecificCheck.set(value.id, uniqueStrings(value.targetFiles ?? []));
+  }
   for (const [index, area] of (entry.aggressiveSearchAreas ?? []).entries()) {
     units.push(unit({ id: `search-area:${index + 1}`, kind: 'search-area', content: `<attack_surface file="${xml(area.file)}" surface="${xml(area.surface)}" functions="${area.functions.map(xml).join(' | ')}"><vulnerabilities>${area.vulnerabilities.map(xml).join(' | ')}</vulnerabilities><search_patterns>${(area.searchPatterns ?? []).map(xml).join(' | ')}</search_patterns></attack_surface>`, surfaces: area.surface ? [area.surface] : [], files: [area.file], functions: area.functions, keywords: terms([...area.vulnerabilities, ...(area.searchPatterns ?? [])]) }));
   }
   for (const [index, flow] of (entry.criticalFlows ?? []).entries()) {
-    units.push(unit({ id: `critical-flow:${index + 1}`, kind: 'critical-flow', content: `<critical_flow name="${xml(flow.name)}" surface="${xml(flow.surface)}"><path>${xml(flow.path)}</path><check>${xml(flow.check)}</check></critical_flow>`, surfaces: flow.surface ? [flow.surface] : [], keywords: terms([flow.name, flow.path, flow.check]) }));
+    units.push(unit({ id: `critical-flow:${index + 1}`, kind: 'critical-flow', content: `<critical_flow name="${xml(flow.name)}" surface="${xml(flow.surface)}"><path>${xml(flow.path)}</path><check>${xml(flow.check)}</check></critical_flow>`, surfaces: flow.surface ? [flow.surface] : [], files: flow.targetFiles ?? [], keywords: terms([flow.name, flow.path, flow.check]) }));
   }
   for (const [index, value] of (entry.specificChecks ?? []).entries()) {
     const check = typeof value === 'string' ? value : value.check;
@@ -445,15 +478,31 @@ export function buildProtocolContextCatalog(match: ProtocolMatch): ProtocolConte
       content: `<specific_check id="${xml(authoredId ?? `SC-${index + 1}`)}" title="${xml(title)}" surfaces="${surfaces.map(xml).join(' | ')}"><check>${xml(check)}</check><required_evidence>${requiredEvidence.map(xml).join(' | ')}</required_evidence><falsifiers>${falsifiers.map(xml).join(' | ')}</falsifiers></specific_check>`,
       surfaces,
       hunters,
+      files: typeof value === 'string' ? [] : value.targetFiles ?? [],
       claimIds: authoredId ? [authoredId] : [],
       keywords: terms([authoredId, title, check, ...requiredEvidence, ...falsifiers]),
     }));
   }
   for (const claim of entry.knownIssueClaims ?? []) {
-    units.push(unit({ id: `known-issue:${claim.id}`, kind: 'known-issue-claim', content: renderKnownIssue(claim), surfaces: claim.affectedSurfaces, claimIds: [claim.id], keywords: terms([claim.title, claim.claim, claim.applicability, ...(claim.regressionChecks ?? [])]), provenance: [claim.source.pinnedRevision, claim.source.reference, ...(claim.source.additionalReferences ?? [])].filter(Boolean).join('|') }));
+    // Additional references on historical claims commonly point at local
+    // reconciliation ledgers rather than target-repository source. Preserve
+    // them as provenance, but bind only an explicitly local primary source.
+    const sourceFiles = localProfileReferences([claim.source.reference]);
+    units.push(unit({ id: `known-issue:${claim.id}`, kind: 'known-issue-claim', content: renderKnownIssue(claim), surfaces: claim.affectedSurfaces, files: sourceFiles, claimIds: [claim.id], keywords: terms([claim.title, claim.claim, claim.applicability, ...(claim.regressionChecks ?? [])]), provenance: [claim.source.pinnedRevision, claim.source.reference, ...(claim.source.additionalReferences ?? [])].filter(Boolean).join('|'), broadHistorical: true }));
   }
   for (const claim of entry.intendedDesignClaims ?? []) {
-    units.push(unit({ id: `intended-design:${claim.id}`, kind: 'intended-design-claim', content: renderIntendedDesign(claim), surfaces: claim.affectedSurfaces, claimIds: [claim.id], keywords: terms([claim.title, claim.claim, claim.applicability, ...(claim.verifyAgainst ?? [])]), provenance: [claim.source.pinnedRevision, claim.source.reference, ...(claim.source.additionalReferences ?? [])].filter(Boolean).join('|') }));
+    const verifyAgainst = claim.verifyAgainst ?? [];
+    const verificationCheckIds = verifyAgainst.filter((checkId) =>
+      filesBySpecificCheck.has(checkId)
+    );
+    const sourceFiles = localProfileReferences([
+      claim.source.reference,
+      ...(claim.source.additionalReferences ?? []),
+    ]);
+    const verificationFiles = verificationCheckIds.flatMap((checkId) =>
+      filesBySpecificCheck.get(checkId) ?? []
+    );
+    units.push(unit({ id: `intended-design:${claim.id}`, kind: 'intended-design-claim', content: renderIntendedDesign(claim), surfaces: claim.affectedSurfaces, files: [...sourceFiles, ...verificationFiles], claimIds: [claim.id, ...verificationCheckIds], keywords: terms([claim.title, claim.claim, claim.applicability, ...verifyAgainst]), provenance: [claim.source.pinnedRevision, claim.source.reference, ...(claim.source.additionalReferences ?? [])].filter(Boolean).join('|') }));
   }
   for (const [index, pattern] of (entry.criticalBugPatterns ?? []).entries()) {
     units.push(unit({ id: `critical-pattern:${index + 1}`, kind: 'critical-pattern', content: renderCriticalPattern(pattern, `CBP-${index + 1}`), keywords: terms([pattern.pattern, pattern.whyCritical, pattern.attackerGoal, ...coerceStringArray(pattern.mustTrace), ...coerceStringArray(pattern.invariantsToBreak)]), broadHistorical: true }));
@@ -590,6 +639,172 @@ export function buildProtocolContextCatalog(match: ProtocolMatch): ProtocolConte
   return { profileId: entry.id, profileSha256, catalogSha256: sha256(stableJson(canonicalUnits)), units };
 }
 
+/**
+ * Keep the full profile identity while removing file-bound, out-of-scope
+ * units from provider eligibility. They remain terminally accounted as
+ * manual-only instead of disappearing or entering a prompt as false context.
+ */
+export function scopeProtocolContextCatalog(
+  catalog: ProtocolContextCatalog,
+  allowedFiles: readonly string[],
+): { catalog: ProtocolContextCatalog; alignment: ProtocolContextScopeAlignment } {
+  const allowed = new Set(allowedFiles.map(normalizeProtocolRoutingPath).filter(Boolean));
+  const excludedUnitIds: string[] = [];
+  let fileBoundProviderUnits = 0;
+  let inScopeProviderUnits = 0;
+  const units = catalog.units.map((contextUnit) => {
+    if (contextUnit.consumer !== 'provider' || contextUnit.files.length === 0) return contextUnit;
+    fileBoundProviderUnits += 1;
+    const inScope = contextUnit.kind === 'specific-check'
+      ? contextUnit.files.every((file) => allowed.has(file))
+      : contextUnit.files.some((file) => allowed.has(file));
+    if (inScope) {
+      inScopeProviderUnits += 1;
+      return contextUnit;
+    }
+    excludedUnitIds.push(contextUnit.id);
+    return { ...contextUnit, consumer: 'manual' as const };
+  });
+  const canonicalUnits = units.map(({ content, ...metadata }) => ({
+    ...metadata,
+    contentSha256: sha256(content),
+  }));
+  return {
+    catalog: {
+      ...catalog,
+      catalogSha256: sha256(stableJson(canonicalUnits)),
+      units,
+    },
+    alignment: {
+      schemaVersion: 1,
+      explicitlyScoped: true,
+      allowedFiles: [...allowed].sort(),
+      fileBoundProviderUnits,
+      inScopeProviderUnits,
+      excludedFromProvider: excludedUnitIds.length,
+      excludedUnitIds: excludedUnitIds.sort(),
+    },
+  };
+}
+
+/**
+ * Keep terminal accounting honest when an optional hunter is unavailable for
+ * this audit (for example, slot-graph without a sealed analyzer runtime).
+ * Only units whose declared consumers are all absent are made manual-only;
+ * checks that also have an active assigned hunter remain provider work.
+ */
+export function scopeProtocolContextCatalogToAvailableHunters(
+  catalog: ProtocolContextCatalog,
+  availableHunters: readonly string[],
+): ProtocolContextCatalog {
+  const available = uniqueStrings(availableHunters);
+  const units = catalog.units.map((contextUnit) => {
+    if (
+      contextUnit.consumer !== 'provider' ||
+      contextUnit.hunters.length === 0 ||
+      !['hunter-assignment', 'specific-check'].includes(contextUnit.kind) ||
+      contextUnit.hunters.some((hunter) =>
+        available.some((activeHunter) => hunterAssignmentMatches([hunter], activeHunter))
+      )
+    ) {
+      return contextUnit;
+    }
+    return { ...contextUnit, consumer: 'manual' as const };
+  });
+  const canonicalUnits = units.map(({ content, ...metadata }) => ({
+    ...metadata,
+    contentSha256: sha256(content),
+  }));
+  return {
+    ...catalog,
+    catalogSha256: sha256(stableJson(canonicalUnits)),
+    units,
+  };
+}
+
+function localProfileReference(reference: string): string | null {
+  if (/^[a-z][a-z0-9+.-]*:/iu.test(reference)) return null;
+  const normalized = normalizeProtocolRoutingPath(reference);
+  return normalized || null;
+}
+
+function localProfileReferences(references: readonly string[]): string[] {
+  return uniqueStrings(references.flatMap((reference) => {
+    const local = localProfileReference(reference);
+    return local ? [local] : [];
+  }));
+}
+
+/** Provider-facing legacy profile view for an explicit source scope. */
+export function scopeProtocolMatchForProvider(
+  match: ProtocolMatch,
+  allowedFiles: readonly string[],
+): ProtocolMatch {
+  const allowed = new Set(allowedFiles.map(normalizeProtocolRoutingPath).filter(Boolean));
+  const inScope = (paths: readonly string[] | undefined): boolean => {
+    if (!paths || paths.length === 0) return true;
+    return paths.map(normalizeProtocolRoutingPath).some((path) => allowed.has(path));
+  };
+  const entry = match.entry;
+  const filesBySpecificCheck = new Map<string, string[]>();
+  for (const check of entry.specificChecks ?? []) {
+    if (typeof check === 'string' || !check.id) continue;
+    filesBySpecificCheck.set(check.id, uniqueStrings(check.targetFiles ?? []));
+  }
+  const specificChecks = (entry.specificChecks ?? []).filter((check) =>
+    typeof check === 'string' || inScope(check.targetFiles)
+  );
+  const allCheckIds = new Set((entry.specificChecks ?? []).flatMap((check) =>
+    typeof check === 'string' || !check.id ? [] : [check.id]
+  ));
+  const retainedCheckIds = new Set(specificChecks.flatMap((check) =>
+    typeof check === 'string' || !check.id ? [] : [check.id]
+  ));
+  const sourceClaimInScope = (
+    reference: string,
+    additionalReferences: readonly string[] = [],
+    verificationIds: readonly string[] = [],
+  ): boolean => {
+    const paths = [
+      ...localProfileReferences([reference, ...additionalReferences]),
+      ...verificationIds.flatMap((checkId) => filesBySpecificCheck.get(checkId) ?? []),
+    ];
+    return inScope(paths);
+  };
+  return {
+    ...match,
+    entry: {
+      ...entry,
+      aggressiveSearchAreas: (entry.aggressiveSearchAreas ?? []).filter((area) =>
+        allowed.has(normalizeProtocolRoutingPath(area.file))
+      ),
+      criticalFlows: (entry.criticalFlows ?? []).filter((flow) => inScope(flow.targetFiles)),
+      specificChecks,
+      hunterAssignments: (entry.hunterAssignments ?? []).map((assignment) => ({
+        ...assignment,
+        ...(assignment.checkIds ? {
+          checkIds: coerceStringArray(assignment.checkIds).filter((id) =>
+            !allCheckIds.has(id) || retainedCheckIds.has(id)
+          ),
+        } : {}),
+      })),
+      knownIssueClaims: (entry.knownIssueClaims ?? []).filter((claim) =>
+        sourceClaimInScope(claim.source.reference)
+      ),
+      intendedDesignClaims: (entry.intendedDesignClaims ?? []).filter((claim) =>
+        sourceClaimInScope(
+          claim.source.reference,
+          claim.source.additionalReferences,
+          claim.verifyAgainst,
+        )
+      ),
+      executableProbes: (entry.executableProbes ?? []).filter((probe) =>
+        inScope(probe.targetFiles)
+      ),
+    },
+  };
+}
+
 function candidateText(candidate: ProtocolRoutingCandidate): string {
   return [candidate.type, candidate.actor, candidate.invariant, candidate.invariantTargetId, candidate.rootCause, candidate.impactAsset, candidate.hypothesis]
     .filter(Boolean).join(' ').toLowerCase();
@@ -673,11 +888,38 @@ function matchUnit(
   if (SYNTHESIS_CONTEXT_KINDS.has(contextUnit.kind) && (request.phase === 'validator' || isMeta)) {
     return { reason: 'phase-fallback', layer: request.phase === 'validator' ? 'variable' : 'stable' };
   }
+  const requestedCheckIds = new Set(request.checkIds ?? []);
+  const files = new Set((request.batchFiles ?? []).map(normalizeProtocolRoutingPath));
+  if (
+    contextUnit.kind === 'specific-check' &&
+    contextUnit.files.length > 0
+  ) {
+    const hunterEligible = contextUnit.hunters.length === 0 ||
+      hunterAssignmentMatches(contextUnit.hunters, hunter);
+    const completeBundle = contextUnit.files.every((file) => files.has(file));
+    if (
+      hunterEligible &&
+      completeBundle &&
+      (
+        requestedCheckIds.has(contextUnit.id) ||
+        contextUnit.claimIds.some((id) => requestedCheckIds.has(id))
+      )
+    ) {
+      return { reason: 'hunter-assignment', layer: 'stable' };
+    }
+    if (completeBundle) {
+      for (const candidate of activeCandidates) {
+        if (candidateMatchesUnit(contextUnit, candidate)) {
+          return { reason: 'candidate-match', layer: 'variable' };
+        }
+      }
+    }
+    return null;
+  }
   if (hunterAssignmentMatches(contextUnit.hunters, hunter)) {
     return { reason: 'hunter-assignment', layer: 'stable' };
   }
   if (contextUnit.kind === 'hunter-assignment') return null;
-  const files = new Set((request.batchFiles ?? []).map(normalizeProtocolRoutingPath));
   if (intersects(contextUnit.files, files)) return { reason: 'file-match', layer: 'stable' };
   const functions = new Set((request.batchFunctions ?? []).flatMap(protocolRoutingFunctionAliases));
   if (intersects(contextUnit.functions, functions)) return { reason: 'function-match', layer: 'stable' };
@@ -756,6 +998,7 @@ export function projectProtocolContext(catalog: ProtocolContextCatalog, request:
     batchFiles: [...new Set((request.batchFiles ?? []).map(normalizeProtocolRoutingPath))].sort(),
     batchFunctions: [...new Set((request.batchFunctions ?? []).flatMap(protocolRoutingFunctionAliases))].sort(),
     surfaces: [...new Set((request.surfaces ?? []).map((value) => value.toLowerCase()))].sort(),
+    checkIds: [...new Set(request.checkIds ?? [])].sort(),
   };
   return {
     stableContent,

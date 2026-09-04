@@ -64,6 +64,7 @@ import {
   type InvariantExecutionProbeResult,
   type SandboxExecutionBinding,
 } from './execution.js';
+import { probeBindingMatchesFinding } from '../invariants/probe-binding.js';
 
 /**
  * Read normalized finding state without keeping a second decision path alive.
@@ -676,11 +677,7 @@ export function invariantProbeAttemptRecord(
   const planBinding = probe.plan.binding ?? {
     targetIds: [], targetFiles: [], claimIds: [], findingIds: [], expectedTests: [], assertionIds: [], polarity: 'diagnostic-only' as const,
   };
-  const findingSpecific =
-    planBinding.findingIds.includes(finding.id) ||
-    Boolean(finding.claimId && planBinding.claimIds.includes(finding.claimId)) ||
-    planBinding.targetFiles.includes(finding.file) ||
-    Boolean(finding.invariantTargetId && planBinding.targetIds.includes(finding.invariantTargetId));
+  const findingSpecific = probeBindingMatchesFinding(planBinding, finding);
   const verificationBacked = probe.verification?.verdict === 'claim-supported';
   const sandboxBinding = isProofGradeSandboxBinding(probe.sandboxBinding)
     ? probe.sandboxBinding
@@ -1169,7 +1166,8 @@ export function reduceFindingEvidence(
     finding.falsification?.deploymentStatus ??
     'unknown';
 
-  // §5.4 monotonicity is ledger-based: fresh, substance-checked attempts
+  // §5.4 monotonicity is ledger-based: fresh, verdict-bearing,
+  // substance-checked attempts
   // carry prior proof forward. Legacy fields may seed at most static strength
   // when no ledger exists; they cannot manufacture an execution-grade label.
   const legacyLevel = attempts.length === 0
@@ -1179,7 +1177,7 @@ export function reduceFindingEvidence(
     : 'none';
   const proofLevel = strongestProofLevel(
     legacyLevel,
-    ...fresh.map((attempt) => attempt.proofLevel),
+    ...verdicts.map((attempt) => attempt.proofLevel),
   );
 
   const conflictingNegative = negative ?? adjudicatedNegative;

@@ -561,3 +561,32 @@ export function interruptedFailureFromResult(
     diagnostics: redactDiagnostics(result.diagnostics),
   };
 }
+
+/**
+ * A provider can return non-empty partial text while explicitly reporting that
+ * its output budget was exhausted. The partial payload remains available for
+ * diagnostics, but it is not a completed logical call: structured output may
+ * be truncated even when the adapter itself returned normally.
+ */
+export function outputLimitFailureFromResult(
+  provider: Exclude<ProviderName, 'auto'>,
+  model: string,
+  result: ModelCallResult,
+): (ProviderFailure & { kind: 'output_parse' }) | null {
+  const normalizedStop = result.stopReason?.trim().toLowerCase().replace(/-/gu, '_');
+  if (normalizedStop !== 'max_tokens' &&
+      normalizedStop !== 'max_output_tokens' &&
+      normalizedStop !== 'length') return null;
+  return {
+    kind: 'output_parse',
+    provider,
+    model,
+    message: `Provider '${provider}' exhausted its output budget before terminal completion`,
+    retryableSameProvider: false,
+    fallbackEligible: true,
+    rawStopReason: result.stopReason,
+    rawProviderStatus: result.providerStatus ?? null,
+    terminationStage: result.text.trim() ? 'after_partial_output' : 'before_output',
+    diagnostics: redactDiagnostics(result.diagnostics),
+  };
+}

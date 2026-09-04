@@ -22,7 +22,7 @@
 import { extractCallGraph, type CallGraph, type StateAccess, type FileContent } from './deterministic.js';
 import type { ChainType } from '../types/index.js';
 import { dirname, basename, join } from 'path';
-import { isRuntimeArtifactPath, readContainedTextFile } from './scope-resolver.js';
+import { isRuntimeArtifactPath } from './scope-resolver.js';
 import { extractSolidityImportSpecifiers } from './source-imports.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -390,6 +390,15 @@ function resolveStateDependencies(
 
 // ─── Main Entry Point ───────────────────────────────────────────────────────
 
+export type ContextSourceReadResult =
+  | { ok: true; content: string; bytes: number }
+  | { ok: false; reason: string; detail?: string };
+
+export type ContextSourceReader = (
+  path: string,
+  maxBytes: number,
+) => Promise<ContextSourceReadResult>;
+
 /**
  * Expand context around selected files using SCALM 3-ring model.
  * Returns additional files to load and state dependency edges for hunter injection.
@@ -397,7 +406,7 @@ function resolveStateDependencies(
 export async function expandContext(
   selectedFiles: FileContent[],
   allRepoFiles: string[],
-  repoPath: string,
+  readSource: ContextSourceReader,
   callGraph: CallGraph,
   chain: ChainType,
   options?: {
@@ -455,10 +464,7 @@ export async function expandContext(
         ? Math.max(0, maxAdditionalChars - totalChars)
         : maxAdditionalFileBytes;
       const readLimit = Math.min(maxAdditionalFileBytes, remainingChars);
-      const sourceRead = await readContainedTextFile(repoPath, file.path, {
-        maxBytes: readLimit,
-        allowContainedSymlinks: true,
-      });
+      const sourceRead = await readSource(file.path, readLimit);
       if (!sourceRead.ok) {
         if (sourceRead.reason === 'too-large') truncated = true;
         continue;

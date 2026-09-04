@@ -18,15 +18,12 @@ import { existsSync } from 'fs';
 import { homedir, hostname } from 'os';
 import { join, dirname } from 'path';
 import type { Verdict, VerdictStatus, VerdictStats } from './verdicts.js';
-import { computeStats } from './verdicts.js';
+import { computeStats, VERDICT_STATUS_VALUES } from './verdicts.js';
 import { writeFileAtomically } from '../utils/atomic-file.js';
 
 const DEFAULT_DIR = join(homedir(), '.argus');
 const DEFAULT_PATH = join(DEFAULT_DIR, 'verdicts.json');
-const VERDICT_STATUSES = new Set<VerdictStatus>([
-  'true_positive', 'true_but_known', 'false_positive', 'not_applicable',
-  'submitted', 'accepted', 'rejected', 'pending',
-]);
+const VERDICT_STATUSES = new Set<VerdictStatus>(VERDICT_STATUS_VALUES);
 
 /**
  * Minimal Verdict validation — checks required fields exist and have correct types.

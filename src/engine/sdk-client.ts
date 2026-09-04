@@ -41,6 +41,7 @@ import {
 import { normalizePolicyStopReason } from '../providers/refusal.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
+import { combineAbortSignals } from '../runtime/cancellation.js';
 
 // ─── Audit-Scoped Repository Access Policy (roadmap §1.3) ────────────────────
 //
@@ -468,8 +469,10 @@ async function loadResearchContextInstructions(): Promise<string> {
 
 async function withResearchContext(options: AgentCallOptions): Promise<AgentCallOptions> {
   const researchContext = await loadResearchContextInstructions();
+  const signal = combineAbortSignals(options.signal, getAuditRuntimeState()?.signal);
   return {
     ...options,
+    ...(signal ? { signal } : {}),
     systemPrompt: `${researchContext}\n\n${options.systemPrompt}`,
   };
 }

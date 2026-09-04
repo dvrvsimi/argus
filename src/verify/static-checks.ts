@@ -1,13 +1,13 @@
-import { existsSync } from 'fs';
-import { isAbsolute, join, resolve, sep } from 'path';
-
 import type { CallGraph } from '../context/deterministic.js';
 import {
   classifyPolicyPath,
   type PolicyPathClass,
   type RepositoryAccessPolicy,
 } from '../context/repository-access-policy.js';
-import { isExplicitScopeKind } from '../context/scope-resolver.js';
+import {
+  isCategoricallyNonProductionSourcePath,
+  isExplicitScopeKind,
+} from '../context/scope-resolver.js';
 import type {
   AuditedSnapshotStatus,
   DeploymentVerification,
@@ -56,46 +56,6 @@ function severityRequiresExploitPath(severity: Severity): boolean {
  * are dirs that never carry production-exploitable code (test fixtures,
  * mock contracts, vendored deps, build artifacts).
  */
-const OUT_OF_SCOPE_PATH_SEGMENTS = new Set([
-  'test', 'tests', 'spec', 'specs',
-  'mock', 'mocks',
-  'fixture', 'fixtures',
-  'external',
-  'node_modules',
-  'lib', 'forge-std',
-  // Compiled / generated output dirs — same set the scope resolver excludes.
-  'build', 'artifacts', 'cache', 'cache_forge',
-  'dist', '.next', 'out',
-  'typechain', 'typechain-types',
-]);
-
-function pathSegments(path: string): string[] {
-  return path.replace(/\\/g, '/').split('/').filter((s) => s.length > 0);
-}
-
-function isCategoricallyOutOfScope(path: string): boolean {
-  return pathSegments(path).some((seg) => OUT_OF_SCOPE_PATH_SEGMENTS.has(seg.toLowerCase()));
-}
-
-/**
- * Resolve a finding-cited file path against the audit repo root and return
- * true iff the file actually exists on disk. Accepts:
- *   - Absolute paths (returned as-is if they live UNDER repoRoot)
- *   - Repo-relative paths (joined with repoRoot)
- * Refuses to climb outside the repo (defense against ".." traversal).
- * Returns false when repoRoot is unset OR the resolved path escapes the repo.
- */
-function fileExistsRelativeToRepo(filePath: string, repoRoot: string | undefined): boolean {
-  if (!repoRoot) return false;
-  const repoRootResolved = resolve(repoRoot);
-  const candidate = isAbsolute(filePath) ? resolve(filePath) : resolve(join(repoRootResolved, filePath));
-  // Guard: candidate must stay inside the repo root.
-  if (candidate !== repoRootResolved && !candidate.startsWith(repoRootResolved + sep)) {
-    return false;
-  }
-  return existsSync(candidate);
-}
-
 function collectStrings(value: unknown, out: string[], depth = 0): void {
   if (depth > 10) return;
   if (typeof value === 'string') {
@@ -152,13 +112,6 @@ export function detectDeploymentStatus(
         evidence: `cited file is ${cls === 'evidence' ? 'supporting-evidence only' : `outside the declared audit scope (${cls})`} — not part of the reportable primary surface (file: ${finding.file})`,
       };
     }
-    if (auditedSnapshotStatus !== 'included' && ctx.repoPath && fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
-      auditedSnapshotStatus = 'repository-only';
-      snapshotEvidence = `primary-scoped file exists in the repository but was not included in the audited snapshot: ${finding.file}`;
-    }
-  } else if (auditedSnapshotStatus !== 'included' && ctx.repoPath && fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
-    auditedSnapshotStatus = 'repository-only';
-    snapshotEvidence = `file exists in the repository but was not included in the audited snapshot: ${finding.file}`;
   }
 
   const verification = ctx.deploymentVerification ?? finding.deploymentVerification;
@@ -245,20 +198,38 @@ function scopeCitationResult(
   };
 }
 
+function unloadedCitationResult(
+  finding: FindingV2,
+  traceId: string,
+  detail?: string,
+): FalsificationResult {
+  const blocker = detail ??
+    `cited file bytes were not materialized through the inspection broker, so deterministic checks cannot assess the claim: ${finding.file}`;
+  return {
+    finding_id: finding.id,
+    trace_id: traceId,
+    survived: true,
+    status: 'needs-context',
+    proofLevel: 'none',
+    reportabilityBlocker: blocker,
+    attempts: [{
+      method: 'invariant_check',
+      description: 'Deterministic source-materialization gate',
+      result: 'inconclusive',
+      evidence: blocker,
+    }],
+  };
+}
+
 export function runStaticFindingChecks(
   finding: FindingV2,
   ctx: {
     fileContentMap: Map<string, string>;
     callGraph?: CallGraph;
-    /**
-     * Absolute path to the audited repo root. When provided, the file gate
-     * accepts findings whose cited file exists on disk under this root,
-     * even if the file wasn't in the pre-loaded fileContentMap — hunters
-     * with file-system access (Read tool) routinely follow transitive
-     * imports beyond the pre-loaded scope set, and rejecting their
-     * findings on that basis throws away real cross-file bugs.
-     */
+    /** Preserved for compatibility; source admission never trusts disk existence. */
     repoPath?: string;
+    /** Broker/materialization failure details keyed by normalized cited path. */
+    sourceReadFailures?: ReadonlyMap<string, string>;
     /**
      * Scoped repository access policy (roadmap §1.3). When present and
      * scoped, the on-disk-existence fail-open above NO LONGER applies:
@@ -275,6 +246,17 @@ export function runStaticFindingChecks(
   const reasons: string[] = [];
   const warnings: string[] = [];
   const content = ctx.fileContentMap.get(finding.file);
+  const policyClass = ctx.accessPolicy?.scoped
+    ? classifyPolicyPath(ctx.accessPolicy, finding.file)
+    : null;
+  const explicitPrimary =
+    policyClass === 'primary' && isExplicitScopeKind(ctx.accessPolicy?.scopeKind);
+
+  // Apply production-source classification independently of materialization.
+  // Otherwise loading a cited test/mock/vendor file would bypass this gate.
+  if (!explicitPrimary && isCategoricallyNonProductionSourcePath(finding.file)) {
+    reasons.push(`finding references file in categorically out-of-scope path: ${finding.file} (test/mock/external/build artifact)`);
+  }
 
   if (!content) {
     // Pre-loaded-set membership is a SOFT signal: hunters with the Read
@@ -295,40 +277,21 @@ export function runStaticFindingChecks(
     // proceeding as reportable on a bare on-disk-existence check. (The
     // explicit lib/-style declaration override only decides whether the
     // categorical rejection applies; it does NOT resurrect the fail-open.)
-    const policyClass = ctx.accessPolicy?.scoped
-      ? classifyPolicyPath(ctx.accessPolicy, finding.file)
-      : null;
     // Fix (explicit lib/ override): an EXPLICIT operator/authoritative scope
     // declaration (caller globs, scope file, contest.json, manifest,
     // Immunefi) that names the file as primary — even a lib/ or test-like
     // path — is the operator's statement of authorization and overrides the
     // categorical build-artifact/test-path rejection. Auto-detected scopes
     // and undeclared citations keep the categorical rejection.
-    const explicitPrimary =
-      policyClass === 'primary' && isExplicitScopeKind(ctx.accessPolicy?.scopeKind);
-    if (!explicitPrimary && isCategoricallyOutOfScope(finding.file)) {
-      reasons.push(`finding references file in categorically out-of-scope path: ${finding.file} (test/mock/external/build artifact)`);
-    } else {
+    if (reasons.length === 0) {
       if (policyClass === 'primary') {
         return scopeCitationResult(finding, traceId, 'primary-unloaded', ctx.accessPolicy!.scopeSource);
       }
       if (policyClass) {
         return scopeCitationResult(finding, traceId, policyClass, ctx.accessPolicy!.scopeSource);
       }
-      if (ctx.repoPath) {
-        // We have a repoPath — verify the file is on disk. Missing-on-disk is
-        // a hard reject (hunter cited a path that doesn't exist).
-        if (!fileExistsRelativeToRepo(finding.file, ctx.repoPath)) {
-          reasons.push(`finding references file not present on disk: ${finding.file}`);
-        } else {
-          warnings.push(`finding references file outside pre-loaded scope set (${finding.file}) — file exists on disk; hunter likely followed a transitive import`);
-        }
-      } else {
-        // No repoPath — preserve legacy behavior so old call sites stay safe.
-        // The orchestrator threads repoPath through; only fixtures / unit
-        // tests hit this branch.
-        reasons.push(`finding references file not loaded in audit scope: ${finding.file}`);
-      }
+      const normalized = finding.file.replace(/\\/g, '/').replace(/^\.\//, '');
+      return unloadedCitationResult(finding, traceId, ctx.sourceReadFailures?.get(normalized));
     }
   }
 

@@ -71,7 +71,7 @@ it('accepts hash-bound macOS system files whose inode exceeds the safe-integer r
   })).toBe(true);
 });
 
-function match(command: string[]): ProtocolMatch {
+function match(command: string[], targetFiles = ['contracts/RewardVault.sol']): ProtocolMatch {
   return {
     entry: {
       id: 'probe-fixture',
@@ -88,6 +88,7 @@ function match(command: string[]): ProtocolMatch {
         command,
         reason: 'Exercises reward conservation invariant.',
         invariantKeywords: ['reward conservation', 'accEthPerShare'],
+        targetFiles,
       }],
     },
     genericEntry: null,
@@ -167,7 +168,10 @@ describe('invariant execution probes', () => {
         return { buildRoot, scratchRoot, evidenceRoot };
       },
     };
-    const profile = match(['forge', 'test', '--match-path', 'test/Synthetic.t.sol']);
+    const profile = match(
+      ['forge', 'test', '--match-path', 'test/Synthetic.t.sol'],
+      ['contracts/Synthetic.sol'],
+    );
 
     try {
       const run = await runInvariantExecutionProbes(repo, 'evm', [target], profile, {
@@ -178,6 +182,7 @@ describe('invariant execution probes', () => {
       });
       const result = run.results.find((item) => item.plan.kind === 'profile-provided');
       expect(result).toMatchObject({ status: 'failed', failureKind: 'no-test-work' });
+      expect(run.admittedPlanIds).toContain(result?.plan.id);
       expect(result?.reason).toContain('no invariant work executed');
       expect(backendRun).toHaveBeenCalled();
 
@@ -189,6 +194,7 @@ describe('invariant execution probes', () => {
         accessPolicy: policy,
       });
       expect(unmatched.results).toEqual([]);
+      expect(unmatched.admittedPlanIds).toEqual([]);
       expect(unmatched.executionSkippedReason).toContain('sealed execution harness contains no exact test');
       expect(backendRun).toHaveBeenCalledTimes(1);
     } finally {
@@ -232,6 +238,53 @@ describe('invariant execution probes', () => {
     expect(bounded?.artifactKind).toBe('executable-test');
     expect(bounded?.scopeStatus).toBe('bounded');
     expect(bounded?.authorizedPaths).toEqual(['test/RewardVault.t.sol']);
+  });
+
+  it('binds an exact profile probe to the independently sealed harness when target scope excludes the test path', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-independent-harness-'));
+    const policy = buildRepositoryAccessPolicy(repo, {
+      primaryFiles: ['contracts/RewardVault.sol'],
+      evidenceFiles: [],
+      excludedFiles: [],
+      declaration: {
+        source: 'test', kind: 'caller-globs', platform: 'unknown',
+        includes: [], excludes: [], authoritative: true,
+      },
+      diagnostics: [],
+    }, new Set());
+
+    const bounded = planInvariantProbes({
+      repoPath: repo,
+      chain: 'evm',
+      targets: [target],
+      accessPolicy: policy,
+      sealedHarnessFiles: ['test/RewardVault.t.sol'],
+      protocolMatch: match(['forge', 'test', '--match-path', 'test/RewardVault.t.sol']),
+    }).find((plan) => plan.kind === 'profile-provided');
+
+    expect(bounded).toMatchObject({
+      executable: true,
+      artifactKind: 'executable-test',
+      scopeStatus: 'bounded',
+      authorizedPaths: ['test/RewardVault.t.sol'],
+    });
+
+    const outsideSource = planInvariantProbes({
+      repoPath: repo,
+      chain: 'evm',
+      targets: [target],
+      accessPolicy: policy,
+      sealedHarnessFiles: ['test/RewardVault.t.sol'],
+      protocolMatch: match(
+        ['forge', 'test', '--match-path', 'test/RewardVault.t.sol'],
+        ['contracts/OutsideScope.sol'],
+      ),
+    }).find((plan) => plan.kind === 'profile-provided');
+    expect(outsideSource).toMatchObject({
+      executable: false,
+      artifactKind: 'non-executable-blueprint',
+      scopeStatus: 'needs-context',
+    });
   });
 
   it('does not execute target-provided commands unless explicitly authorized', async () => {
@@ -418,6 +471,39 @@ describe('invariant execution probes', () => {
       identityVerified: true,
       verdict: 'claim-supported',
     });
+  });
+
+  it('keeps a file-only red probe diagnostic even with test and assertion identities', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'argus-probe-file-routing-only-'));
+    const proofMatch = match([
+      process.execPath,
+      '-e',
+      'console.log("test_reward_conservation ARGUS_ASSERT_SOLVENCY assertion failed"); process.exit(1)',
+    ]);
+    proofMatch.entry.executableProbes![0] = {
+      ...proofMatch.entry.executableProbes![0],
+      expectedTests: ['test_reward_conservation'],
+      assertionIds: ['ARGUS_ASSERT_SOLVENCY'],
+      proofPolarity: 'failure-proves-violation',
+      targetIds: undefined,
+      claimIds: undefined,
+      findingIds: undefined,
+    };
+
+    const run = await runInvariantExecutionProbes(repo, 'evm', [target], proofMatch, {
+      allowTargetExecution: true,
+    });
+    const plan = run.plans.find((item) => item.kind === 'profile-provided')!;
+    const verification = verifyInvariantProbeExecution(plan, {
+      tool: 'forge', command: plan.command, status: 'failed', failureKind: 'proof-failure', durationMs: 1,
+      stdout: 'test_reward_conservation ARGUS_ASSERT_SOLVENCY assertion failed', stderr: '',
+    } satisfies ExecutionProbeResult);
+
+    expect(plan.binding).toMatchObject({
+      targetFiles: ['contracts/RewardVault.sol'],
+      polarity: 'diagnostic-only',
+    });
+    expect(verification).toMatchObject({ proofCapable: false, verdict: 'diagnostic' });
   });
 
   it('does not accept larger lookalike tokens as exact test/assertion identities', async () => {

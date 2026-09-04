@@ -34,6 +34,7 @@ export interface VerificationPreflightInput {
   /** Full broker/harness/root binding required before any target-derived process runs. */
   sandboxHarness?: SandboxExecutionHarness;
   accessPolicy?: RepositoryAccessPolicy | null;
+  signal?: AbortSignal;
   logger?: (message: string) => void;
 }
 
@@ -65,6 +66,7 @@ export async function runVerificationPreflight(
       input.allowTargetExecution,
       input.executionContext,
       input.sandboxHarness,
+      input.signal,
     );
     log(input, `[EXEC] ${executionProbe.tool}: ${executionProbe.status}${executionProbe.reason ? ` (${executionProbe.reason})` : ''}`);
 
@@ -82,6 +84,7 @@ export async function runVerificationPreflight(
         executionContext: input.executionContext,
         sandboxHarness: input.sandboxHarness,
         accessPolicy: input.accessPolicy,
+        signal: input.signal,
       },
     );
 

@@ -3,9 +3,11 @@ import type { ChainType, FileContent, Framework } from '../types/index.js';
 import type { InvariantTarget } from '../invariants/targets.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import { planInvariantProbes, type InvariantProbePlan } from '../invariants/probe-planner.js';
+import { hasExplicitVerdictBinding } from '../invariants/probe-binding.js';
 import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
 import { foundryInvocationConfigError } from '../utils/foundry-config-guard.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
+import { throwIfAuditCancelled } from '../runtime/cancellation.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type {
   TargetIdentityBinding,
@@ -81,6 +83,7 @@ export interface RunInvariantExecutionProbeOptions {
   executionContext?: TargetExecutionContext;
   sandboxHarness?: SandboxExecutionHarness;
   accessPolicy?: RepositoryAccessPolicy | null;
+  signal?: AbortSignal;
 }
 
 export interface SandboxExecutionHarness {
@@ -109,6 +112,8 @@ export interface SandboxExecutionHarness {
 
 export interface InvariantExecutionProbeRun {
   plans: InvariantProbePlan[];
+  /** Plans admitted by the sealed-harness boundary for this exact run. */
+  admittedPlanIds: string[];
   results: InvariantExecutionProbeResult[];
   executionSkippedReason?: string;
 }
@@ -285,7 +290,9 @@ async function runBoundFoundry(
   timeoutMs: number,
   executionContext: TargetExecutionContext,
   harness: SandboxExecutionHarness,
+  signal?: AbortSignal,
 ): Promise<ExecutionProbeResult> {
+  throwIfAuditCancelled(signal);
   if (!executionContext.sandboxAvailable) {
     return skippedBoundExecution('sandbox backend unavailable; refusing a direct target-process fallback');
   }
@@ -314,7 +321,9 @@ async function runBoundFoundry(
     buildRoot: roots.buildRoot, scratchRoot: roots.scratchRoot, evidenceRoot: roots.evidenceRoot,
     cwd: harness.harnessRoot, timeoutMs,
     targetIdentity: harness.targetIdentity, harnessIdentity: harness.harnessIdentity,
+    signal,
   });
+  throwIfAuditCancelled(signal);
   const redact = (text: string): string => executionContext.redact(text);
   const output = {
     tool: 'forge' as const,
@@ -413,7 +422,7 @@ export function verifyInvariantProbeExecution(
     plan.binding.polarity === 'failure-proves-violation' &&
     plan.binding.expectedTests.length > 0 &&
     plan.binding.assertionIds.length > 0 &&
-    (plan.binding.targetIds.length > 0 || plan.binding.targetFiles.length > 0 || plan.binding.claimIds.length > 0 || plan.binding.findingIds.length > 0);
+    hasExplicitVerdictBinding(plan.binding);
 
   if (!proofCapable) {
     return {
@@ -480,23 +489,26 @@ export async function runInvariantExecutionProbes(
     protocolMatch,
     maxPlans: Math.max(maxProbes, 8),
     accessPolicy: options.accessPolicy,
+    sealedHarnessFiles: options.sandboxHarness?.harnessFiles,
   });
 
   if (!targetExecutionAllowed(options.allowTargetExecution)) {
     return {
       plans,
+      admittedPlanIds: [],
       results: [],
       executionSkippedReason: 'target execution disabled; pass --execute-target with a sealed execution manifest',
     };
   }
 
   if (process.env.ARGUS_INVARIANT_PROBES === 'false') {
-    return { plans, results: [], executionSkippedReason: 'ARGUS_INVARIANT_PROBES=false' };
+    return { plans, admittedPlanIds: [], results: [], executionSkippedReason: 'ARGUS_INVARIANT_PROBES=false' };
   }
 
   if (!options.executionContext || !options.sandboxHarness) {
     return {
       plans,
+      admittedPlanIds: [],
       results: [],
       executionSkippedReason: options.executionContext?.sandboxAvailable
         ? 'sandbox execution requires a broker-bound target identity and an independently authored immutable harness'
@@ -510,6 +522,7 @@ export async function runInvariantExecutionProbes(
   if (selectedPlans.length === 0) {
     return {
       plans,
+      admittedPlanIds: [],
       results: [],
       executionSkippedReason:
         'sealed execution harness contains no exact test path or contract selected by an executable invariant plan',
@@ -518,9 +531,10 @@ export async function runInvariantExecutionProbes(
 
   const results: InvariantExecutionProbeResult[] = [];
   for (const plan of selectedPlans) {
+    throwIfAuditCancelled(options.signal);
     const [command, ...args] = plan.command;
     const result = basename(command).toLowerCase() === 'forge'
-      ? await runBoundFoundry(args, plan.timeoutMs ?? timeoutMs, options.executionContext, options.sandboxHarness)
+      ? await runBoundFoundry(args, plan.timeoutMs ?? timeoutMs, options.executionContext, options.sandboxHarness, options.signal)
       : skippedBoundExecution('only fully bound Foundry probe plans have passed the native sandbox gate', plan.command);
     results.push({
       ...result,
@@ -531,7 +545,7 @@ export async function runInvariantExecutionProbes(
       verification: verifyInvariantProbeExecution(plan, result),
     });
   }
-  return { plans, results };
+  return { plans, admittedPlanIds: selectedPlans.map((plan) => plan.id), results };
 
 }
 
@@ -542,6 +556,7 @@ export async function runRepositoryExecutionProbe(
   allowTargetExecution?: boolean,
   executionContext?: TargetExecutionContext,
   sandboxHarness?: SandboxExecutionHarness,
+  signal?: AbortSignal,
 ): Promise<ExecutionProbeResult> {
   if (!targetExecutionAllowed(allowTargetExecution)) {
     return {
@@ -577,7 +592,7 @@ export async function runRepositoryExecutionProbe(
     return skippedBoundExecution('only Foundry has passed the native build-capable sandbox gate');
   }
   const timeoutMs = envPositiveInt('ARGUS_EXECUTION_PROBE_TIMEOUT_MS') ?? 120_000;
-  return runBoundFoundry(['build'], timeoutMs, executionContext, sandboxHarness);
+  return runBoundFoundry(['build'], timeoutMs, executionContext, sandboxHarness, signal);
 
 }
 

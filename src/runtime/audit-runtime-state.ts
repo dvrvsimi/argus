@@ -21,6 +21,8 @@ export interface AuditRuntimeState {
   providerState?: Map<string, unknown>;
   /** Per-task model choices supplied by this audit's caller, never ambient state. */
   modelOverrides?: Partial<Record<ModelRole, string>>;
+  /** Audit-wide cancellation shared by every phase and provider call. */
+  signal?: AbortSignal;
 }
 
 const auditRuntimeStorage = new AsyncLocalStorage<AuditRuntimeState>();

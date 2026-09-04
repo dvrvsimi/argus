@@ -232,6 +232,8 @@ export interface ExecutePostHuntInput {
   /** Scoped repository access policy + loaded evidence corpus (roadmap §1.3). */
   accessPolicy?: RepositoryAccessPolicy | null;
   evidenceFiles?: FileContent[];
+  sourceReadFailures?: ReadonlyMap<string, string>;
+  signal?: AbortSignal;
 }
 
 export interface ExecutePostHuntResult {
@@ -242,6 +244,7 @@ export interface ExecutePostHuntResult {
   artifactExcludedIds: Set<string>;
   executionProbe: Awaited<ReturnType<typeof runVerificationPreflight>>['executionProbe'];
   invariantProbePlans: InvariantProbePlan[];
+  admittedInvariantProbePlanIds: string[];
   invariantProbeResults: InvariantExecutionProbeResult[];
   invariantProbeExecutionSkippedReason?: string;
   materializedProbeSet: MaterializedProbeSet | null;
@@ -281,6 +284,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     executionContext: input.executionContext,
     sandboxHarness: input.sandboxHarness,
     accessPolicy: input.accessPolicy,
+    signal: input.signal,
     logger: input.logger,
   });
 
@@ -301,13 +305,20 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     callGraph: input.callGraph,
     executionProbe,
     invariantProbeResults: invariantProbeResults.results,
-    invariantProbePlans: invariantProbeResults.plans,
+    // Only sealed-harness-admitted plans may create finding-level execution
+    // warnings. Planner-runnable target tests are still retained in the
+    // report, but they were not authorized to execute in this run.
+    invariantProbePlans: invariantProbeResults.plans.filter((plan) =>
+      invariantProbeResults.admittedPlanIds.includes(plan.id)
+    ),
     materializedProbeSet,
     surfaceContext: input.surfaceContext,
     immunefiUrl: input.immunefiUrl,
     relationalGraph: input.relationalGraph,
     accessPolicy: input.accessPolicy,
     evidenceFiles: input.evidenceFiles,
+    sourceReadFailures: input.sourceReadFailures,
+    signal: input.signal,
     logger: input.logger,
   });
 
@@ -385,6 +396,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     artifactExcludedIds,
     executionProbe,
     invariantProbePlans: invariantProbeResults.plans,
+    admittedInvariantProbePlanIds: invariantProbeResults.admittedPlanIds,
     invariantProbeResults: invariantProbeResults.results,
     invariantProbeExecutionSkippedReason: invariantProbeResults.executionSkippedReason,
     materializedProbeSet,

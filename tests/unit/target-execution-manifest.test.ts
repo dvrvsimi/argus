@@ -65,7 +65,7 @@ async function createFixture(options: { analyzer?: boolean; targetBuildProfilePa
   const buildProfileAuxiliaryPath = join(target, buildProfileAuxiliaryRelative);
   const foundryToml = '[profile.default]\nsrc = "src"\n';
   const remappings = '@example/=lib/example/\n';
-  const source = 'contract A {}\n';
+  const source = '// contract Fake {}\ncontract A { string constant LABEL = "contract NotCode"; }\n';
   const dependency = 'library Dep {}\n';
   const forgePath = join(root, 'forge');
   const compilerPath = join(harness, 'toolchain/solc');
@@ -232,6 +232,17 @@ describe('target execution manifest', () => {
     await expect(stat(runRoots.buildRoot)).rejects.toThrow();
   });
 
+  it('accounts for Solidity declarations reached through a target-bound harness symlink', async () => {
+    const fixture = await createFixture({ analyzer: true });
+    const prepared = await prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-symlink-inventory', {
+      createBackend: async () => fakeBackend,
+      forbiddenTargetRoots: [],
+    });
+
+    expect(prepared.harness.foundryTestContracts).toEqual(['A']);
+    await prepared.dispose();
+  });
+
   it('binds a nested Foundry build profile without weakening Git-root identity', async () => {
     const fixture = await createFixture({
       targetBuildProfilePath: 'packages/contracts/foundry.toml',
@@ -325,10 +336,10 @@ describe('target execution manifest', () => {
     const context = await createTargetExecutionContext(process.env, { sandboxBackend: prepared.backend });
     try {
       const scopeFile = join(context.tempDir, 'scope.json');
-      await writeFile(scopeFile, '["contracts/src/A.sol"]');
+      await writeFile(scopeFile, '["src/A.sol"]');
       const result = await prepared.createAnalyzerInvoker!(context)({
         command: prepared.analyzer!.pythonPath,
-        args: [fixture.analyzerScriptPath!, fixture.target, '--scope-file', scopeFile],
+        args: [fixture.analyzerScriptPath!, join(fixture.target, 'contracts'), '--scope-file', scopeFile],
       });
       expect(result.status).toBe('ok');
       expect(observed?.command).toBe(prepared.analyzer!.pythonPath);
@@ -342,7 +353,13 @@ describe('target execution manifest', () => {
       expect(observed?.seedFiles).toContainEqual(expect.objectContaining({
         relativeDestination: 'scope-files.json',
       }));
+      expect(observed?.args).toContain(prepared.analyzer!.projectRoot);
+      expect(observed?.args).not.toContain(join(fixture.target, 'contracts'));
       expect(observed?.args).toContain(join(observed!.scratchRoot, 'scope-files.json'));
+      const stagedScope = observed?.seedFiles?.find(({ relativeDestination }) =>
+        relativeDestination === 'scope-files.json'
+      );
+      expect(JSON.parse(await readFile(stagedScope!.source, 'utf8'))).toEqual(['src/A.sol']);
     } finally {
       await context.dispose();
       await prepared.dispose();

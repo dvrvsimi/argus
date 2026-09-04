@@ -12,6 +12,8 @@ import {
   type ImmunefiProgramAsset,
   type SealedScopeInventory,
 } from '../context/scope-detector.js';
+import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
+import { combineAbortSignals, isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
 import { acquiredCodeDir } from '../runtime/paths.js';
 import { getExplorerOriginCandidates } from './explorer-host-aliases.js';
 
@@ -184,6 +186,7 @@ async function mapWithConcurrency<T, R>(
   values: T[],
   concurrency: number,
   mapper: (value: T, index: number) => Promise<R>,
+  signal?: AbortSignal,
 ): Promise<R[]> {
   if (values.length === 0) return [];
 
@@ -192,36 +195,42 @@ async function mapWithConcurrency<T, R>(
 
   const workers = Array.from({ length: Math.min(concurrency, values.length) }, async () => {
     while (true) {
+      throwIfAuditCancelled(signal);
       const index = cursor++;
       if (index >= values.length) break;
       results[index] = await mapper(values[index], index);
     }
   });
 
-  await Promise.all(workers);
+  const settledWorkers = await Promise.allSettled(workers);
+  throwIfAuditCancelled(signal);
+  const rejectedWorker = settledWorkers.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (rejectedWorker) throw rejectedWorker.reason;
   return results;
 }
 
-async function fetchWithTimeout(url: string): Promise<Response> {
+async function fetchWithTimeout(url: string, signal?: AbortSignal): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), EXPLORER_FETCH_TIMEOUT_MS);
   try {
-    return await fetch(url, { signal: controller.signal });
+    return await fetch(url, {
+      signal: combineAbortSignals(controller.signal, signal, getAuditRuntimeState()?.signal),
+    });
   } finally {
     clearTimeout(timeout);
   }
 }
 
-async function fetchJson(url: string): Promise<unknown> {
-  const response = await fetchWithTimeout(url);
+async function fetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
+  const response = await fetchWithTimeout(url, signal);
   if (!response.ok) {
     throw new Error(`HTTP ${response.status} from ${url}`);
   }
   return response.json();
 }
 
-async function fetchText(url: string): Promise<string> {
-  const response = await fetchWithTimeout(url);
+async function fetchText(url: string, signal?: AbortSignal): Promise<string> {
+  const response = await fetchWithTimeout(url, signal);
   if (!response.ok) {
     throw new Error(`HTTP ${response.status} from ${url}`);
   }
@@ -393,12 +402,13 @@ async function fetchEtherscanLikeBundle(
   origin: string,
   address: string,
   visited = new Set<string>(),
+  signal?: AbortSignal,
 ): Promise<ExplorerSourceBundle | null> {
   const normalizedAddress = normalizeAddress(address);
   if (visited.has(normalizedAddress)) return null;
   visited.add(normalizedAddress);
   const url = `${origin}/api?module=contract&action=getsourcecode&address=${address}`;
-  const payload = await fetchJson(url) as {
+  const payload = await fetchJson(url, signal) as {
     result?: Array<Record<string, unknown>>;
     status?: string;
   };
@@ -413,7 +423,7 @@ async function fetchEtherscanLikeBundle(
   if (!sourceCode.trim() && !implementationAddress) return null;
 
   if (proxy && implementationAddress && normalizeAddress(implementationAddress) !== normalizeAddress(address)) {
-    const implementationBundle = await fetchEtherscanLikeBundle(origin, implementationAddress, visited);
+    const implementationBundle = await fetchEtherscanLikeBundle(origin, implementationAddress, visited, signal);
     if (implementationBundle && bundleProvidesImplementationLogic(implementationBundle)) {
       return {
         ...implementationBundle,
@@ -445,12 +455,13 @@ async function fetchBlockscoutBundle(
   origin: string,
   address: string,
   visited = new Set<string>(),
+  signal?: AbortSignal,
 ): Promise<ExplorerSourceBundle | null> {
   const normalizedAddress = normalizeAddress(address);
   if (visited.has(normalizedAddress)) return null;
   visited.add(normalizedAddress);
   const url = `${origin}/api/v2/smart-contracts/${address}`;
-  const payload = await fetchJson(url) as Record<string, unknown>;
+  const payload = await fetchJson(url, signal) as Record<string, unknown>;
   const files = parseBlockscoutSourceCode(payload);
   const implementationAddress = typeof payload.implementation_address === 'string'
     ? payload.implementation_address
@@ -466,7 +477,7 @@ async function fetchBlockscoutBundle(
   const isProxy = Boolean(payload.is_proxy) || Boolean(implementationAddress);
 
   if (isProxy && implementationAddress && normalizeAddress(implementationAddress) !== normalizeAddress(address)) {
-    const implementationBundle = await fetchBlockscoutBundle(origin, implementationAddress, visited);
+    const implementationBundle = await fetchBlockscoutBundle(origin, implementationAddress, visited, signal);
     if (implementationBundle && bundleProvidesImplementationLogic(implementationBundle)) {
       return {
         ...implementationBundle,
@@ -496,12 +507,13 @@ async function fetchExplorerHtmlBundle(
   pageOrigin: string,
   address: string,
   visited = new Set<string>(),
+  signal?: AbortSignal,
 ): Promise<ExplorerSourceBundle | null> {
   const normalizedAddress = normalizeAddress(address);
   if (visited.has(normalizedAddress)) return null;
   visited.add(normalizedAddress);
 
-  const html = await fetchText(`${pageOrigin}/address/${address}#code`);
+  const html = await fetchText(`${pageOrigin}/address/${address}#code`, signal);
   const implementationAddress = extractImplementationAddressFromHtml(html);
   const similarMatchAddress = extractSimilarMatchAddressFromHtml(html);
   const normalizedImplementationAddress = implementationAddress
@@ -511,7 +523,7 @@ async function fetchExplorerHtmlBundle(
     && normalizedImplementationAddress !== normalizedAddress;
 
   if (isProxy && implementationAddress) {
-    const implementationBundle = await fetchExplorerHtmlBundle(pageOrigin, implementationAddress, visited);
+    const implementationBundle = await fetchExplorerHtmlBundle(pageOrigin, implementationAddress, visited, signal);
     if (implementationBundle && bundleProvidesImplementationLogic(implementationBundle)) {
       return {
         ...implementationBundle,
@@ -528,7 +540,7 @@ async function fetchExplorerHtmlBundle(
     : [];
 
   if (files.length === 0 && similarMatchAddress && normalizeAddress(similarMatchAddress) !== normalizedAddress) {
-    const similarBundle = await fetchExplorerHtmlBundle(pageOrigin, similarMatchAddress, visited);
+    const similarBundle = await fetchExplorerHtmlBundle(pageOrigin, similarMatchAddress, visited, signal);
     if (similarBundle) {
       if (!bundleProvidesImplementationLogic(similarBundle)) {
         return null;
@@ -559,7 +571,7 @@ async function fetchExplorerHtmlBundle(
   };
 }
 
-async function fetchVerifiedExplorerBundle(asset: ImmunefiProgramAsset): Promise<ExplorerSourceBundle | null> {
+async function fetchVerifiedExplorerBundle(asset: ImmunefiProgramAsset, signal?: AbortSignal): Promise<ExplorerSourceBundle | null> {
   if (!asset.url) return null;
   const parsed = parseExplorerAddress(asset.url);
   if (!parsed) return null;
@@ -567,16 +579,20 @@ async function fetchVerifiedExplorerBundle(asset: ImmunefiProgramAsset): Promise
   for (const candidate of getExplorerOriginCandidates(parsed.origin)) {
     const apiOrigin = candidate.apiOrigin ?? candidate.pageOrigin;
     const attempts = [
-      () => fetchEtherscanLikeBundle(apiOrigin, parsed.address),
-      () => fetchBlockscoutBundle(apiOrigin, parsed.address),
-      () => fetchExplorerHtmlBundle(candidate.pageOrigin, parsed.address),
+      () => fetchEtherscanLikeBundle(apiOrigin, parsed.address, new Set(), signal),
+      () => fetchBlockscoutBundle(apiOrigin, parsed.address, new Set(), signal),
+      () => fetchExplorerHtmlBundle(candidate.pageOrigin, parsed.address, new Set(), signal),
     ];
 
     for (const attempt of attempts) {
       try {
         const result = await attempt();
         if (result && bundleProvidesImplementationLogic(result)) return result;
-      } catch {
+      } catch (error) {
+        if (isAuditCancellation(error, signal)) {
+          throwIfAuditCancelled(signal);
+          throw error;
+        }
         // Try the next backend.
       }
     }
@@ -762,11 +778,12 @@ export async function prepareImmunefiCodebase(
   auditId: string,
   logger?: (message: string) => void,
   localInspection?: SealedScopeInventory,
+  signal?: AbortSignal,
 ): Promise<ImmunefiAcquisitionResult> {
   if (!localInspection) {
     throw new Error('Immunefi acquisition requires a sealed local target inventory and bounded reader');
   }
-  const assets = (await fetchImmunefiAssets(immunefiUrl))
+  const assets = (await fetchImmunefiAssets(immunefiUrl, signal))
     .filter((asset) => !isLikelyNonCodeImmunefiAsset(asset));
   const contractNames = unique(assets.flatMap((asset) => asset.contractNames));
   const locallyResolved: ImmunefiResolvedAsset[] = [];
@@ -775,6 +792,7 @@ export async function prepareImmunefiCodebase(
   const localMatchedFiles: string[] = [];
 
   for (const asset of assets) {
+    throwIfAuditCancelled(signal);
     const localResolution = await resolveAssetLocally(asset, repoPath, localInspection);
     if (localResolution.matchedFiles.length > 0) {
       localMatchedFiles.push(...localResolution.matchedFiles);
@@ -847,7 +865,7 @@ export async function prepareImmunefiCodebase(
     unresolvedAssets.map((asset, index) => ({ asset, unresolved: unresolved[index] })),
     REMOTE_ACQUISITION_CONCURRENCY,
     async ({ asset, unresolved: item }) => {
-      const bundle = await fetchVerifiedExplorerBundle(asset);
+      const bundle = await fetchVerifiedExplorerBundle(asset, signal);
       if (!bundle) {
         return {
           unresolved: {
@@ -880,6 +898,7 @@ export async function prepareImmunefiCodebase(
         scopeFiles: files.filter((path) => path.endsWith('.sol') || path.endsWith('.vy') || path.endsWith('.rs')),
       };
     },
+    signal,
   );
 
   const remotelyResolved = remoteOutcomes

@@ -203,6 +203,24 @@ function hashEnvironment(env: NodeJS.ProcessEnv): string {
   return hash.digest('hex');
 }
 
+/** Create only validated Foundry-owned directories beneath a fresh build root. */
+export async function materializeFoundryWritableDirectories(
+  env: NodeJS.ProcessEnv,
+  buildRoot: string,
+): Promise<string[]> {
+  const directories = [
+    env.FOUNDRY_OUT,
+    env.FOUNDRY_CACHE_PATH,
+    env.FOUNDRY_BUILD_INFO_PATH,
+  ].filter((value): value is string => Boolean(value) && containedBy(value!, buildRoot));
+  const unique = [...new Set(directories)].sort((left, right) => left.length - right.length);
+  for (const directory of unique) {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await chmod(directory, 0o700);
+  }
+  return unique;
+}
+
 function hashInvocation(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
@@ -446,6 +464,11 @@ export async function createMacTargetSandboxBackend(
             env[name] = value;
           }
         }
+        // Writable roots must be empty at admission, but Foundry/Crytic Compile
+        // expects its configured output directories to exist before parsing
+        // build-info. Materialize only the already-validated build-root paths,
+        // after the freshness check and before the child process starts.
+        await materializeFoundryWritableDirectories(env, buildRoot);
         if (request.env?.FOUNDRY_OFFLINE === 'true') env.FOUNDRY_OFFLINE = 'true';
         if (request.env?.FOUNDRY_AUTO_DETECT_SOLC === 'false') env.FOUNDRY_AUTO_DETECT_SOLC = 'false';
         if (request.runner === 'cargo') {

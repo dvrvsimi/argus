@@ -6,6 +6,8 @@ import { ProtocolEntrySchema } from '../../src/context/protocol-schema.js';
 import {
   buildProtocolContextCatalog,
   projectProtocolContext,
+  scopeProtocolContextCatalog,
+  scopeProtocolMatchForProvider,
 } from '../../src/context/protocol-context-router.js';
 
 const ARC_CHECK_IDS = Array.from(
@@ -91,7 +93,10 @@ describe('Arc child profile integration context', () => {
 
   it('binds every Arcorapay executable probe to the sealed harness test path', async () => {
     const entry = (await loadProtocols()).find(({ id }) => id === 'arcorapay')!;
-    expect(entry.executableProbes).toHaveLength(2);
+    expect(entry.executableProbes).toHaveLength(3);
+    expect(entry.executableProbes?.map(({ expectedTests }) => expectedTests?.[0])).toContain(
+      'test_Profile_ExactFloorAppliesClaimFee',
+    );
     for (const probe of entry.executableProbes ?? []) {
       const matchPath = probe.command.indexOf('--match-path');
       const matchTest = probe.command.indexOf('--match-test');
@@ -102,13 +107,41 @@ describe('Arc child profile integration context', () => {
     }
   });
 
+  it('keeps off-chain Arcorapay profile units out of a contract-only provider scope', async () => {
+    const entry = (await loadProtocols()).find(({ id }) => id === 'arcorapay')!;
+    const allowed = ['packages/contracts/src/ArcFXGateway.sol'];
+    const scopedMatch = scopeProtocolMatchForProvider(asMatch(entry), allowed);
+    const scopedCatalog = scopeProtocolContextCatalog(buildProtocolContextCatalog(asMatch(entry)), allowed);
+
+    expect(scopedMatch.entry.aggressiveSearchAreas?.every((area) => allowed.includes(area.file))).toBe(true);
+    expect(scopedMatch.entry.specificChecks).not.toContainEqual(expect.objectContaining({
+      surface: 'webhook-delivery',
+    }));
+    expect(scopedMatch.entry.specificChecks).toContainEqual(expect.objectContaining({
+      surface: 'invoice-lifecycle',
+    }));
+    expect(scopedMatch.entry.knownIssueClaims).toEqual([]);
+    expect(scopedCatalog.catalog.units.filter((unit) =>
+      unit.kind === 'known-issue-claim' && unit.consumer === 'provider'
+    )).toEqual([]);
+    expect(scopedCatalog.alignment.excludedFromProvider).toBeGreaterThan(0);
+    expect(scopedCatalog.catalog.units.filter((unit) =>
+      unit.consumer === 'provider' && unit.files.length > 0
+    ).every((unit) => unit.files.some((file) => allowed.includes(file)))).toBe(true);
+  });
+
   it('routes assigned integration checks without making global profile material mandatory', async () => {
     const entry = (await loadProtocols()).find(({ id }) => id === 'synarc')!;
     const catalog = buildProtocolContextCatalog(asMatch(entry));
+    const assignedChecks = catalog.units.filter((unit) =>
+      unit.kind === 'specific-check' && unit.hunters.includes('access-control')
+    );
     const ordinary = projectProtocolContext(catalog, {
       phase: 'hunter',
       hunter: 'access-control',
       round: 1,
+      batchFiles: assignedChecks.flatMap((unit) => unit.files),
+      checkIds: assignedChecks.flatMap((unit) => unit.claimIds),
     });
     const synthesis = projectProtocolContext(catalog, {
       phase: 'meta',
@@ -131,7 +164,7 @@ describe('Arc child profile integration context', () => {
     expect(ordinarySelections).not.toContain('specific-check:ARC-DOWN-011');
     expect(ordinarySelections).not.toContain('specific-check:SYNARC-TRUST-006');
     expect(ordinary.manifest.selected.filter(({ reason }) => reason === 'mandatory-core').map(({ unitId }) => unitId))
-      .toEqual(['core:protocol']);
+      .toEqual(['core:protocol', 'core:high-leverage-invariants']);
     expect(ordinarySelections.some((unitId) => unitId.startsWith('invariant:'))).toBe(false);
     expect(synthesisSelections.some((unitId) => unitId.startsWith('invariant:'))).toBe(true);
     expect(synthesis.manifest.selected.find(({ unitId }) => unitId.startsWith('invariant:'))?.reason)
@@ -141,15 +174,25 @@ describe('Arc child profile integration context', () => {
   it('routes child trust-break checks only to their assigned lanes', async () => {
     const entry = (await loadProtocols()).find(({ id }) => id === 'arcorapay')!;
     const catalog = buildProtocolContextCatalog(asMatch(entry));
+    const accessChecks = catalog.units.filter((unit) =>
+      unit.kind === 'specific-check' && unit.hunters.includes('access-control')
+    );
+    const adversarialChecks = catalog.units.filter((unit) =>
+      unit.kind === 'specific-check' && unit.hunters.includes('adversarial')
+    );
     const accessSelections = projectProtocolContext(catalog, {
       phase: 'hunter',
       hunter: 'access-control',
       round: 1,
+      batchFiles: accessChecks.flatMap((unit) => unit.files),
+      checkIds: accessChecks.flatMap((unit) => unit.claimIds),
     }).manifest.selected.map(({ unitId }) => unitId);
     const adversarialSelections = projectProtocolContext(catalog, {
       phase: 'hunter',
       hunter: 'adversarial',
       round: 1,
+      batchFiles: adversarialChecks.flatMap((unit) => unit.files),
+      checkIds: adversarialChecks.flatMap((unit) => unit.claimIds),
     }).manifest.selected.map(({ unitId }) => unitId);
 
     expect(accessSelections).toEqual(expect.arrayContaining([
@@ -186,6 +229,8 @@ describe('Arc child profile integration context', () => {
             phase: hunter === 'chain-hunter' ? 'meta' : 'hunter',
             hunter,
             round: 1,
+            batchFiles: check.targetFiles ?? [],
+            checkIds: check.id ? [check.id] : [],
           }).manifest.selected.map(({ unitId }) => unitId);
           expect(selected, `${check.id} was not routed to ${hunter}`)
             .toContain(`specific-check:${check.id}`);

@@ -1059,6 +1059,8 @@ export interface MemoryPolicy {
 export interface AuditContext {
   /** Unique ID for this audit run. */
   auditId: string;
+  /** Audit-wide cancellation signal; never serialized. */
+  signal?: AbortSignal;
   /** Target directory being audited. */
   targetDir: string;
   /** Absolute path to the repo root (for cwd-based tool access). */
@@ -1067,12 +1069,18 @@ export interface AuditContext {
   files: Array<{ path: string; content: string; chars: number }>;
   /** Non-runtime evidence files: tests, configs, docs, ABIs, deployment scripts, and operational playbooks. */
   evidenceFiles?: Array<{ path: string; content: string; chars: number; evidenceClass?: EvidenceClass }>;
+  /** Content-free broker/materialization blockers for exact cited source paths. */
+  sourceReadFailures?: ReadonlyMap<string, string>;
   /** Concatenated source code (kept for backward compat / report gen). */
   sourceCode: string;
   /** Recon profile. */
   profile: CodebaseProfile;
   /** Full protocol match from knowledge base; projected mode routes a typed catalog derived from it. */
   protocolMatch: import('../context/protocol-context.js').ProtocolMatch | null;
+  /** Loaded files admitted by an explicit scope for provider-facing profile filtering. */
+  protocolScopeFiles?: string[];
+  /** Content-free accounting for file-bound profile units excluded from provider prompts. */
+  protocolContextScope?: import('../context/protocol-context-router.js').ProtocolContextScopeAlignment;
   /**
    * Audit-scoped protocol projection state. This is current-run orchestration
    * state only; it is never persisted as memory or injected wholesale.
@@ -1174,4 +1182,6 @@ export interface AuditContext {
   slotGraphContext?: import('../static-analysis/slot-graph-types.js').SlotGraphContext;
   /** Whether the slot-graph pre-flight produced a usable artifact. */
   slotGraphAvailable?: boolean;
+  /** Content-free terminal reason when an attempted slot-graph extraction failed. */
+  slotGraphFailureReason?: string;
 }

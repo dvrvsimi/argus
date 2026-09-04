@@ -169,6 +169,8 @@ export interface PriorFinding {
   file: string;
   function?: string;
   description: string;
+  /** Root-cause/variant-aware identity retained across hunt rounds. */
+  identityKey?: string;
   /** How many independent hunters reported this same issue. */
   corroborationCount?: number;
 }

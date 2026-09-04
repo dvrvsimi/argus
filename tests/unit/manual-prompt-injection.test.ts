@@ -92,4 +92,36 @@ describe('manual prompt injection', () => {
     expect(packet.promptPath).toMatch(/src\/prompts\/validator\.md$/u);
     expect(packet.promptManifest.components['declared:research_context']).toBeDefined();
   });
+
+  it('keeps source/profile context in the stable prefix and checkpoint state in the variable tail', async () => {
+    const profile = component({
+      kind: 'protocol-profile',
+      name: 'protocol_profile',
+      bindingId: 'b'.repeat(64),
+      content: 'SYNTHETIC_PROFILE',
+      contentSha256: createHash('sha256').update('SYNTHETIC_PROFILE').digest('hex'),
+      bytes: Buffer.byteLength('SYNTHETIC_PROFILE'),
+    });
+    const checkpoint = component({
+      kind: 'review-checkpoint',
+      name: 'review_checkpoint',
+      bindingId: 'c'.repeat(64),
+      content: 'SYNTHETIC_CHECKPOINT',
+      contentSha256: createHash('sha256').update('SYNTHETIC_CHECKPOINT').digest('hex'),
+      bytes: Buffer.byteLength('SYNTHETIC_CHECKPOINT'),
+    });
+    const packet = await buildManualPromptPacket({
+      auditId,
+      sourceBundleIdentity,
+      role: { kind: 'validator' },
+      components: [checkpoint, component(), profile],
+    });
+    expect(packet.cacheableUserPrefix).toContain('SYNTHETIC_PROFILE');
+    expect(packet.cacheableUserPrefix).toContain('SYNTHETIC_CURRENT_RUN_SOURCE');
+    expect(packet.cacheableUserPrefix).not.toContain('SYNTHETIC_CHECKPOINT');
+    expect(packet.variableTail).toContain('SYNTHETIC_CHECKPOINT');
+    expect(packet.variableTail).not.toContain('SYNTHETIC_CURRENT_RUN_SOURCE');
+    expect(packet.cacheableUserPrefix.indexOf('SYNTHETIC_PROFILE'))
+      .toBeLessThan(packet.cacheableUserPrefix.indexOf('SYNTHETIC_CURRENT_RUN_SOURCE'));
+  });
 });

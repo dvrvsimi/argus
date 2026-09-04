@@ -1,0 +1,760 @@
+{
+  "id": "ripio-wfiat",
+  "displayName": "Ripio wFIAT / LATAM Stables",
+  "type": "stablecoin",
+  "fingerprint": {
+    "deps": [
+      "openzeppelin-contracts",
+      "openzeppelin-contracts-upgradeable"
+    ],
+    "dirs": [
+      "src",
+      "script/create2"
+    ],
+    "symbols": [
+      "LatamStable",
+      "LimitedMinter",
+      "LimitedMinterBridge",
+      "BridgeDeposit",
+      "depositForBridge",
+      "fulfillBridgeMint",
+      "mintedPerDay",
+      "bridgeFulfilled"
+    ],
+    "testKeywords": [
+      "LatamStableTest",
+      "LimitedMinterTest",
+      "LimitedMinterBridgeTest",
+      "BridgeDepositTest"
+    ],
+    "symbolGroups": [
+      ["LatamStable", "MINTER_ROLE", "UPGRADER_ROLE", "_authorizeUpgrade"],
+      ["LimitedMinter", "mintedPerDay", "registerToken", "updateDailyMintLimit"],
+      ["BridgeDeposit", "LimitedMinterBridge", "depositForBridge", "fulfillBridgeMint"]
+    ],
+    "testKeywordGroups": [
+      ["mintedPerDay", "dailyMintLimit", "registerToken"],
+      ["bridgeFulfilled", "sourceDepositId", "destinationChainId"]
+    ]
+  },
+  "trustModel": "Externally owned or multisig accounts holding DEFAULT_ADMIN_ROLE, PAUSER_ROLE, UPGRADER_ROLE, the minter-controller MINTER_ROLE, FEE_MANAGER_ROLE, or BRIDGE_OPERATOR_ROLE are privileged. A LatamStable token's own DEFAULT_ADMIN_ROLE holder is also trusted to register that token and change its local minter configuration. Intended policy choices by those roles are trusted, but ordinary users must not acquire or bypass them and every privileged transition must preserve the declared role graph, replay protection, token identity, amount conservation, and mint ceilings. The off-chain bridge operator is trusted to authenticate source-chain events; on-chain contracts remain responsible for one-time fulfillment, configured-token enforcement, and limited-minter controls. External registered tokens are trusted dependencies only to the extent explicitly configured, and their actual behavior must be checked rather than assumed from an interface. USDar's separate compliance-enabled implementation is not part of this pinned source profile and must be reviewed as a separately bound target.",
+  "notABug": [
+    "UTC calendar-day mint buckets are an accepted policy choice unless timestamp tolerance creates a concrete bypass beyond normal validator-controlled variance.",
+    "Preserving mintedPerDay across token unregister and re-register is intentional and must not be reported as stale state; a reset that increases current-day capacity is the security-relevant opposite case.",
+    "LimitedMinter uses a per-token destination selected and mutable by that token's external admin, while LimitedMinterBridge permits its authorized caller to choose a recipient per mint; those recipient models alone are not findings.",
+    "Authorized administrators may pause, reconfigure, upgrade, rescue, and change limits. Report only an unprivileged path, an authorization mismatch, or a concrete invariant failure caused by an otherwise permitted transition.",
+    "The bridge relies on an off-chain operator to validate source events. Do not report that trust assumption alone; test the on-chain binding and replay controls that constrain operator actions and operational mistakes."
+  ],
+  "invariants": [
+    "Only the intended role holder can mint, pause, configure tokens or routes, fulfill bridge mints, rescue assets, or authorize a token implementation upgrade.",
+    "Every mint through a limited minter is charged to the correct token and UTC-day bucket before the external mint call and cannot exceed that token's configured limit.",
+    "Unregistering and re-registering a token cannot restore capacity already consumed in the current UTC day.",
+    "All independently deployed mint controllers and direct MINTER_ROLE holders remain within the protocol's aggregate issuance policy; a per-controller limit must not be mistaken for a global supply limit.",
+    "For a bridge deposit, the amount burned after any fixed fee is the only amount eligible for destination minting for that source event.",
+    "A bridge fulfillment is unique in the full source domain and cannot be replayed, collided, or rebound across source chain, source transaction, source deposit identifier, token, recipient, or amount.",
+    "Outbound route configuration and inbound token registration cannot silently disagree about token identity or destination support.",
+    "Fee transfer, burn, bridge counters, and emitted amounts remain atomic and reconcile with actual token movement.",
+    "Pause semantics stop the intended value-moving surface without creating an unauthorized recovery path or an irrecoverable accounting split.",
+    "Every proxy bound to the pinned LatamStable implementation is initialized exactly once, preserves storage compatibility across upgrades, and separates administrative, pausing, minting, and upgrade authority as deployed.",
+    "The cross-contract role graph is complete: a bridge operator reaches only BridgeDeposit fulfillment, BridgeDeposit reaches only the configured LimitedMinterBridge, and that minter reaches only registered tokens for which it holds MINTER_ROLE.",
+    "Configuration and accounting for one token cannot consume, reset, fulfill, rescue, or inflate another token's balances or capacity.",
+    "A deployment/source conclusion is valid only for the exact chain, address, proxy implementation, and pinned source identity that were bound."
+  ],
+  "historicalExploitClasses": [
+    "Uninitialized or reinitialized upgradeable stablecoin proxies",
+    "Role-graph gaps that expose token minting through an intermediate controller",
+    "Fragmented per-minter ceilings that exceed an intended global issuance cap",
+    "Cross-chain replay caused by incomplete message-domain separation",
+    "Event or route misbinding across token, recipient, amount, and destination chain",
+    "Fee-on-transfer, rebasing, blocklist, or non-standard token behavior breaking nominal accounting",
+    "Configuration migration that leaves stale roles or a split between active and recorded components",
+    "Pause or rescue paths that bypass normal conservation accounting"
+  ],
+  "auditorHeuristics": [
+    "Construct the deployed role graph across LatamStable, LimitedMinter, LimitedMinterBridge, and BridgeDeposit; do not stop at modifiers in one contract.",
+    "Treat each daily limit as local until deployment evidence proves there is only one active mint controller and no direct MINTER_ROLE holder.",
+    "Trace sourceChainId, sourceTxHash, sourceDepositId, token, recipient, gross amount, fee, and net amount from deposit through fulfillment and emitted evidence.",
+    "Test administrative transitions in both orders: configure before granting token roles, and grant roles before replacing or unregistering a component.",
+    "Compare actual balance deltas with nominal amounts wherever a registered external token is transferred or burned.",
+    "Bind proxy assets to their current implementation before applying repository conclusions; do not inject USDar-specific compliance behavior into this profile because USDar is not byte-identical to the pinned LatamStable source.",
+    "Use the repository's model-generated audit only as a claim index. Re-derive every premise from pinned source and reject claims contradicted by code.",
+    "Distinguish intended off-chain source authentication from missing on-chain replay or domain controls."
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "src/LatamStable.sol",
+      "functions": ["initialize", "mint", "pause", "unpause", "_authorizeUpgrade", "_update"],
+      "vulnerabilities": ["initializer takeover", "upgrade authorization bypass", "role-admin drift", "pause bypass", "mint authority expansion", "storage incompatibility"],
+      "searchPatterns": ["initializer", "onlyRole", "_grantRole", "_authorizeUpgrade", "whenNotPaused"],
+      "surface": "token-lifecycle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/LimitedMinter.sol",
+      "functions": ["registerToken", "unregisterToken", "updateDailyMintLimit", "updateMintDestination", "mint", "mintedToday", "pause", "unpause"],
+      "vulnerabilities": ["cap reset", "day-boundary bypass", "token interface mismatch", "configured-destination misconfiguration", "role-graph gap", "cross-token accounting collision"],
+      "searchPatterns": ["mintedPerDay", "block.timestamp / 1 days", "hasRole", "token.mint"],
+      "surface": "mint-policy",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/LimitedMinterBridge.sol",
+      "functions": ["registerToken", "unregisterToken", "updateDailyMintLimit", "mintTo", "mintedToday", "pause", "unpause"],
+      "vulnerabilities": ["recipient substitution", "cap fragmentation", "token interface mismatch", "role-graph gap", "configuration migration drift"],
+      "searchPatterns": ["mintTo", "mintedPerDay", "MINTER_ROLE", "token.mint"],
+      "surface": "bridge-fulfillment",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/BridgeDeposit.sol",
+      "functions": ["setBridgeRoutes", "updateLimitedMinter", "setFeeCollector", "updateRouteFee", "depositForBridge", "fulfillBridgeMint", "rescueTokens", "remainingMintCapacity", "getBridgeStats", "pause", "unpause"],
+      "vulnerabilities": ["cross-chain replay", "message-domain collision", "token or amount misbinding", "nominal balance accounting", "route/registry mismatch", "fee conservation failure", "minter replacement drift", "rescue accounting bypass"],
+      "searchPatterns": ["sourceChainId", "sourceTxHash", "sourceDepositId", "bridgeFulfilled", "burnFrom", "safeTransferFrom", "limitedMinter.mintTo"],
+      "surface": "bridge-deposit",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "Token proxy initialization and upgrade",
+      "path": "proxy deployment -> initialize -> role grants -> _authorizeUpgrade -> new implementation",
+      "check": "Bind initializer state and current implementation, then verify role separation, one-time initialization, storage compatibility, and pause behavior across upgrade.",
+      "surface": "token-lifecycle",
+      "targetFiles": ["src/LatamStable.sol"]
+    },
+    {
+      "name": "Configured-recipient limited mint",
+      "path": "token admin registration -> token MINTER_ROLE grant -> local MINTER_ROLE caller -> LimitedMinter.mint -> LatamStable.mint",
+      "check": "Verify both role layers, token identity, destination, day bucket, limit update ordering, and aggregate issuance across other controllers.",
+      "surface": "mint-policy",
+      "targetFiles": ["src/LimitedMinter.sol", "src/LatamStable.sol"]
+    },
+    {
+      "name": "Bridge deposit and burn",
+      "path": "route/fee configuration -> user allowance -> depositForBridge -> fee transfer -> burnFrom -> BridgeDepositInitiated",
+      "check": "Reconcile actual token movement, gross/fee/net values, route identity, deposit identifier, counters, and atomic rollback under non-standard token behavior.",
+      "surface": "bridge-deposit",
+      "targetFiles": ["src/BridgeDeposit.sol", "src/LatamStable.sol"]
+    },
+    {
+      "name": "Destination bridge fulfillment",
+      "path": "authenticated source event -> fulfillBridgeMint -> replay mark -> LimitedMinterBridge.mintTo -> token mint -> BridgeMintFulfilled",
+      "check": "Verify full source-domain uniqueness, exact token/recipient/amount binding, state-before-call behavior, configured minter identity, role wiring, and daily capacity.",
+      "surface": "bridge-fulfillment",
+      "targetFiles": ["src/BridgeDeposit.sol", "src/LimitedMinterBridge.sol", "src/LatamStable.sol"]
+    },
+    {
+      "name": "Administrative migration and emergency control",
+      "path": "pause -> route/token/minter/fee update -> role migration -> unpause or rescue",
+      "check": "Check both transition orders for stale permissions, split accounting, unintended mint capacity, unsupported routes, and recovery paths that bypass conservation.",
+      "surface": "cross-contract-role-graph",
+      "targetFiles": ["src/BridgeDeposit.sol", "src/LimitedMinter.sol", "src/LimitedMinterBridge.sol", "src/LatamStable.sol"]
+    }
+  ],
+  "criticalBugPatterns": [
+    {
+      "pattern": "A caller reaches LatamStable.mint through an incomplete intermediate role graph",
+      "whyCritical": "Any unbounded or unintended mint path can break the backing and supply integrity of all holders.",
+      "attackerGoal": "Acquire issuance authority or redirect authorized issuance without satisfying every configured role and limit.",
+      "mustTrace": ["external caller", "intermediate role", "token MINTER_ROLE", "configured token", "recipient", "amount"],
+      "invariantsToBreak": ["role-only issuance", "aggregate issuance policy", "per-token isolation"],
+      "skepticalChecks": ["Check DEFAULT_ADMIN_ROLE powers and current grants", "Prove reachability without assuming privileged compromise", "Check all parallel minters"]
+    },
+    {
+      "pattern": "Multiple local daily ceilings are interpreted as one global backing ceiling",
+      "whyCritical": "Independent minters or role holders can each consume their own capacity while total issuance exceeds the intended economic limit.",
+      "attackerGoal": "Exploit controller fragmentation or configuration migration to exceed aggregate authorized issuance.",
+      "mustTrace": ["all MINTER_ROLE holders", "all LimitedMinter instances", "all LimitedMinterBridge instances", "daily limit ownership"],
+      "invariantsToBreak": ["aggregate issuance policy"],
+      "skepticalChecks": ["Separate code-level caps from deployment policy", "Require deployed role evidence before promotion"]
+    },
+    {
+      "pattern": "Bridge fulfillment authenticates an incomplete source-event domain",
+      "whyCritical": "A replay or collision can create destination supply without a unique corresponding source burn.",
+      "attackerGoal": "Reuse or rebind a legitimate source event across chains, deposits, tokens, recipients, or amounts.",
+      "mustTrace": ["sourceChainId", "sourceTxHash", "sourceDepositId", "token", "recipient", "amount", "bridgeFulfilled"],
+      "invariantsToBreak": ["unique fulfillment", "burn/mint conservation"],
+      "skepticalChecks": ["Distinguish trusted operator misuse from unprivileged replay", "Verify collision resistance of the complete key"]
+    },
+    {
+      "pattern": "Nominal accounting diverges from actual token movement",
+      "whyCritical": "Fees, burns, counters, and destination mints can become undercollateralized or inconsistent for non-standard registered tokens.",
+      "attackerGoal": "Cause the system to record or mint more value than was actually transferred or burned.",
+      "mustTrace": ["balance delta", "fee transfer", "burnFrom", "emitted net amount", "destination mint"],
+      "invariantsToBreak": ["amount conservation", "atomic accounting"],
+      "skepticalChecks": ["Confirm whether only LatamStable implementations can be registered", "Inspect token behavior and authorization"]
+    },
+    {
+      "pattern": "A privileged configuration transition leaves stale roles, routes, or accounting",
+      "whyCritical": "A legitimate migration can unintentionally leave two active mint paths or make deposits irrecoverable.",
+      "attackerGoal": "Use stale authorization or inconsistent configuration after an otherwise authorized update.",
+      "mustTrace": ["old minter", "new minter", "token registration", "token role grants", "route state", "pause state"],
+      "invariantsToBreak": ["role graph completeness", "route/registry agreement", "recovery safety"],
+      "skepticalChecks": ["Test both update orders", "Do not dismiss ordinary operator error when the contract advertises a safe transition"]
+    }
+  ],
+  "specificChecks": [
+    {
+      "id": "RIPIO-WFIAT-001",
+      "title": "Proxy initialization and implementation binding",
+      "check": "Before applying this source to a scoped proxy, bind chain, address, implementation slot, initializer state, and exact source hash; test reinitialization, direct implementation initialization blockers, zero-address role initialization, and role-admin recovery.",
+      "surfaces": ["token-lifecycle"],
+      "hunters": ["proxy-upgrade", "access-control"],
+      "requiredEvidence": ["current proxy implementation identity", "initializer state", "pinned source or verified-source hash"],
+      "falsifiers": ["implementation constructor disables initializers", "proxy initialized exactly once", "asset is bound to a different implementation"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/LatamStable.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-002",
+      "title": "Upgrade authorization and storage safety",
+      "check": "Trace UPGRADER_ROLE administration and UUPS authorization, and compare any candidate implementation's storage/inheritance layout before claiming a safe upgrade.",
+      "surfaces": ["token-lifecycle"],
+      "hunters": ["proxy-upgrade", "access-control", "slot-graph"],
+      "requiredEvidence": ["role admin graph", "UUPS call path", "storage layout comparison"],
+      "falsifiers": ["only the intended upgrader can authorize", "candidate version is storage compatible", "no reachable upgrade path"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/LatamStable.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-003",
+      "title": "End-to-end mint role graph",
+      "check": "Enumerate every direct token MINTER_ROLE holder and every caller role on both minter contracts; identify any bypass, stale grant, or unintended composition.",
+      "surfaces": ["token-lifecycle", "mint-policy", "bridge-fulfillment", "cross-contract-role-graph"],
+      "hunters": ["access-control", "chain-hunter", "adversarial"],
+      "requiredEvidence": ["complete role-holder inventory", "cross-contract call graph", "deployment configuration"],
+      "falsifiers": ["candidate assumes a role not held", "all reachable paths retain both authorization layers", "claimed stale controller is revoked"],
+      "evidenceClass": "config",
+      "targetFiles": ["src/LatamStable.sol", "src/LimitedMinter.sol", "src/LimitedMinterBridge.sol", "src/BridgeDeposit.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-004",
+      "title": "External token registration and interface assumptions",
+      "check": "Verify that registered token identity, AccessControl queries, mint, transfer, burnFrom, pause/blocklist behavior, and return/revert semantics match every assumption made by the minters and bridge.",
+      "surfaces": ["mint-policy", "bridge-deposit", "bridge-fulfillment"],
+      "hunters": ["token-behavior", "access-control", "adversarial"],
+      "requiredEvidence": ["registered-token implementation", "role-query behavior", "token transfer/burn/mint behavior"],
+      "falsifiers": ["only exact bound LatamStable implementations are registrable by policy and deployment", "non-standard behavior cannot reach the path"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/LimitedMinter.sol", "src/LimitedMinterBridge.sol", "src/BridgeDeposit.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-005",
+      "title": "Daily bucket and limit arithmetic",
+      "check": "Exercise mint capacity at zero, exact limit, limit changes, adjacent UTC-day buckets, and realistic timestamp variance; prove checked arithmetic and state-before-call behavior.",
+      "surfaces": ["mint-policy", "bridge-fulfillment"],
+      "hunters": ["accounting-invariants", "precision-boundaries"],
+      "requiredEvidence": ["boundary tests", "bucket key derivation", "state update ordering"],
+      "falsifiers": ["behavior is only the documented UTC-day boundary", "candidate requires impossible timestamp control", "revert rolls back the state update"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/LimitedMinter.sol", "src/LimitedMinterBridge.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-006",
+      "title": "Unregister and re-register capacity persistence",
+      "check": "Verify unregister/re-register and limit-update sequences cannot reset or misattribute mintedPerDay for the current token and day.",
+      "surfaces": ["mint-policy", "bridge-fulfillment"],
+      "hunters": ["accounting-invariants", "access-control"],
+      "requiredEvidence": ["state-transition test", "mapping key identity", "registration lifecycle"],
+      "falsifiers": ["mintedPerDay persists and remains keyed by the same token", "no capacity increase occurs"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/LimitedMinter.sol", "src/LimitedMinterBridge.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-007",
+      "title": "Aggregate issuance across controllers",
+      "check": "Determine whether multiple limited minters, bridge minters, or direct MINTER_ROLE holders can cumulatively exceed a documented or backing-derived global issuance policy.",
+      "surfaces": ["mint-policy", "bridge-fulfillment", "cross-contract-role-graph"],
+      "hunters": ["accounting-invariants", "chain-hunter", "access-control"],
+      "requiredEvidence": ["deployed controller inventory", "role grants", "explicit aggregate issuance policy or backing constraint"],
+      "falsifiers": ["no global limit is claimed and each controller is intentionally independent", "only one active controller exists", "aggregate limit enforced elsewhere with bound evidence"],
+      "evidenceClass": "config",
+      "targetFiles": ["src/LatamStable.sol", "src/LimitedMinter.sol", "src/LimitedMinterBridge.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-008",
+      "title": "Bridge source-event authentication boundary",
+      "check": "Separate the trusted operator's source verification from the on-chain evidence accepted by fulfillBridgeMint; identify any unprivileged way to supply, reuse, or alter that evidence.",
+      "surfaces": ["bridge-fulfillment"],
+      "hunters": ["access-control", "adversarial", "chain-hunter"],
+      "requiredEvidence": ["operator role reachability", "event-to-call field mapping", "off-chain verifier or documented boundary"],
+      "falsifiers": ["claim requires trusted operator fabrication only", "source event and destination call are fully bound by an authenticated system"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/BridgeDeposit.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-009",
+      "title": "Replay-key domain separation",
+      "check": "Test the tuple sourceChainId/sourceTxHash/sourceDepositId for collision, ambiguous encoding, zero-value handling, cross-token reuse, and replay across configured routes.",
+      "surfaces": ["bridge-fulfillment"],
+      "hunters": ["adversarial", "chain-hunter", "accounting-invariants"],
+      "requiredEvidence": ["replay-state key derivation", "duplicate fulfillment test", "source identifier semantics"],
+      "falsifiers": ["full tuple is collision-resistant for the source system", "replay state is marked before external calls and rolls back atomically"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/BridgeDeposit.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-010",
+      "title": "Burn, fee, and destination-mint conservation",
+      "check": "Prove gross deposit equals fixed fee plus actual burned net amount and that only that net amount can be minted at the destination for the unique source event.",
+      "surfaces": ["bridge-deposit", "bridge-fulfillment"],
+      "hunters": ["accounting-invariants", "precision-boundaries", "chain-hunter"],
+      "requiredEvidence": ["balance and supply deltas", "emitted gross/fee/net values", "destination mint amount"],
+      "falsifiers": ["token semantics guarantee exact transfer and burn", "all values reconcile under executable assertions", "candidate compares incompatible units"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/BridgeDeposit.sol", "src/LimitedMinterBridge.sol", "src/LatamStable.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-011",
+      "title": "Non-standard token amount semantics",
+      "check": "Check fee-on-transfer, rebasing, blocklisted, paused, callback-capable, false-return, and burnFrom variants against nominal bridge counters and event values.",
+      "surfaces": ["bridge-deposit", "mint-policy"],
+      "hunters": ["token-behavior", "reentrancy", "accounting-invariants"],
+      "requiredEvidence": ["reachable token type", "actual balance/supply deltas", "atomic rollback behavior"],
+      "falsifiers": ["deployment and policy restrict the route to exact-behavior LatamStable", "non-standard mock is not reachable", "SafeERC20 or token implementation enforces the premise"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/BridgeDeposit.sol", "src/LimitedMinter.sol", "src/LimitedMinterBridge.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-012",
+      "title": "Outbound route and inbound registry consistency",
+      "check": "Compare setBridgeRoutes state with destination token registration and role grants so a user cannot burn into an unsupported or mismatched destination path.",
+      "surfaces": ["bridge-deposit", "bridge-fulfillment", "cross-contract-role-graph"],
+      "hunters": ["chain-hunter", "access-control", "adversarial"],
+      "requiredEvidence": ["source route configuration", "destination registry configuration", "token and chain identity mapping"],
+      "falsifiers": ["operator performs an atomic or independently verified configuration protocol", "route cannot accept a deposit before destination readiness"],
+      "evidenceClass": "config",
+      "targetFiles": ["src/BridgeDeposit.sol", "src/LimitedMinterBridge.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-013",
+      "title": "Minter replacement and role migration",
+      "check": "Trace updateLimitedMinter and token registration changes for stale old roles, missing new roles, split daily accounting, replay continuity, and deposits accepted during a partial migration.",
+      "surfaces": ["bridge-fulfillment", "cross-contract-role-graph"],
+      "hunters": ["access-control", "chain-hunter", "accounting-invariants"],
+      "requiredEvidence": ["pre/post role graph", "migration order tests", "replay-state continuity"],
+      "falsifiers": ["pause and atomic operational procedure close the transition", "old roles are revoked and new roles granted before use", "no unprivileged impact is reachable"],
+      "evidenceClass": "config",
+      "targetFiles": ["src/BridgeDeposit.sol", "src/LimitedMinterBridge.sol", "src/LatamStable.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-014",
+      "title": "Pause coverage and recovery ordering",
+      "check": "Compare token, minter, bridge deposit, and bridge fulfillment pause gates; test pending work and recovery in every independently paused combination.",
+      "surfaces": ["token-lifecycle", "mint-policy", "bridge-deposit", "bridge-fulfillment"],
+      "hunters": ["access-control", "chain-hunter", "adversarial"],
+      "requiredEvidence": ["pause modifier inventory", "pending-operation tests", "role ownership"],
+      "falsifiers": ["claimed bypass is a separately governed intentional recovery path", "the downstream token pause still blocks value movement", "state remains safely retryable"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/LatamStable.sol", "src/LimitedMinter.sol", "src/LimitedMinterBridge.sol", "src/BridgeDeposit.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-015",
+      "title": "Fee collector and rescue accounting",
+      "check": "Verify setFeeCollector, updateRouteFee, and rescueTokens cannot confuse fee routing, bridge counters, accidental token balances, or any principal unexpectedly retained after a failed or interrupted flow.",
+      "surfaces": ["bridge-deposit", "cross-contract-role-graph"],
+      "hunters": ["accounting-invariants", "access-control", "token-behavior"],
+      "requiredEvidence": ["asset-balance classification", "rescue authorization", "counter reconciliation"],
+      "falsifiers": ["BridgeDeposit retains no user principal after atomic burn", "rescued asset is unrelated surplus", "only trusted admin action is alleged"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/BridgeDeposit.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-016",
+      "title": "CREATE2 address identity and chain configuration drift",
+      "check": "Verify deterministic same-address deployment does not substitute for chain identity: bind bytecode, constructor arguments, roles, routes, minter, and token configuration independently on every scoped chain.",
+      "surfaces": ["cross-contract-role-graph", "bridge-deposit", "bridge-fulfillment"],
+      "hunters": ["proxy-upgrade", "chain-hunter", "access-control"],
+      "requiredEvidence": ["chain-specific code identity", "CREATE2 inputs", "chain-specific configuration"],
+      "falsifiers": ["all compared chains have identical code and intended configuration", "candidate depends only on same textual address without chain confusion"],
+      "evidenceClass": "config",
+      "targetFiles": ["src/BridgeDeposit.sol", "src/LimitedMinterBridge.sol", "src/LimitedMinter.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-017",
+      "title": "Permit, allowance, burnFrom, and pause interactions",
+      "check": "Trace permit or approval consumption, burnFrom authorization, and token/bridge pause ordering so unauthorized balances cannot bridge and every valid failure remains atomic against the pinned LatamStable implementation.",
+      "surfaces": ["token-lifecycle", "bridge-deposit"],
+      "hunters": ["token-behavior", "access-control", "adversarial"],
+      "requiredEvidence": ["pinned token implementation", "allowance state transitions", "token and bridge pause behavior"],
+      "falsifiers": ["standard allowance checks prevent the path", "failure reverts every bridge-side state change"],
+      "evidenceClass": "implementation",
+      "targetFiles": ["src/LatamStable.sol", "src/BridgeDeposit.sol"]
+    },
+    {
+      "id": "RIPIO-WFIAT-018",
+      "title": "Documentation, deployment, and runtime API drift",
+      "check": "Resolve mismatches among README setup instructions, current contract APIs, CREATE2 scripts, verified deployed source, and active program assets before relying on an operational premise.",
+      "surfaces": ["cross-contract-role-graph", "bridge-deposit", "bridge-fulfillment", "token-lifecycle"],
+      "hunters": ["chain-hunter", "access-control", "proxy-upgrade"],
+      "requiredEvidence": ["pinned source", "deployment script identity", "verified deployed source", "current program scope"],
+      "falsifiers": ["stale documentation is not used operationally", "current runtime configuration matches current contract API", "asset is bound to another source version"],
+      "evidenceClass": "docs",
+      "targetFiles": ["src/LatamStable.sol", "src/LimitedMinter.sol", "src/LimitedMinterBridge.sol", "src/BridgeDeposit.sol"]
+    }
+  ],
+  "hunterAssignments": [
+    {
+      "hunter": "access-control",
+      "goal": "Prove the complete token/minter/bridge role graph and every privileged transition without treating trusted-role compromise as the default attacker path.",
+      "checkIds": ["RIPIO-WFIAT-001", "RIPIO-WFIAT-002", "RIPIO-WFIAT-003", "RIPIO-WFIAT-004", "RIPIO-WFIAT-006", "RIPIO-WFIAT-007", "RIPIO-WFIAT-008", "RIPIO-WFIAT-012", "RIPIO-WFIAT-013", "RIPIO-WFIAT-014", "RIPIO-WFIAT-015", "RIPIO-WFIAT-016", "RIPIO-WFIAT-017", "RIPIO-WFIAT-018"]
+    },
+    {
+      "hunter": "proxy-upgrade",
+      "goal": "Bind every proxy implementation and test initialization, UUPS authorization, storage safety, and chain-specific deployment identity.",
+      "checkIds": ["RIPIO-WFIAT-001", "RIPIO-WFIAT-002", "RIPIO-WFIAT-016", "RIPIO-WFIAT-018"]
+    },
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Prove daily capacity, aggregate issuance, fee/burn/mint conservation, replay accounting, and per-token isolation across all controllers.",
+      "checkIds": ["RIPIO-WFIAT-005", "RIPIO-WFIAT-006", "RIPIO-WFIAT-007", "RIPIO-WFIAT-009", "RIPIO-WFIAT-010", "RIPIO-WFIAT-011", "RIPIO-WFIAT-013", "RIPIO-WFIAT-015"]
+    },
+    {
+      "hunter": "precision-boundaries",
+      "goal": "Challenge exact daily-limit, day-boundary, fee, and amount arithmetic with unit-correct boundary evidence.",
+      "checkIds": ["RIPIO-WFIAT-005", "RIPIO-WFIAT-010"]
+    },
+    {
+      "hunter": "token-behavior",
+      "goal": "Test the concrete registered token implementations and non-standard behavior assumptions at every mint, fee, burn, pause, and permit seam in the pinned source scope.",
+      "checkIds": ["RIPIO-WFIAT-004", "RIPIO-WFIAT-011", "RIPIO-WFIAT-015", "RIPIO-WFIAT-017"]
+    },
+    {
+      "hunter": "reentrancy",
+      "goal": "Verify state-before-call and nonReentrant coverage against reachable external token callbacks without promoting unreachable mock-only behavior.",
+      "checkIds": ["RIPIO-WFIAT-011"]
+    },
+    {
+      "hunter": "adversarial",
+      "goal": "Falsify event binding, replay, configuration-transition, pause, and allowance assumptions using only ordinary-user reachability unless a role bypass is proved.",
+      "checkIds": ["RIPIO-WFIAT-003", "RIPIO-WFIAT-004", "RIPIO-WFIAT-008", "RIPIO-WFIAT-009", "RIPIO-WFIAT-012", "RIPIO-WFIAT-014", "RIPIO-WFIAT-017"]
+    },
+    {
+      "hunter": "chain-hunter",
+      "goal": "Compose source burn, operator evidence, replay state, destination minter, token roles, limits, and administrative migrations into complete cross-contract paths.",
+      "checkIds": ["RIPIO-WFIAT-003", "RIPIO-WFIAT-007", "RIPIO-WFIAT-008", "RIPIO-WFIAT-009", "RIPIO-WFIAT-010", "RIPIO-WFIAT-012", "RIPIO-WFIAT-013", "RIPIO-WFIAT-014", "RIPIO-WFIAT-016", "RIPIO-WFIAT-018"]
+    },
+    {
+      "hunter": "slot-graph",
+      "goal": "Map proxy storage and the cross-contract role/configuration slots that gate minting and bridge fulfillment.",
+      "checkIds": ["RIPIO-WFIAT-002"]
+    }
+  ],
+  "executableProbes": [
+    {
+      "name": "target build sanity",
+      "command": ["forge", "build"],
+      "reason": "Establish that the exact pinned repository compiles before a targeted Solidity audit.",
+      "invariantToAssert": "The pinned in-scope source and dependency closure compile with the recorded Foundry configuration.",
+      "targetFiles": ["src/LatamStable.sol", "src/LimitedMinter.sol", "src/LimitedMinterBridge.sol", "src/BridgeDeposit.sol"],
+      "proofPolarity": "diagnostic-only"
+    },
+    {
+      "name": "token lifecycle baseline",
+      "command": ["forge", "test", "--match-contract", "LatamStableTest"],
+      "reason": "Exercise the repository's current initialization, mint, burn, pause, unpause, and negative role checks before adding untested permit and upgrade cases.",
+      "invariantToAssert": "Existing token lifecycle tests pass against the pinned source; passing is diagnostic and does not prove untested invariants.",
+      "targetFiles": ["src/LatamStable.sol"],
+      "proofPolarity": "diagnostic-only"
+    },
+    {
+      "name": "configured minter baseline",
+      "command": ["forge", "test", "--match-contract", "LimitedMinterTest"],
+      "reason": "Exercise external-token-admin registration, unregistration, destination updates, daily caps, mint authorization, and pause behavior; re-registration persistence remains an added probe.",
+      "invariantToAssert": "Existing LimitedMinter tests pass; aggregate deployment-level issuance remains separately unproved.",
+      "targetFiles": ["src/LimitedMinter.sol", "src/LatamStable.sol"],
+      "proofPolarity": "diagnostic-only"
+    },
+    {
+      "name": "bridge minter baseline",
+      "command": ["forge", "test", "--match-contract", "LimitedMinterBridgeTest"],
+      "reason": "Exercise arbitrary-recipient minting, token registration, day limits, and role enforcement.",
+      "invariantToAssert": "Existing bridge-minter tests pass; cross-contract role and replay composition remains separately unproved.",
+      "targetFiles": ["src/LimitedMinterBridge.sol", "src/LatamStable.sol"],
+      "proofPolarity": "diagnostic-only"
+    },
+    {
+      "name": "bridge deposit baseline",
+      "command": ["forge", "test", "--match-contract", "BridgeDepositTest"],
+      "reason": "Exercise route, fee, deposit, burn, fulfillment, replay, pause, rescue, and statistics behavior in the repository suite.",
+      "invariantToAssert": "Existing BridgeDeposit tests pass; source authentication and deployed cross-chain configuration remain separately unproved.",
+      "targetFiles": ["src/BridgeDeposit.sol", "src/LimitedMinterBridge.sol", "src/LatamStable.sol"],
+      "proofPolarity": "diagnostic-only"
+    }
+  ],
+  "knownIssueClaims": [
+    {
+      "id": "RIPIO-KNOWN-001",
+      "title": "UTC calendar-day mint windows",
+      "claim": "Daily mint accounting is keyed by block.timestamp divided by one day rather than a rolling 24-hour window.",
+      "status": "acknowledged",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/LimitedMinter.sol",
+        "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"
+      },
+      "affectedSurfaces": ["mint-policy", "bridge-fulfillment"],
+      "auditTreatment": "Treat the bucket model as intended; still test arithmetic, boundary behavior, and any concrete way to exceed configured capacity.",
+      "applicability": "LimitedMinter and LimitedMinterBridge use the same bucket derivation.",
+      "regressionChecks": ["RIPIO-WFIAT-005"]
+    },
+    {
+      "id": "RIPIO-KNOWN-002",
+      "title": "Mint accounting persists through re-registration",
+      "claim": "Unregistering a token deletes registration configuration but intentionally leaves mintedPerDay history intact.",
+      "status": "acknowledged",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/LimitedMinter.sol",
+        "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"
+      },
+      "affectedSurfaces": ["mint-policy", "bridge-fulfillment"],
+      "auditTreatment": "Do not report stale accounting; verify persistence blocks current-day capacity reset and remains isolated per token.",
+      "applicability": "The same mapping lifecycle exists in both limited minter contracts.",
+      "regressionChecks": ["RIPIO-WFIAT-006"]
+    },
+    {
+      "id": "RIPIO-KNOWN-003",
+      "title": "Registered-token access-control dependency",
+      "claim": "Token registration assumes the external token exposes compatible AccessControl role queries and a mint function whose authority is independently configured.",
+      "status": "acknowledged",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/LimitedMinter.sol",
+        "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"
+      },
+      "affectedSurfaces": ["mint-policy", "bridge-fulfillment"],
+      "auditTreatment": "Treat this as a dependency boundary, not a finding by itself; verify concrete registered implementations and role wiring.",
+      "applicability": "Both limited minter variants rely on the same external token interface and role check.",
+      "regressionChecks": ["RIPIO-WFIAT-003", "RIPIO-WFIAT-004"]
+    }
+  ],
+  "intendedDesignClaims": [
+    {
+      "id": "RIPIO-DESIGN-001",
+      "title": "Role-separated upgradeable stablecoin",
+      "claim": "LatamStable separates administrative, pausing, minting, and upgrade authority and uses UUPS upgrades with a disabled implementation initializer.",
+      "status": "accepted",
+      "source": {"kind": "source-code", "reference": "src/LatamStable.sol", "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"},
+      "affectedSurfaces": ["token-lifecycle"],
+      "auditTreatment": "Verify the deployed role graph and proxy binding; do not assume deployment matches constructor/initializer intent.",
+      "verifyAgainst": ["RIPIO-WFIAT-001", "RIPIO-WFIAT-002", "RIPIO-WFIAT-003"]
+    },
+    {
+      "id": "RIPIO-DESIGN-002",
+      "title": "Token-admin-configured recipient minter",
+      "claim": "LimitedMinter sends each registered token's authorized issuance to the destination selected and mutable by that token's external admin, while applying a per-token daily limit.",
+      "status": "accepted",
+      "source": {"kind": "source-code", "reference": "src/LimitedMinter.sol", "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"},
+      "affectedSurfaces": ["mint-policy"],
+      "auditTreatment": "The recipient is configuration rather than a caller-selected argument; test external-admin authentication, destination changes, role wiring, limits, and aggregate controllers.",
+      "verifyAgainst": ["RIPIO-WFIAT-003", "RIPIO-WFIAT-005", "RIPIO-WFIAT-007"]
+    },
+    {
+      "id": "RIPIO-DESIGN-003",
+      "title": "Arbitrary-recipient bridge minter",
+      "claim": "LimitedMinterBridge intentionally allows an authorized bridge caller to select the mint recipient while retaining token registration and daily limits.",
+      "status": "accepted",
+      "source": {"kind": "source-code", "reference": "src/LimitedMinterBridge.sol", "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"},
+      "affectedSurfaces": ["bridge-fulfillment"],
+      "auditTreatment": "Do not report recipient choice alone; verify that only authenticated, correctly bound source events reach it.",
+      "verifyAgainst": ["RIPIO-WFIAT-003", "RIPIO-WFIAT-008", "RIPIO-WFIAT-010"]
+    },
+    {
+      "id": "RIPIO-DESIGN-004",
+      "title": "Burn-and-mint operator bridge",
+      "claim": "Users burn a configured source token and an authorized operator later fulfills the corresponding destination mint.",
+      "status": "accepted",
+      "source": {"kind": "source-code", "reference": "src/BridgeDeposit.sol", "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"},
+      "affectedSurfaces": ["bridge-deposit", "bridge-fulfillment"],
+      "auditTreatment": "Accept off-chain event authentication as a trust boundary while testing all on-chain uniqueness, binding, conservation, and operational transition controls.",
+      "verifyAgainst": ["RIPIO-WFIAT-008", "RIPIO-WFIAT-009", "RIPIO-WFIAT-010", "RIPIO-WFIAT-012"]
+    },
+    {
+      "id": "RIPIO-DESIGN-005",
+      "title": "Fixed bridge fee",
+      "claim": "A configured fixed amount is transferred to the fee collector and only the remaining amount is burned and emitted as the bridge net amount.",
+      "status": "accepted",
+      "source": {"kind": "source-code", "reference": "src/BridgeDeposit.sol", "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"},
+      "affectedSurfaces": ["bridge-deposit"],
+      "auditTreatment": "Test exact token movement and atomicity; do not assume nominal transfer amounts equal received amounts for arbitrary registered tokens.",
+      "verifyAgainst": ["RIPIO-WFIAT-010", "RIPIO-WFIAT-011", "RIPIO-WFIAT-015"]
+    },
+    {
+      "id": "RIPIO-DESIGN-006",
+      "title": "Deterministic bridge addresses across chains",
+      "claim": "CREATE2 deployment scripts intentionally produce the same BridgeDeposit and LimitedMinterBridge addresses on multiple chains from identical creation inputs.",
+      "status": "accepted",
+      "source": {"kind": "source-code", "reference": "script/create2/DeployBridgeCreate2.s.sol", "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"},
+      "affectedSurfaces": ["cross-contract-role-graph", "bridge-deposit", "bridge-fulfillment"],
+      "auditTreatment": "Same address is not same chain identity; independently bind code and configuration for every scoped deployment.",
+      "verifyAgainst": ["RIPIO-WFIAT-016"]
+    },
+    {
+      "id": "RIPIO-DESIGN-007",
+      "title": "Multi-chain 1:1 wrapped fiat product",
+      "claim": "Ripio publicly describes wFIAT as tokenized local fiat intended to maintain 1:1 backing and bridge across supported networks.",
+      "status": "accepted",
+      "source": {"kind": "project-documentation", "reference": "https://www.ripio.com/en/wfiat", "date": "2026-08-31"},
+      "affectedSurfaces": ["token-lifecycle", "mint-policy", "bridge-deposit", "bridge-fulfillment"],
+      "auditTreatment": "Use the 1:1 claim to prioritize unauthorized issuance and burn/mint conservation; product prose is not executable proof of reserves or deployment configuration.",
+      "verifyAgainst": ["RIPIO-WFIAT-007", "RIPIO-WFIAT-010"]
+    },
+    {
+      "id": "RIPIO-DESIGN-008",
+      "title": "Independent emergency pauses",
+      "claim": "The token, both minter variants, and BridgeDeposit each expose role-gated pause controls.",
+      "status": "accepted",
+      "source": {"kind": "source-code", "reference": "src/BridgeDeposit.sol", "pinnedRevision": "061b7e499fad39065811a196086680f1d288b046"},
+      "affectedSurfaces": ["token-lifecycle", "mint-policy", "bridge-deposit", "bridge-fulfillment"],
+      "auditTreatment": "Treat independent control as intended but test partial-pause combinations, retryability, and recovery ordering.",
+      "verifyAgainst": ["RIPIO-WFIAT-014"]
+    }
+  ],
+  "priorAuditCorpus": {
+    "status": "partial",
+    "asOf": "2026-08-31",
+    "limitation": "The repository includes a multi-model generated audit bundle with several claims contradicted by the pinned source. It is useful only as a claim index, not independent validation. No complete public professional audit for the full current four-contract source and all scoped deployments was located in the bounded pre-audit search.",
+    "sourcesChecked": [
+      {
+        "reference": "audit/audit_381b6be3-9462-47ee-a24e-7d390f856e28/master_report.md",
+        "result": "Repository-provided model audit reviewed claim-by-claim; verified design observations retained, source-contradicted claims excluded from routing."
+      },
+      {
+        "reference": "docs/AUDIT_CONTEXT.MD",
+        "result": "Historical LimitedMinter audit context only; narrower than current repository and current program scope."
+      },
+      {
+        "reference": "https://hackerone.com/ripio/hacktivity",
+        "result": "Public activity exists, but no complete public disclosure corpus was used as code evidence."
+      },
+      {
+        "reference": "https://github.com/ripio/latam-stables",
+        "result": "Repository documentation and audit directory checked at pinned commit 061b7e499fad39065811a196086680f1d288b046."
+      }
+    ]
+  },
+  "programContext": {
+    "platform": "HackerOne",
+    "programUrl": "https://hackerone.com/ripio",
+    "acquiredAt": "2026-08-31",
+    "asset": {
+      "identifier": "Ripio smart-contract asset set (12 public scope entries)",
+      "assetType": "smart-contract-set",
+      "eligibleForSubmission": true,
+      "eligibleForBounty": true,
+      "maxSeverity": "critical"
+    },
+    "attackerModel": [
+      "An ordinary external account or contract without a trusted Ripio administrative, pausing, upgrading, minter, or bridge-operator role.",
+      "A user controlling their own tokens, approvals, bridge recipient, destination-chain choice where exposed, transaction ordering, and ordinary contract callbacks.",
+      "A role-acquisition or authorization-bypass candidate is in scope only when the bypass is proved; assumed compromise of a trusted role is not the default attacker model."
+    ],
+    "validationBoundary": [
+      "Solidity contracts only; bridge.ripio.com and other web/API assets are excluded from this profile and scope file.",
+      "A submission conclusion requires an exact current HackerOne asset entry plus chain, address, proxy implementation where applicable, and source/version binding.",
+      "The pinned repository commit is code evidence only where verified deployed source matches it; USDar currently uses a different compliance-enabled implementation.",
+      "All reproductions must remain local against an unmodified pinned target or a clearly separated harness; no production transactions or state changes are authorized.",
+      "Canonical HackerOne policy controls conflicts; public mirrors are acquisition aids and must be refreshed before any submission."
+    ],
+    "policySources": [
+      {
+        "kind": "program-policy",
+        "reference": "test/vulnerable-repos/Ripio/pre-audit/public/hackerone-ripio.html",
+        "priority": 1,
+        "appliesTo": "Canonical Ripio HackerOne program page snapshot; JavaScript rendering limits locally captured detail.",
+        "sha256": "ff88d39e4a98473418195d24140d33bd8738ad774e585b314dacdc88aa3a1373"
+      },
+      {
+        "kind": "asset-scope",
+        "reference": "test/vulnerable-repos/Ripio/pre-audit/public/bbscope-ripio.html",
+        "priority": 2,
+        "appliesTo": "Public mirror of the 12 smart-contract scope entries and reward metadata as acquired on 2026-08-31.",
+        "sha256": "d2cfe9a059ac4b3807af1c3803d79cf52677bf1774b874dc7d61fa3f57fc834a"
+      },
+      {
+        "kind": "asset-scope",
+        "reference": "test/vulnerable-repos/Ripio/pre-audit/public/bountyhunters-ripio.html",
+        "priority": 3,
+        "appliesTo": "Independent public mirror used to cross-check asset URLs, count, and bounty range.",
+        "sha256": "c844a7fa3152f443ac8b21248cc69f42ded7f981e17e5b41b9b5f5550eb1b581"
+      }
+    ],
+    "conflictRule": "The current canonical HackerOne policy and exact asset page win over mirrors, repository prose, product pages, deployment scripts, and prior audit material. Rebind scope immediately before submission.",
+    "behaviorClaimPrecedence": "pinned-source"
+  },
+  "bountyMeta": {
+    "platform": "HackerOne",
+    "program": "Ripio",
+    "programStatus": "public",
+    "rewardRangeUsd": {"minimum": 1000, "maximum": 25000},
+    "smartContractAssetCount": 12,
+    "smartContractScopeAdded": "2026-04-29",
+    "scopeRule": "Exact listed asset, chain, address, implementation, and current canonical policy must be rebound before submission."
+  },
+  "deployedSourceBindings": [
+    {
+      "chain": "ethereum",
+      "address": "0x465e642387d3d73a57CDc1368fFA53A800bA5D47",
+      "contract": "BridgeDeposit",
+      "sourcePath": "src/BridgeDeposit.sol",
+      "sourceSha256": "4b1c16fd4aacc6d8e6da93363d0d3840aa7357541eb84a8739b0f7f8c67b786e",
+      "binding": "exact"
+    },
+    {
+      "chain": "ethereum",
+      "address": "0x46167cB034feC6ceC46CaeD4f61281f5Aa0Eb0e6",
+      "contract": "LimitedMinterBridge",
+      "sourcePath": "src/LimitedMinterBridge.sol",
+      "sourceSha256": "274c7f64aec6042791bcbf3315bfc44dddf3dac0b2206698869f0c5e707a10c2",
+      "binding": "exact"
+    },
+    {
+      "chain": "ethereum",
+      "address": "0xD168CFbBE260D48cd119497a9a2eE8482080C5E7",
+      "contract": "LimitedMinter",
+      "sourcePath": "src/LimitedMinter.sol",
+      "sourceSha256": "ba463c6ec0e8b16c5e46535f30392fa225ba9b0608758c1fcaf2ac20a696c840",
+      "binding": "exact"
+    },
+    {
+      "chain": "base",
+      "address": "0xf469eC9dEBf7F0adEBA4d1Db2FF5c70707bEeB30",
+      "contract": "LimitedMinter",
+      "sourcePath": "src/LimitedMinter.sol",
+      "sourceSha256": "ba463c6ec0e8b16c5e46535f30392fa225ba9b0608758c1fcaf2ac20a696c840",
+      "binding": "exact"
+    },
+    {
+      "chain": "world-chain",
+      "address": "0xDe7Ec97CFDeE9F20f9d256F4a0A0d694479fa2E0",
+      "contract": "LimitedMinter",
+      "sourcePath": "src/LimitedMinter.sol",
+      "sourceSha256": "ba463c6ec0e8b16c5e46535f30392fa225ba9b0608758c1fcaf2ac20a696c840",
+      "binding": "exact"
+    },
+    {
+      "chain": "ethereum",
+      "addresses": [
+        "0x0DC4F92879B7670e5f4e4e6e3c801D229129D90D",
+        "0x337E7456B420bD3481e7FA61fA9850343d610d34",
+        "0xD76f5Faf6888e24D9F04Bf92a0c8B921FE4390e0",
+        "0x8a1D45e102e886510e891d2Ec656a708991e2D76",
+        "0x61D450a098b6a7f69fC4b98CE68198fe59768651",
+        "0x4F34c8b3b5FB6D98Da888F0feA543d4d9C9F2eBE"
+      ],
+      "contract": "LatamStable proxy",
+      "sourcePath": "src/LatamStable.sol",
+      "sourceSha256": "588d5bf2711638f30413f3206d0298b27aa6f7c8935dd4ee8e06c936b86bc97f",
+      "binding": "current implementations exact as acquired 2026-08-31"
+    },
+    {
+      "chain": "ethereum",
+      "address": "0xdcC340132740AD57E9Fc90C9BD08B00dBbc87986",
+      "contract": "USDar proxy",
+      "sourcePath": null,
+      "deployedImplementationSourceSha256": "379b64d00b1af4036afe65d1cc0f62d560cc051ca5cb6588ff41795e09cf06ae",
+      "binding": "different compliance-enabled LatamStable implementation; not covered by the pinned repository source identity"
+    }
+  ]
+}

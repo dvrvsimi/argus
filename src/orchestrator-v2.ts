@@ -35,6 +35,10 @@ import { Tracer } from './trace/tracer.js';
 import { acquiredCodeDir, acquisitionGroupRootFor, ensureRuntimeScaffold, runtimePath, vulnerableReposDir } from './runtime/paths.js';
 import { buildSourceBundleIdentity } from './context/source-provenance.js';
 import { runWithAuditRuntimeState } from './runtime/audit-runtime-state.js';
+import { isAuditCancellation, throwIfAuditCancelled } from './runtime/cancellation.js';
+import { validateAuditScopeOptions } from './audit-options-validation.js';
+import { CliConfigurationError, CliUsageError } from './cli-errors.js';
+import { VERDICT_STATUS_VALUES } from './feedback/verdicts.js';
 import { TargetInspectionBroker } from './inspection/target-inspection.js';
 import { createPlatformTargetInspectionBroker } from './inspection/sandbox-runner.js';
 import {
@@ -102,6 +106,8 @@ import {
 // Kept from v1
 import { extractCallGraph, extractDeterministic } from './context/deterministic.js';
 import { runRelationalPipeline } from './context/relational-pipeline.js';
+import { mergeGraphs } from './context/relational/parser.js';
+import { summarizeRelationalGraphQuality } from './context/relational/quality.js';
 import { findGuardAsymmetries } from './static-analysis/guard-asymmetry.js';
 import { findLiabilityOmissions } from './static-analysis/liability-omission.js';
 import { findValueMovementGuardLeads } from './static-analysis/value-movement-guard.js';
@@ -126,7 +132,10 @@ import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, t
 import {
   resolveScopeDeclaration,
   isBuildArtifactOrDependencyPath,
+  isCategoricallyNonProductionSourcePath,
+  isExplicitScopeKind,
   isRuntimeArtifactPath,
+  isPrimaryCodeFile,
   normalizeContainedRepoPath,
   type ResolvedScope,
   type ScopeDeclaration,
@@ -135,6 +144,7 @@ import {
 import {
   bindRepositoryAccessPolicyCorpora,
   buildRepositoryAccessPolicy,
+  classifyPolicyPath,
   extendRepositoryAccessPolicyEvidence,
   isPolicyReadAllowed,
   type RepositoryAccessPolicy,
@@ -1927,6 +1937,8 @@ export interface AuditOptions {
   targetExecutionManifestPath?: string;
   /** Audit-scoped verdict store; never carried through ambient process env. */
   verdictStorePath?: string;
+  /** Audit-wide cancellation signal. */
+  signal?: AbortSignal;
 }
 
 const ACTIVE_MODEL_ROLES = [
@@ -2305,6 +2317,7 @@ export async function audit(
   outputPath?: string,
   options?: AuditOptions,
 ): Promise<AuditResult> {
+  validateAuditScopeOptions(options ?? {});
   const auditId = randomUUID();
   return runWithAuditRuntimeState({
     auditId,
@@ -2313,6 +2326,7 @@ export async function audit(
     attemptLedger: null,
     providerState: new Map(),
     modelOverrides: options?.modelOverrides,
+    signal: options?.signal,
   }, () => runAudit(repoPath, outputPath, options, auditId));
 }
 
@@ -2323,15 +2337,16 @@ async function runAudit(
   auditId = randomUUID(),
 ): Promise<AuditResult> {
   const startTime = Date.now();
+  throwIfAuditCancelled(_options?.signal);
 
   // Reject unsupported or incomplete local execution options before provider
   // capability probing or any target/manifest inspection.
   const targetExecutionManifestPath = _options?.targetExecutionManifestPath;
   if (_options?.poc) {
-    throw new Error('PoC execution is unavailable until its Forge/fork subprocesses are routed through a separately authorized sandbox runner; refusing the legacy host-process path');
+    throw new CliConfigurationError('PoC execution is unavailable until its Forge/fork subprocesses are routed through a separately authorized sandbox runner; refusing the legacy host-process path');
   }
   if (_options?.allowTargetExecution === true && !targetExecutionManifestPath) {
-    throw new Error('Target execution requires an explicit --execution-manifest with sealed target, harness, and toolchain identities');
+    throw new CliConfigurationError('Target execution requires an explicit --execution-manifest with sealed target, harness, and toolchain identities');
   }
 
   // Initialize and preflight provider infrastructure before target work.
@@ -2339,7 +2354,14 @@ async function runAudit(
     ..._options?.providerRouting,
     defaultProvider: _options?.provider ?? 'auto',
   });
-  preflightAuditProviders();
+  try {
+    preflightAuditProviders();
+  } catch (error) {
+    throw new CliConfigurationError(
+      error instanceof Error ? error.message : String(error),
+      { cause: error },
+    );
+  }
   const effortProfile = _options?.effortProfile ?? 'balanced';
   const effortDefaults = auditEffortDefaults(effortProfile);
   const memoryStorageEnabled = _options?.memoryMode
@@ -2381,11 +2403,22 @@ async function runAudit(
   let analyzerSandboxInvoker: import('./static-analysis/slot-graph-loader.js').SandboxedProcessInvoker | undefined;
   try {
     if (_options?.allowTargetExecution === true) {
-      preparedTargetExecution = await prepareTargetExecution(
-        repoPath,
-        targetExecutionManifestPath!,
-        auditId,
-      );
+      try {
+        preparedTargetExecution = await prepareTargetExecution(
+          repoPath,
+          targetExecutionManifestPath!,
+          auditId,
+        );
+      } catch (error) {
+        if (isAuditCancellation(error, _options?.signal)) {
+          throwIfAuditCancelled(_options?.signal);
+          throw error;
+        }
+        throw new CliConfigurationError(
+          error instanceof Error ? error.message : String(error),
+          { cause: error },
+        );
+      }
     }
     await ensureRuntimeScaffold();
 
@@ -2395,6 +2428,7 @@ async function runAudit(
     // credential-bearing host config roots withheld.
     executionContext = await createTargetExecutionContext(process.env, {
       sandboxBackend: preparedTargetExecution?.backend,
+      signal: _options?.signal,
     });
     analyzerSandboxInvoker = preparedTargetExecution?.analyzer && preparedTargetExecution.createAnalyzerInvoker
       ? preparedTargetExecution.createAnalyzerInvoker(executionContext)
@@ -2465,6 +2499,7 @@ async function runAudit(
           _options.immunefiUrl,
           repoPath,
           sealedScopeInventory(targetInspection, targetInventory),
+          _options?.signal,
         );
         if (localImmunefiScope.inScope.length > 0) {
           const localResolved = await resolveScopeDeclaration(
@@ -2483,6 +2518,10 @@ async function runAudit(
           log(`[SCOPE] Local repo did not yield any Immunefi-scoped files. Falling back to remote acquisition.`);
         }
       } catch (e) {
+        if (isAuditCancellation(e, _options?.signal)) {
+          throwIfAuditCancelled(_options?.signal);
+          throw e;
+        }
         const msg = e instanceof Error ? e.message : String(e);
         log(`[SCOPE] Local Immunefi scope check failed: ${msg}`);
         log(`[SCOPE] Falling back to remote acquisition.`);
@@ -2496,6 +2535,7 @@ async function runAudit(
           auditId,
           (message) => log(message),
           sealedScopeInventory(targetInspection, targetInventory),
+          _options?.signal,
         );
         effectiveRepoPath = acquisition.effectiveRepoPath;
         targetInspection = createAuditTargetInspection(effectiveRepoPath, auditId);
@@ -3075,7 +3115,7 @@ async function runAudit(
     }
 
     // ─── Deterministic Context (no API call) ─────────────────────────────
-    const deterministicCtx = await extractDeterministic(effectiveRepoPath, loadedFiles);
+    let deterministicCtx = await extractDeterministic(effectiveRepoPath, loadedFiles);
 
     // ─── Protocol Match (no API call) ────────────────────────────────────
     // Pass Immunefi URL (when present) so the matcher can do an
@@ -3355,10 +3395,12 @@ async function runAudit(
     const expansion = await expandContext(
       loadedFiles,
       contextExpansionCandidates,
-      // [CORR-2] every other post-acquisition disk path uses effectiveRepoPath (the
-      // materialized corpus on acquired-code runs); align this one. (Currently inert —
-      // expandContext's repoPath param is unread — but removes a latent trap.)
-      effectiveRepoPath,
+      async (path, maxBytes) => {
+        const result = await readInspectedRepositoryText(targetInspection, path, maxBytes);
+        return result.ok
+          ? { ok: true as const, content: result.content, bytes: result.bytes }
+          : { ok: false as const, reason: result.reason, detail: result.detail };
+      },
       contextGraph,
       recon.chain,
       {
@@ -3440,7 +3482,7 @@ async function runAudit(
 
     // ─── Build Audit Context ─────────────────────────────────────────────
     const profile = buildCodebaseProfile(recon);
-    const sourceCode = loadedFiles.map(f =>
+    let sourceCode = loadedFiles.map(f =>
       `// === ${f.path} ===\n${f.content}`
     ).join('\n\n');
 
@@ -3661,6 +3703,10 @@ async function runAudit(
         log('[GRAPH] Pre-compute produced an empty graph — chain-hunter will fall back to source-reading');
       }
     } catch (err) {
+      if (isAuditCancellation(err, _options?.signal)) {
+        throwIfAuditCancelled(_options?.signal);
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       log(`[GRAPH] Pre-compute failed (continuing without): ${msg}`);
       relationalAvailable = false;
@@ -3677,6 +3723,7 @@ async function runAudit(
     let slotGraphContext: AuditContext['slotGraphContext'];
     let approvalDrainLeads: AuditContext['approvalDrainLeads'];
     let slotGraphAvailable = false;
+    let slotGraphFailureReason: string | undefined;
     const slotGraphDisabled =
       process.env.ARGUS_SLOT_GRAPH_OFF === '1' || process.env.ARGUS_SLOT_GRAPH_OFF === 'true' || !compilerAnalyzerExecutionEnabled;
     if (!compilerAnalyzerExecutionEnabled) {
@@ -3773,17 +3820,23 @@ async function runAudit(
             log(`[SLOT-GRAPH] approval-drain analysis skipped: ${(err as Error).message}`);
           }
         } else {
+          slotGraphFailureReason = outcome.failure.reason;
           log(`[SLOT-GRAPH] Pre-compute failed (${outcome.failure.reason}): ${outcome.failure.detail}`);
         }
       } catch (err) {
+        if (isAuditCancellation(err, _options?.signal)) {
+          throwIfAuditCancelled(_options?.signal);
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
+        slotGraphFailureReason = 'unexpected-error';
         log(`[SLOT-GRAPH] Pre-compute crashed (continuing without): ${msg}`);
       }
     }
 
-    const sourceBundleIdentity = buildSourceBundleIdentity(loadedFiles);
     const context: AuditContext = {
       auditId,
+      signal: _options?.signal,
       targetDir: effectiveRepoPath,
       repoPath: effectiveRepoPath,
       files: loadedFiles,
@@ -3791,6 +3844,9 @@ async function runAudit(
       sourceCode,
       profile,
       protocolMatch: protocolMatch ?? null,
+      protocolScopeFiles: activeRepositoryAccessPolicy.scoped
+        ? [...loadedFiles, ...evidenceFiles].map((file) => file.path)
+        : undefined,
       protocolRuntimeSignals: protocolMatch?.runtimeSignals,
       surfaceContext,
       testGapHints: testGapHints.length > 0 ? testGapHints : undefined,
@@ -3825,14 +3881,139 @@ async function runAudit(
       slotGraphContext,
       approvalDrainLeads,
       slotGraphAvailable,
+      slotGraphFailureReason,
     };
 
     // ─── Hunter coordinator (multi-run) ──────────────────────────────────
     log(`\n${chalk.bold('[HUNT]')} Running hunters...`);
+    throwIfAuditCancelled(_options?.signal);
     const coordResult = await runCoordinator(context, tracer, rootSpanId, {
       effortProfile,
       protocolContextMode: _options?.protocolContextMode,
     });
+
+    // Raw hunter output may cite an exact source path that the provider read
+    // through its scoped tools but that was not in the initial prompt corpus.
+    // Admit only sealed-inventory code paths through the inspection broker,
+    // then refresh deterministic context before any claim is canonicalized.
+    const sourceReadFailures = new Map<string, string>();
+    const citedPaths = new Set<string>();
+    for (const candidate of coordResult.candidates) {
+      citedPaths.add(candidate.file);
+      for (const premise of candidate.sourcePremises ?? []) citedPaths.add(premise.file);
+    }
+    for (const finding of coordResult.findings) citedPaths.add(finding.file);
+
+    const inventoryPaths = new Set(
+      allRepoFiles.map((path) => path.replace(/\\/g, '/').replace(/^\.\//, '')),
+    );
+    const primaryPaths = new Set(loadedFiles.map((file) => file.path));
+    const evidencePaths = new Set(evidenceFiles.map((file) => file.path));
+    let lateMaterialized = 0;
+    for (const citedPath of [...citedPaths].sort()) {
+      throwIfAuditCancelled(_options?.signal);
+      const citedKey = citedPath.replace(/\\/g, '/').replace(/^\.\//, '');
+      const normalized = normalizeContainedRepoPath(effectiveRepoPath, citedPath);
+      if (!normalized || !inventoryPaths.has(normalized) || !isPrimaryCodeFile(normalized)) {
+        sourceReadFailures.set(citedKey, `cited path is not an eligible source file in the sealed repository inventory: ${citedPath}`);
+        continue;
+      }
+      if (primaryPaths.has(normalized) || evidencePaths.has(normalized)) continue;
+
+      const policyClass = classifyPolicyPath(activeRepositoryAccessPolicy, normalized);
+      const explicitlyScopedPrimary = activeRepositoryAccessPolicy.scoped &&
+        policyClass === 'primary' &&
+        isExplicitScopeKind(activeRepositoryAccessPolicy.scopeKind);
+      const explicitlyScopedEvidence = activeRepositoryAccessPolicy.scoped && policyClass === 'evidence';
+      if (!explicitlyScopedPrimary && !explicitlyScopedEvidence && isCategoricallyNonProductionSourcePath(normalized)) {
+        sourceReadFailures.set(normalized, `cited path is categorically non-production source: ${normalized}`);
+        continue;
+      }
+      if (!isPolicyReadAllowed(activeRepositoryAccessPolicy, normalized)) {
+        sourceReadFailures.set(normalized, `inspection policy rejected cited source (${policyClass}): ${normalized}`);
+        continue;
+      }
+      const corpusRole = activeRepositoryAccessPolicy.scoped
+        ? (policyClass === 'primary' ? 'primary' : policyClass === 'evidence' ? 'evidence' : null)
+        : 'primary';
+      if (!corpusRole) {
+        sourceReadFailures.set(normalized, `cited source is not declared primary or evidence: ${normalized}`);
+        continue;
+      }
+      const remainingBytes = corpusRole === 'primary'
+        ? MAX_PRIMARY_CORPUS_BYTES - primaryCorpusBytes
+        : MAX_EVIDENCE_CORPUS_BYTES - evidenceCorpusBytes;
+      if (remainingBytes <= 0) {
+        sourceReadFailures.set(normalized, `${corpusRole} source corpus byte limit prevented materialization: ${normalized}`);
+        continue;
+      }
+      const read = await readInspectedRepositoryText(
+        targetInspection,
+        normalized,
+        Math.min(MAX_SOURCE_FILE_BYTES, remainingBytes),
+      );
+      if (!read.ok) {
+        sourceReadFailures.set(normalized, `inspection broker rejected cited source (${read.reason}: ${read.detail}): ${normalized}`);
+        continue;
+      }
+      const file = { path: normalized, content: read.content, chars: read.content.length };
+      if (corpusRole === 'primary') {
+        loadedFiles.push(file);
+        primaryPaths.add(normalized);
+        primaryCorpusBytes += read.bytes;
+      } else {
+        evidenceFiles.push({ ...file, evidenceClass: classifyEvidenceClass(normalized) });
+        evidencePaths.add(normalized);
+        evidenceCorpusBytes += read.bytes;
+      }
+      lateMaterialized++;
+    }
+
+    activeRepositoryAccessPolicy = bindRepositoryAccessPolicyCorpora(
+      activeRepositoryAccessPolicy,
+      loadedFiles.map((file) => file.path),
+      evidenceFiles.map((file) => file.path),
+    );
+    setRepositoryAccessPolicy(activeRepositoryAccessPolicy);
+    if (lateMaterialized > 0) {
+      deterministicCtx = await extractDeterministic(effectiveRepoPath, loadedFiles);
+      const refreshedRelational = await runRelationalPipeline({
+        repoRoot: effectiveRepoPath,
+        files: loadedFiles,
+        hunters: [],
+        forceFallback: true,
+        logger: log,
+      });
+      relationalGraph = relationalGraph
+        ? mergeGraphs([relationalGraph, refreshedRelational.graph])
+        : refreshedRelational.graph;
+      relationalAvailable = relationalGraph.nodes.size > 0;
+      relationalStats = {
+        totalNodes: relationalGraph.nodes.size,
+        totalEdges: relationalGraph.edges.length,
+        solidityFiles: refreshedRelational.stats.solidityFiles,
+        cacheReused: refreshedRelational.stats.cacheReused,
+        cacheMissed: refreshedRelational.stats.cacheMissed,
+        extractorCounts: refreshedRelational.stats.extractorCounts,
+        extractionMs: refreshedRelational.stats.extractionMs,
+        quality: summarizeRelationalGraphQuality(relationalGraph),
+        perHunterTokens: relationalStats?.perHunterTokens ?? {},
+      };
+      sourceCode = loadedFiles.map((file) => `// === ${file.path} ===\n${file.content}`).join('\n\n');
+      context.files = loadedFiles;
+      context.evidenceFiles = evidenceFiles;
+      context.sourceCode = sourceCode;
+      context.deterministic = { callGraph: deterministicCtx.callGraph };
+      context.relationalGraph = relationalGraph;
+      context.relationalAvailable = relationalAvailable;
+      context.relationalStats = relationalStats;
+      context.protocolScopeFiles = activeRepositoryAccessPolicy.scoped
+        ? [...loadedFiles, ...evidenceFiles].map((file) => file.path)
+        : undefined;
+      log(`[SOURCE] Materialized ${lateMaterialized} exact hunter-cited source file(s) and refreshed deterministic context`);
+    }
+    context.sourceReadFailures = sourceReadFailures;
+    const sourceBundleIdentity = buildSourceBundleIdentity(loadedFiles, evidenceFiles);
     // Roadmap §Phase 4 (rework): the coordinator returns RAW candidates — no
     // destructive reduction upstream. Candidate ids are globally unique by
     // construction (namespaced at raw-conversion time with hunter+round+
@@ -4010,6 +4191,8 @@ async function runAudit(
       sandboxHarness: preparedTargetExecution?.harness,
       accessPolicy: activeRepositoryAccessPolicy,
       evidenceFiles,
+      sourceReadFailures,
+      signal: _options?.signal,
     });
     const {
       enrichedFindings,
@@ -4017,11 +4200,13 @@ async function runAudit(
       activeConfirmed,
       pocResults,
       invariantProbePlans,
+      admittedInvariantProbePlanIds,
       invariantProbeResults,
       invariantProbeExecutionSkippedReason,
       executionProbe,
       materializedProbeSet,
     } = postHunt;
+    throwIfAuditCancelled(_options?.signal);
 
     // ─── Report Generation ───────────────────────────────────────────────
     log(`\n${chalk.bold('[REPORT]')} Generating report...`);
@@ -4054,11 +4239,14 @@ async function runAudit(
       protocolContextDegraded,
       protocolContextRouting,
       protocolContextRoutingExpected: context.protocolContextRouting?.mode === 'projected',
+      protocolContextScope: context.protocolContextScope,
       scopeDiagnostics: activeResolvedScope?.diagnostics,
       repositoryExecutionProbe: executionProbe,
       invariantProbePlans,
+      admittedInvariantProbePlanIds,
       invariantProbeResults,
       invariantProbeExecutionSkippedReason,
+      slotGraphFailureReason: context.slotGraphFailureReason,
       findings: enrichedFindings,
     });
 
@@ -4235,7 +4423,7 @@ async function runAudit(
         lead_queue: leadQueue.length,
         lead_probe_targets: leadInvariantTargets.length,
         invariant_probe_plans: invariantProbePlans.length,
-        invariant_probe_executable: invariantProbePlans.filter((plan) => plan.executable).length,
+        invariant_probe_executable: admittedInvariantProbePlanIds.length,
         invariant_probe_recipe: invariantProbePlans.filter((plan) => !plan.executable).length,
         invariant_probe_executed: invariantProbeResults.length,
         invariant_probe_artifacts: materializedProbeSet?.artifacts.length ?? 0,
@@ -4289,6 +4477,7 @@ async function runAudit(
       lead_probe_targets: leadInvariantTargets,
       invariant_probe_coverage: {
         plans: invariantProbePlans,
+        admittedPlanIds: admittedInvariantProbePlanIds,
         results: invariantProbeResults,
         materialized: materializedProbeSet,
       },
@@ -4335,6 +4524,7 @@ async function runAudit(
       auditId,
       target: repoPath,
       timestamp: reportTimestamp,
+      protocolContextMode: _options?.protocolContextMode ?? 'legacy-full',
       scopeResolution: scopeReportMetadata,
       coverage,
       findings: enrichedFindings,
@@ -4535,8 +4725,8 @@ async function runAudit(
 
 // ─── Verdict CLI Subcommand ──────────────────────────────────────────────────
 
-export async function verdictCommand(args: string[]): Promise<void> {
-  const store = new VerdictStore();
+export async function verdictCommand(args: string[], storePath?: string): Promise<void> {
+  const store = new VerdictStore(storePath);
 
   if (args[0] === 'stats') {
     const stats = await store.getStats();
@@ -4573,10 +4763,7 @@ export async function verdictCommand(args: string[]): Promise<void> {
   // argus verdict <report.json> --finding <id> --status <status> [--reason <text>]
   const reportPath = args[0];
   if (!reportPath || !existsSync(reportPath)) {
-    log('Usage: argus verdict <report.json> --finding <id> --status <status> [--reason <text>]');
-    log('       argus verdict stats');
-    log('       argus verdict repair');
-    return;
+    throw new CliUsageError('Usage: argus verdict <report.json> --finding <id> --status <status> [--reason <text>]');
   }
 
   let findingId: string | undefined;
@@ -4590,16 +4777,17 @@ export async function verdictCommand(args: string[]): Promise<void> {
   }
 
   if (!findingId || !status) {
-    log('Required: --finding <id> --status <status>');
-    return;
+    throw new CliUsageError('Required: --finding <id> --status <status>');
+  }
+  if (!VERDICT_STATUS_VALUES.includes(status)) {
+    throw new CliUsageError(`--status must be one of: ${VERDICT_STATUS_VALUES.join(', ')}`);
   }
 
   const reportData = JSON.parse(await readFile(reportPath, 'utf-8'));
   const finding = reportData.findings?.find((f: FindingV2) => f.id === findingId);
 
   if (!finding) {
-    log(`Finding ${findingId} not found in report`);
-    return;
+    throw new CliUsageError(`Finding ${findingId} not found in report`);
   }
 
   const verdict: Verdict = {
@@ -4618,8 +4806,8 @@ export async function verdictCommand(args: string[]): Promise<void> {
 
 // ─── Breaker CLI Subcommand ──────────────────────────────────────────────────
 
-export async function breakerCommand(): Promise<void> {
-  const store = new VerdictStore();
+export async function breakerCommand(storePath?: string): Promise<void> {
+  const store = new VerdictStore(storePath);
   const breaker = new CircuitBreaker();
   await breaker.refresh(store);
 

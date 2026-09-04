@@ -50,7 +50,10 @@ const aggressiveSearchAreaSchema = z
 
 /** {name, path, check} objects, NOT strings. */
 const criticalFlowSchema = z
-  .object({ name: z.string(), path: z.string(), check: z.string(), surface: z.string().optional() })
+  .object({
+    name: z.string(), path: z.string(), check: z.string(), surface: z.string().optional(),
+    targetFiles: z.array(z.string().min(1)).optional(),
+  })
   .passthrough();
 
 /** title is `pattern` (not `name`); {pattern, whyCritical, attackerGoal} required. */
@@ -97,6 +100,7 @@ const specificCheckSchema = z.union([
     requiredEvidence: z.array(z.string().min(1)).optional(),
     falsifiers: z.array(z.string().min(1)).optional(),
     evidenceClass: z.enum(['implementation', 'abi', 'subgraph', 'config', 'docs', 'tests', 'audit-history']).optional(),
+    targetFiles: z.array(z.string().min(1)).optional(),
   }).passthrough(),
 ]);
 

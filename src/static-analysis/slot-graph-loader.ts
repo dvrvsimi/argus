@@ -48,6 +48,7 @@ export type SandboxedProcessInvoker = (request: {
   timeoutMs?: number;
   capture?: 'tail' | 'full';
   maxCaptureBytes?: number;
+  signal?: AbortSignal;
 }) => Promise<TargetProcessResult & { sandboxOutputRoot?: string }>;
 
 async function invokeProcess(
@@ -375,7 +376,12 @@ export async function runApiProbe(
         ok: !!parsed.ok,
         slitherVersion: parsed.slither_version ?? slitherVer,
         solcVersion: parsed.solc_version ?? 'unknown',
-        fatal: parsed.fatal ?? (probe.code === 0 ? '' : `probe exit ${probe.code}`),
+        fatal: [
+          parsed.fatal ?? (probe.code === 0 ? '' : `probe exit ${probe.code}`),
+          ...(parsed.fatal && probe.stderr.trim()
+            ? [`compiler diagnostic: ${probe.stderr.trim().slice(-1_200)}`]
+            : []),
+        ].filter(Boolean).join('\n'),
         assertions: parsed.assertions ?? [],
       };
     } catch {

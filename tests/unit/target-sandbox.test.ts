@@ -11,6 +11,7 @@ import { resolveExecutable } from '../../src/utils/subprocess.js';
 import {
   buildMacTargetSandboxProfile,
   createMacTargetSandboxBackend,
+  materializeFoundryWritableDirectories,
   probeMacTargetSandboxAvailability,
   targetSandboxInvocationAllowed,
   type TargetIdentityBinding,
@@ -109,6 +110,50 @@ describe('TargetSandboxBackend', () => {
     expect(profile).not.toContain('(allow file-write* (subpath "/sealed/target")');
     expect(profile).not.toContain('(subpath "/sealed/evidence")');
     expect(profile).toContain('(literal "/sealed/evidence/profile.sb")');
+  });
+
+  it('materializes only Foundry directories contained by the fresh build root', async () => {
+    const f = await fixture();
+    const outside = join(f.outsideRoot, 'forbidden-build-info');
+    const created = await materializeFoundryWritableDirectories({
+      FOUNDRY_OUT: join(f.buildRoot, 'out'),
+      FOUNDRY_CACHE_PATH: join(f.buildRoot, 'cache'),
+      FOUNDRY_BUILD_INFO_PATH: join(f.buildRoot, 'out', 'build-info'),
+    }, f.buildRoot);
+    const rejected = await materializeFoundryWritableDirectories({ FOUNDRY_OUT: outside }, f.buildRoot);
+
+    expect(created).toEqual([
+      join(f.buildRoot, 'out'),
+      join(f.buildRoot, 'cache'),
+      join(f.buildRoot, 'out', 'build-info'),
+    ]);
+    expect(await readdir(join(f.buildRoot, 'out', 'build-info'))).toEqual([]);
+    expect(await readdir(join(f.buildRoot, 'cache'))).toEqual([]);
+    expect(rejected).toEqual([]);
+    expect(await readdir(f.outsideRoot)).not.toContain('forbidden-build-info');
+  });
+
+  it.runIf(nativeSandboxAvailable)('materializes validated Foundry directories only after writable-root freshness admission', async () => {
+    const f = await fixture();
+    const backend = await createMacTargetSandboxBackend({
+      allowedExecutables: { synthetic: ['/usr/bin/true'] },
+      allowSynthetic: true,
+    });
+    const result = await backend!.run({
+      runner: 'synthetic', command: '/usr/bin/true', args: [],
+      targetRoot: f.targetRoot, harnessRoot: f.harnessRoot, buildRoot: f.buildRoot,
+      scratchRoot: f.scratchRoot, evidenceRoot: f.evidenceRoot, cwd: f.harnessRoot,
+      targetIdentity: f.identity, harnessIdentity: f.harnessIdentity,
+      env: {
+        FOUNDRY_OUT: join(f.buildRoot, 'out'),
+        FOUNDRY_CACHE_PATH: join(f.buildRoot, 'cache'),
+        FOUNDRY_BUILD_INFO_PATH: join(f.buildRoot, 'out', 'build-info'),
+      },
+    });
+
+    expectStatus(result, 'ok');
+    expect(await readdir(join(f.buildRoot, 'out', 'build-info'))).toEqual([]);
+    expect(await readdir(join(f.buildRoot, 'cache'))).toEqual([]);
   });
 
   it('admits generated executables only for an explicitly cargo-capable profile', () => {
