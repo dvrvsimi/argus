@@ -5,6 +5,7 @@ import { validateSourcePremises } from '../verify/source-premises.js';
 import {
   claimFingerprintsMatch,
   claimFingerprintForFinding,
+  normalizeClaimPath,
   type CanonicalDiscoveryClaim,
 } from './canonical-claims.js';
 
@@ -46,7 +47,7 @@ function promoteCandidateToFinding(
   files: FileContent[],
   /** The canonical claim being promoted — carries claimId (evidence binding)
    * and the claim-level policy reduction (runtime-blocker union). */
-  claim?: CanonicalDiscoveryClaim,
+  claim: CanonicalDiscoveryClaim,
 ): FindingV2 {
   const snippet = extractCandidateSnippet(candidate, files);
   const line = candidate.lines?.[0] ?? 1;
@@ -57,41 +58,8 @@ function promoteCandidateToFinding(
   // model-authored and slug/truncation alone can collide across long ids;
   // claimId supplies a stable hash suffix for provider call names and ledger
   // bindings without changing the human-facing originalFindingId.
-  const claimSuffix = claim?.claimId.replace(/^claim-/, '').slice(0, 16);
+  const claimSuffix = claim.claimId.replace(/^claim-/, '').slice(0, 16);
   const id = `candidate-${slugify(candidate.id).slice(0, 56)}${claimSuffix ? `-${claimSuffix}` : ''}`;
-  // Runtime blockers reduce to the CLAIM level (release-blocker fix): a
-  // merged-out contributor's runtimeDependency must surface on the promoted
-  // finding even when the representative carries none.
-  const runtimeDependencies = claim?.policy.runtimeDependencies.length
-    ? claim.policy.runtimeDependencies
-    : candidate.runtimeDependency
-      ? [candidate.runtimeDependency]
-      : [];
-  const premiseNotes = candidate.sourcePremiseValidation?.results.map((result) =>
-    `Source premise ${result.verdict}: ${result.reason}`,
-  ) ?? [];
-  const knownRiskNotes = [...new Set([
-    ...(candidate.auditRediscoveryMatch
-      ? [`Candidate intake matched historical class: ${candidate.auditRediscoveryMatch.matchedClass}`]
-      : []),
-    ...(claim?.policy.knownRiskKinds.includes('audit-rediscovery')
-      ? [`Canonical claim includes audit-rediscovery contributor(s): ${claim.policy.knownRiskContributorIds.join(', ')}`]
-      : []),
-    ...(candidate.notABugRuleMatch
-      ? [`Candidate intake matched typed not-a-bug rule ${candidate.notABugRuleMatch.ruleId}: ${candidate.notABugRuleMatch.killReason}`]
-      : []),
-    ...(claim?.policy.knownRiskKinds.includes('not-a-bug-rule')
-      ? [`Canonical claim includes typed not-a-bug contributor(s): ${claim.policy.knownRiskContributorIds.join(', ')}`]
-      : []),
-    ...(claim?.contributions.flatMap((contribution) => [
-      ...(contribution.auditRediscoveryMatch
-        ? [`Contributor ${contribution.candidateId} matched historical class: ${contribution.auditRediscoveryMatch.matchedClass}`]
-        : []),
-      ...(contribution.notABugRuleMatch
-        ? [`Contributor ${contribution.candidateId} matched typed not-a-bug rule ${contribution.notABugRuleMatch.ruleId}: ${contribution.notABugRuleMatch.killReason}`]
-        : []),
-    ]) ?? []),
-  ])];
 
   const finding: FindingV2 = {
     id,
@@ -106,20 +74,11 @@ function promoteCandidateToFinding(
     codeSnippet: snippet,
     description: candidate.hypothesis,
     brokenAssumption: candidate.rootCause ?? candidate.invariant,
-    exploitScenario: [
-      candidate.evidence,
-      candidate.nextProbe,
-    ],
-    prerequisites: [
-      candidate.actor ? `Actor: ${candidate.actor}` : '',
-      candidate.controlledVariables?.length ? `Controlled variables: ${candidate.controlledVariables.join(', ')}` : '',
-      ...runtimeDependencies.map((dependency) => `Runtime dependency: ${dependency}`),
-    ].filter(Boolean),
+    exploitScenario: [],
+    prerequisites: [],
     recommendation: `Resolve the candidate root cause and add a regression test that falsifies this path: ${candidate.falsificationCondition ?? candidate.nextProbe}`,
     references: [
       `falsifier assessment generated from candidate ${candidate.id}`,
-      ...premiseNotes,
-      ...knownRiskNotes,
     ],
     validated: false,
     excluded: false,
@@ -132,12 +91,8 @@ function promoteCandidateToFinding(
         trigger: candidate.evidence,
         initial_confidence: severity === 'critical' || severity === 'high' ? 'high' : 'medium',
       },
-      evidence_for: [candidate.evidence, candidate.nextProbe],
-      evidence_against: [
-        ...(candidate.blocker ? [candidate.blocker] : []),
-        ...premiseNotes.filter((note) => !note.startsWith('Source premise verified:')),
-        ...knownRiskNotes,
-      ],
+      evidence_for: [],
+      evidence_against: [],
       resolution: 'under_assessment',
       resolution_reason: candidate.promotionReason ?? 'Queued from the canonical candidate ledger for independent falsifier assessment.',
     },
@@ -151,7 +106,7 @@ function promoteCandidateToFinding(
     // Roadmap §Phase 4 (release-blocker fix): the promoted finding carries
     // its canonical claim id so evidence records (claimHash binding) and the
     // report join back to canonical_claims.
-    ...(claim ? { claimId: claim.claimId } : {}),
+    claimId: claim.claimId,
     ...(candidate.impactAsset ? {
       affectedAsset: {
         name: candidate.impactAsset,
@@ -165,6 +120,7 @@ function promoteCandidateToFinding(
   };
 
   finding.rootCauseKey = `${type}::${candidate.file}::${candidate.function ?? ''}::${slugify(candidate.rootCause ?? candidate.invariantTarget ?? candidate.hypothesis).slice(0, 96)}`;
+  applyCanonicalClaimAssessment(finding, candidate, claim);
   return finding;
 }
 
@@ -172,48 +128,104 @@ function appendUnique(target: string[] | undefined, values: string[]): string[] 
   return [...new Set([...(target ?? []), ...values].filter(Boolean))];
 }
 
-/** Merge a duplicate candidate into the direct finding that will be falsified. */
-function mergeCandidateIntoExistingFinding(
+/** Re-evaluate raw contributor premises at delivery, never reuse cached verdicts. */
+function validateClaimSourcePremises(
+  claim: CanonicalDiscoveryClaim,
+  primaryContents: ReadonlyMap<string, string>,
+  evidenceContents: ReadonlyMap<string, string>,
+  callGraph: CallGraph | undefined,
+): void {
+  for (const contribution of claim.contributions) {
+    const contents = new Map<string, string>();
+    const expectedHashes = new Map<string, string>();
+    for (const identity of contribution.sourcePremiseEvidence ?? []) {
+      const status = identity.sourceEvidence.status;
+      if (!identity.contentHash || !['loaded', 'resolved-primary', 'resolved-evidence'].includes(status)) continue;
+      const corpus = status === 'resolved-evidence' ? evidenceContents : primaryContents;
+      const content = corpus.get(identity.file) ?? corpus.get(normalizeClaimPath(identity.file));
+      if (content !== undefined) contents.set(identity.file, content);
+      expectedHashes.set(identity.file, identity.contentHash);
+    }
+    contribution.sourcePremiseValidation = contribution.sourcePremises?.length
+      ? validateSourcePremises(contribution.sourcePremises, contents, callGraph, expectedHashes)
+      : undefined;
+    if (contribution.candidateId === claim.candidate.id) {
+      claim.candidate.sourcePremiseValidation = contribution.sourcePremiseValidation;
+    }
+  }
+}
+
+/** One projection for both delivery routes; contributor statements remain hypotheses. */
+function projectClaimAssessment(claim: CanonicalDiscoveryClaim) {
+  const evidenceFor: string[] = [];
+  const evidenceAgainst: string[] = [];
+  const prerequisites: string[] = [];
+  const references: string[] = [];
+  for (const contribution of claim.contributions) {
+    evidenceFor.push(contribution.evidence, contribution.nextProbe);
+    prerequisites.push(
+      ...(contribution.actor ? [`Actor: ${contribution.actor}`] : []),
+      ...(contribution.controlledVariables?.length
+        ? [`Controlled variables: ${contribution.controlledVariables.join(', ')}`] : []),
+      ...(contribution.runtimeDependency ? [`Runtime dependency: ${contribution.runtimeDependency}`] : []),
+      ...(contribution.blocker ? [`Candidate blocker: ${contribution.blocker}`] : []),
+    );
+    const premiseValidation = contribution.sourcePremiseValidation;
+    const premiseNotes = premiseValidation?.results.map((result) =>
+      `Source premise ${result.verdict}: ${result.reason}`) ?? [];
+    const policyNotes = [
+      ...(contribution.auditRediscoveryMatch
+        ? [`Contributor ${contribution.candidateId} matched historical class: ${contribution.auditRediscoveryMatch.matchedClass}`] : []),
+      ...(contribution.notABugRuleMatch
+        ? [`Contributor ${contribution.candidateId} matched typed not-a-bug rule ${contribution.notABugRuleMatch.ruleId}: ${contribution.notABugRuleMatch.killReason}`] : []),
+    ];
+    evidenceAgainst.push(
+      ...(contribution.blocker ? [contribution.blocker] : []),
+      ...premiseNotes.filter((note) => !note.startsWith('Source premise verified:')),
+      ...policyNotes,
+    );
+    references.push(
+      `canonical candidate contribution ${contribution.candidateId} (${claim.claimId})`,
+      // Keep attribution and source status together rather than presenting a
+      // losing contributor's statement as executable or primary evidence.
+      `Canonical contributor assessment context: ${JSON.stringify({
+        ...contribution,
+        sourcePremiseValidation: premiseValidation,
+      })}`,
+      ...premiseNotes, ...policyNotes,
+    );
+  }
+  prerequisites.push(...claim.policy.runtimeDependencies.map((dependency) => `Runtime dependency: ${dependency}`));
+  return {
+    evidenceFor: appendUnique([], evidenceFor),
+    evidenceAgainst: appendUnique([], evidenceAgainst),
+    prerequisites: appendUnique([], prerequisites),
+    references: appendUnique([], references),
+    mergedFindingIds: appendUnique([], claim.contributions.map((item) => item.candidateId)),
+    sourcePerspectives: appendUnique([], claim.contributions.map((item) => `${item.hunter}_r${item.round}_candidate`)),
+  };
+}
+
+/** Apply the same canonical evidence to a new assessment or a direct duplicate. */
+function applyCanonicalClaimAssessment(
   finding: FindingV2,
   candidate: CandidateV2,
   claim: CanonicalDiscoveryClaim,
 ): void {
-  finding.references = appendUnique(finding.references, [
-    `canonical candidate contribution ${candidate.id} (${claim.claimId})`,
-    ...(candidate.auditRediscoveryMatch
-      ? [`Candidate intake matched historical class: ${candidate.auditRediscoveryMatch.matchedClass}`]
-      : []),
-    ...(candidate.notABugRuleMatch
-      ? [`Candidate intake matched typed not-a-bug rule ${candidate.notABugRuleMatch.ruleId}: ${candidate.notABugRuleMatch.killReason}`]
-      : []),
-  ]);
-  finding.mergedFindingIds = appendUnique(finding.mergedFindingIds, [
-    candidate.id,
-    ...claim.mergedCandidateIds,
-  ]);
-  finding.sourcePerspectives = appendUnique(finding.sourcePerspectives, [
-    `${candidate.hunter}_r${candidate.round}_candidate`,
-  ]);
-  finding.exploitScenario = appendUnique(finding.exploitScenario, [
-    candidate.evidence,
-    candidate.nextProbe,
-  ]);
-  finding.prerequisites = appendUnique(finding.prerequisites, [
-    ...(candidate.blocker ? [`Candidate blocker: ${candidate.blocker}`] : []),
-    ...(candidate.runtimeDependency ? [`Runtime dependency: ${candidate.runtimeDependency}`] : []),
-  ]);
-  if (finding.reasoning) {
-    finding.reasoning.evidence_for = appendUnique(finding.reasoning.evidence_for, [
-      candidate.evidence,
-      candidate.nextProbe,
-    ]);
-    finding.reasoning.evidence_against = appendUnique(finding.reasoning.evidence_against, [
-      ...(candidate.blocker ? [candidate.blocker] : []),
-      ...(candidate.sourcePremiseValidation?.results
-        .filter((result) => result.verdict !== 'verified')
-        .map((result) => `Source premise ${result.verdict}: ${result.reason}`) ?? []),
-    ]);
-  }
+  const projection = projectClaimAssessment(claim);
+  finding.claimId = claim.claimId;
+  finding.references = appendUnique(finding.references, projection.references);
+  finding.mergedFindingIds = appendUnique(finding.mergedFindingIds, projection.mergedFindingIds);
+  finding.sourcePerspectives = appendUnique(finding.sourcePerspectives, projection.sourcePerspectives);
+  finding.exploitScenario = appendUnique(finding.exploitScenario, projection.evidenceFor);
+  finding.prerequisites = appendUnique(finding.prerequisites, projection.prerequisites);
+  finding.reasoning ??= {
+    hypothesis: { source: 'hunter_discovery', trigger: candidate.evidence, initial_confidence: 'medium' },
+    evidence_for: [], evidence_against: [], resolution: 'under_assessment',
+    resolution_reason: 'Queued for independent falsifier assessment with canonical candidate contributions.',
+  };
+  finding.reasoning.evidence_for = appendUnique(finding.reasoning.evidence_for, projection.evidenceFor);
+  finding.reasoning.evidence_against = appendUnique(finding.reasoning.evidence_against, projection.evidenceAgainst);
 }
 
 // Roadmap §Phase 4: the pairwise candidate/finding dedup comparators that
@@ -271,11 +283,13 @@ export function prepareCandidatesForFalsification(
   existingFindings: FindingV2[],
   context: AuditContext,
   files: FileContent[],
+  evidenceFiles: readonly FileContent[] = context.evidenceFiles ?? [],
 ): CandidateFalsificationPreparationResult {
   const assessmentFindings: FindingV2[] = [];
   const mergedIntoExistingCandidates: CandidateV2[] = [];
   const preFalsificationRejections: CandidateFalsificationPreparationRejection[] = [];
   const fileContentMap = new Map<string, string>(files.map((f) => [f.path, f.content]));
+  const evidenceContentMap = new Map<string, string>(evidenceFiles.map((f) => [f.path, f.content]));
   const evidenceOnlyCandidates: CandidateV2[] = [];
   const outOfScopeCandidates: CandidateV2[] = [];
   const needsContextCandidates: CandidateV2[] = [];
@@ -306,16 +320,10 @@ export function prepareCandidatesForFalsification(
     // pre-falsifier verdict. A hunter's missing, stale, or contradicted
     // premise must not prevent independent assessment of the underlying
     // canonical claim.
-    if (candidate.provenance && candidate.sourcePremises?.length) {
-      const premiseValidation = validateSourcePremises(
-        candidate.sourcePremises,
-        fileContentMap,
-        context.deterministic?.callGraph as CallGraph | undefined,
-        new Map([[candidate.provenance.path, candidate.provenance.contentHash]]),
-      );
-      candidate.sourcePremiseValidation = premiseValidation;
+    validateClaimSourcePremises(claim, fileContentMap, evidenceContentMap, context.deterministic?.callGraph as CallGraph | undefined);
+    if (candidate.sourcePremiseValidation) {
       candidate.promotionReason =
-        `Queued for falsification with source-premise verdict '${premiseValidation.verdict}'.`;
+        `Queued for falsification with source-premise verdict '${candidate.sourcePremiseValidation.verdict}'.`;
     } else if (candidate.provenance) {
       candidate.promotionReason =
         'Queued for falsification without machine-checkable source premises; falsifier must resolve the claim from sealed source.';
@@ -336,11 +344,12 @@ export function prepareCandidatesForFalsification(
     // A true canonical duplicate shares the direct finding's falsifier call.
     // Merge its evidence into that finding instead of spending a second call.
     const matchingFinding = existingFindings.find((finding) =>
+      (!finding.claimId || finding.claimId === claim.claimId) &&
       claimFingerprintsMatch(claim.fingerprint, claimFingerprintForFinding(finding)));
     if (matchingFinding) {
       candidate.promotionReason =
         `Merged into equivalent finding '${matchingFinding.id}' already queued for falsification.`;
-      mergeCandidateIntoExistingFinding(matchingFinding, candidate, claim);
+      applyCanonicalClaimAssessment(matchingFinding, candidate, claim);
       mergedIntoExistingCandidates.push(candidate);
       continue;
     }

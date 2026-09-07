@@ -3,6 +3,7 @@ import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, join, relative, resolve, sep } from 'node:path';
 
 import type { RootIdentity } from './watchman-schema.js';
+import { assertCompleteSourceInventory } from '../inspection/source-inventory.js';
 
 const MAX_IDENTITY_BYTES = 1024 * 1024 * 1024;
 
@@ -31,6 +32,7 @@ export async function verifyPinnedRoot(identity: RootIdentity): Promise<{
 
   const paths = identity.files.map((entry) => entry.path);
   if (new Set(paths).size !== paths.length) throw new Error('identity-duplicate-path');
+  await assertCompleteSourceInventory(root, paths, { directories: identity.directories });
   const aggregate = createHash('sha256');
   let bytes = 0;
   for (const entry of [...identity.files].sort((a, b) => a.path.localeCompare(b.path))) {
@@ -39,7 +41,7 @@ export async function verifyPinnedRoot(identity: RootIdentity): Promise<{
     const path = await realpath(requestedPath);
     if (path !== requestedPath || !containedBy(path, root)) throw new Error('identity-path-alias');
     const info = await lstat(path);
-    if (!info.isFile() || info.isSymbolicLink()) throw new Error('identity-entry-not-regular');
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw new Error('identity-entry-not-regular');
     if (info.size !== entry.bytes) throw new Error('identity-byte-drift');
     bytes += info.size;
     if (bytes > MAX_IDENTITY_BYTES) throw new Error('identity-aggregate-too-large');
@@ -47,6 +49,9 @@ export async function verifyPinnedRoot(identity: RootIdentity): Promise<{
     const observed = createHash('sha256').update(content).digest('hex');
     if (observed !== entry.sha256) throw new Error('identity-file-drift');
     aggregate.update(entry.path).update('\0').update(content).update('\0');
+  }
+  if ((identity.directories?.length ?? 0) > 0) {
+    aggregate.update('directories\0').update(JSON.stringify([...identity.directories!].sort())).update('\0');
   }
   const sha256 = aggregate.digest('hex');
   if (sha256 !== identity.expectedSha256) throw new Error('identity-aggregate-drift');
@@ -71,6 +76,20 @@ export function sameDirectory(
 
 export function directoriesOverlap(left: string, right: string): boolean {
   return containedBy(left, right) || containedBy(right, left);
+}
+
+/** Worker bootstrap/cache writes must never consume inner sandbox freshness. */
+export async function verifyWatchmanWorkerRoots(executionRoot: string): Promise<string> {
+  const roots = await Promise.all(['worker-tmp', 'control', 'build', 'scratch', 'evidence']
+    .map((name) => canonicalDirectoryIdentity(join(executionRoot, name))));
+  for (let index = 0; index < roots.length; index++) {
+    for (const other of roots.slice(index + 1)) {
+      if (sameDirectory(roots[index]!, other) || directoriesOverlap(roots[index]!.path, other.path)) {
+        throw new Error('worker-inner-root-overlap');
+      }
+    }
+  }
+  return roots[0]!.path;
 }
 
 export async function hashPinnedRuntimePaths(paths: readonly string[]): Promise<string> {

@@ -53,6 +53,66 @@ export type ProviderFailureKind =
  */
 export type RedactedProviderDiagnostics = Record<string, unknown>;
 
+/** Strict, content-free projection for report/trace diagnostics (not provider prose). */
+export function projectProviderDiagnostics(value: unknown): RedactedProviderDiagnostics | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const source = value as Record<string, unknown>;
+  const out: RedactedProviderDiagnostics = {};
+  const integer = (entry: unknown): entry is number => Number.isSafeInteger(entry) && (entry as number) >= 0;
+  const hash = (entry: unknown): entry is string => typeof entry === 'string' && /^[a-f0-9]{64}$/.test(entry);
+  const copyEnum = (key: string, allowed: readonly string[]) => {
+    if (typeof source[key] === 'string' && allowed.includes(source[key])) out[key] = source[key];
+  };
+  copyEnum('codexReason', [
+    'callback-call-id-unknown', 'callback-state', 'callback-tool-name', 'callback-arguments',
+    'callback-tool-unregistered', 'response-item-conflict', 'response-item-type',
+  ]);
+  copyEnum('kimi_error_kind', ['content_filter', 'config', 'protocol', 'invalid_request', 'context_length',
+    'rate_limit', 'quota_exhausted', 'auth', 'server', 'timeout', 'network', 'unknown']);
+  copyEnum('retry_schedule', ['elapsed-cap']);
+  if (hash(source.itemTypeSha256)) out.itemTypeSha256 = source.itemTypeSha256;
+  for (const key of ['evidenceCaptureFailed', 'blocked_by_circuit', 'usageKnown', 'costKnown', 'history_size_warning']) {
+    if (typeof source[key] === 'boolean') out[key] = source[key];
+  }
+  for (const key of ['status', 'inferenceRequests', 'catalogRequests', 'requests_dispatched',
+    'partial_content_chars', 'partial_reasoning_chars', 'partial_tool_fragments', 'partial_tool_argument_chars',
+    'max_history_bytes_estimate', 'max_request_bytes_estimate', 'tool_results_truncated']) {
+    if (integer(source[key])) out[key] = source[key];
+  }
+  const dispatch = source.dispatchAdmission;
+  if (dispatch && typeof dispatch === 'object' && !Array.isArray(dispatch)) {
+    const input = dispatch as Record<string, unknown>;
+    const projected: Record<string, unknown> = {};
+    if (input.reason === 'input-budget-exceeded') projected.reason = input.reason;
+    if (hash(input.payloadSha256)) projected.payloadSha256 = input.payloadSha256;
+    for (const key of ['requestNumber', 'payloadBytes', 'estimatedInputTokens', 'admissionTargetTokens',
+      'logicalCeilingTokens', 'outputReserveTokens', 'safetyMarginTokens']) {
+      if (integer(input[key])) projected[key] = input[key];
+    }
+    if (Object.keys(projected).length) out.dispatchAdmission = projected;
+  }
+  if (Array.isArray(source.transportEvidence)) {
+    const handles: Array<Record<string, unknown>> = [];
+    for (const entry of source.transportEvidence.slice(0, 256)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const handle = entry as Record<string, unknown>;
+      if (typeof handle.id !== 'string' || !/^[A-Za-z0-9._-]{1,256}$/.test(handle.id) ||
+        sanitizeProviderMessage(handle.id) !== handle.id || !hash(handle.sha256) || !integer(handle.bytes) ||
+        !['stdout', 'stderr', 'file'].includes(handle.media as string) || handle.representation !== 'redacted-utf8') continue;
+      handles.push({ id: handle.id, sha256: handle.sha256, bytes: handle.bytes,
+        media: handle.media, representation: handle.representation,
+        ...(integer(handle.totalBytes) ? { totalBytes: handle.totalBytes } : {}),
+        ...(typeof handle.truncated === 'boolean' ? { truncated: handle.truncated } : {}),
+      });
+    }
+    out.transportEvidence = handles;
+    const omitted = source.transportEvidence.length - handles.length +
+      (integer(source.transportEvidenceOmitted) ? source.transportEvidenceOmitted : 0);
+    if (omitted > 0) out.transportEvidenceOmitted = omitted;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export interface ProviderFailure {
   kind: ProviderFailureKind;
   /**
@@ -94,6 +154,8 @@ export interface ProviderAttempt {
   requestedEffort?: EffortLevel;
   effectiveEffort?: EffortLevel | null;
   failure?: ProviderFailure;
+  /** Bounded diagnostic projection; never raw response text or tool arguments. */
+  providerDiagnostics?: RedactedProviderDiagnostics;
   usage?: ModelCallResult['usage'];
   /** Cost of this attempt in USD, when the provider returned in-band. */
   costUsd?: number;
@@ -133,6 +195,7 @@ export interface CallIntent {
     customTools?: boolean;
     mcpServers?: boolean;
     nativeFileInspection?: boolean;
+    inspectionAuthority?: boolean;
     effort?: EffortLevel;
   };
   sideEffectClass: 'none' | 'idempotent' | 'non-idempotent';
@@ -250,9 +313,14 @@ export function redactDiagnostics(
   }
   const out: RedactedProviderDiagnostics = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = SENSITIVE_DIAGNOSTIC_KEY.test(key)
+    // These structured diagnostic contracts contain numeric token counts and
+    // hash-bound handles; generic key/depth redaction otherwise destroys them.
+    const projected = key === 'dispatchAdmission' || key === 'transportEvidence'
+      ? projectProviderDiagnostics({ [key]: entry }) : undefined;
+    out[key] = projected?.[key] ?? (SENSITIVE_DIAGNOSTIC_KEY.test(key)
       ? '[redacted]'
-      : redactDiagnosticEntry(entry, depth);
+      : redactDiagnosticEntry(entry, depth));
+    if (projected?.transportEvidenceOmitted) out.transportEvidenceOmitted = projected.transportEvidenceOmitted;
   }
   return out;
 }
@@ -529,11 +597,30 @@ export function contentFilterFailureFromResult(
 }
 
 /**
- * Kimi can preserve completed tool-assisted turns when a later provider request
- * is interrupted. The partial result remains available for human triage, but
- * the logical call is a degraded coverage failure and must never be recorded as
- * completed or replayed automatically.
+ * Turn exhaustion preserves current work for triage but cannot complete a
+ * logical call or authorize replay of its tool effects.
  */
+export function turnLimitFailureFromResult(
+  provider: Exclude<ProviderName, 'auto'>,
+  model: string,
+  result: ModelCallResult,
+): ProviderFailure | null {
+  const stop = result.stopReason?.trim().toLowerCase().replace(/-/gu, '_');
+  if (stop !== 'max_turns' && stop !== 'error_max_turns') return null;
+  return {
+    kind: 'output_parse',
+    provider,
+    model,
+    message: `Provider '${provider}' exhausted its turn limit before terminal completion`,
+    retryableSameProvider: false,
+    fallbackEligible: false,
+    rawStopReason: result.stopReason,
+    rawProviderStatus: result.providerStatus ?? null,
+    diagnostics: redactDiagnostics(result.diagnostics),
+  };
+}
+
+/** Preserve completed Kimi turns when a subsequent request is interrupted. */
 export function interruptedFailureFromResult(
   provider: Exclude<ProviderName, 'auto'>,
   model: string,

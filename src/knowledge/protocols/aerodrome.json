@@ -60,14 +60,18 @@
       "vendored dependency internals",
       "historical findings whose mechanism is absent from current basic-pool source"
     ],
-    "sourceMap": "test/vulnerable-repos/Aerodrome/v2-audit-research/CURRENT-CODE-MAP.md",
-    "scopeFile": "src/knowledge/scopes/aerodrome-v2.scope"
+    "sourceMap": "https://github.com/aerodrome-finance/contracts/tree/1ba30815bba620f7e9faa34769ffd00c214c9b82/contracts",
+    "sourceRepository": "https://github.com/aerodrome-finance/contracts",
+    "sourceRevision": "1ba30815bba620f7e9faa34769ffd00c214c9b82",
+    "scopeFile": "src/knowledge/scopes/aerodrome-v2.scope",
+    "scopeFileSha256": "e72451a7ace05704868f66c06eeaff392562857558d339fecbcc8a3c0a6daa51"
   },
   "invariants": [
     "For each PoolFactory, a pool identity is unique by sorted token pair and stable flag, and Router.poolFor must derive the same deterministic clone address as PoolFactory.createPool (contracts/factories/PoolFactory.sol:127; contracts/Router.sol:70).",
     "A Pool may be initialized only once; initialization binds its factory, token order, curve type, PoolFees vault, and the factory's then-current voter (contracts/Pool.sol:79).",
     "Post-swap balances after fee removal must satisfy the selected stable or volatile invariant before reserves are updated (contracts/Pool.sol:353; contracts/Pool.sol:480).",
     "Trading fees are excluded from Pool reserves by transfer to the one-to-one PoolFees vault, and only the associated Pool may instruct that vault to pay (contracts/Pool.sol:161; contracts/PoolFees.sol:26).",
+    "Each Pool fee-index increment must be backed by the corresponding token amount actually received by PoolFees; the implementation must either enforce exact-transfer pool tokens or account from the vault balance delta before increasing LP liabilities (contracts/Pool.sol:161; contracts/PoolFees.sol:26; contracts/Router.sol:423).",
     "LP fee entitlement is settled against global fee indices before every LP balance movement and before a claim (contracts/Pool.sol:143; contracts/Pool.sol:186; contracts/Pool.sol:505).",
     "VotingEscrow raw AERO custody supply, per-token LockedBalance, time-decaying UserPoint/GlobalPoint history, permanentLockBalance, and delegation checkpoints must change coherently on every lock transition (contracts/VotingEscrow.sol:591; contracts/VotingEscrow.sol:760).",
     "A veNFT has one EscrowType: NORMAL, LOCKED, or MANAGED; a LOCKED child has exactly one managed parent and zero direct LockedBalance until withdrawal restores it as NORMAL (contracts/interfaces/IVotingEscrow.sol:51; contracts/VotingEscrow.sol:144; contracts/VotingEscrow.sol:182).",
@@ -76,9 +80,11 @@
     "A Voter vote allocation must keep pool weights, tokenId votes, usedWeights, totalWeight, fee/bribe reward checkpoint balances, and VotingEscrow.voted mutually consistent (contracts/Voter.sol:168; contracts/Voter.sol:211).",
     "The same lastVoted epoch gate makes ordinary voting and managed deposit mutually exclusive within an epoch, with the first-hour distribution window and final-hour privileged voting window determined by ProtocolTimeLibrary (contracts/Voter.sol:100; contracts/Voter.sol:251; contracts/Voter.sol:270).",
     "Gauge emission entitlement is the gauge's pool weight times the Voter global-index delta; a dead gauge must not accrue distributable claimable AERO and its settled share is returned to Minter (contracts/Voter.sol:381; contracts/Voter.sol:439).",
+    "Every AERO amount accepted by Voter.notifyRewardAmount must remain attributable to live gauge weight or explicitly recoverable when totalWeight is zero; advancing the global index must not make the received amount unreachable to later distribution (contracts/Voter.sol:408; contracts/Voter.sol:439).",
     "Gauge reward debt is settled before LP gauge balance changes, and a new AERO notification streams through the next epoch while preserving unfinished reward (contracts/gauges/Gauge.sol:155; contracts/gauges/Gauge.sol:170; contracts/gauges/Gauge.sol:213).",
     "Reward descendants distribute only from completed epoch buckets using the last per-token and aggregate supply checkpoint in each epoch; checkpoint authority is Voter for voting rewards and VotingEscrow for managed rewards (contracts/rewards/Reward.sol:122; contracts/rewards/Reward.sol:160; contracts/rewards/VotingReward.sol:10; contracts/rewards/ManagedReward.sol:10).",
     "Minter advances activePeriod at most once per current week, funds team/rebase/gauge destinations, and EpochGovernor may nudge the tail rate at most once per activePeriod within configured bounds (contracts/Minter.sol:143; contracts/Minter.sol:166).",
+    "RewardsDistributor checkpointing must allocate the complete newly received token delta into claimable week buckets or leave the unallocated remainder in resumable state; bounded iteration must not advance tokenLastBalance and lastTokenTime past undistributed value (contracts/RewardsDistributor.sol:50; contracts/RewardsDistributor.sol:63).",
     "ProtocolGovernor votes are per tokenId at a timestamp snapshot; execution requires quorum and a strict for majority, while veto and cancellation are terminal proposal states (contracts/governance/VetoGovernor.sol:150; contracts/governance/VetoGovernorCountingSimple.sol:58).",
     "EpochGovernor proposals are limited to one next-epoch Minter.nudge call, and execution must deliver one of increase, decrease, or tie/hold results to Minter (contracts/governance/GovernorSimple.sol:273; contracts/governance/GovernorSimple.sol:330)."
   ],
@@ -413,15 +419,23 @@
       },
       {
         "slot": "RewardsDistributor::tokensPerWeek",
-        "claim": "Weekly rebase allocation and claims remain bounded by the distributor's actual received-token delta."
+        "claim": "Across any checkpoint gap, the sum of newly allocated weekly buckets plus an explicitly resumable remainder equals the distributor's actual received-token delta."
       },
       {
         "slot": "Pool::reserve0",
         "claim": "Recorded reserves remain backed by pool balances after fee segregation and the selected curve invariant check."
       },
       {
+        "slot": "Pool::index0/index1",
+        "claim": "Index-derived LP fee liabilities remain bounded by the corresponding token balances actually held by PoolFees."
+      },
+      {
         "slot": "Voter::totalWeight",
         "claim": "Global gauge weight equals the live per-pool allocation after each vote, reset, poke, and managed transition."
+      },
+      {
+        "slot": "Voter::index",
+        "claim": "Every emission included in the global index remains distributable to existing weight or explicitly recoverable across a zero-total-weight interval."
       }
     ],
     "compositeChains": [
@@ -536,14 +550,18 @@
         "burn",
         "swap",
         "_update",
+        "_update0",
+        "_update1",
         "_updateFor",
         "_beforeTokenTransfer",
+        "claimFees",
         "_k",
         "_get_y"
       ],
       "vulnerabilities": [
         "reserve/balance divergence",
         "fee-index divergence",
+        "fee-vault receipt/liability divergence",
         "stable-curve rounding boundary",
         "callback-state ordering"
       ],
@@ -630,7 +648,8 @@
         "vote-weight accounting divergence",
         "epoch-window bypass",
         "gauge-family misbinding",
-        "dead-gauge emission leakage"
+        "dead-gauge emission leakage",
+        "zero-weight emission orphaning"
       ],
       "surface": "voter.core",
       "evidenceClass": "implementation"
@@ -698,6 +717,8 @@
       "file": "contracts/RewardsDistributor.sol",
       "functions": [
         "_checkpointToken",
+        "checkpointToken",
+        "_claim",
         "_claimable",
         "claim",
         "claimMany",
@@ -705,6 +726,7 @@
       ],
       "vulnerabilities": [
         "weekly bucket drift",
+        "bounded-checkpoint remainder loss",
         "claim cursor boundary",
         "compound/payout branch mismatch",
         "token balance accounting divergence"
@@ -878,6 +900,36 @@
       "targetFiles": [
         "contracts/Pool.sol",
         "contracts/PoolFees.sol"
+      ]
+    },
+    {
+      "id": "aero-pool-fee-custody-accounting",
+      "title": "Pool fee-vault receipt and LP liability conservation",
+      "check": "Trace each swap fee from the nominal amount calculated by Pool through the actual token balance delta received by PoolFees and the resulting index0/index1 increment. Establish from enforceable source whether pool tokens must transfer exactly; the Router's fee-on-transfer path and factory admission rules are context, not proof that vault receipts equal nominal transfers. Require a local reproduction against the pinned unmodified contracts before treating any mismatch as executable evidence.",
+      "surface": "amm.fees.custody",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "token-behavior"
+      ],
+      "requiredEvidence": [
+        "Pool fee calculation and transfer amount",
+        "PoolFees pre/post token balance delta",
+        "index liability equation and LP claim path",
+        "token admission or exact-transfer enforcement",
+        "unmodified-target local reproduction"
+      ],
+      "falsifiers": [
+        "Every creatable pool token is enforceably exact-transfer at the fee-vault boundary",
+        "The fee index is increased only by the amount actually received by PoolFees",
+        "A short receipt cannot create aggregate LP claims exceeding PoolFees custody"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Pool.sol",
+        "contracts/PoolFees.sol",
+        "contracts/factories/PoolFactory.sol",
+        "contracts/Router.sol"
       ]
     },
     {
@@ -1199,6 +1251,35 @@
       ]
     },
     {
+      "id": "aero-zero-weight-emission-disposition",
+      "title": "Zero-total-weight emission disposition",
+      "check": "Trace Minter.updatePeriod into Voter.notifyRewardAmount for an epoch boundary at which totalWeight is zero. Reconcile the received AERO balance, index increment, supplyIndex snapshots created before and after voting resumes, claimable updates, and every recovery or redistribution path. Prove zero total weight is reachable under the vote/reset epoch rules before promoting the condition, and require a local reproduction against the pinned unmodified contracts.",
+      "surface": "emissions.voter-index",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "chain-hunter"
+      ],
+      "requiredEvidence": [
+        "reachable zero-total-weight epoch transition",
+        "Voter token balance and global-index delta",
+        "pre/post-resumption supplyIndex behavior",
+        "claimable or recovery disposition",
+        "unmodified-target local reproduction"
+      ],
+      "falsifiers": [
+        "Protocol state enforces nonzero totalWeight whenever Voter receives an emission",
+        "The zero-weight amount remains explicitly recoverable or is later attributed exactly once",
+        "A later gauge update can consume the complete amount without relying on unrelated funds"
+      ],
+      "evidenceClass": "implementation",
+      "targetFiles": [
+        "contracts/Voter.sol",
+        "contracts/Minter.sol",
+        "contracts/Aero.sol"
+      ]
+    },
+    {
       "id": "aero-reward-epoch-checkpoints",
       "title": "Reward epoch checkpoint and claim cursor",
       "check": "Do not resolve this inheritance-wide check from a partial source batch: require Reward and every listed concrete descendant. Then trace same-epoch checkpoint replacement, prior-index lookup, completed-epoch iteration, tokenRewardsPerEpoch funding, lastEarn advancement, and recipient selection.",
@@ -1265,7 +1346,7 @@
     {
       "id": "aero-rebase-week-cursors",
       "title": "Rebase weekly bucket and claim cursor consistency",
-      "check": "Do not resolve this rebase path from a partial source batch: require the complete listed source bundle. Then reconcile checkpointToken's proportional week allocation with claimable's completed-week snapshots, bounded loops, per-token cursor, tokenLastBalance, and compound/payout selection.",
+      "check": "Do not resolve this rebase path from a partial source batch: require the complete listed source bundle. Reconcile checkpointToken's proportional week allocation with claimable's completed-week snapshots, per-token cursor, tokenLastBalance, lastTokenTime, and compound/payout selection. Exercise a checkpoint gap beyond the 20-iteration bound and prove the entire received delta is bucketed or that any remainder stays explicitly resumable before the accounting cursors advance.",
       "surface": "emissions.rebase",
       "hunters": [
         "accounting-invariants",
@@ -1274,14 +1355,18 @@
       ],
       "requiredEvidence": [
         "inflow balance delta",
+        "sum of per-week bucket increments",
         "week allocation loop",
+        "greater-than-20-week checkpoint gap",
+        "tokenLastBalance and lastTokenTime advancement",
         "claim loop",
         "ve snapshot timestamps",
         "cursor and tokenLastBalance writes"
       ],
       "falsifiers": [
-        "Every distributed token amount is assigned to a bucket and can be claimed at most once",
-        "Loop bounds merely require multiple calls and do not strand or duplicate accounting"
+        "Every received token amount is assigned to a bucket exactly once or remains explicitly pending for a later checkpoint",
+        "After a bounded loop stops, another call can allocate the exact remainder without requiring a new token inflow or misdating it",
+        "Cursor advancement cannot make an unbucketed balance delta unreachable"
       ],
       "evidenceClass": "implementation",
       "targetFiles": [
@@ -1466,12 +1551,14 @@
       },
       "affectedSurfaces": [
         "amm.swap.accounting",
-        "amm.fees.lp"
+        "amm.fees.lp",
+        "amm.fees.custody"
       ],
       "auditTreatment": "Treat Pool balance, recorded reserve, PoolFees custody, and LP fee index as one accounting boundary.",
       "verifyAgainst": [
         "aero-swap-invariant-fees",
-        "aero-lp-fee-checkpoints"
+        "aero-lp-fee-checkpoints",
+        "aero-pool-fee-custody-accounting"
       ],
       "applicability": "Pinned basic-pool source at 1ba30815bba620f7e9faa34769ffd00c214c9b82; this behavior claim does not establish deployed configuration."
     },
@@ -1706,19 +1793,21 @@
         "aggressiveSearchAreas"
       ],
       "passes": [
-        "AMM and LP fee accounting",
+        "AMM, fee-vault custody, and LP liability accounting",
         "ve and vote-state conservation",
-        "gauge/reward/emission conservation"
+        "gauge/reward/emission conservation across zero-weight and delayed-checkpoint boundaries"
       ],
       "checkIds": [
         "aero-swap-invariant-fees",
         "aero-lp-fee-checkpoints",
+        "aero-pool-fee-custody-accounting",
         "aero-ve-transition-accounting",
         "aero-ve-checkpoint-history",
         "aero-managed-deposit-withdraw",
         "aero-vote-reset-symmetry",
         "aero-gauge-liveness-emissions",
         "aero-gauge-stream-rollover",
+        "aero-zero-weight-emission-disposition",
         "aero-reward-epoch-checkpoints",
         "aero-minter-allocation",
         "aero-rebase-week-cursors",
@@ -1736,16 +1825,18 @@
       ],
       "passes": [
         "stable math",
-        "epoch and cursor edges",
+        "epoch, zero-weight, and bounded-cursor edges",
         "checkpoint and snapshot boundaries"
       ],
       "checkIds": [
         "aero-swap-invariant-fees",
+        "aero-pool-fee-custody-accounting",
         "aero-ve-transition-accounting",
         "aero-ve-checkpoint-history",
         "aero-vote-reset-symmetry",
         "aero-voter-epoch-windows",
         "aero-gauge-stream-rollover",
+        "aero-zero-weight-emission-disposition",
         "aero-reward-epoch-checkpoints",
         "aero-minter-allocation",
         "aero-rebase-week-cursors",
@@ -1762,13 +1853,14 @@
         "specificChecks"
       ],
       "passes": [
-        "pool and router transfer behavior",
+        "pool, router, and fee-vault transfer behavior",
         "reward token movement",
         "managed reward transfers"
       ],
       "checkIds": [
         "aero-swap-invariant-fees",
         "aero-lp-fee-checkpoints",
+        "aero-pool-fee-custody-accounting",
         "aero-router-factory-boundaries",
         "aero-managed-reward-authority",
         "aero-reward-epoch-checkpoints"
@@ -1899,13 +1991,14 @@
       "passes": [
         "factory routing chains",
         "managed transition chains",
-        "emission chains",
+        "emission chains across zero-total-weight intervals",
         "meta-transaction chains"
       ],
       "checkIds": [
         "aero-router-factory-boundaries",
         "aero-managed-deposit-withdraw",
         "aero-gauge-liveness-emissions",
+        "aero-zero-weight-emission-disposition",
         "aero-minter-allocation",
         "aero-forwarder-sender-boundaries"
       ]
@@ -1986,9 +2079,9 @@
     "asset": {
       "identifier": "aerodrome-finance/contracts@1ba30815bba620f7e9faa34769ffd00c214c9b82",
       "assetType": "pinned source repository",
-      "eligibleForSubmission": false,
-      "eligibleForBounty": false,
-      "maxSeverity": "none"
+      "eligibleForSubmission": "unknown",
+      "eligibleForBounty": "unknown",
+      "maxSeverity": "unknown"
     },
     "attackerModel": [
       "Unprivileged callers and ordinary token holders interacting with the pinned basic-pool contracts are in the defensive review model.",
@@ -1996,6 +2089,7 @@
     ],
     "validationBoundary": [
       "Public security disclosure is available, but no current bounty program or asset-level bounty eligibility was verified.",
+      "Unknown eligibility and program severity mean unverified policy, not scope exclusion or a technical-severity ceiling. The committed operator source-review scope remains the analysis boundary; no new policy acquisition is claimed.",
       "Validation is limited to local static and synthetic evidence against the pinned source; no provider call, target execution, chain interaction, or deployed-state claim is authorized by this profile.",
       "Slipstream, Superchain, bridge, relay, interoperability, and Pool Launcher mechanisms are excluded."
     ],
@@ -2008,9 +2102,10 @@
       },
       {
         "kind": "asset-scope",
-        "reference": "test/vulnerable-repos/Aerodrome/v2-audit-research/CURRENT-CODE-MAP.md",
+        "reference": "src/knowledge/scopes/aerodrome-v2.scope",
         "priority": 2,
-        "appliesTo": "Pinned basic-pool source boundary at 1ba30815bba620f7e9faa34769ffd00c214c9b82."
+        "appliesTo": "Operator-maintained source-review boundary for https://github.com/aerodrome-finance/contracts/tree/1ba30815bba620f7e9faa34769ffd00c214c9b82; not proof of bounty eligibility, deployed-source equivalence, or authorization for execution or network access.",
+        "sha256": "e72451a7ace05704868f66c06eeaff392562857558d339fecbcc8a3c0a6daa51"
       }
     ],
     "conflictRule": "Pinned source determines behavior; the narrow current basic-pool boundary controls applicability; public disclosure language must not be interpreted as verified bounty eligibility.",
@@ -2086,6 +2181,7 @@
       "affectedSurfaces": [
         "rewards.epoch-accounting",
         "emissions.rebase",
+        "emissions.voter-index",
         "gauge.streaming"
       ],
       "auditTreatment": "Regression prior only. Do not suppress a current candidate; bind its exact current writer, reader, epoch, and value consequence.",
@@ -2202,6 +2298,7 @@
         "amm.factory.pool-identity",
         "amm.pool",
         "amm.swap.accounting",
+        "amm.fees.custody",
         "amm.router.factories"
       ],
       "auditTreatment": "Bind the exact basic-pool implementation and factory generation. Slipstream mechanisms are excluded; only independently matched basic-pool behavior is relevant.",

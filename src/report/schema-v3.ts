@@ -5,6 +5,7 @@ import type { FindingV2, ProofLevel } from '../types/index.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from '../verify/execution.js';
 import { effectiveFindingExcluded, effectiveFindingStatus } from '../verify/evidence-ledger.js';
 import { z } from 'zod';
+import { budgetBlockedSourceWorkSchema, promptBudgetPolicySchema, protocolContextAccountingFailureSchema } from '../context/protocol-context-router.js';
 import type {
   ProtocolContextRoutingCoverage,
   ProtocolContextScopeAlignment,
@@ -23,6 +24,9 @@ export interface AuditCoverageGap {
     | 'protocol-context-degraded'
     | 'protocol-context-never-routed'
     | 'protocol-context-delivery-failed'
+    | 'protocol-context-budget-rejected'
+    | 'source-work-budget-blocked'
+    | 'protocol-context-accounting-failed'
     | 'protocol-context-manifest-incomplete'
     | 'protocol-context-scope-filtered'
     | 'finding-unassessed'
@@ -163,6 +167,21 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
     code: 'protocol-context-manifest-incomplete', phase: 'hunt', blocking: true,
     count: input.protocolContextRoutingExpected && !input.protocolContextRouting ? 1 : 0,
     detail: 'Projected protocol context was expected but no terminal catalog-bound routing aggregation was produced.',
+  });
+  pushGap(gaps, {
+    code: 'protocol-context-budget-rejected', phase: 'hunt', blocking: true,
+    count: input.protocolContextRouting?.budgetRejectedOnly ?? 0,
+    detail: 'Required protocol context was selected only for prompts rejected before provider dispatch.',
+  });
+  pushGap(gaps, {
+    code: 'source-work-budget-blocked', phase: 'hunt', blocking: true,
+    count: input.protocolContextRouting?.budgetBlockedWork?.length ?? 0,
+    detail: 'Mandatory source work could not fit the resolved prompt budget; these ranges remain unaudited.',
+  });
+  pushGap(gaps, {
+    code: 'protocol-context-accounting-failed', phase: 'hunt', blocking: true,
+    count: input.protocolContextRouting?.accountingFailures?.length ?? 0,
+    detail: 'Local source or prompt-budget accounting is incomplete; valid provider output is retained but coverage cannot be declared complete.',
   });
   pushGap(gaps, {
     code: 'protocol-context-scope-filtered', phase: 'scope', blocking: false,
@@ -421,6 +440,8 @@ const auditCoverageGapSchema = z.object({
     'no-audit-work', 'provider-failure', 'hunter-output-issue',
     'protocol-context-degraded', 'finding-unassessed',
     'protocol-context-never-routed', 'protocol-context-delivery-failed',
+    'protocol-context-budget-rejected', 'source-work-budget-blocked',
+    'protocol-context-accounting-failed',
     'protocol-context-manifest-incomplete',
     'protocol-context-scope-filtered',
     'scope-resolution-diagnostic', 'repository-execution-not-run',
@@ -433,6 +454,8 @@ const auditCoverageGapSchema = z.object({
   blocking: z.boolean(), count: z.number().int().nonnegative(), detail: z.string(),
 }).strict();
 
+const tokenCountSchema = z.number().int().positive().safe();
+const nonnegativeTokenCountSchema = z.number().int().nonnegative().safe();
 const auditCoverageSchema = z.object({
   status: z.enum(['complete', 'partial', 'degraded']),
   gaps: z.array(auditCoverageGapSchema),
@@ -458,14 +481,18 @@ const auditCoverageSchema = z.object({
     totalUnits: z.number().int().nonnegative(),
     delivered: z.number().int().nonnegative(),
     failedDeliveryOnly: z.number().int().nonnegative(),
+    budgetRejectedOnly: z.number().int().nonnegative().optional(),
+    budgetBlockedWork: z.array(budgetBlockedSourceWorkSchema).max(10_000).optional(),
+    accountingFailures: z.array(protocolContextAccountingFailureSchema).max(4).optional(),
     neverRouted: z.number().int().nonnegative(),
     deterministicConsumer: z.number().int().nonnegative(),
     manualOnly: z.number().int().nonnegative(),
     routingMetadataCoverage: z.number().min(0).max(1),
     promptBudget: z.object({
       estimatorVersion: z.literal('1'),
-      logicalCeilingTokens: z.literal(100_000),
-      admissionTargetTokens: z.literal(80_000),
+      logicalCeilingTokens: tokenCountSchema,
+      admissionTargetTokens: nonnegativeTokenCountSchema,
+      policies: z.array(promptBudgetPolicySchema).max(256).optional(),
       calibrationSamples: z.array(z.object({
         callName: z.string().min(1),
         provider: z.string(),
@@ -489,7 +516,8 @@ const auditCoverageSchema = z.object({
         priorSampleChainSha256: z.string().regex(/^[a-f0-9]{64}$/u),
         sampleSha256: z.string().regex(/^[a-f0-9]{64}$/u),
       }).strict()),
-    }).strict().optional(),
+    }).strict().refine((value) => value.admissionTargetTokens <= value.logicalCeilingTokens,
+      'prompt admission target exceeds logical ceiling').optional(),
     projections: z.array(z.object({
       callName: z.string().min(1),
       manifest: z.object({
@@ -521,8 +549,9 @@ const auditCoverageSchema = z.object({
         promptBudget: z.object({
           schemaVersion: z.literal(1),
           estimatorVersion: z.literal('1'),
-          logicalCeilingTokens: z.literal(100_000),
-          admissionTargetTokens: z.literal(80_000),
+          logicalCeilingTokens: tokenCountSchema,
+          admissionTargetTokens: nonnegativeTokenCountSchema,
+          policy: promptBudgetPolicySchema.optional(),
           components: z.array(z.object({
             name: z.string(),
             contentClass: z.enum(['source', 'json-schema', 'prose-xml', 'unknown']),
@@ -537,14 +566,18 @@ const auditCoverageSchema = z.object({
             unknown: z.number().positive(),
           }).strict(),
           calibrationChainSha256: z.string().regex(/^[a-f0-9]{64}$/u),
-        }).strict().optional(),
+        }).strict().refine((value) => value.admissionTargetTokens <= value.logicalCeilingTokens &&
+          value.admitted === (value.admissionTargetTokens > 0 && value.estimatedTokens <= value.admissionTargetTokens) &&
+          (!value.policy || (value.logicalCeilingTokens === value.policy.logicalCeilingTokens &&
+           value.admissionTargetTokens === value.policy.admissionTargetTokens)),
+        'prompt decision must match its policy limits').optional(),
         cacheablePrefixSha256: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
         cacheablePrefixBytes: z.number().int().nonnegative().optional(),
       }).strict(),
     }).strict()),
     units: z.array(z.object({
       unitId: z.string().min(1),
-      disposition: z.enum(['delivered', 'failed-delivery-only', 'never-routed', 'deterministic-consumer', 'manual-only']),
+      disposition: z.enum(['delivered', 'failed-delivery-only', 'budget-rejected-only', 'never-routed', 'deterministic-consumer', 'manual-only']),
       selectedCallNames: z.array(z.string()),
       deliveredCallNames: z.array(z.string()),
       degradedCallNames: z.array(z.string()),

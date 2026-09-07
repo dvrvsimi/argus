@@ -217,7 +217,7 @@ function planExistsInSealedHarness(
 }
 
 const CONTROLLED_FOUNDRY_OPTIONS = new Set([
-  '--offline', '--root', '--out', '--cache-path', '--use',
+  '--offline', '--root', '--out', '--cache-path', '--use', '--json', '--md',
 ]);
 
 function skippedBoundExecution(reason: string, command: string[] = []): ExecutionProbeResult {
@@ -306,6 +306,7 @@ async function runBoundFoundry(
   const roots = await harness.createRunRoots();
   const args = [
     ...requestedArgs,
+    ...(requestedArgs[0] === 'test' ? ['--json'] : []),
     '--offline',
     '--root', harness.harnessRoot,
     '--out', join(roots.buildRoot, 'out'),
@@ -329,7 +330,9 @@ async function runBoundFoundry(
     tool: 'forge' as const,
     command: [harness.foundry.forgePath, ...args],
     durationMs: result.durationMs,
-    stdout: redact(truncate(result.stdout)),
+    // Preserve the bounded sandbox capture until structured test reduction.
+    // Truncating JSON here can discard the verdict or make a complete result invalid.
+    stdout: redact(requestedArgs[0] === 'test' ? result.stdout : truncate(result.stdout)),
     stderr: redact(truncate(result.stderr)),
     sandboxBinding: sandboxBindingFromResult(result, harness),
   };
@@ -364,9 +367,12 @@ export function classifyProbeFailure(result: Pick<ExecutionProbeResult, 'status'
   // process execution but zero verification work, so it must never be
   // represented as a passing probe.
   if (/\bno tests found(?: in project)?!?\b/i.test(output)) return 'no-test-work';
+  const tests = parseForgeTestResults(result.stdout);
+  if (tests?.length === 0) return 'no-test-work';
   if (result.status === 'passed' || result.status === 'skipped') return 'none';
   if (result.status === 'timeout') return 'timeout';
   if (result.status === 'tool-missing') return 'tool-missing';
+  if (tests?.some((test) => test.status === 'Failure')) return 'proof-failure';
 
   if (/\b(cannot find module|module not found|enoent|not found on path|missing dependency|failed to resolve|could not resolve|package .* not found|no such file or directory)\b/i.test(output)) {
     return 'dependency-error';
@@ -403,6 +409,45 @@ function outputContainsIdentity(output: string, identity: string): boolean {
   return false;
 }
 
+interface ForgeTestResult {
+  suite: string;
+  signature: string;
+  status: 'Success' | 'Failure' | 'Skipped';
+  reason: string | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Parse the complete Forge --json suite map, never console logs or repaired JSON.
+ * Wire contract: foundry-rs/foundry@4072e487, crates/forge/src/result.rs.
+ */
+function parseForgeTestResults(stdout: string): ForgeTestResult[] | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(stdout); } catch { return null; }
+  if (!isRecord(parsed)) return null;
+  const tests: ForgeTestResult[] = [];
+  for (const [suite, value] of Object.entries(parsed)) {
+    if (!isRecord(value) || !isRecord(value.test_results)) return null;
+    for (const [signature, result] of Object.entries(value.test_results)) {
+      if (!isRecord(result) ||
+        typeof result.status !== 'string' ||
+        !['Success', 'Failure', 'Skipped'].includes(result.status) ||
+        (result.reason !== null && typeof result.reason !== 'string') ||
+        !/^[A-Za-z_$][\w$]*\([^\r\n]*\)$/u.test(signature)) return null;
+      tests.push({ suite, signature, status: result.status as ForgeTestResult['status'], reason: result.reason });
+    }
+  }
+  return tests;
+}
+
+function matchesForgeTest(test: ForgeTestResult, expected: string): boolean {
+  const identity = expected.trim();
+  const bare = test.signature.slice(0, test.signature.indexOf('('));
+  return [test.signature, bare, `${test.suite}:${test.signature}`, `${test.suite}:${bare}`].includes(identity);
+}
+
 /**
  * Convert process output into a proof signal only when the plan declared a
  * verdict-capable contract and the runner output identifies both the expected
@@ -413,9 +458,15 @@ export function verifyInvariantProbeExecution(
   plan: InvariantProbePlan,
   result: ExecutionProbeResult,
 ): InvariantProbeVerification {
-  const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
-  const observedTests = plan.binding.expectedTests.filter((identity) => outputContainsIdentity(output, identity));
-  const observedAssertions = plan.binding.assertionIds.filter((identity) => outputContainsIdentity(output, identity));
+  const tests = result.tool === 'forge' ? parseForgeTestResults(result.stdout) : null;
+  const observedTests = plan.binding.expectedTests.filter((identity) =>
+    tests?.some((test) => matchesForgeTest(test, identity)));
+  const matchedFailures = (tests ?? []).filter((test) => test.status === 'Failure' &&
+    plan.binding.expectedTests.some((identity) => matchesForgeTest(test, identity)));
+  // Only the failing expected test's failure reason identifies its assertion.
+  // Logs, successful tests and other suites cannot contribute proof identities.
+  const observedAssertions = plan.binding.assertionIds.filter((identity) =>
+    matchedFailures.some((test) => outputContainsIdentity(test.reason ?? '', identity)));
   const proofCapable =
     plan.executable &&
     plan.artifactKind === 'executable-test' &&
@@ -443,7 +494,7 @@ export function verifyInvariantProbeExecution(
       observedTests,
       observedAssertions,
       verdict: result.status === 'failed' ? 'identity-mismatch' : 'diagnostic',
-      reason: 'runner output did not identify both an expected test and its assertion',
+      reason: 'structured runner output did not associate an expected failing test with its declared assertion',
     };
   }
 

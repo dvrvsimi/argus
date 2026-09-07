@@ -1014,7 +1014,8 @@ describe('BUG-4: report summary counters by deployment status', () => {
     expect(partitions.confirmed).toEqual([active]);
     expect(partitions.excludedConfirmed).toEqual([excluded]);
     expect(partitions.survivedTotal).toEqual([active]);
-    expect(partitions.submittableNow).toEqual([active]);
+    // A legacy/model confirmation without proof is not submission-ready.
+    expect(partitions.submittableNow).toEqual([]);
   });
 
   it('partitions from reducer-derived state when legacy mirror fields disagree', () => {

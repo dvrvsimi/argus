@@ -464,7 +464,9 @@ describe('invariant execution probes', () => {
     const plan = run.plans.find((item) => item.kind === 'profile-provided')!;
     const verification = verifyInvariantProbeExecution(plan, {
       tool: 'forge', command: plan.command, status: 'failed', failureKind: 'proof-failure', durationMs: 1,
-      stdout: 'test_reward_conservation ARGUS_ASSERT_SOLVENCY assertion failed', stderr: '',
+      stdout: JSON.stringify({ 'test/Reward.t.sol:RewardTest': { test_results: {
+        'test_reward_conservation()': { status: 'Failure', reason: 'ARGUS_ASSERT_SOLVENCY assertion failed' },
+      } } }), stderr: '',
     } satisfies ExecutionProbeResult);
     expect(verification).toMatchObject({
       proofCapable: true,

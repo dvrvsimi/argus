@@ -17,6 +17,7 @@ import {
   attachProviderFailure,
   classifyProviderError,
   extractProviderFailure,
+  projectProviderDiagnostics,
   redactDiagnostics,
   retryAfterMsFromError,
 } from '../../src/providers/outcomes.js';
@@ -29,6 +30,8 @@ import type {
   ProviderRole,
   RouterConfig,
 } from '../../src/providers/types.js';
+import { Tracer } from '../../src/trace/tracer.js';
+import { reduceTraceForDiagnostics } from '../../src/trace/reducer.js';
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -107,6 +110,79 @@ function makeRouter(
 
 afterEach(() => {
   clearAttemptLedger();
+});
+
+describe('content-free provider diagnostics', () => {
+  const handle = { id: 'synthetic-attempt-stdout', sha256: 'a'.repeat(64), bytes: 5,
+    totalBytes: 5, media: 'stdout', representation: 'redacted-utf8', truncated: false };
+  const dispatchAdmission = { reason: 'input-budget-exceeded', requestNumber: 2,
+    payloadSha256: 'b'.repeat(64), payloadBytes: 800, estimatedInputTokens: 220,
+    admissionTargetTokens: 200, logicalCeilingTokens: 256, outputReserveTokens: 40,
+    safetyMarginTokens: 16 };
+
+  it('preserves typed budget counts and evidence handles across repeated error sanitization', () => {
+    const error = attachProviderFailure(new Error('synthetic failure'), {
+      kind: 'context_length', provider: 'codex', model: 'mock-model', message: 'synthetic failure',
+      retryableSameProvider: false, fallbackEligible: false,
+      diagnostics: { dispatchAdmission, transportEvidence: [handle] },
+    });
+    attachProviderFailure(error, extractProviderFailure(error)!);
+    expect(extractProviderFailure(error)?.diagnostics).toEqual({ dispatchAdmission, transportEvidence: [handle] });
+  });
+
+  it('rejects prose, secret-bearing fields, malformed handles and nonnumeric budget values', () => {
+    const diagnostics = projectProviderDiagnostics({
+      codexReason: 'callback-arguments', itemTypeSha256: 'c'.repeat(64),
+      raw: 'synthetic private response', apiKey: 'synthetic-private-key',
+      transportEvidence: [{ ...handle, path: '/synthetic/private', authorization: 'Bearer sentinel' },
+        { ...handle, id: '../outside' }, { ...handle, sha256: 'synthetic-secret' }],
+      dispatchAdmission: { ...dispatchAdmission, estimatedInputTokens: 'synthetic-secret',
+        reason: 'untrusted prose', raw: 'synthetic private request', payloadBytes: Infinity },
+    });
+    expect(diagnostics).toEqual({ codexReason: 'callback-arguments', itemTypeSha256: 'c'.repeat(64),
+      transportEvidence: [handle], transportEvidenceOmitted: 2,
+      dispatchAdmission: { requestNumber: 2, payloadSha256: 'b'.repeat(64), admissionTargetTokens: 200,
+        logicalCeilingTokens: 256, outputReserveTokens: 40, safetyMarginTokens: 16 } });
+    expect(projectProviderDiagnostics(diagnostics)).toEqual(diagnostics);
+    expect(projectProviderDiagnostics({ codexReason: 'synthetic-secret' })).toBeUndefined();
+  });
+
+  it.each(['recon_diagnostics', 'hunter_diagnostics', 'falsify_diagnostics'])(
+    'retains failure and fallback success diagnostics through ledger/report and trace: %s', async (callName) => {
+      const ledger = new AttemptLedger();
+      setAttemptLedger(ledger);
+      const primary = mockProvider('anthropic', async () => {
+        throw attachProviderFailure(new Error('synthetic failure'), {
+          kind: 'provider_internal', provider: 'anthropic', model: 'mock-model', message: 'synthetic failure',
+          retryableSameProvider: false, fallbackEligible: true,
+          diagnostics: { codexReason: 'callback-arguments', transportEvidence: [handle],
+            dispatchAdmission, response: 'synthetic private response' },
+        });
+      });
+      const fallback = mockProvider('openai', async () => okResult({ diagnostics: {
+        transportEvidence: [{ ...handle, id: 'synthetic-fallback-stdout' }],
+        inferenceRequests: 1, response: 'synthetic private response',
+      } }));
+      const outcome = await new ProviderCallRunner(makeRouter([primary, fallback], {
+        providerFallback: true, providerFallbackProvider: 'openai', maxAttemptsPerProvider: 1,
+      })).run(callIntent(), callOptions({ callName }));
+      expect(outcome.kind).toBe('completed');
+      const summary = summarizeAttemptLedger(ledger);
+      const attempts = summary.logicalCalls[0].attempts;
+      expect(attempts[0].providerDiagnostics).toEqual({ codexReason: 'callback-arguments',
+        transportEvidence: [handle], dispatchAdmission });
+      expect(attempts[1].providerDiagnostics).toEqual({ inferenceRequests: 1,
+        transportEvidence: [{ ...handle, id: 'synthetic-fallback-stdout' }] });
+      expect(JSON.stringify(summary)).not.toContain('synthetic private response');
+      const tracer = new Tracer();
+      const root = tracer.startSpan('audit', 'synthetic audit');
+      tracer.endSpan(root, { provider_execution: summary, providerDiagnostics: attempts[0].providerDiagnostics });
+      const span = tracer.getSpan(root)!;
+      expect(span.attributes.provider_execution).toEqual(summary);
+      const reduced = reduceTraceForDiagnostics({ spans_flat: [span] });
+      expect(reduced.spans[0].attributes).toMatchObject({ providerDiagnostics: attempts[0].providerDiagnostics });
+    },
+  );
 });
 
 // ─── Per-provider classification (roadmap §2.1) ─────────────────────────────

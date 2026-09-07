@@ -16,6 +16,7 @@
  */
 
 import { readFile } from 'fs/promises';
+import { createHash } from 'node:crypto';
 import { resolve } from 'path';
 import { jsonrepair } from 'jsonrepair';
 
@@ -25,11 +26,14 @@ import {
   partitionHunters,
   batchFilesSemantically,
   formatBatchCode,
+  promptSourceRange,
+  splitPromptSourceFile,
   buildRoundConfigs,
   formatPriorRoundContext,
   HUNTER_ROUNDS,
   type HunterConfig,
   type FileContent,
+  type PromptSourceFile,
   type RoundConfig,
   type PriorFinding,
   type PriorRejection,
@@ -66,6 +70,8 @@ import {
 } from '../static-analysis/arithmetic-boundaries.js';
 import {
   agentCallAuto,
+  agentCallSystemPrefixBytes,
+  previewAgentCallRoutes,
   DEFAULT_EFFORT,
   type AgentCallResult,
   type EffortLevel,
@@ -73,6 +79,8 @@ import {
 import { isPolicyRefusalReason, isPolicyRefusalText } from '../providers/refusal.js';
 import { extractProviderFailure } from '../providers/outcomes.js';
 import { getAttemptLedger } from '../providers/attempt-ledger.js';
+import { resolveModelContextBudget, type PromptBudgetPolicy } from '../providers/model-context-limits.js';
+import { kimiRoleCeiling } from '../providers/kimi-config.js';
 import { envNonNegativeInt, envPositiveInt } from '../utils/env.js';
 import { auditEffortDefaults } from '../config/audit-effort.js';
 import { getRouter } from '../providers/index.js';
@@ -106,6 +114,7 @@ import {
   projectProtocolContext,
   ProtocolContextRoutingTracker,
   type ProtocolContextProjection,
+  type BudgetBlockedSourceWork,
 } from '../context/protocol-context-router.js';
 import { PromptBudgetEstimator, type PromptBudgetDecision } from '../context/prompt-budget.js';
 import { promptBudgetComponent, promptUsageCalibrationTokens } from '../context/prompt-budget.js';
@@ -159,6 +168,7 @@ function protocolProjectionForCall(
     hunter,
     round,
     batchFiles: batch.map((file) => file.path),
+    completeBatchFiles: projectedCompleteSourcePaths(batch),
     batchFunctions,
     surfaces: protocolSurfacesForFiles(context, hunter, batch.map((file) => file.path)),
     checkIds,
@@ -325,6 +335,67 @@ export interface ProjectedBatchAdmissionPlan {
   batches: ProjectedHunterBatch[];
   omittedCheckIds: string[];
   unsplittableBatches: number;
+  blockedWork: BudgetBlockedSourceWork[];
+}
+
+export interface ProjectedBatchRecoveryOptions {
+  lane?: string;
+  /** Audit-owned cache: unchanged blocked work is never scheduled again. */
+  blockedDecisions?: Map<string, BudgetBlockedSourceWork['reason']>;
+  maxSourceUnits?: number;
+}
+
+// Keep only a digest tied to this decision's lifetime, never reusable prompt content.
+const projectedPromptInputHashes = new WeakMap<PromptBudgetDecision, string>();
+
+function projectedPromptDecisionHash(decision: PromptBudgetDecision): string {
+  return projectedPromptInputHashes.get(decision)
+    ?? createHash('sha256').update(JSON.stringify(decision)).digest('hex');
+}
+
+export function projectedBatchSourceKey(files: readonly FileContent[]): string {
+  return files.map((file) => {
+    const range = promptSourceRange(file);
+    return `${file.path}:${range.sourceSha256}:${range.startOffset}:${range.endOffset}`;
+  }).join('\0');
+}
+
+/** Only whole source views can satisfy a complete-file check in this prompt. */
+export function projectedCompleteSourcePaths(files: readonly FileContent[]): string[] {
+  return [...new Set(files.filter((file) => {
+    const range = (file as PromptSourceFile).promptSourceRange;
+    return !range || (range.startOffset === 0 && range.endOffset === range.totalSourceChars &&
+      file.content.length === range.totalSourceChars);
+  }).map((file) => normalizeProtocolRoutingPath(file.path)))];
+}
+
+function blockedBudgetWork(
+  files: readonly FileContent[],
+  decision: PromptBudgetDecision,
+  lane: string,
+  reason: BudgetBlockedSourceWork['reason'],
+): BudgetBlockedSourceWork[] {
+  const decisionSha256 = projectedPromptDecisionHash(decision);
+  return files.map((file) => {
+    const range = promptSourceRange(file);
+    const identity = `${lane}:${file.path}:${range.sourceSha256}:${range.startOffset}:${range.endOffset}`;
+    return {
+      taskId: `source-${createHash('sha256').update(identity).digest('hex')}`,
+      lane, file: normalizeProtocolRoutingPath(file.path), sourceSha256: range.sourceSha256,
+      startLine: range.startLine, endLine: range.endLine,
+      startOffset: range.startOffset, endOffset: range.endOffset, totalSourceChars: range.totalSourceChars,
+      reason, decisionSha256, estimatedTokens: decision.estimatedTokens,
+      admissionTargetTokens: decision.admissionTargetTokens,
+    };
+  });
+}
+
+function completeCheckBudgetLane(lane: string, checkIds: readonly string[]): string {
+  return `${lane}-checks-${createHash('sha256').update([...checkIds].sort().join('\0')).digest('hex').slice(0, 16)}`;
+}
+
+function targetedSourceLane(task: DiscoveryTask): string {
+  return `targeted-${task.hunter}-${createHash('sha256').update(task.id).digest('hex').slice(0, 16)}`;
 }
 
 function splitFilesNearHalf(files: readonly FileContent[]): [FileContent[], FileContent[]] {
@@ -379,9 +450,10 @@ export function fitProjectedBatchesToPromptBudget(
   context: AuditContext,
   initialBatches: readonly ProjectedHunterBatch[],
   decide: (batch: ProjectedHunterBatch, batchIndex: number) => PromptBudgetDecision | undefined,
+  options: ProjectedBatchRecoveryOptions = {},
 ): ProjectedBatchAdmissionPlan {
   if (context.protocolContextRouting?.mode !== 'projected') {
-    return { batches: [...initialBatches], omittedCheckIds: [], unsplittableBatches: 0 };
+    return { batches: [...initialBatches], omittedCheckIds: [], unsplittableBatches: 0, blockedWork: [] };
   }
 
   const queue = initialBatches.map((batch) => ({
@@ -391,6 +463,27 @@ export function fitProjectedBatchesToPromptBudget(
   const admitted: ProjectedHunterBatch[] = [];
   const omittedCheckIds = new Set<string>();
   let unsplittableBatches = 0;
+  const blockedWork: BudgetBlockedSourceWork[] = [];
+  const splitCounts = new Map<string, number>();
+  const maxUnits = Number.isFinite(options.maxSourceUnits ?? 256)
+    ? Math.max(1, Math.min(256, Math.floor(options.maxSourceUnits ?? 256))) : 256;
+  const initialRanges = new Set<string>();
+  for (const file of initialBatches.flatMap((batch) => batch.files)) {
+    const key = projectedBatchSourceKey([file]);
+    if (initialRanges.has(key)) continue;
+    initialRanges.add(key);
+    const origin = `${file.path}:${promptSourceRange(file).sourceSha256}`;
+    splitCounts.set(origin, (splitCounts.get(origin) ?? 0) + 1);
+  }
+  const lane = options.lane ?? 'projected-source';
+  const block = (batch: ProjectedHunterBatch, decision: PromptBudgetDecision, reason: BudgetBlockedSourceWork['reason']) => {
+    context.protocolContextRouting?.tracker.recordBudgetDecision(decision);
+    const work = blockedBudgetWork(batch.files, decision,
+      reason === 'specific-check-bundle-too-large' ? completeCheckBudgetLane(lane, batch.checkIds) : lane, reason);
+    blockedWork.push(...work);
+    for (const item of work) context.protocolContextRouting?.tracker.recordBudgetBlockedWork(item);
+    return work;
+  };
 
   while (queue.length > 0) {
     const batch = queue.shift()!;
@@ -433,12 +526,34 @@ export function fitProjectedBatchesToPromptBudget(
       }
 
       for (const checkId of batch.checkIds) omittedCheckIds.add(checkId);
-      batch.checkIds = [];
+      block(batch, decision, 'specific-check-bundle-too-large');
+      queue.unshift({ files: batch.files, checkIds: [] });
+      continue;
     }
 
     if (batch.files.length <= 1) {
-      admitted.push(batch);
-      unsplittableBatches++;
+      const file = batch.files[0];
+      const decisionHash = projectedPromptDecisionHash(decision);
+      const blockedKey = `${lane}:${projectedBatchSourceKey(batch.files)}:${decisionHash}`;
+      const cachedReason = options.blockedDecisions?.get(blockedKey);
+      const identity = file ? promptSourceRange(file) : undefined;
+      const originKey = file ? `${file.path}:${identity!.sourceSha256}` : '';
+      const fixed = cachedReason || !file ? undefined : decide({
+        files: [{ ...file, content: '', chars: 0 }], checkIds: [],
+      }, admitted.length + queue.length);
+      const functions = (context.deterministic?.callGraph as CallGraph | undefined)?.functions
+        .filter((fn) => file && normalizeProtocolRoutingPath(fn.file) === normalizeProtocolRoutingPath(file.path)) ?? [];
+      const parts = !cachedReason && file && fixed?.admitted !== false && (splitCounts.get(originKey) ?? 1) < maxUnits
+        ? splitPromptSourceFile(file, functions) : undefined;
+      if (parts) {
+        splitCounts.set(originKey, (splitCounts.get(originKey) ?? 1) + 1);
+        queue.unshift(...parts.map((part) => ({ files: [part], checkIds: [] })));
+      } else {
+        const reason = cachedReason ?? (fixed?.admitted === false ? 'mandatory-context-too-large' : 'source-unit-too-large');
+        options.blockedDecisions?.set(blockedKey, reason);
+        block(batch, decision, reason);
+        unsplittableBatches++;
+      }
       continue;
     }
     const [left, right] = splitFilesNearHalf(batch.files);
@@ -452,6 +567,7 @@ export function fitProjectedBatchesToPromptBudget(
     batches: admitted,
     omittedCheckIds: [...omittedCheckIds].sort(),
     unsplittableBatches,
+    blockedWork,
   };
 }
 
@@ -461,6 +577,7 @@ export function projectedSourceBatchCharacterLimit(
   phase: 'hunter' | 'meta',
   selectedFiles: readonly FileContent[],
   surfaces: readonly string[],
+  model?: string,
 ): number | undefined {
   const routing = context.protocolContextRouting;
   if (!routing) return undefined;
@@ -490,30 +607,117 @@ export function projectedSourceBatchCharacterLimit(
     65_000,
     Math.max(25_000, 12_000 + Math.ceil((projectedProfileBytes + inlineEvidenceBytes) / 3)),
   );
-  return routing.budgetEstimator.sourceBatchCharacterLimit(reservedTokens);
+  const policy = model ? projectedHunterBudgetPolicy(context, {
+    model, role: phase === 'meta' ? 'meta_hunter' : 'hunter',
+    callName: phase === 'meta' ? `hunter_${hunter}_meta_budget` : `hunter_${hunter}_budget`,
+  }) : undefined;
+  return routing.budgetEstimator.sourceBatchCharacterLimit(reservedTokens, policy);
 }
 
-function hunterPromptBudgetDecision(
+interface HunterBudgetRoute {
+  model: string;
+  role: 'hunter' | 'meta_hunter';
+  callName: string;
+}
+
+/** Budget for the most constrained route the existing runner may select. */
+export function projectedHunterBudgetPolicy(context: AuditContext, route: HunterBudgetRoute): Readonly<PromptBudgetPolicy> {
+  const routes = previewAgentCallRoutes({
+    model: route.model, providerRole: route.role, callName: route.callName,
+    prompt: '', systemPrompt: '', cwd: context.repoPath,
+    outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
+  });
+  const policies = (routes.length ? routes : [{ provider: 'unknown', model: route.model, contextCapacityTrusted: false }])
+    .map(({ provider, model, contextCapacityTrusted }) => {
+      if (!contextCapacityTrusted) {
+        // A model name alone cannot bind a custom endpoint, managed SDK
+        // model override, or subscription-specific context entitlement.
+        const conservative = resolveModelContextBudget({ provider: 'unverified-runtime', model });
+        return Object.freeze({ ...conservative, provider, provenance: Object.freeze({
+          ...conservative.provenance,
+          note: 'Effective runtime model/context capacity is unverified; expanded vendor-model admission is disabled.',
+        }) });
+      }
+      return resolveModelContextBudget({
+        provider, model,
+        ...(provider === 'kimi' ? { outputReserveTokens: kimiRoleCeiling(route.callName) } : {}),
+      });
+    });
+  return policies.sort((a, b) => a.admissionTargetTokens - b.admissionTargetTokens
+    || a.logicalCeilingTokens - b.logicalCeilingTokens
+    || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model))[0];
+}
+
+export function hunterPromptBudgetDecision(
   context: AuditContext,
   systemPrompt: string,
   payload: { cacheablePrefix: string; variableTail: string; prompt: string },
+  route?: HunterBudgetRoute,
 ): PromptBudgetDecision | undefined {
   const estimator = context.protocolContextRouting?.budgetEstimator;
   if (!estimator) return undefined;
-  return estimator.decision([
+  const decision = estimator.decision([
+    { name: 'engine_system_prefix', contentClass: 'prose-xml', bytes: context.protocolContextRouting?.systemPrefixBytes ?? 0 },
     promptBudgetComponent('system_prompt', 'prose-xml', systemPrompt),
     promptBudgetComponent('output_schema', 'json-schema', JSON.stringify(DIRECT_HUNTER_OUTPUT_SCHEMA)),
     promptBudgetComponent('cacheable_prefix', 'unknown', payload.cacheablePrefix),
     promptBudgetComponent('variable_tail', 'prose-xml', payload.variableTail),
-  ]);
+  ], route ? projectedHunterBudgetPolicy(context, route) : undefined);
+  projectedPromptInputHashes.set(decision, createHash('sha256').update(JSON.stringify({
+    systemPrompt,
+    cacheablePrefix: payload.cacheablePrefix,
+    variableTail: payload.variableTail,
+    fallbackPrompt: payload.variableTail ? undefined : payload.prompt,
+    outputSchema: DIRECT_HUNTER_OUTPUT_SCHEMA,
+    // Includes policy, calibration and the cached engine prefix byte count.
+    // Incidental call names do not change input identity or inhibit dedupe.
+    decision,
+  })).digest('hex'));
+  return decision;
 }
 
-function assertPromptBudgetAdmission(decision: PromptBudgetDecision | undefined): void {
+export class ProjectedSourceBudgetError extends Error {
+  readonly code = 'context-budget-exceeded';
+  constructor(readonly promptBudgetDecision: PromptBudgetDecision) {
+    super(`protocol-context prompt budget exceeded: estimated ${promptBudgetDecision.estimatedTokens} tokens exceeds ${promptBudgetDecision.admissionTargetTokens}`);
+  }
+}
+
+function assertPromptBudgetAdmission(decision: PromptBudgetDecision | undefined, context?: AuditContext, files: readonly FileContent[] = [], lane = 'projected-source'): void {
   if (!decision || decision.admitted) return;
-  throw Object.assign(
-    new Error(`protocol-context prompt budget exceeded: estimated ${decision.estimatedTokens} tokens exceeds ${decision.admissionTargetTokens}`),
-    { code: 'context-budget-exceeded', promptBudgetDecision: decision },
-  );
+  context?.protocolContextRouting?.tracker.recordBudgetDecision(decision);
+  for (const work of blockedBudgetWork(files, decision, lane, 'source-unit-too-large')) {
+    context?.protocolContextRouting?.tracker.recordBudgetBlockedWork(work);
+  }
+  throw new ProjectedSourceBudgetError(decision);
+}
+
+/**
+ * A valid empty response or accepted structured salvage consumed this source.
+ * Local accounting is a separate coverage obligation: a bookkeeping error
+ * must not discard parsed artifacts or rewrite the physical provider outcome.
+ */
+export function recordProjectedSourceDelivery(context: AuditContext, files: readonly FileContent[], lane: string, status: string, records: number, checkIds: readonly string[] = []): void {
+  if (status !== 'ok' && !(records > 0 && ['partial-invalid', 'provider-failure', 'content-filter'].includes(status))) return;
+  if (checkIds.length) recordProjectedSourceDelivery(context, files, completeCheckBudgetLane(lane, checkIds), status, records);
+  const tracker = context.protocolContextRouting?.tracker;
+  if (!tracker) return;
+  for (const file of files) {
+    try {
+      const range = promptSourceRange(file);
+      const identity = `${lane}:${file.path}:${range.sourceSha256}:${range.startOffset}:${range.endOffset}`;
+      tracker.recordBudgetWorkDelivered({
+        taskId: `source-${createHash('sha256').update(identity).digest('hex')}`,
+        lane, file: normalizeProtocolRoutingPath(file.path), sourceSha256: range.sourceSha256,
+        startLine: range.startLine, endLine: range.endLine,
+        startOffset: range.startOffset, endOffset: range.endOffset, totalSourceChars: range.totalSourceChars,
+      });
+    } catch {
+      // Never attach raw exceptions: provider diagnostics or paths may carry
+      // sensitive data. This bounded, sticky fault prevents clean reporting.
+      tracker.recordAccountingFailure({ code: 'invalid-metadata', resource: 'delivered-source-intervals' });
+    }
+  }
 }
 
 function calibrateHunterPromptBudget(
@@ -628,6 +832,9 @@ export function pushFailedHunterResult(
   issues: HunterOutputIssue[],
   params: { hunter: string; round: number; batch: number; reason?: unknown; callName?: string; error: string },
 ): void {
+  // Admission was blocked locally and already recorded as source-work coverage.
+  // No physical provider request happened, so do not fabricate provider health.
+  if (params.reason instanceof ProjectedSourceBudgetError) return;
   const failure = extractProviderFailure(params.reason);
   const ledgerRecord = params.callName
     ? getAttemptLedger()?.getAll().filter((r) => r.callName === params.callName).at(-1)
@@ -1503,6 +1710,8 @@ export function parseDirectHunterFindings(
   hunterType: string,
   meta?: { stopReason?: string | null; outputTokens?: number; toolCalls?: number },
 ): ParsedHunterOutput {
+  const stopReason = meta?.stopReason?.replace(/-/gu, '_');
+  const budgetExhausted = ['max_turns', 'error_max_turns', 'max_tokens', 'max_output_tokens', 'length'].includes(stopReason ?? '');
   const contentFiltered = meta?.stopReason === 'content_filter' || meta?.stopReason === 'content-filter';
   const providerInterrupted =
     meta?.stopReason === 'transport_interrupted' || meta?.stopReason === 'transport-interrupted';
@@ -1538,26 +1747,18 @@ export function parseDirectHunterFindings(
       };
     }
     const likelyTruncated =
-      meta?.stopReason === 'max_tokens' ||
+      budgetExhausted ||
       (meta?.outputTokens ?? 0) >= 4000;
-    // Roadmap §2.4: empty/whitespace output on a NON-refusal, NON-truncated
-    // call (stopReason 'stop'/null, zero tool calls) is a provider-side
-    // anomaly, not a clean lane — a hunter was expected to emit JSON. It must
-    // surface in hunterOutputIssues and must NEVER read as `ok`.
-    const emptySuspicious =
-      !likelyTruncated &&
-      (meta?.stopReason === undefined || meta.stopReason === null || meta.stopReason === 'stop' || meta.stopReason === 'end_turn' || meta.stopReason === 'stop_sequence' || meta.stopReason === 'max_turns') &&
-      (meta?.toolCalls ?? 0) === 0;
+    // Inspection tool activity does not fulfill the direct hunter's terminal
+    // JSON contract. Empty output is never a clean lane.
     return {
       findings: [],
       candidates: [],
       invalidCandidates: 0,
       normalizationWarnings: likelyTruncated
-        ? ['output: model exhausted output budget before emitting parseable JSON']
-        : emptySuspicious
-          ? [`output: provider returned empty text (stopReason=${meta?.stopReason ?? 'null'}, toolCalls=${meta?.toolCalls ?? 0}) — lane treated as degraded, not clean`]
-          : [],
-      outputStatus: likelyTruncated ? 'truncated' : emptySuspicious ? 'empty-suspicious' : 'ok',
+        ? ['output: model exhausted turn/output budget before emitting parseable JSON']
+        : [`output: provider returned empty text (stopReason=${meta?.stopReason ?? 'null'}, toolCalls=${meta?.toolCalls ?? 0}) — lane treated as degraded, not clean`],
+      outputStatus: likelyTruncated ? 'truncated' : 'empty-suspicious',
     };
   }
 
@@ -1569,6 +1770,9 @@ export function parseDirectHunterFindings(
   const candidate = Number.isFinite(startIdx) ? stripped.slice(startIdx) : stripped;
 
   const normalizationWarnings: string[] = [];
+  if (budgetExhausted) {
+    normalizationWarnings.push('provider exhausted its turn/output budget; retained output requires triage and lane coverage remains degraded');
+  }
   if (contentFiltered) {
     normalizationWarnings.push(
       'provider platform filtered a later turn; complete prior output was retained for triage and lane coverage remains degraded',
@@ -1601,7 +1805,7 @@ export function parseDirectHunterFindings(
           ? 'content-filter'
           : providerInterrupted
             ? 'provider-failure'
-            : 'parse-failed',
+            : budgetExhausted ? 'truncated' : 'parse-failed',
       };
     }
     const findingsArr = Array.isArray(parsed)
@@ -1653,11 +1857,11 @@ export function parseDirectHunterFindings(
         ? 'content-filter'
         : providerInterrupted
           ? 'provider-failure'
-          : invalidCandidates > 0 ? 'partial-invalid' : 'ok',
+          : budgetExhausted ? 'truncated' : invalidCandidates > 0 ? 'partial-invalid' : 'ok',
     };
   } catch {
     const likelyTruncated =
-      meta?.stopReason === 'max_tokens' ||
+      budgetExhausted ||
       (meta?.outputTokens ?? 0) >= 4000;
     return {
       findings: [],
@@ -2175,6 +2379,7 @@ export async function runCoordinator(
       catalog,
       tracker: new ProtocolContextRoutingTracker(catalog, budgetEstimator),
       budgetEstimator,
+      systemPrefixBytes: await agentCallSystemPrefixBytes(),
     };
   } else {
     // A controlled legacy-full comparison must retain the historical batching
@@ -2207,6 +2412,7 @@ export async function runCoordinator(
       metaConfigs.includes(config) ? 'meta' : 'hunter',
       selectedFiles,
       surfaceIntent.targetSurfaces,
+      config.model,
     );
     const semanticBatches = selectedFiles.length > 0
       ? batchFilesSemantically(selectedFiles, callGraph, sourceBatchLimit)
@@ -2290,6 +2496,7 @@ export async function runCoordinator(
   const allCandidates: CandidateV2[] = [];
   const allHunterResults: HunterRunResult[] = [];
   const hunterOutputIssues: HunterOutputIssue[] = [];
+  const blockedSourceDecisions = new Map<string, BudgetBlockedSourceWork['reason']>();
   let totalCost = 0;
 
   // Cumulative context passed between rounds
@@ -2327,18 +2534,26 @@ export async function runCoordinator(
         console.error(`[HUNT] Targeted discovery skipped ${task.id}: no hunter config/prompt for ${task.hunter}`);
         continue;
       }
-      taskKeys.push(`${task.hunter}::${taskIdx}::${task.id}`);
-      taskFns.push(() =>
-        runTargetedDiscoveryCall(
-          task,
-          config,
-          taskIdx,
-          prompt,
-          context,
-          tracer,
-          targetedSpanId,
-        ),
-      );
+      const sourceFiles = context.protocolContextRouting?.mode === 'projected'
+        ? targetedPromptSourceFiles(task, context.files) : undefined;
+      const deliveries = sourceFiles ? fitProjectedBatchesToPromptBudget(
+        context, [{ files: sourceFiles, checkIds: [] }],
+        (batch) => {
+          const index = taskFns.length;
+          const prepared = prepareTargetedDiscoveryPrompt(task, config, index, prompt, context, batch.files);
+          return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, {
+            cacheablePrefix: prepared.targetedPrefix, variableTail: prepared.targetedPrompt,
+            prompt: [prepared.targetedPrefix, prepared.targetedPrompt].filter(Boolean).join('\n\n'),
+          }, { model: config.model, role: 'hunter', callName: `targeted_${task.hunter}_${index}` });
+        }, { lane: targetedSourceLane(task), blockedDecisions: blockedSourceDecisions },
+      ).batches.map((batch) => batch.files) : [undefined];
+      for (const delivery of deliveries) {
+        const deliveryIdx = taskFns.length;
+        taskKeys.push(`${task.hunter}::${deliveryIdx}::${task.id}`);
+        taskFns.push(() => runTargetedDiscoveryCall(
+          task, config, deliveryIdx, prompt, context, tracer, targetedSpanId, delivery,
+        ));
+      }
     }
 
     const targetedResults = await runWithConcurrencyLimit(taskFns, targetedParallelism, context.signal);
@@ -2463,6 +2678,7 @@ export async function runCoordinator(
         metaConfigs.includes(config) ? 'meta' : 'hunter',
         selectedFiles,
         surfaceIntent?.targetSurfaces ?? [],
+        config.model,
       );
       const semanticBatches = selectedFiles.length > 0
         ? batchFilesSemantically(selectedFiles, callGraph, roundSourceBatchLimit)
@@ -2499,8 +2715,11 @@ export async function runCoordinator(
             context,
             false,
           );
-          return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload);
+          return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload, {
+            model: config.model, role: 'hunter', callName: `hunter_${config.type}_round${roundNum}_b${batchIndex}`,
+          });
         },
+        { lane: `hunter-${config.type}`, blockedDecisions: blockedSourceDecisions },
       );
       hunterBatches.set(config.type, admissionPlan.batches);
       if (admissionPlan.omittedCheckIds.length > 0) {
@@ -2513,7 +2732,7 @@ export async function runCoordinator(
       if (admissionPlan.unsplittableBatches > 0) {
         console.error(
           `[HUNT] ${config.type} round ${roundNum}: ${admissionPlan.unsplittableBatches} ` +
-          'single-file batch(es) remain over the projected prompt budget',
+          'source unit(s) blocked before dispatch by the projected prompt budget',
         );
       }
     }
@@ -2554,7 +2773,7 @@ export async function runCoordinator(
         // Only kicks in for round 3+ — round 2 always runs because the prior
         // context from other hunters/batches might reveal new angles.
         const batchKey = `${config.type}::${batchIdx}`;
-        const cleanKey = `${config.type}::${batches[batchIdx].files.map((file) => file.path).join('\0')}`;
+        const cleanKey = `${config.type}::${projectedBatchSourceKey(batches[batchIdx].files)}`;
         const hunterIntent = context.hunterSurfaceIntents?.[config.type];
         const earlySkipForThinScope =
           roundNum > 1 &&
@@ -2836,6 +3055,10 @@ export async function runCoordinator(
   }
 
   context.protocolContextRouting?.budgetEstimator.flushCalibration();
+  // Admission is a decision about one payload, not the durable work list.
+  // Retain full source/check bundles so a changed wave can recover a range
+  // that an earlier preflight could not admit (including split-cap residuals).
+  const originalMetaBatches = new Map<string, ProjectedHunterBatch[]>();
   for (const config of metaConfigs) {
     const selectedFiles = hunterSelectedFiles.get(config.type) ?? [];
     const metaSourceBatchLimit = projectedSourceBatchCharacterLimit(
@@ -2844,6 +3067,7 @@ export async function runCoordinator(
       'meta',
       selectedFiles,
       hunterSurfaceIntents.get(config.type)?.targetSurfaces ?? [],
+      config.model,
     );
     const semanticBatches = selectedFiles.length > 0
       ? batchFilesSemantically(selectedFiles, callGraph, metaSourceBatchLimit)
@@ -2854,6 +3078,7 @@ export async function runCoordinator(
       semanticBatches,
       metaSourceBatchLimit,
     );
+    originalMetaBatches.set(config.type, initialMetaBatches);
     const admissionPlan = fitProjectedBatchesToPromptBudget(
       context,
       initialMetaBatches,
@@ -2870,8 +3095,11 @@ export async function runCoordinator(
           context,
           false,
         );
-        return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload);
+        return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload, {
+          model: config.model, role: 'meta_hunter', callName: `hunter_${config.type}_meta_b${batchIndex}`,
+        });
       },
+      { lane: `meta-${config.type}`, blockedDecisions: blockedSourceDecisions },
     );
     hunterBatches.set(config.type, admissionPlan.batches);
     if (admissionPlan.omittedCheckIds.length > 0) {
@@ -2884,7 +3112,7 @@ export async function runCoordinator(
     if (admissionPlan.unsplittableBatches > 0) {
       console.error(
         `[HUNT] ${config.type} meta: ${admissionPlan.unsplittableBatches} ` +
-        'single-file batch(es) remain over the projected prompt budget',
+        'source unit(s) blocked before dispatch by the projected prompt budget',
       );
     }
   }
@@ -2937,7 +3165,7 @@ export async function runCoordinator(
       const tasks: Array<() => Promise<SingleRunResult>> = [];
       const owners: PromiseMeta[] = [];
       for (const metaConfig of configs) {
-        const currentBatches = hunterBatches.get(metaConfig.type) ?? [];
+        const currentBatches = originalMetaBatches.get(metaConfig.type) ?? [];
         const admissionPlan = fitProjectedBatchesToPromptBudget(
           context,
           currentBatches,
@@ -2954,8 +3182,11 @@ export async function runCoordinator(
               context,
               false,
             );
-            return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload);
+            return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload, {
+              model: metaConfig.model, role: 'meta_hunter', callName: `hunter_${metaConfig.type}_meta_b${batchIndex}`,
+            });
           },
+          { lane: `meta-${metaConfig.type}`, blockedDecisions: blockedSourceDecisions },
         );
         const batches = admissionPlan.batches;
         hunterBatches.set(metaConfig.type, batches);
@@ -2969,7 +3200,7 @@ export async function runCoordinator(
         if (admissionPlan.unsplittableBatches > 0) {
           console.error(
             `[HUNT] ${metaConfig.type} meta wave: ${admissionPlan.unsplittableBatches} ` +
-            'single-file batch(es) remain over the projected prompt budget',
+            'source unit(s) blocked before dispatch by the projected prompt budget',
           );
         }
         for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
@@ -3118,7 +3349,21 @@ export async function runCoordinator(
     const metaTasks: Array<() => Promise<SingleRunResult>> = [];
     const metaPromiseOwners: PromiseMeta[] = [];
     for (const metaConfig of fallbackConfigs) {
-      const batches = hunterBatches.get(metaConfig.type) ?? [];
+      const batches = fitProjectedBatchesToPromptBudget(
+        context,
+        originalMetaBatches.get(metaConfig.type) ?? [],
+        (batch, batchIndex) => {
+          const prepared = prepareMetaHunterPrompt(
+            metaConfig, batchIndex, batch.files, batch.checkIds,
+            systemPrompts.get(metaConfig.type)!, [], [], [], context, false,
+          );
+          return hunterPromptBudgetDecision(context, prepared.directSystemPrompt, prepared.payload, {
+            model: metaConfig.model, role: 'meta_hunter', callName: `hunter_${metaConfig.type}_meta_b${batchIndex}`,
+          });
+        },
+        { lane: `meta-${metaConfig.type}`, blockedDecisions: blockedSourceDecisions },
+      ).batches;
+      hunterBatches.set(metaConfig.type, batches);
       for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
         metaTasks.push(
           () => runMetaHunterCall(
@@ -3571,11 +3816,13 @@ async function runMetaHunterCall(
   );
 
   try {
-    const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, payload);
+    const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, payload, {
+      model: config.model, role: 'meta_hunter', callName,
+    });
     if (protocolProjection && promptBudget) {
       bindProtocolContextPrompt(protocolProjection, payload.cacheablePrefix, promptBudget);
     }
-    assertPromptBudgetAdmission(promptBudget);
+    assertPromptBudgetAdmission(promptBudget, context, batch, `meta-${config.type}`);
     const result: AgentCallResult = await agentCallAuto(
       {
         prompt: payload.variableTail.length > 0 ? payload.variableTail : payload.prompt,
@@ -3612,6 +3859,7 @@ async function runMetaHunterCall(
       rawFindingToV2(raw, context, config.type, 0),
     );
     const candidates = rawCandidatesToV2(parsedOutput.candidates, config.type, 0, batchIdx, 'm');
+    recordProjectedSourceDelivery(context, batch, `meta-${config.type}`, parsedOutput.outputStatus, findings.length + candidates.length, checkIds);
     const rejections: PriorRejection[] = [];
     context.protocolContextRouting?.tracker.recordOutcome(
       callName,
@@ -3680,37 +3928,42 @@ async function runMetaHunterCall(
       ...ledgerIdentityForCall(callName),
     };
   } catch (err) {
-    context.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
+    if (!(err instanceof ProjectedSourceBudgetError)) context.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
     const errorMsg = err instanceof Error ? err.message : String(err);
     tracer.endSpan(spanId, { error: errorMsg });
     throw err;
   }
 }
 
-async function runTargetedDiscoveryCall(
+export function targetedPromptSourceFiles(task: DiscoveryTask, files: readonly FileContent[]): PromptSourceFile[] {
+  return task.sourceSlices.map((slice) => {
+    const source = files.find((file) => file.path === slice.file);
+    if (!source) throw new Error('targeted source identity unavailable');
+    const lines = source.content.split('\n');
+    const startOffset = lines.slice(0, slice.startLine - 1).reduce((sum, line) => sum + line.length + 1, 0);
+    if (source.content.slice(startOffset, startOffset + slice.content.length) !== slice.content) {
+      throw new Error('targeted source range does not match current source');
+    }
+    const contentLines = slice.content.split('\n');
+    return { ...source, content: slice.content, chars: slice.content.length, promptSourceRange: {
+      sourceSha256: promptSourceRange(source).sourceSha256,
+      startOffset, endOffset: startOffset + slice.content.length, totalSourceChars: source.content.length,
+      startLine: slice.startLine, endLine: slice.startLine + contentLines.length - 1,
+      startColumn: 1, endColumn: contentLines.at(-1)!.length + 1,
+    } };
+  });
+}
+
+export function prepareTargetedDiscoveryPrompt(
   task: DiscoveryTask,
   config: HunterConfig,
   taskIdx: number,
   systemPrompt: string,
   context: AuditContext,
-  tracer: Tracer,
-  parentSpanId: string,
-): Promise<SingleRunResult> {
+  sourceFiles?: readonly FileContent[],
+  recordProjection = false,
+) {
   const callName = `targeted_${task.hunter}_${taskIdx}`;
-  const spanId = tracer.startSpan('phase', `targeted_${task.hunter}_${task.id}`, parentSpanId);
-  const effort = targetedDiscoveryEffort(task.score);
-  let lastProgressLine = '';
-  const onProgress = (phase: string, progress: number, message?: string) => {
-    const normalized = Number.isFinite(progress) && progress > 0
-      ? ` ${Math.round(progress * 100)}%`
-      : '';
-    const detail = message ? ` ${message}` : '';
-    const line = `[TARGET ${task.hunter} ${task.id}][codex] ${phase}${normalized}${detail}`.trim();
-    if (line === lastProgressLine) return;
-    lastProgressLine = line;
-    console.log(line);
-  };
-
   const isChainOrPathTargeted = config.type === 'chain-hunter' || config.type === 'path-hunter';
   const { directive: unavailableDirective, slice: relationalSlice } =
     buildChainHunterRelationalSegment(config.type, context);
@@ -3730,6 +3983,13 @@ async function runTargetedDiscoveryCall(
       : '',
   ].filter(Boolean).join('\n\n');
 
+  const targetedTaskPrompt = sourceFiles
+    ? [formatDiscoveryTaskPrompt({ ...task, sourceSlices: [] }, context.profile.language),
+        'This delivery may contain only part of the task source. Unseen proof obligations remain unresolved, never disproved by absence.',
+        ...task.sourceSlices.map((slice) => `Source role ${slice.file}:${slice.startLine}-${slice.endLine}: ${slice.reason}`),
+        formatBatchCode([...sourceFiles], context.profile.language)].join('\n\n')
+    : formatDiscoveryTaskPrompt(task, context.profile.language);
+
   const prompt = [
     '<targeted_audit_context>',
     `chain=${context.recon.chain}`,
@@ -3742,14 +4002,16 @@ async function runTargetedDiscoveryCall(
     '',
     targetedSupportContext,
     targetedSupportContext ? '' : '',
-    formatDiscoveryTaskPrompt(task, context.profile.language),
+    targetedTaskPrompt,
   ].join('\n');
   const protocolProjection = context.protocolContextRouting?.mode === 'projected'
     ? projectProtocolContext(context.protocolContextRouting.catalog, {
         phase: 'hunter',
         hunter: task.hunter,
         round: 0,
-        batchFiles: [task.primaryFile, ...task.relatedFiles],
+        batchFiles: sourceFiles ? sourceFiles.map((file) => file.path) : [task.primaryFile, ...task.relatedFiles],
+        completeBatchFiles: projectedCompleteSourcePaths(sourceFiles ?? []),
+        checkIds: [],
         batchFunctions: task.primaryFunction ? [task.primaryFunction] : [],
         surfaces: protocolSurfacesForFiles(
           context,
@@ -3758,22 +4020,48 @@ async function runTargetedDiscoveryCall(
         ),
       })
     : undefined;
-  if (protocolProjection) {
+  if (protocolProjection && recordProjection) {
     context.protocolContextRouting?.tracker.recordProjection(callName, protocolProjection.manifest);
   }
   const targetedPrefix = protocolProjection?.stableContent ?? '';
   const targetedPrompt = [protocolProjection?.variableContent, prompt].filter(Boolean).join('\n\n');
   const directSystemPrompt = buildDirectOutputSystemPrompt(systemPrompt);
+  return { targetedPrefix, targetedPrompt, targetedTaskPrompt, directSystemPrompt, protocolProjection, relationalSlice, targetedSupportContext };
+}
+
+async function runTargetedDiscoveryCall(
+  task: DiscoveryTask,
+  config: HunterConfig,
+  taskIdx: number,
+  systemPrompt: string,
+  context: AuditContext,
+  tracer: Tracer,
+  parentSpanId: string,
+  sourceFiles?: readonly FileContent[],
+): Promise<SingleRunResult> {
+  const callName = `targeted_${task.hunter}_${taskIdx}`;
+  const spanId = tracer.startSpan('phase', `targeted_${task.hunter}_${task.id}`, parentSpanId);
+  const effort = targetedDiscoveryEffort(task.score);
+  const { targetedPrefix, targetedPrompt, targetedTaskPrompt, directSystemPrompt, protocolProjection, relationalSlice, targetedSupportContext } =
+    prepareTargetedDiscoveryPrompt(task, config, taskIdx, systemPrompt, context, sourceFiles, true);
+  let lastProgressLine = '';
+  const onProgress = (phase: string, progress: number, message?: string) => {
+    const normalized = Number.isFinite(progress) && progress > 0 ? ` ${Math.round(progress * 100)}%` : '';
+    const line = `[TARGET ${task.hunter} ${task.id}][codex] ${phase}${normalized}${message ? ` ${message}` : ''}`.trim();
+    if (line === lastProgressLine) return;
+    lastProgressLine = line;
+    console.log(line);
+  };
   try {
     const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, {
       cacheablePrefix: targetedPrefix,
       variableTail: targetedPrompt,
       prompt: [targetedPrefix, targetedPrompt].filter(Boolean).join('\n\n'),
-    });
+    }, { model: config.model, role: 'hunter', callName });
     if (protocolProjection && promptBudget) {
       bindProtocolContextPrompt(protocolProjection, targetedPrefix, promptBudget);
     }
-    assertPromptBudgetAdmission(promptBudget);
+    assertPromptBudgetAdmission(promptBudget, context, sourceFiles, targetedSourceLane(task));
     const result: AgentCallResult = await agentCallAuto(
       {
         prompt: targetedPrompt,
@@ -3788,7 +4076,7 @@ async function runTargetedDiscoveryCall(
         promptComponents: {
           protocol_context_stable: protocolProjection?.stableContent ?? '',
           protocol_context_variable: protocolProjection?.variableContent ?? '',
-          targeted_task: formatDiscoveryTaskPrompt(task, context.profile.language),
+          targeted_task: targetedTaskPrompt,
           relational_context: relationalSlice,
           support_context: targetedSupportContext,
         },
@@ -3808,6 +4096,7 @@ async function runTargetedDiscoveryCall(
       rawFindingToV2(raw, context, config.type, 0),
     );
     const candidates = rawCandidatesToV2(parsedOutput.candidates, config.type, 0, taskIdx, 't');
+    recordProjectedSourceDelivery(context, sourceFiles ?? [], targetedSourceLane(task), parsedOutput.outputStatus, findings.length + candidates.length);
     const rejections: PriorRejection[] = [];
     context.protocolContextRouting?.tracker.recordOutcome(
       callName,
@@ -3868,7 +4157,7 @@ async function runTargetedDiscoveryCall(
       ...ledgerIdentityForCall(callName),
     };
   } catch (err) {
-    context.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
+    if (!(err instanceof ProjectedSourceBudgetError)) context.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
     const errorMsg = err instanceof Error ? err.message : String(err);
     tracer.endSpan(spanId, {
       model: config.model,
@@ -4052,11 +4341,13 @@ async function runSingleHunterCall(
   );
 
   try {
-    const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, payload);
+    const promptBudget = hunterPromptBudgetDecision(context, directSystemPrompt, payload, {
+      model: config.model, role: 'hunter', callName,
+    });
     if (protocolProjection && promptBudget) {
       bindProtocolContextPrompt(protocolProjection, payload.cacheablePrefix, promptBudget);
     }
-    assertPromptBudgetAdmission(promptBudget);
+    assertPromptBudgetAdmission(promptBudget, context, batch, `hunter-${config.type}`);
     const result: AgentCallResult = await agentCallAuto(
       {
         prompt: payload.variableTail.length > 0 ? payload.variableTail : payload.prompt,
@@ -4092,6 +4383,7 @@ async function runSingleHunterCall(
       rawFindingToV2(raw, context, config.type, round),
     );
     const candidates = rawCandidatesToV2(parsedOutput.candidates, config.type, round, batchIdx, 'h');
+    recordProjectedSourceDelivery(context, batch, `hunter-${config.type}`, parsedOutput.outputStatus, findings.length + candidates.length, checkIds);
     const rejections: PriorRejection[] = [];
     context.protocolContextRouting?.tracker.recordOutcome(
       callName,
@@ -4158,7 +4450,7 @@ async function runSingleHunterCall(
       ...ledgerIdentityForCall(callName),
     };
   } catch (err) {
-    context.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
+    if (!(err instanceof ProjectedSourceBudgetError)) context.protocolContextRouting?.tracker.recordOutcome(callName, 'provider-failure', 0);
     const errorMsg = err instanceof Error ? err.message : String(err);
     tracer.endSpan(spanId, {
       model: config.model,

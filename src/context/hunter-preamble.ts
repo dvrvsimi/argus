@@ -15,6 +15,7 @@
  * schema instead of this module.
  */
 import type { ProtocolMatch, ProtocolProgramContext, SpecificCheckEntry } from './protocol-context.js';
+import { UNKNOWN_PROGRAM_ELIGIBILITY_GUIDANCE } from './protocol-schema.js';
 import { coerceStringArray } from '../utils/coerce.js';
 import type { CallGraph } from './deterministic.js';
 import type { VulnerabilityHypothesis } from './semantic-detector.js';
@@ -1177,7 +1178,7 @@ ${sources}
 ${indent}  </policy_sources>
 ${indent}  <conflict_rule>${esc(context.conflictRule)}</conflict_rule>
 ${indent}  <behavior_claim_precedence>${context.behaviorClaimPrecedence}</behavior_claim_precedence>
-${indent}  <interpretation>Program context constrains authorization and reportability. It is not source evidence, cannot broaden execution permission, and cannot override behavior in the pinned source. Policy conflicts remain needs-policy-context; profile/source behavior conflicts must be resolved from sealed source evidence or remain needs-context.</interpretation>
+${indent}  <interpretation>Program context constrains authorization and reportability. It is not source evidence, cannot broaden execution permission, and cannot override behavior in the pinned source. ${esc(UNKNOWN_PROGRAM_ELIGIBILITY_GUIDANCE)} Policy conflicts remain needs-policy-context; profile/source behavior conflicts must be resolved from sealed source evidence or remain needs-context.</interpretation>
 ${indent}</program_context>`;
 }
 

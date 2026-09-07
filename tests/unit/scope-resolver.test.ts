@@ -446,12 +446,12 @@ describe('acquisition manifest fail-closed parsing', () => {
     await expect(resolveManifestScope(root)).rejects.toThrow(ScopeResolutionError);
   });
 
-  it('throws on a manifest that is not an array of entries', async () => {
+  it('throws on a manifest that matches neither supported format', async () => {
     const root = await freshRepo('manifest-bad-shape');
     await write(join(root, 'src', 'A.sol'), 'contract A {}');
     await write(join(root, 'argus-acquisition.json'), JSON.stringify({ entry: 'src/A.sol' }));
 
-    await expect(resolveManifestScope(root)).rejects.toThrow(/expected a JSON array/);
+    await expect(resolveManifestScope(root)).rejects.toThrow(/expected legacy entries or a valid versioned corpus identity/);
   });
 
   it('throws on a manifest array with no usable entries', async () => {

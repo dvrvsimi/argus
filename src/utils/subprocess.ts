@@ -287,6 +287,7 @@ export function runTargetProcess(
     let spawnError: Error | null = null;
     let code: number | null = null;
     let signal: NodeJS.Signals | null = null;
+    let escalation: Promise<void> | undefined;
 
     const child = spawn(resolved, options.args, {
       cwd: options.cwd,
@@ -304,9 +305,8 @@ export function runTargetProcess(
       settled = true;
       clearTimeout(startupTimer);
       clearTimeout(deadlineTimer);
-      if (!timedOut && !cancelled) clearTimeout(escalateTimer);
       options.signal?.removeEventListener('abort', onAbort);
-      resolvePromise({
+      const complete = (): void => resolvePromise({
         status,
         code,
         signal,
@@ -320,6 +320,10 @@ export function runTargetProcess(
         resolvedCommand: resolved,
         error: spawnError ? redact(spawnError.message) : undefined,
       });
+      // The caller may exit its process as soon as this promise resolves.
+      // A closed leader's pipes do not establish that its group is gone.
+      if (escalation) void escalation.then(complete);
+      else complete();
     };
 
     const startupTimer = setTimeout(() => {
@@ -327,13 +331,15 @@ export function runTargetProcess(
       killProcessGroup(child, 'SIGKILL');
     }, startupTimeoutMs);
 
-    let escalateTimer: ReturnType<typeof setTimeout> | undefined;
     const terminate = (): void => {
+      if (escalation) return;
       killProcessGroup(child, 'SIGTERM');
-      // Do not cancel this escalation merely because the group leader exits:
-      // a descendant may have ignored SIGTERM while remaining in the group.
-      escalateTimer = setTimeout(() => killProcessGroup(child, 'SIGKILL'), 1_500);
-      escalateTimer.unref?.();
+      // Keep escalation referenced and part of completion, even if the group
+      // leader exits first and its same-group descendants ignore SIGTERM.
+      escalation = new Promise((resolveEscalation) => setTimeout(() => {
+        killProcessGroup(child, 'SIGKILL');
+        resolveEscalation();
+      }, 1_500));
     };
     const deadlineTimer = setTimeout(() => {
       timedOut = true;

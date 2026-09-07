@@ -126,7 +126,7 @@ export class ModelRouter {
     }
     if (provider.isAvailable?.() === false) {
       throw new Error(
-        `Provider preflight failed for role '${role}': '${provider.name}' is unavailable or missing credentials`,
+        `Provider preflight failed for role '${role}': ${provider.unavailabilityReason?.() ?? `'${provider.name}' is unavailable or missing credentials`}`,
       );
     }
     if (!provider.supportsModel(model)) {
@@ -147,6 +147,9 @@ export class ModelRouter {
         : undefined,
       requirements.nativeFileInspection && provider.supportsNativeFileInspection?.() !== true
         ? 'native file inspection'
+        : undefined,
+      requirements.inspectionAuthority && provider.supportsInspectionAuthority?.() !== true
+        ? 'explicit inspection authority'
         : undefined,
     ].filter((capability): capability is string => capability !== undefined);
     if (missingCapabilities.length > 0) {
@@ -236,12 +239,11 @@ export class ModelRouter {
   private selectBestProvider(): ModelProvider {
     // ── Environment sniffing (detect which terminal we're inside) ──
 
-    if (CodexProvider.hasCredentials()) {
+    if (CodexProvider.isAvailable()) {
       const codex = this.providers.get('codex');
-      if (codex && CodexProvider.isAvailable()) {
+      if (codex) {
         return codex;
       }
-      // Codex credentials present but binary missing — fall through, don't crash.
     }
 
     // Claude Code sets CLAUDECODE=1 in its shell environment.

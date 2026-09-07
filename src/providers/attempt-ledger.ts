@@ -19,6 +19,7 @@ import type {
 } from './types.js';
 import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
 import type { PromptManifest } from './prompt-manifest.js';
+import { projectProviderDiagnostics, type RedactedProviderDiagnostics } from './outcomes.js';
 
 export interface LogicalCallRecord {
   callId: string;
@@ -155,6 +156,7 @@ export interface ProviderExecutionSummary {
       outcome: 'completed' | 'refused' | 'failed' | 'cancelled';
       routeReason: string;
       failureKind?: ProviderFailureKind;
+      providerDiagnostics?: RedactedProviderDiagnostics;
       durationMs: number;
       terminationStage?: import('./outcomes.js').ProviderFailure['terminationStage'];
       requestIds: string[];
@@ -262,6 +264,10 @@ export function summarizeAttemptLedger(
         outcome: attempt.outcome,
         routeReason: attempt.routeReason,
         failureKind: attempt.failure?.kind,
+        providerDiagnostics: projectProviderDiagnostics({
+          ...attempt.providerDiagnostics,
+          ...attempt.failure?.diagnostics,
+        }),
         durationMs: attempt.durationMs,
         terminationStage: attempt.failure?.terminationStage,
         requestIds: (attempt.requests ?? []).map((request) => request.requestId),

@@ -14,7 +14,7 @@
  * vendored-dep noise) so the suite is self-contained.
  */
 
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -29,7 +29,7 @@ import {
   normalizeContainedRepoPath,
 } from '../../src/orchestrator-v2.js';
 
-const TMP_ROOT = resolve(tmpdir(), 'argus-manifest-scope-tests');
+let TMP_ROOT: string;
 
 async function write(path: string, content: string): Promise<void> {
   await mkdir(resolve(path, '..'), { recursive: true });
@@ -102,8 +102,7 @@ async function buildParentFixture(root: string): Promise<void> {
 }
 
 beforeEach(async () => {
-  await rm(TMP_ROOT, { recursive: true, force: true });
-  await mkdir(TMP_ROOT, { recursive: true });
+  TMP_ROOT = await mkdtemp(join(tmpdir(), 'argus-manifest-scope-tests-'));
 });
 
 afterEach(async () => {
@@ -111,6 +110,19 @@ afterEach(async () => {
 });
 
 describe('discoverManifests', () => {
+  it('requires acquisition identity when the caller has not supplied explicit scope', async () => {
+    const root = join(TMP_ROOT, 'acquired-target');
+    await write(join(root, 'src/Entry.sol'), 'contract Entry {}');
+    await expect(resolveManifestScope(root, new Set(), { required: true }))
+      .rejects.toThrow(/valid acquisition manifest or explicit operator scope/);
+    await write(join(root, 'argus-acquisition.json'), JSON.stringify([
+      { contract: 'Entry', address: '0x0000000000000000000000000000000000000001', entry: 'src/Entry.sol' },
+    ]));
+    const scoped = await resolveManifestScope(root, new Set(), { required: true });
+    expect(scoped.primaryFiles).toEqual(['src/Entry.sol']);
+    await write(join(root, 'argus-acquisition.json'), '{');
+    await expect(resolveManifestScope(root, new Set(), { required: true })).rejects.toThrow(/malformed/);
+  });
   it('finds a manifest in an immediate subdirectory', async () => {
     const root = join(TMP_ROOT, 'parent');
     await buildParentFixture(root);

@@ -133,13 +133,15 @@ describe('deterministic pipeline contract: scope to report', () => {
     const resultFor = (request: TargetSandboxRequest): TargetSandboxResult => {
       const test = request.args[0] === 'test';
       const stdout = test
-        ? 'test_zero_capacity ARGUS_ASSERT_ZERO_CAPACITY assertion failed\n'
+        ? JSON.stringify({ 'test/Arithmetic.t.sol:ArithmeticTest': { test_results: {
+          'test_zero_capacity()': { status: 'Failure', reason: 'ARGUS_ASSERT_ZERO_CAPACITY assertion failed' },
+        } } })
         : 'build complete\n';
       return {
         sandboxed: true,
         status: test ? 'failed' : 'ok', code: test ? 1 : 0, signal: null,
         stdout,
-        stderr: '', stdoutBytes: test ? 71 : 15, stderrBytes: 0,
+        stderr: '', stdoutBytes: Buffer.byteLength(stdout), stderrBytes: 0,
         stdoutTruncated: false, stderrTruncated: false, durationMs: 1,
         targetHashBefore: targetHash, targetHashAfter: targetHash,
         harnessHashBefore: harnessHash, harnessHashAfter: harnessHash,
@@ -174,7 +176,10 @@ describe('deterministic pipeline contract: scope to report', () => {
     const executionContext = await createTargetExecutionContext(process.env, { sandboxBackend });
     const sandboxHarness: SandboxExecutionHarness = {
       targetRoot: repo,
-      targetIdentity: { expectedSha256: targetHash, verifySha256: async () => targetHash },
+      targetIdentity: {
+        expectedSha256: targetHash, verifySha256: async () => targetHash,
+        deniedMetadataPaths: Object.freeze(['lib/synthetic/.git']),
+      },
       harnessRoot,
       harnessIdentity: { expectedSha256: harnessHash, verifySha256: async () => harnessHash },
       foundry: {
@@ -208,6 +213,10 @@ describe('deterministic pipeline contract: scope to report', () => {
     expect(preflight.invariantProbeRun.results).toHaveLength(1);
     expect(sandboxRequests).toHaveLength(2);
     expect(sandboxRequests.map((request) => request.args[0])).toEqual(['build', 'test']);
+    expect(sandboxRequests[1].args).toContain('--json');
+    expect(sandboxRequests.every((request) =>
+      request.targetIdentity.deniedMetadataPaths?.join(',') === 'lib/synthetic/.git'
+    )).toBe(true);
     expect(sandboxRequests.every((request) =>
       request.command === fakeForge &&
       request.targetRoot === repo &&

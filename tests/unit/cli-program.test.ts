@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { resolve } from 'node:path';
 
 import { runAuditWithInterrupts, runCli, type CliDependencies } from '../../src/cli-program.js';
 import { AuditCancelledError } from '../../src/runtime/cancellation.js';
@@ -18,6 +19,31 @@ function dependencies(overrides: Partial<CliDependencies> = {}): CliDependencies
 }
 
 describe('CLI exit taxonomy and verdict wiring', () => {
+  it('passes fresh source-audit scope, projected context and refusal fallback to an injected audit', async () => {
+    const audit = vi.fn(async () => undefined);
+    const deps = dependencies({
+      statPath: vi.fn(async () => ({ isDirectory: () => true })) as never,
+      loadOrchestrator: vi.fn(async () => ({ audit }) as never),
+    });
+    const target = resolve('/synthetic/argus/aerodrome');
+    const scope = resolve('/synthetic/argus/aerodrome-v2.scope');
+    const output = resolve('/synthetic/fresh-aerodrome/report.md');
+    const verdicts = resolve('/synthetic/fresh-aerodrome/verdicts.json');
+    expect(await runCli([
+      'node', 'argus', 'audit', target,
+      '--scope', scope, '--provider', 'auto', '--effort', 'thorough',
+      '--protocol-context-mode', 'projected', '--refusal-fallback',
+      '--no-memory', '--slot-graph-refresh', '--verdict-store', verdicts, '--output', output,
+    ], deps)).toBe(0);
+    expect(audit).toHaveBeenCalledExactlyOnceWith(target, output, {
+      scopeFile: scope, provider: 'auto', effortProfile: 'thorough', protocolContextMode: 'projected',
+      providerRouting: { refusalFallback: true }, memoryMode: 'off', slotGraphRefresh: true,
+      verdictStorePath: verdicts, signal: expect.any(AbortSignal),
+    });
+    expect(deps.error).not.toHaveBeenCalled();
+    expect(deps.startMcpServer).not.toHaveBeenCalled();
+  });
+
   it('maps Commander usage errors and incompatible verdict modes to exit 2', async () => {
     const deps = dependencies();
     expect(await runCli(['node', 'argus', 'unknown'], deps)).toBe(2);

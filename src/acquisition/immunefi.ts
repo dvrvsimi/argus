@@ -16,6 +16,7 @@ import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
 import { combineAbortSignals, isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
 import { acquiredCodeDir } from '../runtime/paths.js';
 import { getExplorerOriginCandidates } from './explorer-host-aliases.js';
+import { writeAcquiredCorpusManifest } from './acquisition-manifest.js';
 
 export interface ImmunefiResolvedAsset {
   assetName: string;
@@ -43,6 +44,8 @@ export interface ImmunefiAcquisitionResult {
   mode: 'local-only' | 'hybrid' | 'remote-only';
   resolvedAssets: ImmunefiResolvedAsset[];
   unresolvedAssets: ImmunefiUnresolvedAsset[];
+  /** Bundle dependencies are supporting context, never originating targets. */
+  evidenceFiles: string[];
 }
 
 interface ExplorerResolvedFile {
@@ -54,12 +57,142 @@ interface ExplorerSourceBundle {
   address: string;
   origin: string;
   contractName: string;
+  /** Exact paths declared by explorer/compiler metadata, never inferred filenames. */
+  entryPaths?: string[];
   sourceKind: 'etherscan-api' | 'blockscout-v2' | 'explorer-page-html';
   files: ExplorerResolvedFile[];
   abi?: string;
   compilerVersion?: string;
   proxy?: boolean;
   implementationAddress?: string;
+}
+
+class ExplorerEntryIdentityError extends Error {}
+
+function explicitEntryPath(value: unknown): string[] {
+  if (value === undefined || value === null || value === '') return [];
+  if (typeof value !== 'string') throw new ExplorerEntryIdentityError('Verified source entry path metadata is malformed');
+  return value.trim() ? [value.trim()] : [];
+}
+
+function sourceJson(source: string): Record<string, unknown> | null {
+  const trimmed = source.trim();
+  return tryParseJsonObject<Record<string, unknown>>(trimmed)
+    ?? (trimmed.startsWith('{{') && trimmed.endsWith('}}')
+      ? tryParseJsonObject<Record<string, unknown>>(trimmed.slice(1, -1))
+      : null);
+}
+
+function compilationEntryPaths(source: string, contractName: string): string[] {
+  const parsed = sourceJson(source);
+  const settings = parsed?.settings;
+  if (!settings || typeof settings !== 'object') return [];
+  const target = (settings as Record<string, unknown>).compilationTarget;
+  if (target === undefined) return [];
+  if (!target || typeof target !== 'object' || Array.isArray(target)) {
+    throw new ExplorerEntryIdentityError('Verified source compilation target metadata is malformed');
+  }
+  const entries = Object.entries(target);
+  if (entries.length !== 1 || entries[0]![1] !== contractName) {
+    throw new ExplorerEntryIdentityError('Verified source compilation target conflicts with deployed contract identity');
+  }
+  return [entries[0]![0]];
+}
+
+function compilationContractName(source: string): string {
+  const settings = sourceJson(source)?.settings;
+  if (!settings || typeof settings !== 'object') return '';
+  const target = (settings as Record<string, unknown>).compilationTarget;
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return '';
+  const names = Object.values(target);
+  return names.length === 1 && typeof names[0] === 'string' ? names[0] : '';
+}
+
+/** Tokenize declarations while excluding comments, strings and nested code. */
+function solidityContractDeclarations(source: string): string[] | null {
+  const tokens: string[] = [];
+  let offset = 0;
+  while (offset < source.length) {
+    const rest = source.slice(offset);
+    const whitespace = /^\s+/u.exec(rest);
+    if (whitespace) { offset += whitespace[0].length; continue; }
+    if (rest.startsWith('//')) {
+      const end = source.indexOf('\n', offset + 2);
+      offset = end < 0 ? source.length : end + 1;
+      continue;
+    }
+    if (rest.startsWith('/*')) {
+      const end = source.indexOf('*/', offset + 2);
+      if (end < 0) return null;
+      offset = end + 2;
+      continue;
+    }
+    const quote = source[offset];
+    if (quote === '"' || quote === "'") {
+      offset++;
+      let closed = false;
+      while (offset < source.length) {
+        if (source[offset] === '\\') { offset += 2; continue; }
+        if (source[offset++] === quote) { closed = true; break; }
+      }
+      if (!closed) return null;
+      tokens.push('string-literal');
+      continue;
+    }
+    const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*/u.exec(rest);
+    if (identifier) { tokens.push(identifier[0]); offset += identifier[0].length; }
+    else tokens.push(source[offset++]!);
+  }
+  const declarations: string[] = [];
+  let depth = 0;
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (depth === 0 && (token === 'contract' || token === 'library')) {
+      const name = tokens[index + 1];
+      const header = tokens[index + 2];
+      const storageLayoutHeader = token === 'contract' && header === 'layout' &&
+        tokens[index + 3] === 'at' && tokens[index + 4] !== undefined &&
+        !['{', '}', 'string-literal'].includes(tokens[index + 4]!);
+      if (!name || !/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(name) ||
+        (!['{', 'is'].includes(header ?? '') && !storageLayoutHeader)) return null;
+      declarations.push(name);
+    }
+    if (token === '{') depth++;
+    if (token === '}' && --depth < 0) return null;
+  }
+  return depth === 0 ? declarations : null;
+}
+
+function selectBundleEntry(bundle: ExplorerSourceBundle, files: ExplorerResolvedFile[]): string {
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(bundle.contractName)) {
+    throw new ExplorerEntryIdentityError('Verified source bundle has no authoritative deployed contract identity');
+  }
+  const explicit = (bundle.entryPaths ?? []).map(normalizeAcquisitionRelativePath);
+  if (explicit.some((path) => path === null) || new Set(explicit).size > 1) {
+    throw new ExplorerEntryIdentityError('Verified source bundle has conflicting or unsafe deployed entry metadata');
+  }
+  const candidates = files.filter((file) => {
+    if (/\.sol$/iu.test(file.relativePath)) {
+      const names = solidityContractDeclarations(file.content);
+      if (names === null) throw new ExplorerEntryIdentityError('Verified source contains uncertain Solidity declaration syntax');
+      if (new Set(names).size !== names.length) {
+        throw new ExplorerEntryIdentityError('Verified source contains duplicate Solidity declarations');
+      }
+      return names.filter((name) => name === bundle.contractName).length === 1;
+    }
+    // Languages without Solidity-style declarations require an explicit file identity.
+    return explicit.length > 0 && file.relativePath === explicit[0] && /\.(vy|rs)$/iu.test(file.relativePath);
+  });
+  if (explicit.length > 0) {
+    if (!candidates.some((file) => file.relativePath === explicit[0])) {
+      throw new ExplorerEntryIdentityError('Verified source entry metadata does not identify the deployed declaration');
+    }
+    return explicit[0]!;
+  }
+  if (candidates.length !== 1) {
+    throw new ExplorerEntryIdentityError('Verified source bundle does not identify a unique deployed entry; supply an explicit scoped source bundle');
+  }
+  return candidates[0]!.relativePath;
 }
 
 function slugify(value: string): string {
@@ -157,7 +290,7 @@ function parseBlockscoutSourceCode(payload: Record<string, unknown>): ExplorerRe
           content: sourceCode,
         });
       }
-      return uniqueByPath(files);
+      return files;
     }
   }
 
@@ -166,17 +299,6 @@ function parseBlockscoutSourceCode(payload: Record<string, unknown>): ExplorerRe
     relativePath: filePath || `${contractName}.sol`,
     content: sourceCode,
   }];
-}
-
-function uniqueByPath(files: ExplorerResolvedFile[]): ExplorerResolvedFile[] {
-  const seen = new Set<string>();
-  const deduped: ExplorerResolvedFile[] = [];
-  for (const file of files) {
-    if (seen.has(file.relativePath)) continue;
-    seen.add(file.relativePath);
-    deduped.push(file);
-  }
-  return deduped;
 }
 
 const EXPLORER_FETCH_TIMEOUT_MS = 20_000;
@@ -291,19 +413,18 @@ function extractSimilarMatchAddressFromHtml(html: string): string | undefined {
   return match?.[1];
 }
 
-function extractContractNameFromHtml(html: string, address: string): string {
-  const titleMatch = html.match(/<title>\s*([^|<]+?)\s*\|/i);
-  const fromTitle = titleMatch?.[1]?.trim();
-  if (fromTitle && !/^address:/i.test(fromTitle)) {
-    return fromTitle.replace(/^.*:\s*/, '').trim();
+function extractContractNameFromHtml(html: string): string {
+  // Explorer page titles are display labels, not verified contract identities.
+  // Remove embedded source/script content before reading the explicit field.
+  const fields = html
+    .replace(/<(script|style|pre|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>/giu, ' ')
+    .replace(/<!--[\s\S]*?-->/gu, ' ');
+  const names = [...fields.matchAll(/<(h[1-6]|div|span|td|dt|label)\b[^>]*>\s*Contract\s+Name\s*:?\s*<\/\1\s*>\s*<(h[1-6]|div|span|td|dd)\b[^>]*>\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*<\/\2\s*>/giu)]
+    .map((match) => match[3]!);
+  if (new Set(names).size > 1) {
+    throw new ExplorerEntryIdentityError('Explorer HTML has conflicting deployed contract identity fields');
   }
-
-  const headingMatch = html.match(/Contract Source Code[\s\S]*?<h6[^>]*>.*?\(([^)<]+)\)<\/span>/i);
-  if (headingMatch?.[1]) {
-    return headingMatch[1].trim();
-  }
-
-  return `Contract-${address.slice(2, 10)}`;
+  return names[0] ?? '';
 }
 
 function parseEmbeddedSourceFiles(contractName: string, payload: string): ExplorerResolvedFile[] {
@@ -328,7 +449,7 @@ function parseEmbeddedSourceFiles(contractName: string, payload: string): Explor
     }))
     .filter((file) => file.content.length > 0);
 
-  return files.length > 0 ? uniqueByPath(files) : [];
+  return files;
 }
 
 function isProxyLikeContractName(name: string): boolean {
@@ -416,7 +537,8 @@ async function fetchEtherscanLikeBundle(
   if (!record) return null;
 
   const sourceCode = typeof record.SourceCode === 'string' ? record.SourceCode : '';
-  const contractName = typeof record.ContractName === 'string' ? record.ContractName : 'Contract';
+  const contractName = (typeof record.ContractName === 'string' ? record.ContractName.trim() : '')
+    || compilationContractName(sourceCode);
   const implementationAddress = typeof record.Implementation === 'string' ? record.Implementation : '';
   const proxy = String(record.Proxy ?? '') === '1';
 
@@ -442,6 +564,11 @@ async function fetchEtherscanLikeBundle(
     address,
     origin,
     contractName,
+    entryPaths: [
+      ...explicitEntryPath(record.FileName),
+      ...explicitEntryPath(record.ContractFileName),
+      ...compilationEntryPaths(sourceCode, contractName),
+    ],
     sourceKind: 'etherscan-api',
     files,
     abi: typeof record.ABI === 'string' ? record.ABI : undefined,
@@ -488,12 +615,13 @@ async function fetchBlockscoutBundle(
   }
 
   if (files.length === 0) return null;
-  const contractName = typeof payload.name === 'string' ? payload.name : 'Contract';
+  const contractName = typeof payload.name === 'string' ? payload.name.trim() : '';
   if (bundleLooksLikeProxyBoilerplate(files, contractName)) return null;
   return {
     address,
     origin,
     contractName,
+    entryPaths: explicitEntryPath(payload.file_path),
     sourceKind: 'blockscout-v2',
     files,
     abi: payload.abi ? JSON.stringify(payload.abi) : undefined,
@@ -534,7 +662,8 @@ async function fetchExplorerHtmlBundle(
   }
 
   const sourcePayload = extractEmbeddedJsString(html, 'editor_contractJsonData');
-  const contractName = extractContractNameFromHtml(html, address);
+  const contractName = extractContractNameFromHtml(html)
+    || (sourcePayload ? compilationContractName(sourcePayload) : '');
   const files = sourcePayload
     ? parseEmbeddedSourceFiles(contractName, sourcePayload)
     : [];
@@ -562,7 +691,8 @@ async function fetchExplorerHtmlBundle(
   return {
     address,
     origin: pageOrigin,
-    contractName: basename(files[0].relativePath).replace(/\.[^.]+$/u, '') || contractName,
+    contractName,
+    entryPaths: sourcePayload ? compilationEntryPaths(sourcePayload, contractName) : [],
     sourceKind: 'explorer-page-html',
     files,
     abi: extractAbiFromExplorerHtml(html),
@@ -589,6 +719,7 @@ async function fetchVerifiedExplorerBundle(asset: ImmunefiProgramAsset, signal?:
         const result = await attempt();
         if (result && bundleProvidesImplementationLogic(result)) return result;
       } catch (error) {
+        if (error instanceof ExplorerEntryIdentityError) throw error;
         if (isAuditCancellation(error, signal)) {
           throwIfAuditCancelled(signal);
           throw error;
@@ -613,12 +744,12 @@ async function writeCorpusFile(root: string, relativePath: string, content: stri
     throw new Error(`Refusing acquisition path outside corpus: ${JSON.stringify(relativePath)}`);
   }
   await mkdir(dirname(fullPath), { recursive: true });
-  await writeFile(fullPath, content, 'utf-8');
+  await writeFile(fullPath, content, { encoding: 'utf-8', flag: 'wx' });
 }
 
 /** Normalize an explorer/local source path while keeping it inside its corpus root. */
 export function normalizeAcquisitionRelativePath(value: string): string | null {
-  if (!value || value.includes('\0')) return null;
+  if (!value || /\p{Cc}/u.test(value)) return null;
   // Explorer metadata occasionally emits source-root paths with a leading
   // slash. Treat those as corpus-relative, but never permit parent traversal.
   const slashPath = value.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -651,14 +782,32 @@ async function materializeRemoteBundle(
   corpusRoot: string,
   asset: ImmunefiProgramAsset,
   bundle: ExplorerSourceBundle,
-): Promise<string[]> {
+): Promise<{ files: string[]; primaryFiles: string[]; evidenceFiles: string[] }> {
   const assetSlug = `${slugify(assetDisplayName(asset))}-${normalizeAddress(bundle.address).slice(2)}`;
   const root = join('remote', assetSlug);
+  const normalizedFiles = bundle.files.map((file) => {
+    const relativePath = normalizeAcquisitionRelativePath(file.relativePath);
+    if (!relativePath) throw new Error('Verified source bundle has unsafe or aliased source paths');
+    return { ...file, relativePath };
+  });
+  const metadataName = 'argus-acquisition.metadata.json';
+  const abiName = bundle.abi ? `${slugify(bundle.contractName || 'contract')}.abi.json` : undefined;
+  // Validate every written file before choosing the entry or writing any bytes.
+  // Include generated files and conservatively reject case/Unicode aliases for
+  // corpora materialized on case-insensitive, normalization-insensitive volumes.
+  const namespace = [...normalizedFiles.map((file) => file.relativePath), metadataName, ...(abiName ? [abiName] : [])]
+    .map((path) => path.normalize('NFC').toLowerCase());
+  const names = new Set(namespace);
+  if (names.size !== namespace.length || namespace.some((path) => {
+    const parts = path.split('/');
+    return parts.slice(0, -1).some((_part, index) => names.has(parts.slice(0, index + 1).join('/')));
+  })) throw new Error('Verified source bundle has unsafe or aliased source paths');
+  const sources = normalizedFiles.filter((file) => isSourceCodePath(file.relativePath));
+  const safeSources = sources.map((file) => file.relativePath);
+  const entry = selectBundleEntry(bundle, sources);
   const written: string[] = [];
-  for (const file of bundle.files) {
-    const normalized = normalizeAcquisitionRelativePath(file.relativePath);
-    if (!normalized) continue;
-    const relativePath = join(root, normalized);
+  for (const file of normalizedFiles) {
+    const relativePath = join(root, file.relativePath);
     await writeCorpusFile(corpusRoot, relativePath, file.content);
     written.push(relativePath);
   }
@@ -667,11 +816,13 @@ async function materializeRemoteBundle(
     throw new Error(`Verified source bundle for ${assetDisplayName(asset)} contained no safe source paths`);
   }
 
-  const metadataPath = join(root, 'argus-acquisition.metadata.json');
+  const metadataPath = join(root, metadataName);
   await writeCorpusFile(corpusRoot, metadataPath, JSON.stringify({
     assetName: assetDisplayName(asset),
     assetUrl: asset.url,
     contractName: bundle.contractName,
+    entry,
+    entryPaths: bundle.entryPaths,
     address: bundle.address,
     implementationAddress: bundle.implementationAddress,
     sourceKind: bundle.sourceKind,
@@ -680,13 +831,18 @@ async function materializeRemoteBundle(
   }, null, 2));
   written.push(metadataPath);
 
-  if (bundle.abi) {
-    const abiPath = join(root, `${slugify(bundle.contractName || 'contract')}.abi.json`);
+  if (bundle.abi && abiName) {
+    const abiPath = join(root, abiName);
     await writeCorpusFile(corpusRoot, abiPath, bundle.abi);
     written.push(abiPath);
   }
 
-  return written;
+  const primaryFiles = [join(root, entry)];
+  return {
+    files: written,
+    primaryFiles,
+    evidenceFiles: safeSources.filter((path) => path !== entry).map((path) => join(root, path)),
+  };
 }
 
 interface AcquisitionIndexEntry {
@@ -839,6 +995,7 @@ export async function prepareImmunefiCodebase(
       mode: 'local-only',
       resolvedAssets: locallyResolved,
       unresolvedAssets: [],
+      evidenceFiles: [],
       scopeFiles: dedupeScopePaths(expandedLocalFiles),
     }, null, 2), 'utf-8');
     await writeAcquisitionIndex(auditId, immunefiUrl, repoPath, locallyResolved);
@@ -855,6 +1012,7 @@ export async function prepareImmunefiCodebase(
       mode: 'local-only',
       resolvedAssets: locallyResolved,
       unresolvedAssets: [],
+      evidenceFiles: [],
     };
   }
 
@@ -881,7 +1039,7 @@ export async function prepareImmunefiCodebase(
         };
       }
 
-      const files = await materializeRemoteBundle(corpusRoot, asset, bundle);
+      const materialized = await materializeRemoteBundle(corpusRoot, asset, bundle);
       logger?.(`[ACQUIRE] Resolved ${assetDisplayName(asset)} from verified deployed source (${bundle.sourceKind})`);
 
       return {
@@ -889,13 +1047,14 @@ export async function prepareImmunefiCodebase(
           assetName: assetDisplayName(asset),
           contractNames: asset.contractNames,
           mode: 'verified-explorer',
-          files,
+          files: materialized.files,
           source: asset.url ?? bundle.origin,
           sourceKind: bundle.sourceKind,
           resolutionOrigin: bundle.origin,
           implementationAddress: bundle.implementationAddress,
         } satisfies ImmunefiResolvedAsset,
-        scopeFiles: files.filter((path) => path.endsWith('.sol') || path.endsWith('.vy') || path.endsWith('.rs')),
+        scopeFiles: materialized.primaryFiles,
+        evidenceFiles: materialized.evidenceFiles,
       };
     },
     signal,
@@ -909,6 +1068,8 @@ export async function prepareImmunefiCodebase(
     .flatMap((outcome) => outcome.scopeFiles ?? []);
 
   const scopeFiles = dedupeScopePaths([...copiedLocalFiles, ...remoteScopeFiles]);
+  const evidenceFiles = dedupeScopePaths(remoteOutcomes.flatMap((outcome) => outcome.evidenceFiles ?? []))
+    .filter((path) => !scopeFiles.includes(path));
   const manifestPath = join(acquiredCodeDir(auditId), 'manifest.json');
   await writeFile(manifestPath, JSON.stringify({
     immunefiUrl,
@@ -922,6 +1083,7 @@ export async function prepareImmunefiCodebase(
     resolvedAssets: [...locallyResolved, ...remotelyResolved],
     unresolvedAssets: stillUnresolved,
     scopeFiles,
+    evidenceFiles,
   }, null, 2), 'utf-8');
   await writeAcquisitionIndex(
     auditId,
@@ -930,45 +1092,23 @@ export async function prepareImmunefiCodebase(
     [...locallyResolved, ...remotelyResolved],
   );
 
-  // Soft-skip assets whose source URL points at a bare GitHub repo / off-bundle
-  // surface that the acquisition pipeline cannot fetch as "verified deployed
-  // bytecode" anyway. Programs like Polygon legitimately list separate-repo
-  // assets (POS Bridge & Staking, POL LST: sPOL, POL Token) that live outside
-  // the Instascope bundle. Hard-aborting strands the in-bundle assets the user
-  // intends to audit. Hard abort is preserved when ANY unresolved asset is
-  // not in this off-bundle category (so genuine acquisition regressions still
-  // fail loudly).
-  const isOffBundleGitHubAsset = (asset: ImmunefiUnresolvedAsset): boolean => {
-    if (!asset.source) return false;
-    try {
-      const parsed = new URL(asset.source);
-      // bare github.com URLs; explorer URLs would've fetched
-      return parsed.hostname === 'github.com';
-    } catch {
-      return false;
-    }
-  };
-  const offBundleSkipped = stillUnresolved.filter(isOffBundleGitHubAsset);
-  const hardUnresolved = stillUnresolved.filter((a) => !isOffBundleGitHubAsset(a));
-
-  if (offBundleSkipped.length > 0) {
-    const names = offBundleSkipped.map((a) => a.assetName).join(', ');
-    logger?.(
-      `[ACQUIRE] Soft-skipped ${offBundleSkipped.length} off-bundle GitHub-repo asset(s): ${names}. ` +
-      `These assets live in separate repos (not in this corpus); they remain in-scope per Immunefi but are out of this audit pass.`,
-    );
-  }
-
-  if (hardUnresolved.length > 0) {
-    const summary = hardUnresolved
+  // The URL's hosting service does not authorize silently omitting an asset.
+  if (stillUnresolved.length > 0) {
+    const summary = stillUnresolved
       .map((asset) => `${asset.assetName}: ${asset.reason}`)
       .slice(0, 3)
       .join(' | ');
     throw new Error(
-      `Immunefi acquisition is incomplete: ${hardUnresolved.length} in-scope smart contract asset(s) could not be resolved. ` +
+      `Immunefi acquisition is incomplete: ${stillUnresolved.length} in-scope smart contract asset(s) could not be resolved. ` +
       `Argus aborts rather than audit a partial corpus. ${summary}${summary ? '. ' : ''}Manifest: ${manifestPath}`,
     );
   }
+
+  await writeAcquiredCorpusManifest(corpusRoot, {
+    source: immunefiUrl,
+    primaryFiles: scopeFiles,
+    evidenceFiles,
+  });
 
   return {
     effectiveRepoPath: corpusRoot,
@@ -983,5 +1123,6 @@ export async function prepareImmunefiCodebase(
     mode: copiedLocalFiles.length > 0 && remoteScopeFiles.length > 0 ? 'hybrid' : 'remote-only',
     resolvedAssets: [...locallyResolved, ...remotelyResolved],
     unresolvedAssets: [],
+    evidenceFiles,
   };
 }

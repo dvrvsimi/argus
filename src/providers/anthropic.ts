@@ -19,15 +19,15 @@ import type {
   ModelCallOptions,
   ModelCallResult,
   ToolCallRecord,
+  ToolDefinition,
 } from './types.js';
 import {
   joinCacheableUserPrompt,
   linkAbortSignal,
   observeProviderRequest,
   providerCorrelationAttributes,
+  inspectionToolsForCall,
 } from './transport-helpers.js';
-import { createScopedFileTools } from '../utils/file-tools.js';
-import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { Tracer } from '../trace/tracer.js';
 import { envPositiveInt } from '../utils/env.js';
 import {
@@ -185,6 +185,9 @@ const ScopedReadShape = {
   file_path: z.string().describe('Path to the file to read.'),
   offset: z.number().optional().describe('1-indexed line number to start reading from.'),
   limit: z.number().optional().describe('Maximum number of lines to read (max 2000).'),
+  max_bytes: z.number().optional().describe('Maximum bytes in the returned bounded range.'),
+  byte_offset: z.number().optional().describe('Zero-based byte offset for long-line fragments; follow returned nextByteOffset.'),
+  source_hash: z.string().optional().describe('Expected full-source SHA256 when continuing an earlier read.'),
 };
 
 const ScopedGrepShape = {
@@ -195,8 +198,15 @@ const ScopedGrepShape = {
     .enum(['content', 'files_with_matches', 'count'])
     .optional()
     .describe('Whether to return matching lines, matching file paths, or counts.'),
-  head_limit: z.number().optional().describe('Maximum number of results to return. Use 0 for unlimited.'),
+  head_limit: z.number().optional().describe('Maximum results per bounded page; 0 uses the safe default.'),
   offset: z.number().optional().describe('Number of leading results to skip.'),
+  cursor: z.string().optional().describe('Opaque next_cursor from the same query and inspection session.'),
+  type: z.string().optional().describe('File type filter.'),
+  '-B': z.number().optional().describe('Context-line requests are rejected by the structured broker.'),
+  '-A': z.number().optional().describe('Context-line requests are rejected by the structured broker.'),
+  '-C': z.number().optional().describe('Context-line requests are rejected by the structured broker.'),
+  context: z.number().optional().describe('Context-line requests are rejected by the structured broker.'),
+  multiline: z.boolean().optional().describe('Multiline requests are rejected by the structured broker.'),
   '-i': z.boolean().optional().describe('Case-insensitive search.'),
   '-n': z.boolean().optional().describe('Show line numbers in content mode.'),
 };
@@ -204,10 +214,11 @@ const ScopedGrepShape = {
 const ScopedGlobShape = {
   pattern: z.string().describe('Glob pattern to match.'),
   path: z.string().optional().describe('Directory to search in.'),
+  head_limit: z.number().optional().describe('Maximum paths per bounded page.'),
+  cursor: z.string().optional().describe('Opaque next_cursor from this exact query and inspection session.'),
 };
 
-function createScopedFileToolServer(policy: RepositoryAccessPolicy) {
-  const defs = createScopedFileTools(policy);
+function createScopedFileToolServer(defs: ToolDefinition[]) {
   const shapes = {
     Read: ScopedReadShape,
     Grep: ScopedGrepShape,
@@ -239,6 +250,14 @@ function createScopedFileToolServer(policy: RepositoryAccessPolicy) {
 export class AnthropicProvider implements ModelProvider {
   readonly name = 'anthropic';
 
+  contextCapacityTrusted(): boolean {
+    // settingSources:[] excludes user/project settings, but does not pin the
+    // SDK's effective managed model mapping, context or subscription limits.
+    // Even an API key cannot establish the effective runtime model identity.
+    // Keep capacity conservative until a runtime-bound attestation exists.
+    return false;
+  }
+
   supportsModel(model: string): boolean {
     return model.startsWith('claude-');
   }
@@ -263,6 +282,7 @@ export class AnthropicProvider implements ModelProvider {
   supportsCustomTools(): boolean { return false; }
   supportsMcpServers(): boolean { return true; }
   supportsNativeFileInspection(): boolean { return true; }
+  supportsInspectionAuthority(): boolean { return true; }
   isAvailable(): boolean { return true; }
   effectiveEffort(_model: string, requested: import('./types.js').EffortLevel): import('./types.js').EffortLevel {
     return requested;
@@ -352,14 +372,14 @@ export class AnthropicProvider implements ModelProvider {
       // No policy ⇒ today's whole-repo built-in behavior (non-orchestrator
       // call paths).
       const scopedServer =
-        options.accessPolicy && options.cwd
-          ? createScopedFileToolServer(options.accessPolicy)
+        options.inspection?.mode === 'brokered' || (!options.inspection && options.accessPolicy && options.cwd)
+          ? createScopedFileToolServer(inspectionToolsForCall(options))
           : null;
       const scopedToolNames = scopedServer ? SCOPED_FILE_TOOL_NAMES : [];
 
       // Built-in tools to enable when cwd is set (skipped when scoped tools
       // are active — the built-ins have no per-path scope restriction).
-      const builtInTools = options.cwd && !scopedServer ? ['Read', 'Grep', 'Glob'] : [];
+      const builtInTools = !options.inspection && options.cwd && !scopedServer ? ['Read', 'Grep', 'Glob'] : [];
 
       // allowedTools is constructed by sdk-client and passed here.
       // We add built-in tools since they also need to be in the allowlist.

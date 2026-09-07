@@ -533,14 +533,14 @@ describe('hunter empty-output classification (roadmap §2.4)', () => {
     expect(empty.outputStatus).toBe('provider-failure');
   });
 
-  it('empty text with stop_sequence or max_turns stop reasons → empty-suspicious', () => {
+  it('empty text with stop_sequence is suspicious and max_turns is truncated', () => {
     for (const stopReason of ['stop_sequence', 'max_turns']) {
       const parsed = parseDirectHunterFindings('', 'logic', {
         stopReason,
         outputTokens: 10,
         toolCalls: 0,
       });
-      expect(parsed.outputStatus).toBe('empty-suspicious');
+      expect(parsed.outputStatus).toBe(stopReason === 'max_turns' ? 'truncated' : 'empty-suspicious');
     }
   });
 

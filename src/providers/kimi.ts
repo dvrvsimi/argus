@@ -1,11 +1,15 @@
 import { createHash } from 'node:crypto';
+import { Ajv } from 'ajv';
+import { Ajv2020 } from 'ajv/dist/2020.js';
+import addFormats from 'ajv-formats';
 
 import type { Tracer } from '../trace/tracer.js';
-import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
+import { inspectionToolsForCall } from './transport-helpers.js';
 import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
 import {
   attachProviderFailure,
   classifyProviderError,
+  projectProviderDiagnostics,
   redactDiagnostics,
   type ProviderFailure,
 } from './outcomes.js';
@@ -352,21 +356,14 @@ export async function accumulateKimiStream(
   const iterator = stream[Symbol.asyncIterator]();
   try {
     for (;;) {
-      let idleTimer: ReturnType<typeof setTimeout> | undefined;
-      const idle = new Promise<never>((_resolve, reject) => {
-        idleTimer = setTimeout(() => {
-          controller.abort();
-          reject(new KimiProviderError(
-            'timeout',
-            `idle timeout: no Kimi stream event for ${idleTimeoutMs}ms`,
-          ));
-        }, idleTimeoutMs);
-      });
-      const next = await Promise.race([iterator.next(), idle])
+      const idleTimer = setTimeout(() => {
+        controller.abort(new KimiProviderError(
+          'timeout',
+          `idle timeout: no Kimi stream event for ${idleTimeoutMs}ms`,
+        ));
+      }, idleTimeoutMs);
+      const next = await waitForKimiOperation(() => iterator.next(), controller.signal)
         .finally(() => { if (idleTimer) clearTimeout(idleTimer); });
-      if (controller.signal.aborted) {
-        throw new KimiProviderError('network', 'Kimi stream aborted');
-      }
       if (next.done) break;
       if (!next.value || typeof next.value !== 'object') continue;
       const chunk = next.value as Record<string, unknown>;
@@ -412,7 +409,28 @@ export async function accumulateKimiStream(
       };
     }
     throw error;
+  } finally {
+    if (controller.signal.aborted && iterator.return) {
+      // A transport may ignore cancellation; do not wait on its cleanup.
+      void Promise.resolve().then(() => iterator.return!()).catch(() => {});
+    }
   }
+}
+
+/** Bound every pending operation even when an injected transport ignores abort. */
+function waitForKimiOperation<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  const abortError = (): Error => signal.reason instanceof KimiProviderError
+    ? signal.reason
+    : Object.assign(new Error('Kimi request aborted by caller'), { name: 'AbortError' });
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(abortError());
+    signal.addEventListener('abort', abort, { once: true });
+    Promise.resolve().then(() => {
+      if (signal.aborted) throw abortError();
+      return operation();
+    }).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
 }
 
 function toolCallsFromAccumulator(accumulator: KimiStreamAccumulator): KimiToolCall[] {
@@ -503,6 +521,38 @@ function structuredOutput(schema: Record<string, unknown>): Record<string, unkno
   };
 }
 
+/** Tool turns stay unconstrained; only the final answer must match this snapshot. */
+function toolOutputContract(schema: Record<string, unknown>): { instruction: string; validate(text: string): void } {
+  try {
+    const snapshot = structuredClone(schema);
+    const Validator = snapshot.$schema === 'https://json-schema.org/draft/2020-12/schema' ? Ajv2020 : Ajv;
+    const validator = new Validator({ strictSchema: true, strictTypes: false, strictTuples: false,
+      strictRequired: false, useDefaults: false, coerceTypes: false, removeAdditional: false, ownProperties: true, logger: false });
+    addFormats.default(validator);
+    // Synchronous compilation never retrieves external references. Unsupported
+    // dialects, unresolved references and unknown validation keywords fail here.
+    const check = validator.compile(snapshot);
+    if (Reflect.get(check, '$async')) throw new Error('Asynchronous output schemas are unsupported');
+    return {
+      instruction: '\n\nThe final answer must be JSON matching the following schema. '
+        + 'This constraint applies only to the final answer, not to tool calls or intermediate messages. '
+        + 'Use the registered tools when evidence is needed before answering.\n' + JSON.stringify(snapshot),
+      validate(text: string): void {
+        let value: unknown;
+        try { value = JSON.parse(text); }
+        catch { throw new KimiProviderError('protocol', 'Kimi final answer is not valid JSON'); }
+        if (!check(value)) throw new KimiProviderError('protocol', 'Kimi final answer violated the requested JSON Schema');
+      },
+    };
+  } catch {
+    throw new KimiProviderError('protocol', 'Kimi output schema could not be compiled for final-answer validation');
+  }
+}
+
+function isJsonText(text: string): boolean {
+  try { JSON.parse(text); return true; } catch { return false; }
+}
+
 export class KimiProvider implements ModelProvider {
   readonly name = 'kimi';
 
@@ -510,8 +560,10 @@ export class KimiProvider implements ModelProvider {
   private clientSignature: string | null = null;
   private readonly standaloneFilterCircuit = new KimiLaneFilterCircuitBreaker();
   private readonly dependencies: Required<KimiProviderDependencies>;
+  private readonly standardContextTransport: boolean;
 
   constructor(dependencies: KimiProviderDependencies = {}) {
+    this.standardContextTransport = dependencies.createClient === undefined;
     this.dependencies = {
       loadConfig: dependencies.loadConfig ?? ((role) => loadKimiConfig(role)),
       createClient: dependencies.createClient ?? (async (config) => {
@@ -529,6 +581,20 @@ export class KimiProvider implements ModelProvider {
     };
   }
 
+  contextCapacityTrusted(model: string, role: ProviderRole): boolean {
+    if (!this.standardContextTransport) return false;
+    try {
+      const config = this.dependencies.loadConfig(role);
+      const endpoints = config.surface === 'kimi-code'
+        ? ['https://api.kimi.com/coding/v1']
+        : ['https://api.moonshot.ai/v1', 'https://api.moonshot.cn/v1'];
+      return endpoints.includes(config.baseUrl) && KIMI_SURFACE_DEFAULTS[config.surface].models.includes(model) &&
+        Number.isSafeInteger(config.maxCompletionTokens) && config.maxCompletionTokens > 0;
+    } catch {
+      return false;
+    }
+  }
+
   supportsModel(model: string): boolean {
     // Surface-specific compatibility is checked after loading the selected
     // credential profile in call(). Router capability checks must not depend
@@ -543,6 +609,7 @@ export class KimiProvider implements ModelProvider {
   supportsCustomTools(): boolean { return true; }
   supportsMcpServers(): boolean { return false; }
   supportsNativeFileInspection(): boolean { return false; }
+  supportsInspectionAuthority(): boolean { return true; }
 
   isAvailable(): boolean {
     try {
@@ -556,7 +623,7 @@ export class KimiProvider implements ModelProvider {
   }
 
   validateConfiguration(model: string, role: ProviderRole): void {
-    const config = loadKimiConfig(role);
+    const config = this.dependencies.loadConfig(role);
     const supported = KIMI_SURFACE_DEFAULTS[config.surface].models;
     if (!supported.includes(model)) {
       throw new KimiConfigError(
@@ -670,6 +737,7 @@ export class KimiProvider implements ModelProvider {
           max_request_bytes_estimate: result.diagnostics?.max_request_bytes_estimate ?? null,
           history_size_warning: result.diagnostics?.history_size_warning ?? false,
           num_turns: result.numTurns,
+          providerDiagnostics: projectProviderDiagnostics(result.diagnostics),
         });
       }
       return result;
@@ -687,6 +755,7 @@ export class KimiProvider implements ModelProvider {
           call_name: options.callName,
           error: failure.message,
           failure_kind: failure.kind,
+          providerDiagnostics: projectProviderDiagnostics(failure.diagnostics),
           timeout_occurred: failure.kind === 'deadline_exceeded' || failure.kind === 'startup_timeout',
           request_id: failure.diagnostics?.request_id ?? null,
           completion_id: failure.diagnostics?.completion_id ?? null,
@@ -714,13 +783,7 @@ export class KimiProvider implements ModelProvider {
   }
 
   private buildTools(options: ModelCallOptions): ToolDefinition[] {
-    const tools = [...(options.tools ?? [])];
-    if (options.cwd) {
-      tools.push(...(options.accessPolicy
-        ? createScopedFileTools(options.accessPolicy)
-        : createFileTools(options.cwd)));
-    }
-    return tools;
+    return [...(options.tools ?? []), ...inspectionToolsForCall(options)];
   }
 
   private async getClient(config: KimiProviderConfig): Promise<KimiClientLike> {
@@ -738,20 +801,8 @@ export class KimiProvider implements ModelProvider {
   ): Promise<ModelCallResult> {
     const startMs = Date.now();
     const controller = new AbortController();
-    const unlinkExternalAbort = linkAbortSignal(controller, options.signal);
-    let absoluteTimedOut = false;
-    let absoluteTimer: ReturnType<typeof setTimeout> | undefined;
-    const absoluteDeadline = new Promise<never>((_resolve, reject) => {
-      absoluteTimer = setTimeout(() => {
-        absoluteTimedOut = true;
-        controller.abort();
-        reject(new KimiProviderError(
-          'timeout',
-          `absolute timeout: Kimi call exceeded ${config.absoluteTimeoutMs}ms`,
-        ));
-      }, config.absoluteTimeoutMs);
-    });
     const tools = this.buildTools(options);
+    const finalOutput = tools.length > 0 && options.outputSchema ? toolOutputContract(options.outputSchema) : undefined;
     const toolHandlers = new Map(tools.map((tool) => [tool.name, tool.handler]));
     const apiTools: KimiToolDefinition[] = tools.map((tool) => ({
       type: 'function',
@@ -762,7 +813,7 @@ export class KimiProvider implements ModelProvider {
       },
     }));
     const messages: Array<Record<string, unknown>> = [
-      { role: 'system', content: options.systemPrompt },
+      { role: 'system', content: options.systemPrompt + (finalOutput?.instruction ?? '') },
       { role: 'user', content: joinCacheableUserPrompt(options) },
     ];
     const allToolCalls: ToolCallRecord[] = [];
@@ -838,6 +889,13 @@ export class KimiProvider implements ModelProvider {
       },
     });
 
+    const unlinkExternalAbort = linkAbortSignal(controller, options.signal);
+    const absoluteTimer = setTimeout(() => {
+      controller.abort(new KimiProviderError(
+        'timeout',
+        `absolute timeout: Kimi call exceeded ${config.absoluteTimeoutMs}ms`,
+      ));
+    }, Math.max(0, config.absoluteTimeoutMs - (Date.now() - startMs)));
     try {
       const maxTurns = options.maxTurns ?? 1;
       for (let turn = 0; turn < maxTurns; turn++) {
@@ -850,7 +908,7 @@ export class KimiProvider implements ModelProvider {
           ...(config.streaming ? { stream_options: { include_usage: true } } : {}),
           ...(apiTools.length > 0 ? { tools: apiTools, tool_choice: 'auto' } : {}),
           reasoning_effort: mapKimiEffort(options.effort ?? DEFAULT_KIMI_EFFORT),
-          ...(options.outputSchema ? { response_format: structuredOutput(options.outputSchema) } : {}),
+          ...(options.outputSchema && !finalOutput ? { response_format: structuredOutput(options.outputSchema) } : {}),
         };
         lastHistoryBytes = Buffer.byteLength(JSON.stringify(messages), 'utf8');
         maxHistoryBytes = Math.max(maxHistoryBytes, lastHistoryBytes);
@@ -859,6 +917,7 @@ export class KimiProvider implements ModelProvider {
 
         let accumulator: KimiStreamAccumulator;
         try {
+          const client = await waitForKimiOperation(() => this.getClient(config), controller.signal);
           accumulator = await observeProviderRequest(
             options,
             {
@@ -867,23 +926,19 @@ export class KimiProvider implements ModelProvider {
                 : 'chat.completions.create',
               visibility: 'direct',
             },
-            () => Promise.race([
-              (async () => {
-                const client = await this.getClient(config);
-                requestsDispatched++;
-                const response = await client.chat.completions.create(requestBody, {
-                  signal: controller.signal,
-                });
-                return config.streaming
-                  ? await accumulateKimiStream(
-                      response as AsyncIterable<unknown>,
-                      config.idleTimeoutMs,
-                      controller,
-                    )
-                  : responseAccumulator(response);
-              })(),
-              absoluteDeadline,
-            ]),
+            () => waitForKimiOperation(async () => {
+              requestsDispatched++;
+              const response = await client.chat.completions.create(requestBody, {
+                signal: controller.signal,
+              });
+              return config.streaming
+                ? await accumulateKimiStream(
+                    response as AsyncIterable<unknown>,
+                    config.idleTimeoutMs,
+                    controller,
+                  )
+                : responseAccumulator(response);
+            }, controller.signal),
             (value) => ({
               providerRequestId: value.completionId ?? undefined,
               ...(value.usage
@@ -908,11 +963,8 @@ export class KimiProvider implements ModelProvider {
           if (options.signal?.aborted) {
             throw Object.assign(new Error('Kimi request aborted by caller'), { name: 'AbortError' });
           }
-          if (absoluteTimedOut) {
-            throw new KimiProviderError(
-              'timeout',
-              `absolute timeout: Kimi call exceeded ${config.absoluteTimeoutMs}ms`,
-            );
+          if (controller.signal.aborted && controller.signal.reason instanceof KimiProviderError) {
+            throw controller.signal.reason;
           }
           const classified = classifyKimiError(rawError);
           partialDiagnostics = classified.partial;
@@ -947,7 +999,7 @@ export class KimiProvider implements ModelProvider {
         if (accumulator.completionId) lastCompletionId = accumulator.completionId;
 
         const refusal = detectKimiRefusal(accumulator, {
-          allowTextHeuristic: !options.outputSchema,
+          allowTextHeuristic: !options.outputSchema || Boolean(finalOutput && accumulator.finishReason === 'stop' && !isJsonText(accumulator.content)),
         });
         if (refusal === 'content_filter') {
           if (turnCount > 1 && (allToolCalls.length > 0 || lastText)) {
@@ -995,6 +1047,10 @@ export class KimiProvider implements ModelProvider {
               { completionId: accumulator.completionId ?? undefined },
             );
           }
+          if (finalOutput && stopReason !== 'max_tokens') {
+            if (stopReason !== 'stop') throw new KimiProviderError('protocol', 'Kimi structured answer lacks a terminal finish reason');
+            finalOutput.validate(accumulator.content);
+          }
           break;
         }
 
@@ -1022,7 +1078,7 @@ export class KimiProvider implements ModelProvider {
           } else {
             let result: ToolResult;
             try {
-              result = await handler(parsedArgs);
+              result = await waitForKimiOperation(() => handler(parsedArgs), controller.signal);
             } catch (error) {
               throw markToolEffectsCommitted(error);
             }
@@ -1050,6 +1106,9 @@ export class KimiProvider implements ModelProvider {
         if (turn === maxTurns - 1) stopReason = 'max_turns';
       }
       return buildResult();
+    } catch (error) {
+      // A later request failure must not erase the effects of completed tools.
+      throw allToolCalls.length > 0 ? markToolEffectsCommitted(error) : error;
     } finally {
       if (absoluteTimer) clearTimeout(absoluteTimer);
       unlinkExternalAbort();

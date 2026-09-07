@@ -24,6 +24,7 @@
  */
 
 import Anthropic from '@anthropic-ai/sdk';
+import { hasStandardContextEndpoint } from './model-context-limits.js';
 import type {
   CacheControlEphemeral,
   MessageParam,
@@ -43,7 +44,7 @@ import type {
   ToolDefinition,
   ToolResult,
 } from './types.js';
-import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
+import { inspectionToolsForCall } from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
 import {
   linkAbortSignal,
@@ -324,6 +325,12 @@ function totalUsageInputTokens(usage: Messages.Usage): number {
 export class ClaudeDirectProvider implements ModelProvider {
   readonly name = 'claude-direct';
   private client: Anthropic;
+  private readonly initialContextEndpointTrusted = hasStandardContextEndpoint('anthropic');
+
+  contextCapacityTrusted(): boolean {
+    return this.initialContextEndpointTrusted && hasStandardContextEndpoint('anthropic') &&
+      this.client.baseURL?.replace(/\/+$/u, '') === 'https://api.anthropic.com';
+  }
 
   constructor() {
     // Anthropic() reads ANTHROPIC_API_KEY from env by default. We assert
@@ -360,6 +367,7 @@ export class ClaudeDirectProvider implements ModelProvider {
   supportsCustomTools(): boolean { return true; }
   supportsMcpServers(): boolean { return false; }
   supportsNativeFileInspection(): boolean { return false; }
+  supportsInspectionAuthority(): boolean { return true; }
   isAvailable(): boolean { return Boolean(process.env.ANTHROPIC_API_KEY); }
   effectiveEffort(model: string, requested: EffortLevel): EffortLevel | null {
     return effectiveEffortForModel(model, requested);
@@ -497,16 +505,7 @@ export class ClaudeDirectProvider implements ModelProvider {
       }
     }
 
-    const allTools: ToolDefinition[] = [...(options.tools ?? [])];
-    if (options.cwd) {
-      // Roadmap §1.3: a scoped access policy replaces the unrestricted
-      // whole-repo tools with the scope-enforcing variants.
-      allTools.push(
-        ...(options.accessPolicy
-          ? createScopedFileTools(options.accessPolicy)
-          : createFileTools(options.cwd)),
-      );
-    }
+    const allTools: ToolDefinition[] = [...(options.tools ?? []), ...inspectionToolsForCall(options)];
 
     const allowedToolSet = options.allowedTools
       ? new Set(options.allowedTools.map(normalizeAllowedToolName))
@@ -762,6 +761,7 @@ export class ClaudeDirectProvider implements ModelProvider {
         role: 'user',
         content: toolResults,
       });
+      if (turn === maxTurns - 1) stopReason = 'max_turns';
     }
 
     console.log(

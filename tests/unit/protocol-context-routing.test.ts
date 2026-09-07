@@ -258,6 +258,72 @@ describe('protocol context routing', () => {
       .not.toContain('specific-check:SYN-CHECK-1');
   });
 
+  it('does not re-admit a whole-file check through same-file candidates when source is partial', () => {
+    const catalog = buildProtocolContextCatalog(protocolMatch());
+    const request = {
+      phase: 'hunter' as const, hunter: 'access-control', batchFiles: ['src/Vault.sol'],
+      checkIds: [], candidates: [{ id: 'synthetic-current', status: 'needs-context', file: 'src/Vault.sol' }],
+    };
+    const legacyFull = projectProtocolContext(catalog, request);
+    expect(legacyFull.manifest.selected.some((unit) => unit.unitId === 'specific-check:SYN-CHECK-1')).toBe(true);
+    const partial = projectProtocolContext(catalog, { ...request, completeBatchFiles: [] });
+    expect(partial.manifest.selected.some((unit) => unit.unitId === 'specific-check:SYN-CHECK-1')).toBe(false);
+    const tracker = new ProtocolContextRoutingTracker(catalog);
+    tracker.recordProjection('synthetic-fragment', partial.manifest);
+    tracker.recordOutcome('synthetic-fragment', 'ok', 0);
+    const identity = { taskId: 'synthetic-source', lane: 'hunter-access-control', file: 'src/Vault.sol',
+      sourceSha256: 'f'.repeat(64), startLine: 1, endLine: 1, startOffset: 0, endOffset: 20, totalSourceChars: 20 };
+    tracker.recordBudgetBlockedWork({ ...identity, reason: 'source-unit-too-large', decisionSha256: 'e'.repeat(64),
+      estimatedTokens: 90_000, admissionTargetTokens: 80_000 });
+    tracker.recordBudgetWorkDelivered({ ...identity, taskId: 'left', endOffset: 10 });
+    tracker.recordBudgetWorkDelivered({ ...identity, taskId: 'right', startOffset: 10 });
+    const routing = tracker.coverage();
+    expect(routing.budgetBlockedWork).toEqual([]);
+    expect(routing.units.find((unit) => unit.unitId === 'specific-check:SYN-CHECK-1'))
+      .toMatchObject({ disposition: 'never-routed', deliveredCallNames: [] });
+    const coverage = deriveAuditCoverage({ findings: [], protocolContextRouting: routing });
+    expect(coverage.status).toBe('degraded');
+    expect(coverage.gaps).toContainEqual(expect.objectContaining({ code: 'protocol-context-never-routed', blocking: true }));
+    expect(coverage.gaps.some((gap) => gap.code === 'source-work-budget-blocked')).toBe(false);
+    const explicitButPartial = projectProtocolContext(catalog, { ...request,
+      checkIds: ['SYN-CHECK-1'], completeBatchFiles: [] });
+    expect(explicitButPartial.manifest.selected.some((unit) => unit.unitId === 'specific-check:SYN-CHECK-1')).toBe(false);
+  });
+
+  it('requires complete check files in both the current batch and explicit complete-file inventory', () => {
+    const match = protocolMatch();
+    const check = match.entry.specificChecks?.[0];
+    if (typeof check === 'string' || !check) throw new Error('synthetic check missing');
+    check.targetFiles = ['src/Vault.sol', 'src/Policy.sol'];
+    const catalog = buildProtocolContextCatalog(match);
+    const base = { phase: 'hunter' as const, hunter: 'access-control',
+      checkIds: ['SYN-CHECK-1'], candidates: [{ id: 'synthetic-current', status: 'needs-context', file: 'src/Vault.sol' }] };
+    for (const [batchFiles, completeBatchFiles] of [
+      [['src/Vault.sol'], ['src/Vault.sol', 'src/Policy.sol']],
+      [['src/Vault.sol', 'src/Policy.sol'], ['src/Vault.sol']],
+      [['src/Vault.sol', 'src/Policy.sol'], ['src/Policy.sol']],
+    ]) {
+      const projected = projectProtocolContext(catalog, { ...base, batchFiles, completeBatchFiles });
+      expect(projected.manifest.selected.some((unit) => unit.unitId === 'specific-check:SYN-CHECK-1')).toBe(false);
+    }
+    const complete = projectProtocolContext(catalog, { ...base, batchFiles: check.targetFiles, completeBatchFiles: check.targetFiles });
+    expect(complete.manifest.selected.some((unit) => unit.unitId === 'specific-check:SYN-CHECK-1')).toBe(true);
+  });
+
+  it('binds normalized complete-file metadata into both routing identities', () => {
+    const catalog = buildProtocolContextCatalog(protocolMatch());
+    const base = { phase: 'hunter' as const, hunter: 'access-control', batchFiles: ['src/Vault.sol'] };
+    const legacy = projectProtocolContext(catalog, base);
+    const explicit = projectProtocolContext(catalog, { ...base, completeBatchFiles: ['src/Vault.sol'] });
+    const normalized = projectProtocolContext(catalog, { ...base, completeBatchFiles: ['./src/Vault.sol', 'src/Vault.sol'] });
+    const partial = projectProtocolContext(catalog, { ...base, completeBatchFiles: [] });
+    for (const key of ['routingInputSha256', 'stableRoutingKeySha256'] as const) {
+      expect(explicit.manifest[key]).toBe(legacy.manifest[key]);
+      expect(normalized.manifest[key]).toBe(explicit.manifest[key]);
+      expect(partial.manifest[key]).not.toBe(explicit.manifest[key]);
+    }
+  });
+
   it('forms complete protocol-agnostic check bundles and refuses oversized bundles', () => {
     const match = protocolMatch();
     const check = match.entry.specificChecks?.[0];

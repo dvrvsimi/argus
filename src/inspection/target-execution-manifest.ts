@@ -12,6 +12,7 @@ import type { SandboxExecutionHarness } from '../verify/execution.js';
 import type { SandboxedProcessInvoker } from '../static-analysis/slot-graph-loader.js';
 import type { TargetExecutionContext } from '../utils/execution-context.js';
 import { TargetInspectionBroker } from './target-inspection.js';
+import { assertCompleteSourceInventory, EXECUTION_SOURCE_EXCLUSIONS } from './source-inventory.js';
 import {
   createMacTargetSandboxBackend,
   type MacTargetSandboxOptions,
@@ -49,6 +50,7 @@ const sourceIdentitySchema = z.object({
     commit: z.string().regex(GIT_OBJECT_ID),
     gitMetadataSha256: sha256Schema,
     files: z.array(identityFileSchema).min(1).max(MAX_HARNESS_ENTRIES),
+    directories: z.array(relativePathSchema).max(MAX_HARNESS_ENTRIES).optional(),
   }).passthrough(),
   dependencyClosure: z.object({
     files: z.array(identityFileSchema.extend({ package: z.string().min(1).max(512) }))
@@ -72,6 +74,9 @@ const executionManifestSchema = z.object({
   sourceIdentityPath: z.string().min(1).max(4_096),
   targetBuildProfilePath: relativePathSchema.optional(),
   dependencyRoots: z.record(z.string().min(1).max(512), z.string().min(1).max(4_096)),
+  /** Denied namespaces, not content pins: exact dependency-root .git entries may
+   * be absent, regular files, or directories, but never symlink/hardlink aliases. */
+  dependencyGitMetadataExclusions: z.array(z.string().min(1).max(512)).max(MAX_HARNESS_ENTRIES).optional(),
   expectedHarnessSha256: sha256Schema,
   foundry: z.object({
     forgePath: z.string().min(1).max(4_096),
@@ -185,6 +190,8 @@ function targetIdentityPayload(value: {
   buildProfileFiles: Array<{ path: string; bytes: number; sha256: string }>;
   sources: Array<{ path: string; bytes: number; sha256: string }>;
   dependencies: Array<{ package: string; path: string; bytes: number; sha256: string }>;
+  directories?: readonly string[];
+  deniedMetadataPaths?: readonly string[];
 }): string {
   return sha256(JSON.stringify({
     commit: value.commit,
@@ -200,6 +207,8 @@ function targetIdentityPayload(value: {
     dependencies: [...value.dependencies]
       .sort((a, b) => `${a.package}/${a.path}`.localeCompare(`${b.package}/${b.path}`))
       .map(({ package: packageName, path, bytes, sha256 }) => ({ package: packageName, path, bytes, sha256 })),
+    ...((value.directories?.length ?? 0) > 0 ? { directories: [...value.directories!].sort() } : {}),
+    ...((value.deniedMetadataPaths?.length ?? 0) > 0 ? { deniedMetadataPaths: [...value.deniedMetadataPaths!].sort() } : {}),
   }));
 }
 
@@ -228,6 +237,7 @@ export async function hashExecutionHarnessTree(harnessRoot: string, targetRoot: 
         hash.update('dir\0').update(display).update('\n');
         await visit(path);
       } else if (info.isFile()) {
+        if (info.nlink !== 1) throw new Error(`execution harness contains a hardlink alias: ${display}`);
         if (info.size > MAX_HARNESS_FILE_BYTES) throw new Error(`execution harness file exceeds the byte limit: ${display}`);
         bytesSeen += info.size;
         if (bytesSeen > MAX_HARNESS_BYTES) throw new Error('execution harness exceeds the aggregate byte limit');
@@ -457,11 +467,37 @@ export async function prepareTargetExecution(
   assertExactDependencyRoots(sourceIdentity, manifest.dependencyRoots);
 
   const dependencyRootEntries = await Promise.all(Object.entries(manifest.dependencyRoots).map(async ([packageName, rootPath], index) => {
-    const path = await realpath(resolveManifestPath(manifestDir, rootPath));
+    const candidate = resolveManifestPath(manifestDir, rootPath);
+    if ((await lstat(candidate)).isSymbolicLink()) throw new Error('dependency root is a symlink alias');
+    const path = await realpath(candidate);
     if (!containedBy(path, targetRoot)) throw new Error(`dependency root escapes the audited target: ${packageName}`);
     return { packageName, id: `dependency-${index}`, path };
   }));
   const dependencyRootsByPackage = new Map(dependencyRootEntries.map((entry) => [entry.packageName, entry]));
+  const metadataPackages = manifest.dependencyGitMetadataExclusions ?? [];
+  if (new Set(metadataPackages).size !== metadataPackages.length) {
+    throw new Error('duplicate dependency metadata exclusion');
+  }
+  const deniedMetadataPaths = Object.freeze(metadataPackages.map((packageName) => {
+    const dependency = dependencyRootsByPackage.get(packageName);
+    if (!dependency || dependency.path === targetRoot) {
+      throw new Error('metadata exclusion must name a pinned nested dependency root');
+    }
+    return relative(targetRoot, join(dependency.path, '.git')).split(sep).join('/');
+  }).sort());
+  if (new Set(deniedMetadataPaths).size !== deniedMetadataPaths.length) {
+    throw new Error('dependency metadata exclusions alias the same namespace');
+  }
+  const sourceExclusions = [...EXECUTION_SOURCE_EXCLUSIONS, ...deniedMetadataPaths];
+  const completeTargetFiles = [...new Set([
+    ...sourceIdentity.auditedSnapshot.files.map((file) => file.path),
+    targetBuildProfilePath,
+    ...(sourceIdentity.targetBuildProfile.files ?? []).map((file) => file.path),
+    ...sourceIdentity.dependencyClosure.files.map((file) => {
+      const dependency = dependencyRootsByPackage.get(file.package)!;
+      return relative(targetRoot, join(dependency.path, file.path)).split(sep).join('/');
+    }),
+  ])];
 
   const broker = new TargetInspectionBroker({
     auditId: `${auditId}-execution-preflight`,
@@ -498,9 +534,16 @@ export async function prepareTargetExecution(
     buildProfileFiles: sourceIdentity.targetBuildProfile.files ?? [],
     sources: sourceIdentity.auditedSnapshot.files,
     dependencies: sourceIdentity.dependencyClosure.files,
+    directories: sourceIdentity.auditedSnapshot.directories,
+    deniedMetadataPaths,
   });
 
   const verifyTargetSha256 = async (): Promise<string> => {
+    await assertCompleteSourceInventory(targetRoot, completeTargetFiles, {
+      directories: sourceIdentity.auditedSnapshot.directories,
+      excludedPaths: sourceExclusions,
+      maxEntries: MAX_HARNESS_ENTRIES * 4,
+    });
     const git = await broker.inspect({ operation: 'check', rootId: 'target', check: 'git-head' });
     const commit = git.facts?.find((fact) => fact.value.startsWith('commit='))?.value.slice(7) ?? '';
     const sources = await Promise.all(sourceIdentity.auditedSnapshot.files.map(async (expected) => {
@@ -540,6 +583,8 @@ export async function prepareTargetExecution(
       buildProfileFiles,
       sources,
       dependencies,
+      directories: sourceIdentity.auditedSnapshot.directories,
+      deniedMetadataPaths,
     });
   };
 
@@ -684,7 +729,7 @@ export async function prepareTargetExecution(
   const harnessInventory = await inventoryExecutionHarness(harnessRoot, targetRoot);
   const harness: SandboxExecutionHarness = {
     targetRoot,
-    targetIdentity: { expectedSha256: expectedTargetSha256, verifySha256: verifyTargetSha256 },
+    targetIdentity: Object.freeze({ expectedSha256: expectedTargetSha256, verifySha256: verifyTargetSha256, deniedMetadataPaths }),
     harnessRoot,
     harnessIdentity: {
       expectedSha256: expectedHarnessSha256,

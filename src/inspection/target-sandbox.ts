@@ -11,6 +11,7 @@ import {
   type TargetProcessResult,
 } from '../utils/subprocess.js';
 import type { TargetRunner } from '../utils/execution-context.js';
+import { isNormalizedSourceInventoryPath } from './source-inventory.js';
 
 const SYSTEM_RUNTIME_READ_ROOTS = ['/System/Library', '/usr/lib'] as const;
 const SYSTEM_SANDBOX_PROFILE_DEPENDENCIES = ['/System/Library/Sandbox/Profiles/dyld-support.sb'] as const;
@@ -22,6 +23,8 @@ export type SandboxRunner = TargetRunner | 'synthetic';
 export interface TargetIdentityBinding {
   expectedSha256: string;
   verifySha256(): Promise<string>;
+  /** Exact relative metadata namespaces excluded by this identity and denied to subprocesses. */
+  deniedMetadataPaths?: readonly string[];
 }
 
 export interface TargetSandboxRequest {
@@ -225,6 +228,21 @@ function hashInvocation(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
+function deniedMetadataReadPaths(input: {
+  targetRoot: string;
+  harnessRoot: string;
+  deniedTargetMetadataPaths?: readonly string[];
+}): string[] {
+  const denied = input.deniedTargetMetadataPaths ?? [];
+  if (denied.some((path) =>
+    !isNormalizedSourceInventoryPath(path) || (path !== '.git' && !path.endsWith('/.git'))
+  )) throw new Error('invalid denied metadata namespace');
+  return [...new Set([
+    join(input.targetRoot, '.git'), join(input.harnessRoot, '.git'),
+    ...denied.map((path) => join(input.targetRoot, path)),
+  ])];
+}
+
 export function buildMacTargetSandboxProfile(input: {
   executable: string;
   executableFiles: readonly string[];
@@ -235,7 +253,9 @@ export function buildMacTargetSandboxProfile(input: {
   scratchRoot: string;
   profilePath: string;
   runtimeReads: readonly { path: string; kind: 'file' | 'directory' }[];
+  deniedTargetMetadataPaths?: readonly string[];
 }): string {
+  const metadataReadsDenied = deniedMetadataReadPaths(input);
   const reads = [
     ...SYSTEM_RUNTIME_READ_ROOTS,
     input.targetRoot,
@@ -264,6 +284,9 @@ export function buildMacTargetSandboxProfile(input: {
     '(allow mach-lookup (global-name "com.apple.logd") (global-name "com.apple.system.logger"))',
     `(allow file-read* file-test-existence (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom") (literal "${literal(input.profilePath)}") ${input.executableFiles.map((path) => `(literal "${literal(path)}")`).join(' ')} ${input.runtimeReads.filter((entry) => entry.kind === 'file').map((entry) => `(literal "${literal(entry.path)}")`).join(' ')} ${reads.map((root) => `(subpath "${literal(root)}")`).join(' ')})`,
     `(allow file-read-metadata file-test-existence ${declaredPaths.map((path) => `(path-ancestors "${literal(path)}")`).join(' ')})`,
+    // Administrative metadata is excluded from source inventories and must
+    // never become executable input through the broad immutable-root grant.
+    `(deny file-read* ${metadataReadsDenied.map((path) => `(subpath "${literal(path)}")`).join(' ')})`,
     '(allow file-write-data (literal "/dev/null") (literal "/dev/zero"))',
     `(allow file-write* (subpath "${literal(input.buildRoot)}") (subpath "${literal(input.scratchRoot)}"))`,
     '(deny network*)',
@@ -400,8 +423,14 @@ export async function createMacTargetSandboxBackend(
           }
           if ((await readdir(writableRoot)).length !== 0) return rejectedResult(`${label} root must be fresh and empty`, 'writable-root-policy', before, harnessBefore);
         }
+        const metadataReadsDenied = deniedMetadataReadPaths({
+          targetRoot, harnessRoot, deniedTargetMetadataPaths: request.targetIdentity.deniedMetadataPaths,
+        });
         for (const seed of request.seedFiles ?? []) {
           const source = await realpath(seed.source);
+          if (metadataReadsDenied.some((denied) =>
+            containedBy(resolve(seed.source), denied) || containedBy(source, denied)
+          )) return rejectedResult('seed source belongs to a denied metadata namespace', 'argument-policy', before, harnessBefore);
           if (!runnerExecutables.includes(source) && !runtimeReads.some((entry) => entry.path === source) &&
             !seedSourceRoots.some((root) => containedBy(source, root)) &&
             !containedBy(source, targetRoot) && !containedBy(source, harnessRoot)) {
@@ -433,6 +462,7 @@ export async function createMacTargetSandboxBackend(
           return { role, path, dev: info.dev, ino: info.ino };
         }));
         const profile = buildMacTargetSandboxProfile({
+          deniedTargetMetadataPaths: request.targetIdentity.deniedMetadataPaths,
           executable, executableFiles: runnerExecutables, targetRoot, harnessRoot, buildRoot, scratchRoot,
           profilePath, runtimeReads, allowBuildExecutables: request.runner === 'cargo',
         });

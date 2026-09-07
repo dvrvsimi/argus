@@ -1,4 +1,9 @@
 import { createHash } from 'node:crypto';
+import {
+  LEGACY_PROMPT_ADMISSION_TARGET_TOKENS,
+  LEGACY_PROMPT_LOGICAL_CEILING_TOKENS,
+  type PromptBudgetPolicy,
+} from '../providers/model-context-limits.js';
 
 export type PromptContentClass = 'source' | 'json-schema' | 'prose-xml' | 'unknown';
 
@@ -31,8 +36,9 @@ export type PromptBudgetQueuedCalibration = Omit<
 export interface PromptBudgetDecision {
   schemaVersion: 1;
   estimatorVersion: '1';
-  logicalCeilingTokens: 100_000;
-  admissionTargetTokens: 80_000;
+  logicalCeilingTokens: number;
+  admissionTargetTokens: number;
+  policy?: Readonly<PromptBudgetPolicy>;
   components: PromptBudgetComponent[];
   estimatedTokens: number;
   admitted: boolean;
@@ -76,7 +82,8 @@ export class PromptBudgetEstimator {
   private readonly samples: PromptBudgetCalibrationSample[] = [];
   private readonly pending: Array<{ callName: string; input: PromptBudgetQueuedCalibration }> = [];
 
-  decision(components: readonly PromptBudgetComponent[]): PromptBudgetDecision {
+  decision(components: readonly PromptBudgetComponent[], policy?: Readonly<PromptBudgetPolicy>): PromptBudgetDecision {
+    const admissionTargetTokens = policy?.admissionTargetTokens ?? LEGACY_PROMPT_ADMISSION_TARGET_TOKENS;
     const normalized = components.map((component) => ({
       ...component,
       bytes: Math.max(0, Math.floor(component.bytes)),
@@ -85,11 +92,12 @@ export class PromptBudgetEstimator {
     return {
       schemaVersion: 1,
       estimatorVersion: '1',
-      logicalCeilingTokens: 100_000,
-      admissionTargetTokens: 80_000,
+      logicalCeilingTokens: policy?.logicalCeilingTokens ?? LEGACY_PROMPT_LOGICAL_CEILING_TOKENS,
+      admissionTargetTokens,
+      ...(policy === undefined ? {} : { policy }),
       components: normalized,
       estimatedTokens: tokens,
-      admitted: tokens <= 80_000,
+      admitted: admissionTargetTokens > 0 && tokens <= admissionTargetTokens,
       effectiveCharsPerToken: { ...this.charsPerToken },
       calibrationChainSha256: this.chainSha256,
     };
@@ -101,8 +109,10 @@ export class PromptBudgetEstimator {
    * Calibration can only reduce this limit, so later rounds may split a
    * formerly valid batch but can never merge because of optimistic samples.
    */
-  sourceBatchCharacterLimit(reservedTokens = 25_000): number {
-    const sourceTokens = Math.max(1, 80_000 - Math.max(0, Math.floor(reservedTokens)));
+  sourceBatchCharacterLimit(reservedTokens = 25_000, policy?: Readonly<PromptBudgetPolicy>): number {
+    const admissionTargetTokens = policy?.admissionTargetTokens ?? LEGACY_PROMPT_ADMISSION_TARGET_TOKENS;
+    const minimum = policy === undefined ? 1 : 0;
+    const sourceTokens = Math.max(minimum, admissionTargetTokens - Math.max(0, Math.floor(reservedTokens)));
     // Hunter source is currently embedded in the cacheable prefix, whose
     // final admission component is classified as `unknown`. Use the stricter
     // of the source and enclosing-prefix ratios so heuristic batching cannot
@@ -111,7 +121,7 @@ export class PromptBudgetEstimator {
       this.charsPerToken.source,
       this.charsPerToken.unknown,
     );
-    return Math.max(1, Math.floor(sourceTokens * effectiveSourceRatio));
+    return Math.max(minimum, Math.floor(sourceTokens * effectiveSourceRatio));
   }
 
   calibrate(input: Omit<PromptBudgetCalibrationSample, 'priorSampleChainSha256' | 'sampleSha256'>): PromptBudgetCalibrationSample {

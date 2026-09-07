@@ -5,6 +5,18 @@ import type {
   ProviderRequestVisibility,
 } from './types.js';
 import { sanitizeProviderMessage } from './outcomes.js';
+import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
+import { validateInspectionSession } from '../inspection/inspection-session.js';
+
+/** Explicit authority overrides cwd; undefined preserves direct-adapter compatibility. */
+export function inspectionToolsForCall(options: ModelCallOptions): import('./types.js').ToolDefinition[] {
+  if (options.inspection?.mode === 'supplied-source-only') return [];
+  const session = options.inspection?.mode === 'brokered' ? options.inspection.session : undefined;
+  const cwd = session?.root ?? options.cwd;
+  if (!cwd) return [];
+  if (session) validateInspectionSession(session, cwd, options.accessPolicy);
+  return options.accessPolicy ? createScopedFileTools(options.accessPolicy, session) : createFileTools(cwd, session);
+}
 
 export interface ProviderRequestSummary {
   providerRequestId?: string;

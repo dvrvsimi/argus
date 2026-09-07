@@ -8,6 +8,9 @@
 import type { Tracer } from '../trace/tracer.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import type { ProviderFailure } from './outcomes.js';
+import type { InspectionSession } from '../inspection/inspection-session.js';
+import type { ProviderDispatchAdmission } from './dispatch-admission.js';
+import type { PromptBudgetDecision } from '../context/prompt-budget.js';
 
 // Typed provider outcomes (roadmap §2.1–§2.3) live in outcomes.ts; types.ts
 // remains the public face of the provider contract.
@@ -43,9 +46,16 @@ export interface ToolDefinition {
 }
 
 export interface ToolResult {
+  /** Host-only query-correction metadata; never a claim of complete source coverage. */
+  inspectionRecovery?: { key: string; state: 'retry' | 'resolved' };
   content: Array<{ type: 'text'; text: string }>;
   isError?: boolean;
 }
+
+/** Trusted call authority; never a model-supplied filesystem permission. */
+export type CallInspectionAuthority =
+  | { readonly mode: 'supplied-source-only' }
+  | { readonly mode: 'brokered'; readonly session: InspectionSession };
 
 /**
  * Minimal Anthropic-SDK-shaped client interface. A structural subset of the
@@ -95,15 +105,15 @@ export interface ModelCallOptions {
   allowedTools?: string[];
   /** Max turns for the agent loop. Default: 1 (single response). */
   maxTurns?: number;
-  /** Working directory — enables built-in file tools when set. */
+  /** Legacy tool root; explicit inspection authority takes precedence. */
   cwd?: string;
+  /** Explicit authority takes precedence over legacy cwd-based file tools. */
+  inspection?: CallInspectionAuthority;
   /**
-   * Repository access policy (roadmap §1.3). When set alongside `cwd`,
-   * providers replace unrestricted repo file tools with Argus-owned
-   * scope-enforcing Read/Grep/Glob (or a staged mirror for native Codex):
-   * excluded paths are denied, undeclared paths are denied when a scope was
-   * declared, and evidence reads are tagged `supporting-evidence`. When
-   * unset, providers keep their whole-repo behavior.
+   * Corpus classification and scope for brokered Read/Grep/Glob. A bound
+   * inspection session must match this policy; policy alone never grants
+   * native filesystem authority. Undefined inspection retains legacy direct
+   * adapter behavior for compatibility callers.
    */
   accessPolicy?: RepositoryAccessPolicy;
   /** Effort level for this call. */
@@ -201,6 +211,8 @@ export interface ProviderRequestRecord {
   error?: string;
   /** Why exact wire-request cardinality is unavailable. */
   opacityReason?: string;
+  /** Content-free admission of the actual serialized upstream request. */
+  admission?: { payloadSha256: string; payloadBytes: number; budget: PromptBudgetDecision };
 }
 
 export interface ProviderRequestContext {
@@ -209,6 +221,8 @@ export interface ProviderRequestContext {
   routeReason: string;
   promptManifestId: string;
   record(request: ProviderRequestRecord): void;
+  /** Runner-owned, single-use upstream dispatch grants for mediated transports. */
+  dispatchAdmission?: ProviderDispatchAdmission;
 }
 
 // ─── Provider Interface ─────────────────────────────────────────────────────
@@ -216,6 +230,10 @@ export interface ProviderRequestContext {
 export interface ModelProvider {
   /** Provider name (e.g., 'anthropic', 'openai'). */
   readonly name: string;
+
+  /** Read-only local metadata, never requests or secret-bearing diagnostics.
+   * True only when vendor model limits apply to the active endpoint/runtime. */
+  contextCapacityTrusted?(model: string, role: ProviderRole): boolean;
 
   /**
    * Check if this provider supports the given model.
@@ -245,15 +263,22 @@ export interface ModelProvider {
   /** Provider-native MCP server configuration supplied through mcpServers. */
   supportsMcpServers?(): boolean;
   supportsNativeFileInspection?(): boolean;
+  supportsInspectionAuthority?(): boolean;
+  /** True forbids fabricating an opaque request when no upstream dispatch occurred. */
+  usesDispatchAdmission?(): boolean;
 
   /** Synchronous credential/binary preflight used for automatic routing. */
   isAvailable?(): boolean;
+  /** Non-secret explanation when a transport is deliberately unavailable. */
+  unavailabilityReason?(): string;
 
   /**
    * Provider-specific, side-effect-free configuration validation for a
    * selected model/role. Used before repository acquisition or model calls.
    */
   validateConfiguration?(model: string, role: ProviderRole): void;
+  /** Offline asynchronous transport conformance; no live provider dispatch. */
+  prepareConfiguration?(model: string, role: ProviderRole): Promise<void>;
 
   /**
    * Effective effort sent by this provider for one requested level/model.

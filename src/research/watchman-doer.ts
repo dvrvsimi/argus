@@ -1,11 +1,12 @@
-import { appendFile, lstat, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { validateProtocolEntry } from '../context/protocol-schema.js';
 import { hashExecutionHarnessTree } from '../inspection/target-execution-manifest.js';
 import { createMacTargetSandboxBackend } from '../inspection/target-sandbox.js';
-import { sha256File, verifyPinnedRoot } from './watchman-identity.js';
+import { sha256File, verifyPinnedRoot, verifyWatchmanWorkerRoots } from './watchman-identity.js';
 import {
   DoerResultSchema,
   ResearchWatchmanPlanSchema,
@@ -75,7 +76,7 @@ async function profileValidation(plan: ResearchWatchmanPlan): Promise<DoerResult
   };
 }
 
-async function sandboxAction(plan: ResearchWatchmanPlan, executionRoot: string): Promise<DoerResult> {
+async function sandboxAction(plan: ResearchWatchmanPlan, executionRoot: string, signal: AbortSignal): Promise<DoerResult> {
   if (plan.action.kind !== 'sandbox' || !plan.targetIdentity || !plan.harnessIdentity) throw new Error('sandbox-plan-incomplete');
   const action = plan.action;
   const targetBefore = await verifyPinnedRoot(plan.targetIdentity);
@@ -134,6 +135,7 @@ async function sandboxAction(plan: ResearchWatchmanPlan, executionRoot: string):
     cwd: action.cwdRole === 'harness' ? roots.HARNESS_ROOT : roots.SCRATCH_ROOT,
     env,
     timeoutMs: action.timeoutMs,
+    signal,
     targetIdentity: {
       expectedSha256: plan.targetIdentity.expectedSha256,
       verifySha256: async () => (await verifyPinnedRoot(plan.targetIdentity!)).sha256,
@@ -149,7 +151,13 @@ async function sandboxAction(plan: ResearchWatchmanPlan, executionRoot: string):
   for (const output of action.outputFiles ?? []) {
     const requested = resolve(executionRoot, output);
     if (!containedBy(requested, executionRoot)) throw new Error('declared-output-escape');
-    artifacts.push(await artifact('declared-output', requested));
+    try {
+      artifacts.push(await artifact('declared-output', requested));
+    } catch (error) {
+      if (!signal.aborted || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // Cancellation can stop before a declared output is created. Retain the
+      // backend's completed accounting and evidence rather than discarding it.
+    }
   }
   const succeeded = result.status === 'ok' && result.code === 0 && result.diagnostic === 'complete';
   const completeAttestation = result.executableSha256.length === 64 &&
@@ -193,11 +201,21 @@ async function sandboxAction(plan: ResearchWatchmanPlan, executionRoot: string):
   };
 }
 
-async function syntheticFixture(plan: ResearchWatchmanPlan): Promise<DoerResult | undefined> {
+async function syntheticFixture(plan: ResearchWatchmanPlan, executionRoot: string): Promise<DoerResult | undefined> {
   if (plan.action.kind !== 'synthetic-fixture') throw new Error('action-kind-mismatch');
   if (process.env.ARGUS_RESEARCH_TEST_MODE !== '1') throw new Error('synthetic-fixture-disabled');
   if (plan.action.stdoutSentinel) process.stdout.write(plan.action.stdoutSentinel);
   if (plan.action.stderrSentinel) process.stderr.write(plan.action.stderrSentinel);
+  const temporaryMetrics: Record<string, number> = {};
+  if (plan.action.probeWorkerTemporaryRoot) {
+    const workerTemporaryRoot = await verifyWatchmanWorkerRoots(executionRoot);
+    if (await realpath(tmpdir()) !== workerTemporaryRoot) throw new Error('worker-temp-binding');
+    await writeFile(join(workerTemporaryRoot, 'synthetic-worker-temp'), 'worker-private', { flag: 'wx' });
+    temporaryMetrics.workerTempBound = 1;
+    for (const role of ['build', 'scratch', 'evidence']) {
+      temporaryMetrics[`${role}Entries`] = (await readdir(join(executionRoot, role))).length;
+    }
+  }
   if (plan.action.mutateRelativeTargetFile) {
     if (!plan.targetIdentity) throw new Error('fixture-target-required');
     const target = await realpath(plan.targetIdentity.root);
@@ -220,6 +238,7 @@ async function syntheticFixture(plan: ResearchWatchmanPlan): Promise<DoerResult 
     metrics: {
       fixture: 1,
       ambientEnvHits: (plan.action.probeEnvNames ?? []).filter((name) => process.env[name] !== undefined).length,
+      ...temporaryMetrics,
     },
     artifacts: [],
   };
@@ -253,11 +272,30 @@ export async function executeResearchDoer(
   const parsed = ResearchWatchmanPlanSchema.safeParse(rawPlan);
   if (!parsed.success) return { exitCode: 2, stage: 'plan-rejected' };
   const plan = parsed.data;
+  const cancellation = new AbortController();
+  let cancellationGrace: Promise<void> | undefined;
+  const cancel = (): void => {
+    if (cancellation.signal.aborted) return;
+    cancellation.abort(new Error('Watchman cancelled the active action'));
+    // The existing subprocess runner escalates detached inner groups after
+    // 1.5s. Keep this process alive until that timer runs, even if its leader exits.
+    cancellationGrace = new Promise((resolveGrace) => setTimeout(resolveGrace, 1_700));
+  };
+  process.on('SIGTERM', cancel);
+  process.on('SIGINT', cancel);
   let result: DoerResult | undefined;
   try {
+    const temporaryRoot = await verifyWatchmanWorkerRoots(executionRoot);
+    if (await realpath(tmpdir()) !== temporaryRoot) throw new Error('worker-temp-binding');
     if (plan.action.kind === 'profile-validation') result = await profileValidation(plan);
-    else if (plan.action.kind === 'sandbox') result = await sandboxAction(plan, executionRoot);
-    else result = await syntheticFixture(plan);
+    else if (plan.action.kind === 'sandbox') result = await sandboxAction(plan, executionRoot, cancellation.signal);
+    else result = await syntheticFixture(plan, executionRoot);
+    if (cancellation.signal.aborted) {
+      if (!result) throw new Error('action-cancelled');
+      // Preserve the sandbox's final accounting/evidence after its cancellation
+      // reducer has completed; cancellation cannot promote that result to success.
+      result = { ...result, status: 'failed', diagnostic: 'action-cancelled' };
+    }
     if (!result) return { exitCode: 0, stage: 'result-missing' };
     if (plan.action.kind !== 'synthetic-fixture' || plan.action.resultMode !== 'malformed') {
       const validated = DoerResultSchema.safeParse(result);
@@ -278,14 +316,20 @@ export async function executeResearchDoer(
       taskId: plan.taskId,
       pid: process.pid,
       action: plan.action.kind,
-      status: 'rejected',
-      diagnostic: plan.action.kind === 'sandbox' ? 'identity-preflight' : 'output-invalid',
+      status: cancellation.signal.aborted ? 'failed' : 'rejected',
+      diagnostic: cancellation.signal.aborted ? 'action-cancelled'
+        : plan.action.kind === 'sandbox' ? 'identity-preflight' : 'output-invalid',
       exitCode: null,
       metrics: {},
       artifacts: [],
-      ...(plan.action.kind === 'sandbox' ? { sandboxDiagnostic: 'identity-preflight' as const } : {}),
+      ...(plan.action.kind === 'sandbox' ? { sandboxDiagnostic: cancellation.signal.aborted
+        ? 'sandbox-process' as const : 'identity-preflight' as const } : {}),
     };
     const written = await writeResult(executionRoot, rejected).then(() => true).catch(() => false);
     return { exitCode: 2, stage: written ? 'rejection-written' : 'rejection-write-failed' };
+  } finally {
+    await cancellationGrace;
+    process.removeListener('SIGTERM', cancel);
+    process.removeListener('SIGINT', cancel);
   }
 }

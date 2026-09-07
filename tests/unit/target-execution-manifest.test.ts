@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -42,7 +42,13 @@ function successfulSandboxResult(request: TargetSandboxRequest): TargetSandboxRe
   };
 }
 
-async function createFixture(options: { analyzer?: boolean; targetBuildProfilePath?: string } = {}): Promise<{
+async function createFixture(options: {
+  analyzer?: boolean;
+  targetBuildProfilePath?: string;
+  directories?: string[];
+  dependencyGitMetadataExclusions?: string[];
+  dependencyGitMetadata?: 'file' | 'directory';
+} = {}): Promise<{
   root: string;
   target: string;
   manifestPath: string;
@@ -88,6 +94,13 @@ async function createFixture(options: { analyzer?: boolean; targetBuildProfilePa
     writeFile(compilerPath, 'synthetic-solc'),
   ]);
   await Promise.all([chmod(forgePath, 0o700), chmod(compilerPath, 0o700)]);
+  for (const path of options.directories ?? []) await mkdir(join(target, path), { recursive: true });
+  if (options.dependencyGitMetadata === 'file') {
+    await writeFile(join(target, 'lib/example/.git'), 'gitdir: ../../.git/modules/example\n');
+  } else if (options.dependencyGitMetadata === 'directory') {
+    await mkdir(join(target, 'lib/example/.git'));
+    await writeFile(join(target, 'lib/example/.git/HEAD'), 'synthetic dependency metadata');
+  }
 
   const broker = new TargetInspectionBroker({
     auditId: 'synthetic-source-identity',
@@ -105,6 +118,7 @@ async function createFixture(options: { analyzer?: boolean; targetBuildProfilePa
       commit,
       gitMetadataSha256: gitHead.sourceHash,
       files: [{ path: 'contracts/src/A.sol', bytes: Buffer.byteLength(source), sha256: sha256(source) }],
+      ...(options.directories ? { directories: options.directories } : {}),
     },
     dependencyClosure: {
       files: [{ package: '@example/pkg', path: 'Dep.sol', bytes: Buffer.byteLength(dependency), sha256: sha256(dependency) }],
@@ -132,6 +146,7 @@ async function createFixture(options: { analyzer?: boolean; targetBuildProfilePa
     sourceIdentityPath: 'harness/source-identity.json',
     ...(options.targetBuildProfilePath ? { targetBuildProfilePath } : {}),
     dependencyRoots: { '@example/pkg': 'target/lib/example' },
+    ...(options.dependencyGitMetadataExclusions ? { dependencyGitMetadataExclusions: options.dependencyGitMetadataExclusions } : {}),
     expectedHarnessSha256: '',
     foundry: {
       forgePath: 'forge',
@@ -211,6 +226,75 @@ afterEach(async () => {
 });
 
 describe('target execution manifest', () => {
+  it('pins declared empty directories and rejects their removal after preparation', async () => {
+    const fixture = await createFixture({ directories: ['contracts/empty'] });
+    const prepared = await prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-pinned-directories', {
+      createBackend: async () => fakeBackend, forbiddenTargetRoots: [],
+    });
+    try {
+      expect(await prepared.harness.targetIdentity.verifySha256()).toBe(prepared.harness.targetIdentity.expectedSha256);
+      await rm(join(fixture.target, 'contracts/empty'), { recursive: true });
+      await expect(prepared.harness.targetIdentity.verifySha256()).rejects.toThrow('source-inventory-missing-directory');
+    } finally { await prepared.dispose(); }
+  });
+
+  it.each(['file', 'directory'] as const)('permits only explicitly denied dependency .git %s metadata', async (dependencyGitMetadata) => {
+    const fixture = await createFixture({ dependencyGitMetadata, dependencyGitMetadataExclusions: ['@example/pkg'] });
+    const prepared = await prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-metadata-exclusion', {
+      createBackend: async () => fakeBackend, forbiddenTargetRoots: [],
+    });
+    try {
+      expect(await prepared.harness.targetIdentity.verifySha256()).toBe(prepared.harness.targetIdentity.expectedSha256);
+      expect(prepared.harness.targetIdentity.deniedMetadataPaths).toEqual(['lib/example/.git']);
+      expect(Object.isFrozen(prepared.harness.targetIdentity)).toBe(true);
+      expect(Object.isFrozen(prepared.harness.targetIdentity.deniedMetadataPaths)).toBe(true);
+      // The denied namespace is pinned, not its inaccessible contents or form.
+      const metadataPath = join(fixture.target, 'lib/example/.git');
+      await rm(metadataPath, { recursive: true });
+      expect(await prepared.harness.targetIdentity.verifySha256()).toBe(prepared.harness.targetIdentity.expectedSha256);
+      if (dependencyGitMetadata === 'file') await mkdir(metadataPath);
+      else await writeFile(metadataPath, 'synthetic replacement metadata');
+      expect(await prepared.harness.targetIdentity.verifySha256()).toBe(prepared.harness.targetIdentity.expectedSha256);
+      // Excluding metadata never excludes neighboring dependency sources.
+      await writeFile(join(fixture.target, 'lib/example/Added.sol'), 'synthetic addition');
+      await expect(prepared.harness.targetIdentity.verifySha256()).rejects.toThrow('source-inventory-unexpected-file');
+    } finally { await prepared.dispose(); }
+  });
+
+  it('rejects undeclared dependency metadata and unknown exclusion packages', async () => {
+    const undeclared = await createFixture({ dependencyGitMetadata: 'file' });
+    await expect(prepareTargetExecution(undeclared.target, undeclared.manifestPath, 'audit-undeclared-metadata', {
+      createBackend: async () => fakeBackend, forbiddenTargetRoots: [],
+    })).rejects.toThrow('source-inventory-unexpected-file');
+    const unknown = await createFixture({ dependencyGitMetadataExclusions: ['@unknown/pkg'] });
+    await expect(prepareTargetExecution(unknown.target, unknown.manifestPath, 'audit-unknown-metadata', {
+      createBackend: async () => fakeBackend, forbiddenTargetRoots: [],
+    })).rejects.toThrow('metadata exclusion must name a pinned nested dependency root');
+  });
+
+  it.each(['symlink', 'hardlink'] as const)('rejects an excluded dependency metadata %s alias', async (alias) => {
+    const fixture = await createFixture({ dependencyGitMetadataExclusions: ['@example/pkg'] });
+    const metadata = join(fixture.target, 'lib/example/.git');
+    if (alias === 'symlink') await symlink(join(fixture.root, 'forge'), metadata);
+    else await link(join(fixture.root, 'forge'), metadata);
+    await expect(prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-metadata-alias', {
+      createBackend: async () => fakeBackend, forbiddenTargetRoots: [],
+    })).rejects.toThrow(alias === 'symlink' ? 'source-inventory-symlink' : 'source-inventory-exclusion-alias');
+  });
+
+  it('binds explicit directory and metadata policy changes into the target digest', async () => {
+    const hashes: string[] = [];
+    for (const options of [{}, { directories: ['contracts'] }, { dependencyGitMetadataExclusions: ['@example/pkg'] }]) {
+      const fixture = await createFixture(options);
+      const prepared = await prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-identity-policy', {
+        createBackend: async () => fakeBackend, forbiddenTargetRoots: [],
+      });
+      hashes.push(prepared.harness.targetIdentity.expectedSha256);
+      await prepared.dispose();
+    }
+    expect(new Set(hashes).size).toBe(3);
+  });
+
   it('prepares a sealed harness and creates fresh disposable run roots', async () => {
     const fixture = await createFixture();
     const prepared = await prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-test', {
@@ -281,6 +365,47 @@ describe('target execution manifest', () => {
     })).rejects.toThrow('target identity');
   });
 
+  it.each(['contracts/src/Added.sol', 'lib/example/Added.sol', 'unlisted.toml'])('rejects unlisted runtime-readable input %s', async (path) => {
+    const fixture = await createFixture();
+    await writeFile(join(fixture.target, path), 'synthetic additional input');
+    await expect(prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-unlisted', {
+      createBackend: async () => fakeBackend,
+      forbiddenTargetRoots: [],
+    })).rejects.toThrow('source-inventory-unexpected-file');
+  });
+
+  it('rechecks complete source and dependency inventories after preparation', async () => {
+    const fixture = await createFixture();
+    const prepared = await prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-postflight-addition', {
+      createBackend: async () => fakeBackend,
+      forbiddenTargetRoots: [],
+    });
+    try {
+      await writeFile(join(fixture.target, 'lib/example/Added.sol'), 'synthetic additional dependency');
+      await expect(prepared.harness.targetIdentity.verifySha256()).rejects.toThrow('source-inventory-unexpected-file');
+    } finally {
+      await prepared.dispose();
+    }
+  });
+
+  it('rejects a pinned source with an outside hardlink alias', async () => {
+    const fixture = await createFixture();
+    await link(fixture.sourcePath, join(fixture.root, 'source-alias.sol'));
+    await expect(prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-hardlink', {
+      createBackend: async () => fakeBackend,
+      forbiddenTargetRoots: [],
+    })).rejects.toThrow('source-inventory-hardlink');
+  });
+
+  it('rejects an unlisted source directory alias', async () => {
+    const fixture = await createFixture();
+    await symlink(join(fixture.target, 'contracts'), join(fixture.target, 'alias'));
+    await expect(prepareTargetExecution(fixture.target, fixture.manifestPath, 'audit-symlink', {
+      createBackend: async () => fakeBackend,
+      forbiddenTargetRoots: [],
+    })).rejects.toThrow('source-inventory-symlink');
+  });
+
   it('fails closed when an auxiliary build-profile file changes', async () => {
     const fixture = await createFixture({
       targetBuildProfilePath: 'packages/contracts/foundry.toml',
@@ -320,7 +445,7 @@ describe('target execution manifest', () => {
   });
 
   it('threads the pinned interpreter and stages only pinned compiler/scope inputs through the sandbox request', async () => {
-    const fixture = await createFixture({ analyzer: true });
+    const fixture = await createFixture({ analyzer: true, dependencyGitMetadata: 'file', dependencyGitMetadataExclusions: ['@example/pkg'] });
     let observed: TargetSandboxRequest | undefined;
     const backend: TargetSandboxBackend = {
       platform: 'darwin-sandbox-exec',
@@ -342,6 +467,8 @@ describe('target execution manifest', () => {
         args: [fixture.analyzerScriptPath!, join(fixture.target, 'contracts'), '--scope-file', scopeFile],
       });
       expect(result.status).toBe('ok');
+      expect(observed?.targetIdentity).toBe(prepared.harness.targetIdentity);
+      expect(observed?.targetIdentity.deniedMetadataPaths).toEqual(['lib/example/.git']);
       expect(observed?.command).toBe(prepared.analyzer!.pythonPath);
       expect(observed?.env?.SOLC_VERSION).toBe('0.8.29');
       expect(observed?.env?.VIRTUAL_ENV).toBeUndefined();

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
 
 import {
   defaultKimiModelForRole,
@@ -102,6 +103,176 @@ function streamingClient(responses: Array<AsyncIterable<unknown> | (() => AsyncI
   };
   return { client, bodies };
 }
+
+describe('Kimi tool-capable final JSON validation', () => {
+  const schema = { type: 'object', properties: { value: { type: 'integer' }, note: { type: ['string', 'null'] } },
+    required: ['value'], additionalProperties: false };
+  const makeTool = (): ToolDefinition => ({ name: 'Inspect', description: 'Read fresh synthetic evidence', effect: 'read-only',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: vi.fn(async () => ({ content: [{ type: 'text' as const, text: '{"value":17}' }] })),
+  });
+  const reply = (content: string, finishReason: string | null = 'stop') => stream([
+    { id: randomUUID(), choices: [{ delta: { content }, finish_reason: finishReason }], usage: { prompt_tokens: 12, completion_tokens: 3 } },
+  ]);
+  const inspect = () => stream([{ id: randomUUID(), choices: [{ delta: { reasoning_content: 'synthetic intermediate', tool_calls: [
+    { index: 0, id: randomUUID(), function: { name: 'Inspect', arguments: '{}' } },
+  ] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: 2 } }]);
+
+  it.each([true, false])('validates the final domain schema without constraining tool turns (streaming=%s)', async streaming => {
+    const tool = makeTool();
+    const bodies: Record<string, unknown>[] = [];
+    const create = vi.fn(async (body: Record<string, unknown>) => {
+      bodies.push(body);
+      if (Object.hasOwn(body, 'response_format')) return streaming ? reply('{"value":0}')
+        : { choices: [{ message: { content: '{"value":0}' }, finish_reason: 'stop' }] };
+      if (bodies.length === 1) return streaming ? inspect() : { choices: [{ message: { reasoning_content: 'synthetic intermediate',
+        tool_calls: [{ id: randomUUID(), type: 'function', function: { name: 'Inspect', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] };
+      return streaming ? reply('{"value":17}') : { choices: [{ message: { content: '{"value":17}' }, finish_reason: 'stop' }] };
+    });
+    const provider = new KimiProvider({ loadConfig: () => config({ streaming }), createClient: () => ({ chat: { completions: { create } } }) });
+    const result = await provider.call(options({ tools: [tool], outputSchema: schema }));
+    expect(JSON.parse(result.text)).toEqual({ value: 17 });
+    expect(tool.handler).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(bodies.every(body => !Object.hasOwn(body, 'response_format'))).toBe(true);
+    expect(JSON.stringify(bodies[0].messages)).toContain('final answer');
+    expect(result.toolCalls).toHaveLength(1);
+  });
+
+  it('retains upstream structured output for calls without tools', async () => {
+    const { client, bodies } = streamingClient([reply('{"value":17,"note":null}')]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    await provider.call(options({ outputSchema: schema }));
+    expect(bodies[0]).toMatchObject({ response_format: { type: 'json_schema', json_schema: { strict: true } } });
+  });
+
+  it('records paid requests but fails the logical call when the final schema is invalid', async () => {
+    const { client, bodies } = streamingClient([inspect(), reply('{"value":"invalid"}')]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    provider.isAvailable = () => true;
+    const router = new ModelRouter({ defaultProvider: 'kimi', maxAttemptsPerProvider: 2, providerFallback: false });
+    router.register(provider);
+    const ledger = new AttemptLedger();
+    const previous = setAttemptLedger(ledger);
+    try {
+      const outcome = await new ProviderCallRunner(router).run({ role: 'hunter', providerMode: 'strict', requestedProvider: 'kimi',
+        requestedModel: 'kimi-k3', modelSource: 'explicit', requirements: { structuredOutput: true }, sideEffectClass: 'idempotent' },
+      options({ tools: [makeTool()], outputSchema: schema }));
+      expect(outcome.kind).toBe('failed');
+      expect(outcome.attempts).toHaveLength(1);
+      expect(outcome.attempts[0].failure?.kind).toBe('schema_contract');
+      expect(outcome.attempts[0].requests).toHaveLength(2);
+      expect(outcome.attempts[0].requests?.every(request => request.outcome === 'completed' && request.visibility === 'direct')).toBe(true);
+      expect(summarizeAttemptLedger(ledger)).toMatchObject({ calls: 1, completed: 0, failed: 1, attempts: 1,
+        requests: 2, directRequests: 2, completedRequests: 2 });
+      expect(bodies).toHaveLength(2);
+    } finally { setAttemptLedger(previous); }
+  });
+
+  it('does not force tools or add a formatting request when supplied context is sufficient', async () => {
+    const tool = makeTool();
+    const { client, bodies } = streamingClient([reply('{"value":17,"note":null}')]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const result = await provider.call(options({ tools: [tool], outputSchema: schema }));
+    expect(result.text).toBe('{"value":17,"note":null}');
+    expect(bodies).toHaveLength(1);
+    expect(tool.handler).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['malformed JSON', schema, '{"value":'],
+    ['code fence', schema, '```json\n{"value":17}\n```'],
+    ['missing required', schema, '{}'],
+    ['extra property', schema, '{"value":17,"extra":true}'],
+    ['coercion', schema, '{"value":"17"}'],
+    ['missing default', { type: 'object', properties: { value: { type: 'integer', default: 17 } }, required: ['value'] }, '{}'],
+    ['unique items', { type: 'array', items: { type: 'integer' }, uniqueItems: true }, '[1,1]'],
+    ['contains', { type: 'array', contains: { const: 17 } }, '[1,2]'],
+    ['required outside properties', { type: 'object', required: ['value'] }, '{}'],
+    ['inherited property', { type: 'object', required: ['toString'] }, '{}'],
+    ['property count', { type: 'object', minProperties: 2 }, '{"value":17}'],
+    ['property names', { type: 'object', propertyNames: { pattern: '^value$' } }, '{"other":17}'],
+    ['conditional', { type: 'object', if: { required: ['flag'] }, then: { required: ['value'] } }, '{"flag":true}'],
+    ['exclusive union', { oneOf: [{ type: 'number' }, { type: 'integer' }] }, '17'],
+    ['format', { type: 'string', format: 'uuid' }, '"not-a-uuid"'],
+  ] as const)('rejects %s without repair, hidden retry, or loss of tool-effect metadata', async (_label, outputSchema, content) => {
+    const tool = makeTool();
+    const { client, bodies } = streamingClient([inspect(), reply(content)]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const error = await provider.call(options({ tools: [tool], outputSchema })).catch(error => error);
+    expect(error).toBeInstanceOf(KimiProviderError);
+    expect(extractProviderFailure(error)).toMatchObject({ kind: 'schema_contract', retryableSameProvider: false, fallbackEligible: false });
+    expect(error.toolEffectsCommitted).toBe(true);
+    expect(bodies).toHaveLength(2);
+    expect(String(error)).not.toContain(content);
+  });
+
+  it('supports local references and explicit draft-2020-12 schemas without adding omitted fields', async () => {
+    const outputSchema = { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object',
+      $defs: { record: { type: 'object', properties: { n: { type: 'integer', minimum: 1 } }, required: ['n'], additionalProperties: false } },
+      properties: { items: { type: 'array', items: { $ref: '#/$defs/record' }, minItems: 1 }, optional: { type: 'string', default: 'not-evidence' } },
+      required: ['items'], additionalProperties: false };
+    const { client } = streamingClient([reply('{"items":[{"n":1}]}')]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const result = await provider.call(options({ tools: [makeTool()], outputSchema }));
+    expect(JSON.parse(result.text)).toEqual({ items: [{ n: 1 }] });
+  });
+
+  it.each([
+    { type: 'object', unknownConstraint: true },
+    { $ref: 'https://example.invalid/schema.json' },
+    { $async: true, type: 'object' },
+    { $schema: 'https://example.invalid/dialect', type: 'object' },
+  ])('rejects unsupported schemas before client creation or dispatch %#', async outputSchema => {
+    const createClient = vi.fn(() => streamingClient([]).client);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient });
+    await expect(provider.call(options({ tools: [makeTool()], outputSchema }))).rejects.toThrow('could not be compiled');
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
+  it('snapshots caller schema before an asynchronous client can mutate it', async () => {
+    const outputSchema = { type: 'object', properties: { value: { const: 17 } }, required: ['value'] };
+    const { client } = streamingClient([reply('{"value":17}')]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => { outputSchema.properties.value.const = 0; return client; } });
+    expect((await provider.call(options({ tools: [makeTool()], outputSchema }))).text).toBe('{"value":17}');
+  });
+
+  it('preserves plain-text refusal without interpreting refusal-like JSON as a refusal', async () => {
+    const { client } = streamingClient([reply('I cannot assist with this request.')]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    expect((await provider.call(options({ tools: [makeTool()], outputSchema: schema }))).stopReason).toBe('refusal');
+    const next = streamingClient([reply('{"value":17,"note":"I cannot assist with this request."}')]);
+    const second = new KimiProvider({ loadConfig: () => config(), createClient: () => next.client });
+    expect((await second.call(options({ tools: [makeTool()], outputSchema: schema }))).stopReason).toBe('stop');
+  });
+
+  it('preserves truncated output instead of validating it as a complete answer', async () => {
+    const { client } = streamingClient([reply('{"value":', 'length')]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    expect((await provider.call(options({ tools: [makeTool()], outputSchema: schema }))).stopReason).toBe('max_tokens');
+  });
+
+  it('does not turn refusal-like prose inside truncated JSON into a policy refusal', async () => {
+    const { client } = streamingClient([reply('{"value":17,"note":"I cannot assist with this request.', 'length')]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    expect((await provider.call(options({ tools: [makeTool()], outputSchema: schema }))).stopReason).toBe('max_tokens');
+  });
+
+  it('preserves max-turn exhaustion after a tool instead of validating intermediate content', async () => {
+    const { client, bodies } = streamingClient([inspect()]);
+    const tool = makeTool();
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    expect((await provider.call(options({ tools: [tool], outputSchema: schema, maxTurns: 1 }))).stopReason).toBe('max_turns');
+    expect(tool.handler).toHaveBeenCalledOnce();
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('rejects an incomplete stream even when the final bytes happen to match the schema', async () => {
+    const { client } = streamingClient([reply('{"value":17}', null)]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    await expect(provider.call(options({ tools: [makeTool()], outputSchema: schema }))).rejects.toThrow('terminal finish reason');
+  });
+});
 
 describe('Kimi configuration', () => {
   it('selects and validates the Open Platform profile', () => {
@@ -257,6 +428,19 @@ describe('Kimi error, effort, cost, and loop guards', () => {
       retryableSameProvider: false,
       fallbackEligible: false,
     });
+  });
+
+  it('classifies transport codes and SDK names without relying on error prose', () => {
+    expect(classifyKimiError({ name: 'APIConnectionTimeoutError', message: 'operation failed' }).kind)
+      .toBe('timeout');
+    expect(classifyKimiError({ message: 'operation failed', cause: { code: 'UND_ERR_HEADERS_TIMEOUT' } }).kind)
+      .toBe('timeout');
+    expect(classifyKimiError({ code: 'ECONNRESET', message: 'operation failed' }).kind)
+      .toBe('network');
+    expect(classifyKimiError({ name: 'APIConnectionError', message: 'operation failed' }).kind)
+      .toBe('network');
+    expect(classifyKimiError({ status: 401, code: 'ECONNRESET', message: 'operation failed' }).kind)
+      .toBe('auth');
   });
 
   it('calculates the cached/uncached split and clamps cached tokens', () => {
@@ -447,8 +631,9 @@ describe('Kimi provider transport', () => {
       max_completion_tokens: 16_384,
       reasoning_effort: 'max',
       stream: true,
-      response_format: { type: 'json_schema' },
     });
+    expect(bodies.every(body => !Object.hasOwn(body, 'response_format'))).toBe(true);
+    expect((bodies[0].messages as Array<{ content: string }>)[0].content).toContain('"required":["findings"]');
     expect(bodies[0]).not.toHaveProperty('temperature');
     const secondMessages = bodies[1].messages as Array<Record<string, unknown>>;
     const assistant = secondMessages.find((message) => message.role === 'assistant');
@@ -685,6 +870,114 @@ describe('Kimi provider transport', () => {
     });
     await expect(provider.call(options())).rejects.toThrow('absolute timeout');
     expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch a pre-cancelled call', async () => {
+    const controller = new AbortController();
+    controller.abort('synthetic cancellation reason must not escape');
+    const createClient = vi.fn(() => streamingClient([]).client);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient });
+    await expect(provider.call(options({ signal: controller.signal }))).rejects.toMatchObject({ name: 'AbortError' });
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
+  it.each(['headers', 'stream'] as const)('cancels promptly while waiting for %s even if transport ignores abort', async (stage) => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const close = vi.fn(async () => ({ done: true as const, value: undefined }));
+      const silent: AsyncIterable<unknown> = {
+        [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}), return: close }),
+      };
+      const create = vi.fn(() => stage === 'headers' ? new Promise<unknown>(() => {}) : Promise.resolve(silent));
+      const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => ({ chat: { completions: { create } } }) });
+      const result = provider.call(options({ signal: controller.signal })).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(create).toHaveBeenCalledTimes(1);
+      controller.abort();
+      expect(await result).toMatchObject({ name: 'AbortError' });
+      await vi.advanceTimersByTimeAsync(0);
+      if (stage === 'stream') expect(close).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not dispatch after client initialization outlives the absolute deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveClient!: (client: KimiClientLike) => void;
+      const clientReady = new Promise<KimiClientLike>((resolve) => { resolveClient = resolve; });
+      const create = vi.fn();
+      const provider = new KimiProvider({ loadConfig: () => config({ absoluteTimeoutMs: 5 }), createClient: () => clientReady });
+      const result = provider.call(options()).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(await result).toMatchObject({ kind: 'timeout' });
+      resolveClient({ chat: { completions: { create } } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(create).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps idle timeout classification when abort makes the SDK reject immediately', async () => {
+    vi.useFakeTimers();
+    try {
+      const create = vi.fn(async (_body: unknown, request?: { signal?: AbortSignal }) => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => new Promise((_resolve, reject) => {
+            request?.signal?.addEventListener('abort', () => reject(new Error('Request was aborted.')), { once: true });
+          }),
+        }),
+      }));
+      const provider = new KimiProvider({ loadConfig: () => config({ idleTimeoutMs: 5 }), createClient: () => ({ chat: { completions: { create } } }) });
+      const result = provider.call(options()).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(await result).toMatchObject({ kind: 'timeout', message: expect.stringContaining('idle timeout') });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds a pending tool by the absolute deadline and prevents the next turn', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = streamingClient([stream([{ choices: [{ delta: { tool_calls: [{ index: 0, id: 'tool-1', function: { name: 'slow', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] }])]);
+      const handler = vi.fn(() => new Promise<never>(() => {}));
+      const provider = new KimiProvider({ loadConfig: () => config({ absoluteTimeoutMs: 5 }), createClient: () => client });
+      const result = provider.call(options({ tools: [{ name: 'slow', description: 'synthetic pending tool', inputSchema: { type: 'object', properties: {} }, handler }] })).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(await result).toMatchObject({ kind: 'timeout', toolEffectsCommitted: true });
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(client.chat.completions.create).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains completed tool effects when a later request times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = streamingClient([
+        stream([{ choices: [{ delta: { tool_calls: [{ index: 0, id: 'tool-1', function: { name: 'inspect', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] }]),
+        { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) },
+      ]);
+      const handler = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'synthetic result' }] }));
+      const provider = new KimiProvider({ loadConfig: () => config({ idleTimeoutMs: 5 }), createClient: () => client });
+      const result = provider.call(options({ tools: [{ name: 'inspect', description: 'synthetic tool', inputSchema: { type: 'object', properties: {} }, handler }] })).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(await result).toMatchObject({ kind: 'timeout', toolEffectsCommitted: true });
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(client.chat.completions.create).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fails a rejected strict schema without a schema-less retry', async () => {

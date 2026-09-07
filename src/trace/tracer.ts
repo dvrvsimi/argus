@@ -22,7 +22,7 @@ import { createHash } from 'node:crypto';
 import { writeFile } from 'fs/promises';
 import type { Span, SpanType } from './spans.js';
 import { createSpan, endSpan as finalizeSpan } from './spans.js';
-import { sanitizeProviderMessage } from '../providers/outcomes.js';
+import { projectProviderDiagnostics, sanitizeProviderMessage } from '../providers/outcomes.js';
 
 const TRACE_SENSITIVE_KEY =
   /(token|secret|password|credential|authorization|cookie|api[-_]?key|access[-_]?key)/i;
@@ -38,7 +38,7 @@ function sanitizeTraceValue(value: unknown, errorContext: boolean, depth = 0): u
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
       key,
-      TRACE_SENSITIVE_KEY.test(key)
+      key === 'providerDiagnostics' ? projectProviderDiagnostics(entry) : TRACE_SENSITIVE_KEY.test(key)
         ? '[redacted]'
         : sanitizeTraceValue(entry, errorContext || TRACE_ERROR_KEY.test(key), depth + 1),
     ]));
@@ -49,7 +49,7 @@ function sanitizeTraceValue(value: unknown, errorContext: boolean, depth = 0): u
 function sanitizeTraceAttributes(attributes: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(attributes).map(([key, value]) => [
     key,
-    TRACE_SENSITIVE_KEY.test(key)
+    key === 'providerDiagnostics' ? projectProviderDiagnostics(value) : TRACE_SENSITIVE_KEY.test(key)
       ? '[redacted]'
       : sanitizeTraceValue(value, TRACE_ERROR_KEY.test(key)),
   ]));

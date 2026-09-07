@@ -197,9 +197,11 @@ export interface ProtocolProgramContext {
   asset: {
     identifier: string;
     assetType: string;
-    eligibleForSubmission: boolean;
-    eligibleForBounty: boolean;
-    maxSeverity: 'none' | 'low' | 'medium' | 'high' | 'critical';
+    /** Missing policy evidence is distinct from confirmed exclusion. */
+    eligibleForSubmission: boolean | 'unknown';
+    eligibleForBounty: boolean | 'unknown';
+    /** A bounty-policy ceiling, not an intrinsic technical severity verdict. */
+    maxSeverity: 'unknown' | 'none' | 'low' | 'medium' | 'high' | 'critical';
   };
   attackerModel: string[];
   validationBoundary: string[];

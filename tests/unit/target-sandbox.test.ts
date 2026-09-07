@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveExecutable } from '../../src/utils/subprocess.js';
+import { verifyInvariantProbeExecution, type ExecutionProbeResult } from '../../src/verify/execution.js';
+import type { InvariantProbePlan } from '../../src/invariants/probe-planner.js';
 
 import {
   buildMacTargetSandboxProfile,
@@ -84,6 +86,82 @@ afterEach(async () => {
 });
 
 describe('TargetSandboxBackend', () => {
+  it('binds exact dependency metadata denials into the sandbox profile', () => {
+    const input = {
+      executable: '/bin/cp', executableFiles: ['/bin/cp'], targetRoot: '/sealed/target',
+      harnessRoot: '/sealed/harness', buildRoot: '/sealed/build', scratchRoot: '/sealed/scratch',
+      profilePath: '/sealed/evidence/profile.sb', runtimeReads: [],
+    };
+    const baseline = buildMacTargetSandboxProfile(input);
+    const denied = buildMacTargetSandboxProfile({ ...input, deniedTargetMetadataPaths: ['lib/example/.git'] });
+    expect(denied).toContain('(subpath "/sealed/target/lib/example/.git")');
+    expect(denied).not.toBe(baseline);
+    for (const path of ['../outside/.git', 'lib/example', 'lib/../.git', '/outside/.git']) {
+      expect(() => buildMacTargetSandboxProfile({ ...input, deniedTargetMetadataPaths: [path] }))
+        .toThrow('invalid denied metadata namespace');
+    }
+  });
+
+  it.runIf(process.platform === 'darwin').each(['root', 'dependency', 'harness-alias', 'metadata-alias'] as const)(
+    'rejects %s metadata seeding before subprocess execution', async (kind) => {
+      const f = await fixture();
+      await mkdir(join(f.targetRoot, '.git'));
+      await mkdir(join(f.targetRoot, 'lib/example/.git'), { recursive: true });
+      await writeFile(join(f.targetRoot, '.git/HEAD'), 'synthetic root metadata');
+      await writeFile(join(f.targetRoot, 'lib/example/.git/HEAD'), 'synthetic dependency metadata');
+      let source = join(f.targetRoot, kind === 'root' ? '.git/HEAD' : 'lib/example/.git/HEAD');
+      if (kind === 'harness-alias') {
+        source = join(f.harnessRoot, 'metadata-link');
+        await symlink(join(f.targetRoot, 'lib/example/.git/HEAD'), source);
+      } else if (kind === 'metadata-alias') {
+        source = join(f.targetRoot, 'lib/example/.git/source-link');
+        await symlink(join(f.targetRoot, 'input.txt'), source);
+      }
+      const targetIdentity = { ...f.identity, expectedSha256: await f.identity.verifySha256(),
+        deniedMetadataPaths: ['lib/example/.git'] };
+      const harnessIdentity = { ...f.harnessIdentity, expectedSha256: await f.harnessIdentity.verifySha256() };
+      const backend = await createMacTargetSandboxBackend({
+        allowedExecutables: { synthetic: ['/bin/cp'] }, allowSynthetic: true, skipAvailabilityProbe: true,
+      });
+      expect(backend).toBeDefined();
+      const result = await backend!.run({
+        runner: 'synthetic', command: '/bin/cp', args: [],
+        targetRoot: f.targetRoot, harnessRoot: f.harnessRoot, buildRoot: f.buildRoot, scratchRoot: f.scratchRoot,
+        evidenceRoot: f.evidenceRoot, cwd: f.harnessRoot, targetIdentity, harnessIdentity,
+        seedFiles: [{ source, relativeDestination: 'seed.txt' }],
+      });
+      expect(result.diagnostic).toBe('argument-policy');
+      expect(result.error).toContain('denied metadata namespace');
+      expect(await readdir(f.scratchRoot)).toEqual([]);
+    },
+  );
+
+  it.runIf(nativeSandboxAvailable).each(['direct', 'harness-alias'] as const)(
+    'denies %s executable reads of declared dependency metadata', async (mode) => {
+      const f = await fixture();
+      await mkdir(join(f.targetRoot, 'lib/example/.git'), { recursive: true });
+      await writeFile(join(f.targetRoot, 'lib/example/.git/HEAD'), 'synthetic metadata');
+      let source = join(f.targetRoot, 'lib/example/.git/HEAD');
+      if (mode === 'harness-alias') {
+        const alias = join(f.harnessRoot, 'dependency-metadata');
+        await symlink(join(f.targetRoot, 'lib/example/.git'), alias);
+        source = join(alias, 'HEAD');
+      }
+      const targetIdentity = { ...f.identity, expectedSha256: await f.identity.verifySha256(),
+        deniedMetadataPaths: ['lib/example/.git'] };
+      const harnessIdentity = { ...f.harnessIdentity, expectedSha256: await f.harnessIdentity.verifySha256() };
+      const backend = await createMacTargetSandboxBackend({ allowedExecutables: { synthetic: ['/bin/cp'] }, allowSynthetic: true });
+      const result = await backend!.run({
+        runner: 'synthetic', command: '/bin/cp', args: [source, join(f.buildRoot, 'metadata.txt')],
+        targetRoot: f.targetRoot, harnessRoot: f.harnessRoot, buildRoot: f.buildRoot, scratchRoot: f.scratchRoot,
+        evidenceRoot: f.evidenceRoot, cwd: f.harnessRoot, targetIdentity, harnessIdentity, timeoutMs: 3000,
+      });
+      expect(result.status).toBe('failed');
+      expect(result.diagnostic).toBe('sandbox-process-failed');
+      await expect(readFile(join(f.buildRoot, 'metadata.txt'))).rejects.toThrow();
+    },
+  );
+
   it('admits only the bounded Slither and pinned Python grammars', () => {
     const script = '/argus/scripts/slither-semantic.py';
     const scripts = new Set([script]);
@@ -104,6 +182,7 @@ describe('TargetSandboxBackend', () => {
     });
     expect(profile).toContain('(deny default)');
     expect(profile).toContain('(deny network*)');
+    expect(profile).toContain('(deny file-read* (subpath "/sealed/target/.git") (subpath "/sealed/harness/.git"))');
     expect(profile).toContain('(allow file-write* (subpath "/sealed/build") (subpath "/sealed/scratch"))');
     expect(profile).not.toContain('(allow file-write* (subpath "/sealed/harness")');
     expect(profile).not.toContain('(allow file-write* (subpath "/sealed/evidence")');
@@ -203,6 +282,26 @@ describe('TargetSandboxBackend', () => {
     expect(result.environmentSha256).toMatch(/^[a-f0-9]{64}$/u);
     expect(result.rootManifest.map((entry) => entry.role)).toEqual(['target', 'harness', 'build', 'scratch', 'evidence']);
     expect(result.profileDependencyManifest).toHaveLength(1);
+  });
+
+  it.runIf(nativeSandboxAvailable)('denies executable reads of excluded Git metadata', async () => {
+    const f = await fixture();
+    await mkdir(join(f.targetRoot, '.git'));
+    await writeFile(join(f.targetRoot, '.git/HEAD'), 'synthetic administrative metadata');
+    const targetIdentity = { ...f.identity, expectedSha256: await f.identity.verifySha256() };
+    const backend = await createMacTargetSandboxBackend({
+      allowedExecutables: { synthetic: ['/bin/cp'] }, allowSynthetic: true,
+    });
+    const result = await backend!.run({
+      runner: 'synthetic', command: '/bin/cp',
+      args: [join(f.targetRoot, '.git/HEAD'), join(f.buildRoot, 'metadata.txt')],
+      targetRoot: f.targetRoot, harnessRoot: f.harnessRoot, buildRoot: f.buildRoot, scratchRoot: f.scratchRoot,
+      evidenceRoot: f.evidenceRoot, cwd: f.harnessRoot, targetIdentity, harnessIdentity: f.harnessIdentity,
+      timeoutMs: 3_000,
+    });
+    expect(result.status).toBe('failed');
+    expect(result.diagnostic).toBe('sandbox-process-failed');
+    await expect(readFile(join(f.buildRoot, 'metadata.txt'), 'utf8')).rejects.toThrow();
   });
 
   it.runIf(nativeSandboxAvailable)('rejects undeclared host/evidence reads, sibling executables, and ambient secret variables', async () => {
@@ -445,6 +544,41 @@ int main(void) {
     });
     expectStatus(rootDrift, 'failed');
     expect(rootDrift.diagnostic).toBe('root-drift');
+  });
+
+  it.runIf(nativeFoundryAvailable)('attributes real offline Forge JSON failures to their own test and assertion', async () => {
+    const f = await fixture();
+    await mkdir(join(f.harnessRoot, 'test'));
+    await writeFile(join(f.harnessRoot, 'test/Identity.t.sol'),
+      'pragma solidity 0.8.34; contract IdentityTest { function test_expected() external pure {} function test_other() external pure { revert("ARGUS_ASSERT_IDENTITY"); } }\n');
+    await writeFile(join(f.harnessRoot, 'foundry.toml'), '[profile.default]\ntest = "test"\n');
+    const verifySha256 = async () => hashSyntheticTree(f.harnessRoot);
+    const harnessIdentity = { expectedSha256: await verifySha256(), verifySha256 };
+    const backend = await createMacTargetSandboxBackend({ allowedExecutables: { foundry: [forgePath!, solcPath!] } });
+    const args = ['test', '--json', '--offline', '--root', f.harnessRoot,
+      '--out', join(f.buildRoot, 'out'), '--cache-path', join(f.buildRoot, 'cache'), '--use', solcPath!];
+    const result = await backend!.run({
+      runner: 'foundry', command: forgePath!, args,
+      targetRoot: f.targetRoot, harnessRoot: f.harnessRoot, buildRoot: f.buildRoot,
+      scratchRoot: f.scratchRoot, evidenceRoot: f.evidenceRoot, cwd: f.harnessRoot,
+      targetIdentity: f.identity, harnessIdentity, timeoutMs: 30_000,
+    });
+    expectStatus(result, 'failed');
+    const probe: ExecutionProbeResult = {
+      tool: 'forge', command: [forgePath!, ...args], status: 'failed', durationMs: result.durationMs,
+      stdout: result.stdout, stderr: result.stderr,
+    };
+    const plan: InvariantProbePlan = {
+      id: 'native-synthetic-identity', kind: 'profile-provided', runner: 'foundry', command: probe.command,
+      targetIds: ['synthetic'], confidence: 1, reason: 'fixture', source: 'profile', executable: true,
+      artifactKind: 'executable-test', binding: {
+        targetIds: ['synthetic'], targetFiles: [], claimIds: [], findingIds: [],
+        expectedTests: ['test_expected'], assertionIds: ['ARGUS_ASSERT_IDENTITY'], polarity: 'failure-proves-violation',
+      },
+    };
+    expect(verifyInvariantProbeExecution(plan, probe).verdict).toBe('identity-mismatch');
+    expect(verifyInvariantProbeExecution({ ...plan, binding: { ...plan.binding, expectedTests: ['test_other'] } }, probe).verdict)
+      .toBe('claim-supported');
   });
 
   it.runIf(nativeFoundryAvailable)('runs an offline Foundry compiler child with immutable source and separate output', async () => {

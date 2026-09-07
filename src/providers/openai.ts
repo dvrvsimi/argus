@@ -17,6 +17,7 @@
  * Requires OPENAI_API_KEY environment variable.
  */
 
+import { hasStandardContextEndpoint } from './model-context-limits.js';
 import type {
   ModelProvider,
   ModelCallOptions,
@@ -34,7 +35,7 @@ import {
   providerCorrelationAttributes,
 } from './transport-helpers.js';
 import type { Tracer } from '../trace/tracer.js';
-import { createFileTools, createScopedFileTools } from '../utils/file-tools.js';
+import { inspectionToolsForCall } from './transport-helpers.js';
 import {
   attachProviderFailure,
   classifyProviderError,
@@ -195,6 +196,13 @@ export class OpenAIProvider implements ModelProvider {
 
   /** Lazily resolved — avoids import when provider is not used. */
   private clientPromise: Promise<any> | null = null;
+  private readonly initialContextEndpointTrusted = hasStandardContextEndpoint('openai');
+  private capacityClient: { baseURL?: string } | null = null;
+
+  contextCapacityTrusted(): boolean {
+    return this.initialContextEndpointTrusted && hasStandardContextEndpoint('openai') &&
+      (!this.clientPromise || this.capacityClient?.baseURL?.replace(/\/+$/u, '') === 'https://api.openai.com/v1');
+  }
 
   supportsModel(model: string): boolean {
     return (
@@ -222,6 +230,7 @@ export class OpenAIProvider implements ModelProvider {
   supportsCustomTools(): boolean { return true; }
   supportsMcpServers(): boolean { return false; }
   supportsNativeFileInspection(): boolean { return false; }
+  supportsInspectionAuthority(): boolean { return true; }
   isAvailable(): boolean { return Boolean(process.env.OPENAI_API_KEY); }
   effectiveEffort(_model: string, requested: EffortLevel): EffortLevel | null {
     return mapEffort(requested);
@@ -334,16 +343,7 @@ export class OpenAIProvider implements ModelProvider {
   }
 
   private buildTools(options: ModelCallOptions): ToolDefinition[] {
-    const allTools: ToolDefinition[] = [...(options.tools ?? [])];
-    if (options.cwd) {
-      // Roadmap §1.3: a scoped access policy replaces the unrestricted
-      // whole-repo tools with the scope-enforcing variants.
-      allTools.push(
-        ...(options.accessPolicy
-          ? createScopedFileTools(options.accessPolicy)
-          : createFileTools(options.cwd)),
-      );
-    }
+    const allTools: ToolDefinition[] = [...(options.tools ?? []), ...inspectionToolsForCall(options)];
     return allTools;
   }
 
@@ -505,6 +505,7 @@ export class OpenAIProvider implements ModelProvider {
       }
 
       nextInput = toolOutputs;
+      if (turn === maxTurns - 1) stopReason = 'max_turns';
     }
 
     // §2.4: an empty terminal response (no text, no tool calls) is a typed
@@ -697,6 +698,7 @@ export class OpenAIProvider implements ModelProvider {
       }
 
       // If finish_reason was 'stop' (model chose to stop), don't loop
+      if (turn === maxTurns - 1) stopReason = 'max_turns';
       if (stopReason === 'stop') {
         break;
       }
@@ -734,7 +736,9 @@ export class OpenAIProvider implements ModelProvider {
         const OpenAI = mod.default;
         // Runner-level retries own the physical-attempt budget and ledger.
         // The SDK defaults to two invisible retries unless explicitly disabled.
-        return new OpenAI({ maxRetries: 0 }); // reads OPENAI_API_KEY from env
+        const client = new OpenAI({ maxRetries: 0 }); // reads OPENAI_API_KEY from env
+        this.capacityClient = client;
+        return client;
       });
     }
     return this.clientPromise;

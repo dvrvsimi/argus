@@ -42,6 +42,18 @@ import { normalizePolicyStopReason } from '../providers/refusal.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
 import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
 import { combineAbortSignals } from '../runtime/cancellation.js';
+import type { CallInspectionAuthority } from '../providers/types.js';
+import { getInspectionSession, validateInspectionSession } from '../inspection/inspection-session.js';
+
+function inspectionAuthorityForCall(options: AgentCallOptions, policy: RepositoryAccessPolicy | undefined): CallInspectionAuthority {
+  if (options.inspection) {
+    if (options.inspection.mode === 'brokered') validateInspectionSession(options.inspection.session, options.inspection.session.root, policy);
+    return options.inspection;
+  }
+  return options.cwd
+    ? Object.freeze({ mode: 'brokered', session: getInspectionSession(policy?.root ?? options.cwd, policy) })
+    : Object.freeze({ mode: 'supplied-source-only' });
+}
 
 // ─── Audit-Scoped Repository Access Policy (roadmap §1.3) ────────────────────
 //
@@ -373,6 +385,7 @@ export interface AgentCallOptions {
   maxTurns?: number;
   /** Working directory — enables built-in file tools when set. */
   cwd?: string;
+  inspection?: CallInspectionAuthority;
   /** Built-in tools to enable (e.g., ['Read', 'Grep', 'Glob']). Empty = none. */
   tools?: string[];
   /** Effort level for this call. Overrides role-based default. */
@@ -392,7 +405,7 @@ export interface AgentCallOptions {
 }
 
 function hasInteractiveTooling(options: AgentCallOptions): boolean {
-  if (options.cwd) return true; // enables repo/file inspection in provider paths
+  if (options.inspection?.mode === 'brokered' || (options.cwd && options.inspection?.mode !== 'supplied-source-only')) return true;
   if ((options.customTools?.length ?? 0) > 0) return true;
   if ((options.tools?.length ?? 0) > 0) return true;
   if (options.mcpServers && Object.keys(options.mcpServers).length > 0) return true;
@@ -467,6 +480,11 @@ async function loadResearchContextInstructions(): Promise<string> {
   return researchContextPromise;
 }
 
+/** Account for the shared system prefix without exposing its contents to planners. */
+export async function agentCallSystemPrefixBytes(): Promise<number> {
+  return Buffer.byteLength(`${await loadResearchContextInstructions()}\n\n`, 'utf8');
+}
+
 async function withResearchContext(options: AgentCallOptions): Promise<AgentCallOptions> {
   const researchContext = await loadResearchContextInstructions();
   const signal = combineAbortSignals(options.signal, getAuditRuntimeState()?.signal);
@@ -508,6 +526,7 @@ export async function agentCall(
   // Stale-policy tripwire BEFORE any provider instantiation (fix: process-
   // global policy must never leak across audit roots).
   const accessPolicy = resolveAccessPolicyForCall(options);
+  const inspection = inspectionAuthorityForCall(options, accessPolicy);
   const provider = getAnthropicProvider();
 
   // Map AgentCallOptions to ModelCallOptions
@@ -531,6 +550,7 @@ export async function agentCall(
     allowedTools: allAllowedTools,
     maxTurns: normalizeMaxTurns(options),
     cwd: options.cwd,
+    inspection,
     accessPolicy,
     effort: options.effort,
     resume: options.resume,
@@ -669,6 +689,7 @@ function buildCallIntent(
         }
       : {}),
     requirements: {
+      inspectionAuthority: true,
       // Anthropic's Agent SDK cannot combine outputFormat with an active tool
       // loop. In that mode outputSchema remains a parser/prompt contract rather
       // than a hard transport capability.
@@ -688,6 +709,40 @@ function buildCallIntent(
     },
     sideEffectClass: sideEffectClassForCall(options),
   };
+}
+
+export interface AgentCallRoutePreview {
+  provider: ConcreteProviderName;
+  model: string;
+  contextCapacityTrusted: boolean;
+}
+
+/** Reuse dispatch routing for prompt capacity planning, including enabled fallbacks. */
+export function previewAgentCallRoutes(options: AgentCallOptions): AgentCallRoutePreview[] {
+  const role = providerRoleForCall(options);
+  const trusted = (provider: { contextCapacityTrusted?: (model: string, role: ProviderRole) => boolean } | undefined, model: string): boolean => {
+    try { return provider?.contextCapacityTrusted?.(model, role) === true; } catch { return false; }
+  };
+  const routingEnabled = isRouterEnabled();
+  const sdkProvider = routingEnabled ? undefined : getAnthropicProvider();
+  const auditState = getAuditRuntimeState();
+  // Preview must not create the standalone router and accidentally enable
+  // routing. A forced-SDK call can still use an already retained audit
+  // router's fallbacks, just as agentCall's runner does at dispatch.
+  const router = routingEnabled ? getRouter() : auditState ? auditState.router : getGlobalRouterSnapshot()?.router;
+  if (!router) return [{ provider: 'anthropic', model: options.model,
+    contextCapacityTrusted: trusted(sdkProvider, options.model) }];
+  const config = router.getConfig();
+  const configured = routingEnabled ? config.providerOverrides?.[role] ?? config.defaultProvider : 'anthropic';
+  return new ProviderCallRunner(router, sdkProvider ? { extraProviders: [sdkProvider] } : {}).previewRoutes(buildCallIntent(options, {
+    providerMode: configured === 'auto' ? 'auto' : 'strict',
+    ...(configured !== 'auto' ? { requestedProvider: configured } : {}),
+  }), {
+    prompt: options.prompt, systemPrompt: options.systemPrompt, model: options.model, callName: options.callName,
+    ...(options.outputSchema ? { outputSchema: options.outputSchema } : {}),
+  }).map((route) => ({ ...route, contextCapacityTrusted: trusted(
+    sdkProvider && route.provider === 'anthropic' ? sdkProvider : router.getProvider(route.provider), route.model,
+  ) }));
 }
 
 /**
@@ -724,6 +779,7 @@ export async function agentCallRouted(
   // getRouter() reuses the router initialized once by the audit entrypoint;
   // individual calls never rebuild configuration from ambient state.
   const accessPolicy = resolveAccessPolicyForCall(options);
+  const inspection = inspectionAuthorityForCall(options, accessPolicy);
   const router = getRouter();
   const role = providerRoleForCall(options);
 
@@ -746,6 +802,7 @@ export async function agentCallRouted(
     allowedTools: allAllowedTools,
     maxTurns: normalizeMaxTurns(options),
     cwd: options.cwd,
+    inspection,
     accessPolicy,
     effort: options.effort,
     resume: options.resume,

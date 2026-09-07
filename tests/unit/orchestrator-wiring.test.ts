@@ -67,6 +67,14 @@ function blockAfter(marker: string, window = 400): string {
 }
 
 describe('orchestrator call-site guards', () => {
+  it('routes Immunefi through complete asset resolution and preserves dependency evidence', () => {
+    expect(ORCH).not.toContain('createImmunefiScope(');
+    expect(ORCH).toContain('const acquisition = await prepareImmunefiCodebase(');
+    expect(ORCH).toContain('evidenceIncludes: acquisition.evidenceFiles');
+    const explicitScope = blockAfter('const callerAssertedScope', 300);
+    expect(explicitScope).not.toContain('isAcquiredTargetPath');
+    expect(ORCH).toContain('required: isAcquiredTargetPath(effectiveRepoPath)');
+  });
   it('preflights providers before target-execution manifest preparation', () => {
     const routerInit = ORCH.indexOf('const auditRouter = getRouter({');
     const providerPreflight = ORCH.indexOf('preflightAuditProviders();', routerInit);

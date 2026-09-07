@@ -128,7 +128,7 @@ import {
 } from './context/surface-context.js';
 import { expandContext } from './context/context-expander.js';
 import { detectSemantics, generateHypotheses } from './context/semantic-detector.js';
-import { detectScope, createImmunefiScope, formatScopeForRecon, parseScopeTxt, type DetectedScope, type SealedScopeInventory } from './context/scope-detector.js';
+import { detectScope, formatScopeForRecon, parseScopeTxt, type DetectedScope, type SealedScopeInventory } from './context/scope-detector.js';
 import {
   resolveScopeDeclaration,
   isBuildArtifactOrDependencyPath,
@@ -1958,42 +1958,38 @@ const MODEL_ROLE_TO_PROVIDER_ROLE: Record<(typeof ACTIVE_MODEL_ROLES)[number], P
 };
 
 /** Fail locally before scope/acquisition work or any billed provider call. */
-function preflightAuditProviders(): void {
+async function preflightAuditProviders(): Promise<void> {
   const router = getRouter();
   const routingConfig = router.getConfig();
   const fallbackProviders = new Set([
     routingConfig.refusalFallbackProvider,
     routingConfig.providerFallbackProvider,
   ].filter((provider): provider is ConcreteProviderName => provider !== undefined));
-  const portableRequirements = { structuredOutput: true };
+  const portableRequirements = { structuredOutput: true, customTools: true, inspectionAuthority: true };
   const fallbackEligibleRoles = new Map<ConcreteProviderName, number>(
     [...fallbackProviders].map((provider) => [provider, 0]),
   );
   for (const role of ACTIVE_MODEL_ROLES) {
     const providerRole = MODEL_ROLE_TO_PROVIDER_ROLE[role];
-    const configuredPrimary = router.getProviderForRole(providerRole);
     const primary = router.preflightRole(
       providerRole,
       resolveModelForRole(role),
-      {
-        ...portableRequirements,
-        ...(configuredPrimary.name === 'codex' && process.env.ARGUS_CODEX_NATIVE_MODE === 'true'
-          ? { nativeFileInspection: true }
-          : {}),
-      },
+      portableRequirements,
     );
+    await primary.prepareConfiguration?.(resolveModelForRole(role), providerRole);
     for (const fallbackProvider of fallbackProviders) {
       if (fallbackProvider === primary.name) continue;
       fallbackEligibleRoles.set(
         fallbackProvider,
         (fallbackEligibleRoles.get(fallbackProvider) ?? 0) + 1,
       );
-      router.preflightProvider(
+      const fallback = router.preflightProvider(
         fallbackProvider,
         providerRole,
         resolveModelForProvider(role, fallbackProvider),
         portableRequirements,
       );
+      await fallback.prepareConfiguration?.(resolveModelForProvider(role, fallbackProvider), providerRole);
     }
   }
   for (const [fallbackProvider, eligibleRoles] of fallbackEligibleRoles) {
@@ -2355,7 +2351,7 @@ async function runAudit(
     defaultProvider: _options?.provider ?? 'auto',
   });
   try {
-    preflightAuditProviders();
+    await preflightAuditProviders();
   } catch (error) {
     throw new CliConfigurationError(
       error instanceof Error ? error.message : String(error),
@@ -2470,11 +2466,12 @@ async function runAudit(
     const callerAssertedScope = Boolean(
       (_options?.scope && _options.scope.length > 0) ||
       _options?.scopeFile ||
-      _options?.immunefiUrl ||
-      isAcquiredTargetPath(effectiveRepoPath),
+      _options?.immunefiUrl,
     );
     if (!callerAssertedScope) {
-      const manifestScope = await resolveManifestScope(effectiveRepoPath, excludedPaths);
+      const manifestScope = await resolveManifestScope(effectiveRepoPath, excludedPaths, {
+        required: isAcquiredTargetPath(effectiveRepoPath),
+      });
       if (manifestScope.found) {
         detectedScope = {
           platform: 'unknown',
@@ -2493,41 +2490,9 @@ async function runAudit(
     }
 
     if (_options?.immunefiUrl) {
-      log(`\n[SCOPE] Checking local repo against Immunefi scope before remote acquisition: ${_options.immunefiUrl}`);
-      try {
-        const localImmunefiScope = await createImmunefiScope(
-          _options.immunefiUrl,
-          repoPath,
-          sealedScopeInventory(targetInspection, targetInventory),
-          _options?.signal,
-        );
-        if (localImmunefiScope.inScope.length > 0) {
-          const localResolved = await resolveScopeDeclaration(
-            repoPath,
-            localImmunefiScope.resolved!.declaration,
-            { callerExcludes: excludedPaths, availableFiles: targetInventory },
-          );
-          detectedScope = {
-            ...localImmunefiScope,
-            inScope: localResolved.primaryFiles,
-            outOfScope: localResolved.excludedFiles,
-            resolved: localResolved,
-          };
-          log(`[SCOPE] Using local repo corpus with ${detectedScope.inScope.length} Immunefi-scoped files. Skipping remote acquisition.`);
-        } else {
-          log(`[SCOPE] Local repo did not yield any Immunefi-scoped files. Falling back to remote acquisition.`);
-        }
-      } catch (e) {
-        if (isAuditCancellation(e, _options?.signal)) {
-          throwIfAuditCancelled(_options?.signal);
-          throw e;
-        }
-        const msg = e instanceof Error ? e.message : String(e);
-        log(`[SCOPE] Local Immunefi scope check failed: ${msg}`);
-        log(`[SCOPE] Falling back to remote acquisition.`);
-      }
-
-      if (!detectedScope) {
+      // Acquisition resolves every asset and retains its local-only fast path.
+      // A nonempty local subset is not evidence of complete program coverage.
+      {
         log(`\n[ACQUIRE] Resolving full in-scope code corpus from Immunefi assets: ${_options.immunefiUrl}`);
         const acquisition = await prepareImmunefiCodebase(
           _options.immunefiUrl,
@@ -2555,6 +2520,7 @@ async function runAudit(
           kind: 'immunefi',
           platform: 'immunefi',
           includes: detectedScope.inScope,
+          evidenceIncludes: acquisition.evidenceFiles,
           excludes: detectedScope.outOfScope,
           authoritative: true,
         };
@@ -4072,6 +4038,7 @@ async function runAudit(
       coordResult.findings,
       context,
       loadedFiles,
+      evidenceFiles,
     );
     synchronizeLeadAssessmentLifecycle(leadQueue, candidateFalsificationPrep.assessmentFindings);
     const candidateAssessmentInputs = candidateFalsificationPrep.assessmentFindings;

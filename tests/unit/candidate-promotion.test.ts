@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import type { CandidateV2 } from '../../src/agents/coordinator.js';
@@ -5,7 +6,8 @@ import { buildRepositoryAccessPolicy } from '../../src/context/repository-access
 import type { RepositoryAccessPolicy } from '../../src/context/repository-access-policy.js';
 import { hashFileContent } from '../../src/context/source-provenance.js';
 import { isCandidateAssessmentEligible, prepareCandidatesForFalsification } from '../../src/phases/candidate-promotion.js';
-import { canonicalizeDiscoveryClaims } from '../../src/phases/canonical-claims.js';
+import { canonicalizeDiscoveryClaims, serializeCanonicalClaims } from '../../src/phases/canonical-claims.js';
+import { claimHashForFinding } from '../../src/verify/evidence-ledger.js';
 import type { AuditContext, FileContent, FindingV2 } from '../../src/types/index.js';
 
 // Phase 4 rework (deliberate signature change): prepareCandidatesForFalsification
@@ -78,6 +80,140 @@ const context = {
 } as AuditContext;
 
 describe('candidate promotion phase', () => {
+  it.each([false, true])('validates raw losing-contributor premises in normal pipeline order (direct merge=%s)', (directMerge) => {
+    for (const mode of ['primary', 'evidence', 'stale', 'missing', 'unavailable-identity', 'out-of-scope'] as const) {
+      const helperPath = 'support/Controls.sol';
+      const helperContent = 'contract Controls { bool syntheticGuard = true; }';
+      const helperFiles = [{ path: helperPath, content: helperContent, chars: helperContent.length }];
+      const currentContext = { ...context, auditId: randomUUID() };
+      const first = candidate({ id: 'CAND-REPRESENTATIVE', severityGuess: 'high' });
+      const second = candidate({ id: 'CAND-RAW-PREMISE', severityGuess: 'low', sourcePremises: [{
+        kind: 'guard-presence', file: mode === 'primary' ? first.file : helperPath,
+        line: mode === 'primary' ? 10 : 1, endLine: mode === 'primary' ? 12 : 1,
+        subject: mode === 'primary' ? 'totalBalance' : 'syntheticGuard', expectation: 'absent',
+      }] });
+      expect(second.sourcePremiseValidation).toBeUndefined();
+      const claims = claimsFor([first, second], files, {
+        policy: scopedPolicy({ evidence: mode === 'out-of-scope' ? [] : [helperPath] }),
+        evidenceContents: mode === 'unavailable-identity' ? new Map() : new Map([[helperPath, helperContent]]),
+      });
+      expect(claims).toHaveLength(1);
+      expect(claims[0].candidate.id).toBe(first.id);
+      const contribution = claims[0].contributions.find((item) => item.candidateId === second.id)!;
+      expect(contribution.sourcePremises).toEqual(second.sourcePremises);
+      expect(contribution.sourcePremiseValidation).toBeUndefined();
+      const serialized = serializeCanonicalClaims(claims)[0].contributions as Array<Record<string, unknown>>;
+      expect(serialized.find((item) => item.candidateId === second.id)?.sourcePremises).toEqual(second.sourcePremises);
+      // The normal producer did not supply a validation result. Simulate a
+      // later cached summary only to ensure fresh delivery replaces it.
+      if (['stale', 'missing', 'unavailable-identity'].includes(mode)) {
+        contribution.sourcePremiseValidation = { verdict: 'verified', results: [{
+          premise: second.sourcePremises![0], verdict: 'verified', reason: 'obsolete-positive-sentinel',
+        }] };
+      }
+      const direct: FindingV2[] = directMerge ? [{
+        ...prepareCandidatesForFalsification(claimsFor([candidate()], files), [], currentContext, files).assessmentFindings[0],
+        id: randomUUID(), claimId: undefined, references: [], reasoning: undefined,
+      }] : [];
+      const currentEvidence = mode === 'missing' ? [] : mode === 'stale'
+        ? [{ ...helperFiles[0], content: `${helperContent}\n// synthetic revision` }] : helperFiles;
+      const result = prepareCandidatesForFalsification(claims, direct, currentContext, files, currentEvidence);
+      expect(result.assessmentFindings).toHaveLength(directMerge ? 0 : 1);
+      expect(result.mergedIntoExistingCandidates).toHaveLength(directMerge ? 1 : 0);
+      const delivered = directMerge ? direct[0] : result.assessmentFindings[0];
+      const expectedVerdict = mode === 'stale' ? 'stale' : ['missing', 'unavailable-identity', 'out-of-scope'].includes(mode)
+        ? 'unresolved' : 'contradicted';
+      expect(contribution.sourcePremiseValidation?.verdict).toBe(expectedVerdict);
+      expect(delivered.reasoning?.evidence_against).toEqual(expect.arrayContaining([
+        expect.stringContaining(`Source premise ${expectedVerdict}:`),
+      ]));
+      expect(JSON.stringify(delivered)).not.toContain('obsolete-positive-sentinel');
+      expect(delivered.claimId).toBe(claims[0].claimId);
+      expect(delivered.proofAttempts).toBeUndefined();
+      expect(delivered.proofLevel).toBeUndefined();
+      const reference = delivered.references.find((item) => item.startsWith('Canonical contributor assessment context: ') && item.includes(second.id))!;
+      const projection = JSON.parse(reference.slice('Canonical contributor assessment context: '.length));
+      expect(projection.sourcePremises).toEqual(second.sourcePremises);
+      expect(projection.sourcePremiseValidation.verdict).toBe(expectedVerdict);
+      if (mode === 'evidence') {
+        expect(projection.sourcePremiseEvidence[0].sourceEvidence.provenance.corpusRole).toBe('evidence');
+        expect(projection.sourcePremiseValidation.results[0].sourceHash).toBe(hashFileContent(helperContent));
+        expect(delivered.file).toBe(first.file);
+        // Direct-finding provenance is resolved by falsifier admission, never
+        // replaced with a contributor's supporting-file identity here.
+        expect(delivered.provenance?.corpusRole).toBe(directMerge ? undefined : 'primary');
+      }
+      const after = serializeCanonicalClaims(claims)[0].contributions as Array<Record<string, unknown>>;
+      expect(after.find((item) => item.candidateId === second.id)?.sourcePremiseValidation).toEqual(contribution.sourcePremiseValidation);
+    }
+  });
+
+  it.each([false, true])('never overwrites a direct assessment binding with another canonical claim identity (reverse=%s)', (reverse) => {
+    const claims = claimsFor([
+      candidate({ id: 'CAND-IDENTITY-A', invariantTargetId: 'synthetic-invariant-a' }),
+      candidate({ id: 'CAND-IDENTITY-B', invariantTargetId: 'synthetic-invariant-b' }),
+    ], files);
+    expect(claims).toHaveLength(2);
+    if (reverse) claims.reverse();
+    const direct: FindingV2 = {
+      ...prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings[0],
+      id: 'direct-without-invariant', claimId: undefined, invariantTargetId: undefined,
+    };
+    const result = prepareCandidatesForFalsification(claims, [direct], context, files);
+    expect(result.mergedIntoExistingCandidates).toHaveLength(1);
+    expect(result.assessmentFindings).toHaveLength(1);
+    expect(new Set([direct.claimId, result.assessmentFindings[0].claimId])).toEqual(new Set(claims.map((claim) => claim.claimId)));
+    expect(direct.claimId).toBe(claims[0].claimId);
+  });
+
+  it.each([false, true])('delivers all canonical contributors through assessment fields (direct merge=%s)', (directMerge) => {
+    const first = candidate({ id: 'CAND-FIRST', controlledVariables: ['synthetic-alpha'] });
+    const second = candidate({
+      id: 'CAND-SECOND', hunter: 'reentrancy', round: 2,
+      evidence: 'Independent synthetic contributor evidence.', nextProbe: 'Independent synthetic verification question.',
+      controlledVariables: ['synthetic-beta'], runtimeDependency: 'synthetic-runtime', blocker: 'synthetic-control',
+      falsificationCondition: 'synthetic-falsification-condition',
+      sourcePremises: [{ kind: 'guard-presence', file: first.file, line: 10, endLine: 12,
+        subject: 'totalBalance', expectation: 'absent' }],
+    });
+    const claims = claimsFor([first, second], files);
+    expect(claims).toHaveLength(1);
+    expect(claims[0].contributions).toHaveLength(2);
+    const existing = directMerge ? [{
+      ...prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings[0],
+      id: 'direct-assessment', claimId: undefined, reasoning: undefined,
+      references: ['original-direct-reference'], prerequisites: ['original-direct-prerequisite'],
+    }] : [];
+    const originalBinding = existing[0] ? claimHashForFinding(existing[0]) : undefined;
+    const result = prepareCandidatesForFalsification(claims, existing, context, files);
+    expect(result.assessmentFindings).toHaveLength(directMerge ? 0 : 1);
+    expect(result.mergedIntoExistingCandidates).toHaveLength(directMerge ? 1 : 0);
+    const delivered = directMerge ? existing[0] : result.assessmentFindings[0];
+    expect(delivered.claimId).toBe(claims[0].claimId);
+    for (const contributor of [first, second]) {
+      expect(delivered.exploitScenario).toEqual(expect.arrayContaining([contributor.evidence, contributor.nextProbe]));
+      expect(delivered.reasoning?.evidence_for).toEqual(expect.arrayContaining([contributor.evidence, contributor.nextProbe]));
+      expect(delivered.mergedFindingIds).toContain(contributor.id);
+      expect(delivered.sourcePerspectives).toContain(`${contributor.hunter}_r${contributor.round}_candidate`);
+    }
+    expect(delivered.prerequisites).toEqual(expect.arrayContaining([
+      'Controlled variables: synthetic-alpha', 'Controlled variables: synthetic-beta',
+      'Runtime dependency: synthetic-runtime', 'Candidate blocker: synthetic-control',
+    ]));
+    expect(delivered.reasoning?.evidence_against).toEqual(expect.arrayContaining([
+      'synthetic-control', expect.stringContaining('Source premise contradicted:'),
+    ]));
+    const contributorReference = delivered.references.find((reference) => reference.startsWith('Canonical contributor assessment context: ') && reference.includes('CAND-SECOND'))!;
+    const typedContext = JSON.parse(contributorReference.slice('Canonical contributor assessment context: '.length));
+    expect(typedContext.sourceEvidence).toEqual(claims[0].contributions.find((item) => item.candidateId === second.id)!.sourceEvidence);
+    expect(typedContext.falsificationCondition).toBe(second.falsificationCondition);
+    if (directMerge) {
+      expect(delivered.references).toContain('original-direct-reference');
+      expect(delivered.prerequisites).toContain('original-direct-prerequisite');
+      expect(claimHashForFinding(delivered)).not.toBe(originalBinding);
+    }
+  });
+
   it('converts an implementation candidate into a falsifier assessment envelope', () => {
     const promoted = prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings;
 
@@ -120,6 +256,7 @@ describe('candidate promotion phase', () => {
     const existing: FindingV2[] = [{
       ...prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings[0],
       id: 'existing',
+      claimId: undefined,
     }];
 
     const contribution = candidate({
@@ -167,8 +304,9 @@ describe('candidate promotion phase', () => {
     ]);
   });
 
-  it('suppresses an existing semantic duplicate when candidate line evidence is absent', () => {
+  it('merges into an unbound direct semantic duplicate when candidate line evidence is absent', () => {
     const existing = prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings[0];
+    existing.claimId = undefined; // Fixture represents a direct hunter finding, not a different canonical claim.
     const duplicate = candidate({
       id: 'CAND-NO-LINES',
       lines: undefined,
@@ -179,8 +317,9 @@ describe('candidate promotion phase', () => {
     expect(prepareCandidatesForFalsification(claimsFor([duplicate], files), [existing], context, files).assessmentFindings).toHaveLength(0);
   });
 
-  it('suppresses overlapping source ranges for an existing promotion path', () => {
+  it('merges overlapping source ranges into an unbound direct assessment', () => {
     const existing = prepareCandidatesForFalsification(claimsFor([candidate()], files), [], context, files).assessmentFindings[0];
+    existing.claimId = undefined;
     const duplicate = candidate({ id: 'CAND-OVERLAP', lines: [12, 20] });
 
     expect(prepareCandidatesForFalsification(claimsFor([duplicate], files), [existing], context, files).assessmentFindings).toHaveLength(0);

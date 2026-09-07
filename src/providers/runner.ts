@@ -52,17 +52,21 @@ import {
   classifyProviderError,
   contentFilterFailureFromResult,
   errorFromFailure,
+  extractProviderFailure,
   interruptedFailureFromResult,
   outputLimitFailureFromResult,
   providerFailureKindDefaults,
+  projectProviderDiagnostics,
   refusalFailureFromResult,
   sanitizeProviderFailure,
   sanitizeProviderMessage,
+  turnLimitFailureFromResult,
 } from './outcomes.js';
 import { getAttemptLedger } from './attempt-ledger.js';
 import { buildPromptManifest } from './prompt-manifest.js';
 import type { ModelRouter } from './router.js';
 import type { Tracer } from '../trace/tracer.js';
+import { ProviderDispatchAdmission } from './dispatch-admission.js';
 
 /**
  * Return of runForResult(): the typed outcome plus the terminal attempt's raw
@@ -118,6 +122,29 @@ export class ProviderCallRunner {
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly sleep: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+
+  /** Content-free route inventory for pre-dispatch capacity planning. No requests. */
+  previewRoutes(intent: CallIntent, options: ModelCallOptions): Array<{ provider: ConcreteProviderName; model: string }> {
+    const initial = this.resolveRoute(intent, options);
+    if ('failure' in initial) return [];
+    const routes = [initial];
+    const seen = new Set([initial.provider.name]);
+    const config = this.router.getConfig();
+    const fallbackSelectors: Array<ConcreteProviderName | undefined> = [];
+    if (intent.providerMode === 'auto' || config.providerFallback === true) {
+      fallbackSelectors.push(config.providerFallbackProvider);
+    }
+    if (config.refusalFallback === true) fallbackSelectors.push(config.refusalFallbackProvider);
+    for (const selector of fallbackSelectors) {
+      for (;;) {
+        const fallback = this.selectFallback(intent, options, seen, selector);
+        if (!fallback) break;
+        seen.add(fallback.provider.name);
+        routes.push(fallback);
+      }
+    }
+    return routes.map(({ provider, model }) => ({ provider: provider.name as ConcreteProviderName, model }));
+  }
 
   constructor(
     private readonly router: ModelRouter,
@@ -251,6 +278,19 @@ export class ProviderCallRunner {
       const provider = selection.provider;
       const providerName = provider.name as ConcreteProviderName;
       const attemptModel = selection.model;
+      try {
+        await provider.prepareConfiguration?.(attemptModel, intent.role);
+      } catch (error) {
+        if (options.signal?.aborted) return failTerminal({
+          kind: 'cancelled', provider: providerName, model: attemptModel,
+          message: 'Provider call cancelled during transport preflight', retryableSameProvider: false, fallbackEligible: false,
+        });
+        return failTerminal(this.classify(provider, error, attemptModel), errorFromUnknown(error, 'Provider transport preflight failed'));
+      }
+      if (options.signal?.aborted) return failTerminal({
+        kind: 'cancelled', provider: providerName, model: attemptModel,
+        message: 'Provider call cancelled during transport preflight', retryableSameProvider: false, fallbackEligible: false,
+      });
       const requestedEffort = intent.requirements.effort ?? options.effort;
       const effectiveEffort = this.resolveEffectiveEffort(
         provider,
@@ -264,11 +304,23 @@ export class ProviderCallRunner {
       const attemptStartMs = this.now();
       const attemptId = `${callId}_attempt_${++attemptCounter}`;
       const requests: import('./types.js').ProviderRequestRecord[] = [];
+      const requestContext: import('./types.js').ProviderRequestContext = {
+        callId, attemptId, routeReason: selection.routeReason, promptManifestId: promptManifest.id,
+        record: (request) => requests.push(request),
+      };
+      let contextCapacityTrusted = false;
+      try { contextCapacityTrusted = provider.contextCapacityTrusted?.(attemptModel, intent.role) === true; } catch { /* conservative */ }
+      const dispatchAdmission = new ProviderDispatchAdmission({
+        provider: providerName, model: attemptModel, callName: options.callName, context: requestContext,
+        signal: options.signal, contextCapacityTrusted,
+        maxRequests: Number.isSafeInteger(options.maxTurns) && options.maxTurns! > 0 ? options.maxTurns! : 1,
+      });
+      requestContext.dispatchAdmission = dispatchAdmission;
       const finalizedRequests = (
         outcome: import('./types.js').ProviderRequestRecord['outcome'],
         error?: unknown,
       ): ProviderAttempt['requests'] => {
-        if (requests.length === 0) {
+        if (requests.length === 0 && !dispatchAdmission.used && provider.usesDispatchAdmission?.() !== true) {
           requests.push({
             requestId: `request_${randomUUID()}`,
             callId,
@@ -296,17 +348,11 @@ export class ProviderCallRunner {
       // and must never re-execute an already-terminal logical call.
       let result: ModelCallResult;
       try {
-        result = await provider.call({
-          ...options,
-          model: attemptModel,
-          providerRequestContext: {
-            callId,
-            attemptId,
-            routeReason: selection.routeReason,
-            promptManifestId: promptManifest.id,
-            record: (request) => requests.push(request),
-          },
-        }, tracer, parentSpanId);
+        try {
+          result = await provider.call({ ...options, model: attemptModel, providerRequestContext: requestContext }, tracer, parentSpanId);
+        } finally {
+          await dispatchAdmission.close();
+        }
       } catch (caught) {
         const classified = this.classify(provider, caught, attemptModel);
         // Only the audit caller's signal may terminate the logical call as
@@ -321,9 +367,12 @@ export class ProviderCallRunner {
               message: 'Provider call cancelled by caller',
               retryableSameProvider: false,
               fallbackEligible: false,
+              diagnostics: classified.diagnostics,
+              terminationStage: classified.terminationStage,
             }
           : classified.kind === 'cancelled'
             ? {
+                ...classified,
                 kind: 'provider_internal',
                 provider: providerName,
                 model: attemptModel,
@@ -496,8 +545,9 @@ export class ProviderCallRunner {
           routeReason: selection.routeReason,
           promptManifest,
           ...(requestedEffort ? { requestedEffort, effectiveEffort } : {}),
-          usage: result.usage,
-          costUsd: result.costUsd,
+          ...(result.diagnostics?.usageKnown === false ? {} : { usage: result.usage }),
+          ...(result.diagnostics?.costKnown === false ? {} : { costUsd: result.costUsd }),
+          providerDiagnostics: projectProviderDiagnostics(result.diagnostics),
           requests: finalizedRequests('completed'),
           toolEffectsCommitted,
         };
@@ -506,7 +556,8 @@ export class ProviderCallRunner {
         // work. Record the lane as a typed failure while returning the partial
         // payload to legacy callers for triage. Do not replay the whole call;
         // turn-level continuation is not safely portable across providers.
-        const interruption = interruptedFailureFromResult(providerName, attemptModel, result);
+        const interruption = turnLimitFailureFromResult(providerName, attemptModel, result) ??
+          interruptedFailureFromResult(providerName, attemptModel, result);
         if (interruption) {
           attempts.push({ ...attemptBase, outcome: 'failed', failure: interruption });
           return finish({ kind: 'failed', failure: interruption, attempts }, result);
@@ -806,8 +857,15 @@ export class ProviderCallRunner {
       ? [exactProvider]
       : [...this.extraProviders.keys(), ...this.router.listProviders()];
     const candidates: ModelProvider[] = [];
+    const config = this.router.getConfig();
     for (const name of names) {
       if (triedProviders.has(name)) continue;
+      // Kimi is an explicit per-audit choice. Ambient credentials or a
+      // generic fallback flag do not opt this call into another surface.
+      if (name === 'kimi' && exactProvider !== 'kimi' &&
+          intent.requestedProvider !== 'kimi' &&
+          config.defaultProvider !== 'kimi' &&
+          config.providerOverrides?.[intent.role] !== 'kimi') continue;
       const provider = this.getProvider(name);
       if (!provider) continue;
       if (provider.isAvailable?.() === false) continue;
@@ -850,6 +908,24 @@ export class ProviderCallRunner {
     intent: CallIntent,
     model: string,
   ): ProviderFailure | null {
+    try {
+      provider.validateConfiguration?.(model, intent.role);
+    } catch (error) {
+      try {
+        const attached = extractProviderFailure(error);
+        if (attached) return sanitizeProviderFailure(attached);
+      } catch {
+        // Broken diagnostic accessors do not escape configuration preflight.
+      }
+      return {
+        kind: 'capability_mismatch',
+        provider: provider.name as ConcreteProviderName,
+        model,
+        message: sanitizeProviderMessage(error),
+        retryableSameProvider: false,
+        fallbackEligible: false,
+      };
+    }
     const missing: string[] = [];
     if (
       intent.requirements.effort &&
@@ -859,6 +935,9 @@ export class ProviderCallRunner {
     }
     if (intent.requirements.nativeFileInspection && provider.supportsNativeFileInspection?.() !== true) {
       missing.push('native file inspection');
+    }
+    if (intent.requirements.inspectionAuthority && provider.supportsInspectionAuthority?.() !== true) {
+      missing.push('explicit inspection authority');
     }
     if (intent.requirements.structuredOutput && provider.supportsStructuredOutput?.() !== true) {
       missing.push('structured output');

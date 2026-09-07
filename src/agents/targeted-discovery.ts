@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import type { HunterType } from './hunters.js';
 import type { AuditContext, FileContent, RelationalGraph, RelationalNode } from '../types/index.js';
 import {
@@ -68,11 +70,15 @@ interface TaskSeed {
   score: number;
   primaryFile: string;
   primaryFunction?: string;
+  /** Exact relational identity when the seed originates from a graph node. */
+  primaryNodeId?: string;
   line?: number;
   attackQuestion: string;
   killCondition: string;
   proofObligations: DiscoveryProofObligation[];
   relatedHints: string[];
+  /** Exact identities for comparison/callee nodes; never reduced to bare names. */
+  relatedNodeIds?: string[];
   analysisFacts?: ArithmeticBoundaryFact[];
 }
 
@@ -122,7 +128,8 @@ function fullSmallFileSlice(file: FileContent, reason: string): SourceSlice {
 
 function sourceRangeSlice(file: FileContent, node: RelationalNode, reason: string): SourceSlice | null {
   const range = node.sourceRange;
-  if (!range || range.startLine < 1 || range.endLine < range.startLine) return null;
+  if (!range || !Number.isInteger(range.startLine) || !Number.isInteger(range.endLine) ||
+    range.startLine < 1 || range.endLine < range.startLine || range.endLine > file.content.split('\n').length) return null;
   return lineWindow(file, range.startLine, range.endLine, reason, 4);
 }
 
@@ -134,8 +141,9 @@ function findFunctionSlice(file: FileContent, functionName: string | undefined, 
   const functionRe = bareName === 'constructor' || bareName === 'receive' || bareName === 'fallback'
     ? new RegExp(`\\b${escapedName}\\s*\\(`)
     : new RegExp(`\\bfunction\\s+${escapedName}\\s*\\(`);
-  const index = lines.findIndex((line) => functionRe.test(line));
-  if (index < 0) return null;
+  const matches = lines.flatMap((line, index) => functionRe.test(line) ? [index] : []);
+  if (matches.length !== 1) return null;
+  const index = matches[0]!;
 
   let braceDepth = 0;
   let sawOpen = false;
@@ -214,14 +222,25 @@ function arithmeticBoundarySeeds(
     .slice(0, 24);
 }
 
-function nodesForFunction(graph: RelationalGraph | undefined, file: string, functionName?: string): RelationalNode[] {
-  if (!graph || !functionName) return [];
-  const bare = functionName.replace(/\(.*$/, '');
-  return [...graph.nodes.values()].filter((node) =>
-    node.kind === 'function' &&
-    node.file === file &&
-    (node.name === bare || node.signature === functionName || node.id.includes(`::${bare}(`)),
-  );
+function nodesForFunction(graph: RelationalGraph | undefined, seed: TaskSeed): RelationalNode[] {
+  if (!graph || (!seed.primaryFunction && !seed.primaryNodeId)) return [];
+  const nodes = [...graph.nodes.values()].filter((node) => node.kind === 'function' && node.file === seed.primaryFile);
+  if (seed.primaryNodeId) return nodes.filter((node) => node.id === seed.primaryNodeId);
+  const identity = seed.primaryFunction!;
+  const exact = nodes.filter((node) => node.id === identity || node.signature === identity || node.id.endsWith(`::${identity}`));
+  // An explicit signature that is absent never authorizes a different overload.
+  const matches = exact.length > 0 ? exact : identity.includes('(') ? [] : nodes.filter((node) => node.name === identity);
+  if (matches.length <= 1) return matches;
+  if (seed.line !== undefined) {
+    const byRange = matches.filter((node) => node.sourceRange &&
+      node.sourceRange.startLine <= seed.line! && node.sourceRange.endLine >= seed.line!);
+    if (byRange.length === 1) return byRange;
+    const byLine = matches.filter((node) => node.line === seed.line);
+    if (byLine.length === 1) return byLine;
+  }
+  // Keep ambiguity visible as a line/file fallback, not a first-node decision
+  // that would also pull a different overload's slots and neighbors.
+  return [];
 }
 
 function neighborNodeIds(graph: RelationalGraph | undefined, nodeIds: Set<string>, max = 8): string[] {
@@ -252,7 +271,7 @@ function neighborNodeIds(graph: RelationalGraph | undefined, nodeIds: Set<string
 }
 
 function nodeLineSlice(file: FileContent, node: RelationalNode, reason: string): SourceSlice | null {
-  if (!node.line || node.line < 1) return null;
+  if (!node.line || !Number.isInteger(node.line) || node.line < 1 || node.line > file.content.split('\n').length) return null;
   return lineWindow(file, node.line, node.line, reason);
 }
 
@@ -260,13 +279,18 @@ function slicesForSeed(seed: TaskSeed, files: FileContent[], graph: RelationalGr
   const byPath = new Map(files.map((file) => [file.path, file]));
   const primary = byPath.get(seed.primaryFile);
   const slices: SourceSlice[] = [];
-  const primaryNodes = nodesForFunction(graph, seed.primaryFile, seed.primaryFunction);
+  const primaryNodes = nodesForFunction(graph, seed);
 
   if (primary) {
     const rangeSlice = primaryNodes
       .map((node) => sourceRangeSlice(primary, node, 'primary suspicious function range'))
       .find((slice): slice is SourceSlice => Boolean(slice));
-    const functionSlice = rangeSlice ?? findFunctionSlice(primary, seed.primaryFunction, 'primary suspicious function');
+    const identifiedLine = primaryNodes[0]?.line;
+    const functionSlice = rangeSlice ?? (seed.line
+      ? lineWindow(primary, seed.line, seed.line, 'primary suspicious line')
+      : identifiedLine ? nodeLineSlice(primary, primaryNodes[0]!, 'primary suspicious function from relational graph line')
+      : !seed.primaryNodeId && !seed.primaryFunction?.includes('(')
+        ? findFunctionSlice(primary, seed.primaryFunction, 'primary suspicious function') : null);
     if (functionSlice) {
       slices.push(functionSlice);
     } else if (seed.line) {
@@ -281,24 +305,37 @@ function slicesForSeed(seed: TaskSeed, files: FileContent[], graph: RelationalGr
   }
 
   const primaryIds = new Set(primaryNodes.map((node) => node.id));
+  const relatedIds = new Set(seed.relatedNodeIds ?? []);
+  // Explicit comparison evidence takes precedence over incidental graph context.
+  // An unavailable exact node/range cannot authorize a different overload.
+  for (const nodeId of relatedIds) {
+    if (slices.length >= maxSlices) break;
+    if (primaryIds.has(nodeId)) continue;
+    const node = graph?.nodes.get(nodeId);
+    if (!node || node.kind !== 'function') continue;
+    const file = byPath.get(node.file);
+    if (!file) continue;
+    const slice = sourceRangeSlice(file, node, `task-related function range: ${node.id}`) ??
+      nodeLineSlice(file, node, `task-related function line: ${node.id}`);
+    if (slice) slices.push(slice);
+  }
   const slotNames = primaryNodes.flatMap((node) => [...(node.reads ?? []), ...(node.writes ?? [])]);
-  if (primary) slices.push(...stateDeclarationSlices(primary, slotNames));
+  if (primary && slices.length < maxSlices) {
+    slices.push(...stateDeclarationSlices(primary, slotNames, Math.min(4, maxSlices - slices.length)));
+  }
 
   const neighborIds = neighborNodeIds(graph, primaryIds, Math.max(0, maxSlices - slices.length));
   for (const nodeId of neighborIds) {
     if (slices.length >= maxSlices) break;
+    if (relatedIds.has(nodeId)) continue;
     const node = graph?.nodes.get(nodeId);
     if (!node || node.kind !== 'function') continue;
     const file = byPath.get(node.file);
     if (!file) continue;
     const slice =
       sourceRangeSlice(file, node, `related ${node.file === seed.primaryFile ? 'same-file' : 'cross-file'} function range: ${node.name}`) ??
-      findFunctionSlice(file, node.name, `related ${node.file === seed.primaryFile ? 'same-file' : 'cross-file'} function: ${node.name}`);
+      nodeLineSlice(file, node, `related ${node.file === seed.primaryFile ? 'same-file' : 'cross-file'} function line: ${node.name}`);
     if (slice) slices.push(slice);
-    else {
-      const fallback = nodeLineSlice(file, node, `related ${node.file === seed.primaryFile ? 'same-file' : 'cross-file'} function line: ${node.name}`);
-      if (fallback) slices.push(fallback);
-    }
   }
 
   for (const hint of seed.relatedHints) {
@@ -326,14 +363,6 @@ function dedupeSlices(slices: SourceSlice[]): SourceSlice[] {
     out.push(slice);
   }
   return out;
-}
-
-function functionHintFromNodeId(nodeId: string): string | undefined {
-  const parts = nodeId.split('::');
-  if (parts.length < 2) return undefined;
-  const file = parts[0];
-  const name = parts[parts.length - 1]?.replace(/\(.*$/, '');
-  return file && name ? `${file}:${name}` : undefined;
 }
 
 function inlineGuardEvidence(
@@ -513,10 +542,6 @@ function semanticInterproceduralFacts(
   };
 }
 
-function functionHintFromNode(node: RelationalNode): string {
-  return `${node.file}:${node.signature ?? node.name}`;
-}
-
 function semanticCalleeImpact(node: RelationalNode): {
   operations: NonNullable<NonNullable<RelationalNode['semanticSummary']>['operations']>;
   labels: string[];
@@ -673,9 +698,9 @@ function semanticCrossEntrypointReuseSeeds(
       .filter((reach) => reach.root.id !== selected.weak.root.id)
       .sort((a, b) => b.guards.length - a.guards.length || a.root.id.localeCompare(b.root.id))
       .slice(0, 3);
-    const relatedHints = [
-      functionHintFromNode(callee),
-      ...siblingRoots.map((reach) => functionHintFromNode(reach.root)),
+    const relatedNodeIds = [
+      callee.id,
+      ...siblingRoots.map((reach) => reach.root.id),
     ];
     const impactEvidence = [
       ...impact.labels,
@@ -689,6 +714,7 @@ function semanticCrossEntrypointReuseSeeds(
       score,
       primaryFile: selected.weak.root.file,
       primaryFunction: selected.weak.root.signature ?? selected.weak.root.name,
+      primaryNodeId: selected.weak.root.id,
       line: semanticSourceLine(selected.weak.root),
       attackQuestion:
         `${selected.weak.root.name} and ${selected.strong.root.name} both reach internal semantic callee ${callee.name} ` +
@@ -705,7 +731,8 @@ function semanticCrossEntrypointReuseSeeds(
         { kind: 'cross-entrypoint-reuse', question: 'Can inputs authorized or constrained for the stronger path be replayed, reinterpreted, or reused through the weaker public path?' },
         { kind: impact.hasNonceConsumption || impact.hasInternalVerifier ? 'single-use-state' : 'value-movement', question: 'Tie the shared callee to verifier, nonce/order, value movement, state transition, or durable accounting effects.', evidence: impactEvidence },
       ],
-      relatedHints,
+      relatedHints: [],
+      relatedNodeIds,
     });
   }
 
@@ -763,6 +790,7 @@ function semanticDepthSeeds(graph: RelationalGraph | undefined): TaskSeed[] {
         score,
         primaryFile: node.file,
         primaryFunction: node.signature ?? node.name,
+        primaryNodeId: node.id,
         line: operation.line ?? semanticSourceLine(node),
         attackQuestion:
           movement
@@ -797,6 +825,7 @@ function semanticDepthSeeds(graph: RelationalGraph | undefined): TaskSeed[] {
         score,
         primaryFile: node.file,
         primaryFunction: node.signature ?? node.name,
+        primaryNodeId: node.id,
         line: transition.line ?? semanticSourceLine(node),
         attackQuestion: `${node.name} writes semantic state transition ${transition.variable}${transition.to ? ` -> ${transition.to}` : ''}. Can this skip phases, mutate terminal state, or unlock value movement out of order?`,
         killCondition:
@@ -838,6 +867,7 @@ function semanticDepthSeeds(graph: RelationalGraph | undefined): TaskSeed[] {
             score,
             primaryFile: node.file,
             primaryFunction: node.signature ?? node.name,
+            primaryNodeId: node.id,
             line: semanticSourceLine(node),
             attackQuestion:
               `${node.name} composes into semantic callee(s) ${interprocedural.callees.map((callee) => callee.name).join(', ')} ` +
@@ -855,7 +885,8 @@ function semanticDepthSeeds(graph: RelationalGraph | undefined): TaskSeed[] {
               { kind: 'value-movement', question: 'Tie callee effects to transfer, mint/burn, claim, payout, fee, collateral, approval, authority, or durable accounting impact.', evidence: interprocedural.operations.map((operation) => operation.movement?.sink ?? operation.target).filter(Boolean).slice(0, 5).join(', ') },
               { kind: 'cross-path-reuse', question: 'Can another public function call the same verifier/effect callee with different preconditions?' },
             ],
-            relatedHints,
+            relatedHints: [],
+            relatedNodeIds: interprocedural.callees.slice(0, 4).map((callee) => callee.id),
           });
         }
       }
@@ -877,6 +908,7 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
       score: lead.score,
       primaryFile: lead.weak.file,
       primaryFunction: lead.weak.name,
+      primaryNodeId: lead.weak.id,
       attackQuestion: `${lead.weak.name} reaches/writes ${lead.sinkName} with weaker guards than ${lead.strong.name}. Is the missing guard exploitable or an intended public path?`,
       killCondition: 'The weak path is intentionally permissionless, cannot reach the sensitive sink, or an inline/path guard dominates the sink.',
       proofObligations: [
@@ -885,7 +917,8 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
         { kind: 'path-feasibility', question: 'Can an unprivileged caller execute the weak path to the sink?' },
         { kind: 'impact', question: 'Does the sink mutate authority, balances, settlement, or other durable protocol state?' },
       ],
-      relatedHints: [functionHintFromNodeId(lead.strong.id)].filter((hint): hint is string => Boolean(hint)),
+      relatedHints: [],
+      relatedNodeIds: [lead.strong.id],
     });
   }
 
@@ -897,6 +930,7 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
       score: lead.score,
       primaryFile: lead.valuationFn.file,
       primaryFunction: lead.valuationFn.name,
+      primaryNodeId: lead.valuationFn.id,
       attackQuestion: `Does ${lead.valuationFn.name} omit redeemable liability ${lead.liabilitySlot} when pricing or redeeming assets?`,
       killCondition: `${lead.liabilitySlot} is not a redeemable liability, is netted elsewhere before value movement, or the valuation is not used for mint/redeem/withdraw decisions.`,
       proofObligations: [
@@ -916,6 +950,7 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
       score: lead.score,
       primaryFile: lead.weak.file,
       primaryFunction: lead.weak.name,
+      primaryNodeId: lead.weak.id,
       attackQuestion: `${lead.weak.name} performs ${lead.movementKind} movement through ${lead.movementSink} with weaker guards than ${lead.strong.name}. Is this an intended public movement path or an unauthorized asset movement path?`,
       killCondition: 'The weak path is intentionally public/self-only, cannot move third-party/protocol value, or an inline/path guard dominates the movement sink.',
       proofObligations: [
@@ -926,7 +961,8 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
         { kind: 'intended-public-path', question: 'Is this a standard public/self-directed token path rather than protocol authorization logic?' },
         ...evidenceObligations(lead.missingEvidence, lead.safeEvidence, lead.intendedDesignChecks),
       ],
-      relatedHints: [functionHintFromNodeId(lead.strong.id)].filter((hint): hint is string => Boolean(hint)),
+      relatedHints: [],
+      relatedNodeIds: [lead.strong.id],
     });
   }
 
@@ -938,6 +974,7 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
       score: lead.score,
       primaryFile: lead.weak.file,
       primaryFunction: lead.weak.name,
+      primaryNodeId: lead.weak.id,
       attackQuestion: `${lead.weak.name} mutates ${lead.contract}.${lead.variable}. Can an attacker skip phases, mutate a terminal state, or reorder settlement/redeem flow?`,
       killCondition: 'The transition is intentionally public, self-only, monotonic, terminal-safe, or dominated by an inline/upstream phase guard.',
       proofObligations: [
@@ -948,7 +985,8 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
         { kind: 'impact', question: 'Does the transition unlock value movement, settlement, redemption, pausing, or authority?' },
         ...evidenceObligations(lead.missingEvidence, lead.safeEvidence, lead.intendedDesignChecks),
       ],
-      relatedHints: lead.strong ? [functionHintFromNodeId(lead.strong.id)].filter((hint): hint is string => Boolean(hint)) : [],
+      relatedHints: [],
+      relatedNodeIds: lead.strong ? [lead.strong.id] : [],
     });
   }
 
@@ -960,6 +998,7 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
       score: lead.score,
       primaryFile: lead.function.file,
       primaryFunction: lead.function.name,
+      primaryNodeId: lead.function.id,
       attackQuestion: `${lead.function.name} has signature/nonce/order signals. Can signatures be replayed across cancel/fill, chain/domain, proxy/1271 path, or nonce-consumption ordering?`,
       killCondition: 'Nonce/order state is consumed before effects, scoped by signer/domain/chain/contract/action, deadline is enforced, and all signature paths share identical authorization semantics.',
       proofObligations: [
@@ -982,6 +1021,7 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
       score: lead.score,
       primaryFile: lead.function.file,
       primaryFunction: lead.function.name,
+      primaryNodeId: lead.function.id,
       attackQuestion: `${lead.function.name} combines oracle/resolution signals with settlement/payout signals. Can stale/manipulated/early oracle state force wrong settlement or payout?`,
       killCondition: 'Oracle value is finalized by trusted dispute/timing flow, freshness bounds are enforced, and incorrect local oracle reads cannot affect redeemable value.',
       proofObligations: [
@@ -1005,6 +1045,7 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
       score: lead.score,
       primaryFile: lead.function.file,
       primaryFunction: lead.function.name,
+      primaryNodeId: lead.function.id,
       attackQuestion: `${lead.function.name} has write → external/callback → read/write ordering around value signals. Can callback timing or stale state influence value movement?`,
       killCondition: 'The external call cannot re-enter/observe useful state, post-call reads do not affect value/security decisions, or a reentrancy/phase guard dominates the full sequence.',
       proofObligations: [
@@ -1073,7 +1114,8 @@ function seedsFromContext(context: AuditContext): TaskSeed[] {
 function mergeSeeds(seeds: TaskSeed[]): TaskSeed[] {
   const merged = new Map<string, TaskSeed>();
   for (const seed of seeds) {
-    const key = `${seed.source}::${seed.primaryFile}::${seed.primaryFunction ?? ''}::${seed.hunter}`;
+    const identity = seed.primaryNodeId ?? `${seed.primaryFunction ?? ''}:${seed.line ?? ''}`;
+    const key = `${seed.source}::${seed.primaryFile}::${identity}::${seed.hunter}`;
     const existing = merged.get(key);
     if (!existing) {
       merged.set(key, seed);
@@ -1084,13 +1126,18 @@ function mergeSeeds(seeds: TaskSeed[]): TaskSeed[] {
     existing.killCondition = `${existing.killCondition}\n${seed.killCondition}`;
     existing.proofObligations.push(...seed.proofObligations);
     existing.relatedHints.push(...seed.relatedHints);
+    existing.relatedNodeIds = [...new Set([...(existing.relatedNodeIds ?? []), ...(seed.relatedNodeIds ?? [])])];
     if (seed.analysisFacts?.length) {
       const facts = new Map((existing.analysisFacts ?? []).map((fact) => [fact.id, fact]));
       for (const fact of seed.analysisFacts) facts.set(fact.id, fact);
       existing.analysisFacts = [...facts.values()];
     }
   }
-  return [...merged.values()];
+  const idCounts = new Map<string, number>();
+  for (const seed of merged.values()) idCounts.set(seed.id, (idCounts.get(seed.id) ?? 0) + 1);
+  return [...merged].map(([key, seed]) => idCounts.get(seed.id)! > 1
+    ? { ...seed, id: `${seed.id}-${createHash('sha256').update(key).digest('hex').slice(0, 12)}` }
+    : seed);
 }
 
 export function buildTargetedDiscoveryTasks(

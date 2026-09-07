@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { UNKNOWN_PROGRAM_ELIGIBILITY_GUIDANCE } from './protocol-schema.js';
+import type { PromptBudgetPolicy } from '../providers/model-context-limits.js';
 import type {
   CriticalBugPatternEntry,
   FixRegressionCheckEntry,
@@ -111,6 +114,8 @@ export interface ProtocolContextRequest {
   hunter?: HunterType | string;
   round?: number;
   batchFiles?: readonly string[];
+  /** Files present in full in this prompt; omitted preserves full-source caller compatibility. */
+  completeBatchFiles?: readonly string[];
   batchFunctions?: readonly string[];
   surfaces?: readonly string[];
   /** File-bound specific checks whose complete declared source bundle is present. */
@@ -169,6 +174,7 @@ export interface ProtocolContextProjection {
 
 export type ProtocolContextTerminalDisposition =
   | 'delivered'
+  | 'budget-rejected-only'
   | 'failed-delivery-only'
   | 'never-routed'
   | 'deterministic-consumer'
@@ -183,6 +189,136 @@ export interface ProtocolContextUnitCoverage {
   omissionReasons: ProtocolContextSelectionReason[];
 }
 
+/** Content-free identity of mandatory source work rejected before provider dispatch. */
+export interface BudgetBlockedSourceWork {
+  taskId: string;
+  lane: string;
+  file: string;
+  sourceSha256: string;
+  startLine: number;
+  endLine: number;
+  /** UTF-16 offsets, end exclusive; supplied together with totalSourceChars. */
+  startOffset?: number;
+  endOffset?: number;
+  totalSourceChars?: number;
+  reason: 'source-unit-too-large' | 'mandatory-context-too-large' | 'specific-check-bundle-too-large';
+  decisionSha256: string;
+  estimatedTokens: number;
+  admissionTargetTokens: number;
+}
+
+export type BudgetSourceWorkIdentity = Pick<BudgetBlockedSourceWork,
+  'taskId' | 'lane' | 'file' | 'sourceSha256' | 'startLine' | 'endLine' |
+  'startOffset' | 'endOffset' | 'totalSourceChars'>;
+
+const boundedWorkIdentifier = z.string().min(1).max(256).refine((value) =>
+  [...value].every((char) => char.charCodeAt(0) > 32 && char.charCodeAt(0) !== 127), 'work identifier contains whitespace or controls');
+const budgetSourceWorkIdentityShape = {
+  taskId: boundedWorkIdentifier,
+  lane: boundedWorkIdentifier,
+  file: z.string().min(1).max(1024).refine((value) =>
+    [...value].every((char) => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127) &&
+    !value.includes('\\') && !value.startsWith('/') &&
+    !value.includes(':') && value.split('/').every((part) => part !== '' && part !== '.' && part !== '..'),
+  'source work file must be a canonical relative path'),
+  sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+  startLine: z.number().int().positive().safe(),
+  endLine: z.number().int().positive().safe(),
+  startOffset: z.number().int().nonnegative().safe().optional(),
+  endOffset: z.number().int().nonnegative().safe().optional(),
+  totalSourceChars: z.number().int().nonnegative().safe().optional(),
+};
+
+function validSourceWorkOffsets(value: BudgetSourceWorkIdentity): boolean {
+  const offsets = [value.startOffset, value.endOffset, value.totalSourceChars];
+  return offsets.every((item) => item === undefined) ||
+    (offsets.every((item) => item !== undefined) && value.startOffset! <= value.endOffset! &&
+     value.endOffset! <= value.totalSourceChars!);
+}
+
+const budgetSourceWorkIdentitySchema = z.object(budgetSourceWorkIdentityShape).strict()
+  .refine((value) => value.endLine >= value.startLine, 'source line range is reversed')
+  .refine(validSourceWorkOffsets, 'source offsets must form a complete bounded end-exclusive range');
+
+function sourceWorkIdentity(work: BudgetSourceWorkIdentity): BudgetSourceWorkIdentity {
+  const { taskId, lane, file, sourceSha256, startLine, endLine, startOffset, endOffset, totalSourceChars } = work;
+  return { taskId, lane, file, sourceSha256, startLine, endLine,
+    ...(startOffset === undefined ? {} : { startOffset, endOffset, totalSourceChars }) };
+}
+
+function sourceWorkFamily(work: BudgetSourceWorkIdentity): string {
+  return sha256(stableJson({ lane: work.lane, file: work.file, sourceSha256: work.sourceSha256,
+    totalSourceChars: work.totalSourceChars }));
+}
+
+export const MAX_BUDGET_DELIVERED_INTERVALS = 10_000;
+const MAX_RECORDED_BUDGET_POLICIES = 256;
+const ACCOUNTING_CAPACITY_LIMITS = {
+  'blocked-source-work': 10_000,
+  'delivered-source-intervals': MAX_BUDGET_DELIVERED_INTERVALS,
+  'legacy-source-deliveries': 10_000,
+  'prompt-budget-policies': MAX_RECORDED_BUDGET_POLICIES,
+} as const;
+type ProtocolContextAccountingResource = keyof typeof ACCOUNTING_CAPACITY_LIMITS;
+export type ProtocolContextAccountingFailure =
+  | { code: 'capacity-exceeded'; resource: ProtocolContextAccountingResource; limit: number }
+  | { code: 'invalid-metadata'; resource: 'delivered-source-intervals' };
+
+export const protocolContextAccountingFailureSchema = z.union([
+  z.object({
+    code: z.literal('capacity-exceeded'),
+    resource: z.enum(['blocked-source-work', 'delivered-source-intervals', 'legacy-source-deliveries', 'prompt-budget-policies']),
+    limit: z.number().int().positive(),
+  }).strict().refine((value) => value.limit === ACCOUNTING_CAPACITY_LIMITS[value.resource], 'invalid accounting capacity'),
+  z.object({ code: z.literal('invalid-metadata'), resource: z.literal('delivered-source-intervals') }).strict(),
+]);
+type DeliveredSourceInterval = readonly [start: number, end: number];
+
+function mergeSourceIntervals(intervals: readonly DeliveredSourceInterval[]): DeliveredSourceInterval[] {
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of [...intervals].sort(([a, b], [c, d]) => a - c || b - d)) {
+    const previous = merged.at(-1);
+    if (previous && start <= previous[1]) previous[1] = Math.max(previous[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
+}
+
+const tokenCountSchema = z.number().int().positive().safe();
+const nonnegativeTokenCountSchema = z.number().int().nonnegative().safe();
+export const promptBudgetPolicySchema = z.object({
+  schemaVersion: z.literal(1),
+  provider: z.string().min(1).max(256),
+  model: z.string().min(1).max(256),
+  logicalCeilingTokens: tokenCountSchema,
+  maxOutputTokens: tokenCountSchema.optional(),
+  outputReserveTokens: nonnegativeTokenCountSchema,
+  outputReserveSource: z.enum(['configured', 'model-maximum', 'legacy-assumption']),
+  safetyMarginTokens: nonnegativeTokenCountSchema,
+  operationalInputCapTokens: tokenCountSchema,
+  admissionTargetTokens: nonnegativeTokenCountSchema,
+  provenance: z.object({
+    kind: z.enum(['official-model-documentation', 'conservative-unknown']),
+    sourceUrl: z.string().url().max(2048).optional(),
+    checkedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).optional(),
+    note: z.string().max(1024).optional(),
+  }).strict(),
+}).strict().refine((value) =>
+  value.admissionTargetTokens <= value.operationalInputCapTokens &&
+  value.admissionTargetTokens <= Math.max(0, value.logicalCeilingTokens - value.outputReserveTokens - value.safetyMarginTokens),
+'prompt budget reserves and input target exceed policy limits');
+
+export const budgetBlockedSourceWorkSchema = z.object({
+  ...budgetSourceWorkIdentityShape,
+  reason: z.enum(['source-unit-too-large', 'mandatory-context-too-large', 'specific-check-bundle-too-large']),
+  decisionSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+  estimatedTokens: z.number().int().nonnegative().safe(),
+  admissionTargetTokens: z.number().int().nonnegative().safe(),
+}).strict().refine((value) => value.endLine >= value.startLine, 'source line range is reversed')
+  .refine((value) => value.admissionTargetTokens === 0 || value.estimatedTokens > value.admissionTargetTokens,
+    'blocked source work must exceed admission')
+  .refine(validSourceWorkOffsets, 'source offsets must form a complete bounded end-exclusive range');
+
 export interface ProtocolContextRoutingCoverage {
   schemaVersion: 1;
   profileId: string;
@@ -191,15 +327,19 @@ export interface ProtocolContextRoutingCoverage {
   totalUnits: number;
   delivered: number;
   failedDeliveryOnly: number;
+  budgetRejectedOnly?: number;
+  budgetBlockedWork?: BudgetBlockedSourceWork[];
+  accountingFailures?: ProtocolContextAccountingFailure[];
   neverRouted: number;
   deterministicConsumer: number;
   manualOnly: number;
   routingMetadataCoverage: number;
   promptBudget?: {
     estimatorVersion: '1';
-    logicalCeilingTokens: 100_000;
-    admissionTargetTokens: 80_000;
+    logicalCeilingTokens: number;
+    admissionTargetTokens: number;
     calibrationSamples: readonly PromptBudgetCalibrationSample[];
+    policies?: readonly PromptBudgetPolicy[];
   };
   /** Content-free per-call manifests retain selector and prefix identities for replay/audit. */
   projections: Array<{ callName: string; manifest: ProtocolContextRoutingManifest }>;
@@ -577,7 +717,7 @@ export function buildProtocolContextCatalog(match: ProtocolMatch): ProtocolConte
     units.push(unit({
       id: 'program-context',
       kind: 'program-context',
-      content: `<program_context platform="${xml(entry.programContext.platform)}" acquired_at="${xml(entry.programContext.acquiredAt)}"><program_url>${xml(entry.programContext.programUrl)}</program_url><asset identifier="${xml(entry.programContext.asset.identifier)}" type="${xml(entry.programContext.asset.assetType)}" eligible_for_submission="${entry.programContext.asset.eligibleForSubmission}" eligible_for_bounty="${entry.programContext.asset.eligibleForBounty}" max_severity="${xml(entry.programContext.asset.maxSeverity)}"/><attacker_model>${entry.programContext.attackerModel.map(xml).join(' | ')}</attacker_model><validation_boundary>${entry.programContext.validationBoundary.map(xml).join(' | ')}</validation_boundary><policy_sources>${policySources}</policy_sources><conflict_rule>${xml(entry.programContext.conflictRule)}</conflict_rule><behavior_claim_precedence>${xml(entry.programContext.behaviorClaimPrecedence)}</behavior_claim_precedence></program_context>`,
+      content: `<program_context platform="${xml(entry.programContext.platform)}" acquired_at="${xml(entry.programContext.acquiredAt)}"><program_url>${xml(entry.programContext.programUrl)}</program_url><asset identifier="${xml(entry.programContext.asset.identifier)}" type="${xml(entry.programContext.asset.assetType)}" eligible_for_submission="${entry.programContext.asset.eligibleForSubmission}" eligible_for_bounty="${entry.programContext.asset.eligibleForBounty}" max_severity="${xml(entry.programContext.asset.maxSeverity)}"/><attacker_model>${entry.programContext.attackerModel.map(xml).join(' | ')}</attacker_model><validation_boundary>${entry.programContext.validationBoundary.map(xml).join(' | ')}</validation_boundary><policy_sources>${policySources}</policy_sources><conflict_rule>${xml(entry.programContext.conflictRule)}</conflict_rule><behavior_claim_precedence>${xml(entry.programContext.behaviorClaimPrecedence)}</behavior_claim_precedence><interpretation>${xml(UNKNOWN_PROGRAM_ELIGIBILITY_GUIDANCE)}</interpretation></program_context>`,
       keywords: terms([...entry.programContext.attackerModel, ...entry.programContext.validationBoundary]),
       provenance: [entry.programContext.acquiredAt, ...entry.programContext.policySources.map((source) => source.sha256 ?? source.reference)].join('|'),
     }));
@@ -890,13 +1030,14 @@ function matchUnit(
   }
   const requestedCheckIds = new Set(request.checkIds ?? []);
   const files = new Set((request.batchFiles ?? []).map(normalizeProtocolRoutingPath));
+  const completeFiles = new Set((request.completeBatchFiles ?? request.batchFiles ?? []).map(normalizeProtocolRoutingPath));
   if (
     contextUnit.kind === 'specific-check' &&
     contextUnit.files.length > 0
   ) {
     const hunterEligible = contextUnit.hunters.length === 0 ||
       hunterAssignmentMatches(contextUnit.hunters, hunter);
-    const completeBundle = contextUnit.files.every((file) => files.has(file));
+    const completeBundle = contextUnit.files.every((file) => files.has(file) && completeFiles.has(file));
     if (
       hunterEligible &&
       completeBundle &&
@@ -996,6 +1137,7 @@ export function projectProtocolContext(catalog: ProtocolContextCatalog, request:
     phase: request.phase,
     hunter: request.hunter ?? null,
     batchFiles: [...new Set((request.batchFiles ?? []).map(normalizeProtocolRoutingPath))].sort(),
+    completeBatchFiles: [...new Set((request.completeBatchFiles ?? request.batchFiles ?? []).map(normalizeProtocolRoutingPath))].sort(),
     batchFunctions: [...new Set((request.batchFunctions ?? []).flatMap(protocolRoutingFunctionAliases))].sort(),
     surfaces: [...new Set((request.surfaces ?? []).map((value) => value.toLowerCase()))].sort(),
     checkIds: [...new Set(request.checkIds ?? [])].sort(),
@@ -1061,6 +1203,13 @@ export class ProtocolContextRoutingTracker {
   private readonly budgetEstimator?: PromptBudgetEstimator;
   private readonly projections = new Map<string, ProtocolContextRoutingManifest>();
   private readonly deliveries = new Map<string, CallDelivery>();
+  private readonly budgetBlockedWork = new Map<string, BudgetBlockedSourceWork>();
+  private readonly deliveredSourceIntervals = new Map<string, readonly DeliveredSourceInterval[]>();
+  private readonly deliveredLegacySourceIdentities = new Set<string>();
+  private readonly accountingFailures = new Map<ProtocolContextAccountingResource, ProtocolContextAccountingFailure>();
+  private deliveredSourceIntervalCount = 0;
+  private recordedBudgetLimits?: { logicalCeilingTokens: number; admissionTargetTokens: number };
+  private readonly recordedBudgetPolicies = new Map<string, PromptBudgetPolicy>();
 
   constructor(catalog: ProtocolContextCatalog, budgetEstimator?: PromptBudgetEstimator) {
     this.catalog = catalog;
@@ -1072,6 +1221,93 @@ export class ProtocolContextRoutingTracker {
       throw new Error('protocol-context routing manifest does not bind to the active catalog/profile');
     }
     this.projections.set(callName, manifest);
+  }
+
+  /** Source-only current-run coverage; changed prompt obligations are tracked by manifests/units. */
+  recordBudgetBlockedWork(input: BudgetBlockedSourceWork): boolean {
+    const work = budgetBlockedSourceWorkSchema.parse(input);
+    const alreadyDelivered = work.startOffset === undefined
+      ? this.deliveredLegacySourceIdentities.has(sha256(stableJson(sourceWorkIdentity(work))))
+      : this.deliveredSourceIntervals.get(sourceWorkFamily(work))?.some(([start, end]) =>
+        start <= work.startOffset! && end >= work.endOffset!);
+    if (alreadyDelivered) return true;
+    const key = sha256(stableJson(work));
+    if (!this.budgetBlockedWork.has(key) && this.budgetBlockedWork.size >= ACCOUNTING_CAPACITY_LIMITS['blocked-source-work']) {
+      this.recordAccountingFailure({ code: 'capacity-exceeded', resource: 'blocked-source-work', limit: 10_000 });
+      return false;
+    }
+    this.budgetBlockedWork.set(key, work);
+    return true;
+  }
+
+  /** Fixed, content-free diagnostics; first failure per resource is sticky for this run. */
+  recordAccountingFailure(failure: ProtocolContextAccountingFailure): void {
+    if (this.accountingFailures.has(failure.resource)) return;
+    if (failure.code === 'invalid-metadata' && failure.resource === 'delivered-source-intervals') {
+      this.accountingFailures.set(failure.resource, { code: failure.code, resource: failure.resource });
+    } else if (failure.code === 'capacity-exceeded' && Object.hasOwn(ACCOUNTING_CAPACITY_LIMITS, failure.resource)) {
+      this.accountingFailures.set(failure.resource, { code: failure.code, resource: failure.resource,
+        limit: ACCOUNTING_CAPACITY_LIMITS[failure.resource] });
+    }
+  }
+
+  /** Aggregate terminal preflight/final admission metadata, never transient prompt components. */
+  recordBudgetDecision(decision: PromptBudgetDecision): boolean {
+    const logicalCeilingTokens = tokenCountSchema.parse(decision.logicalCeilingTokens);
+    const admissionTargetTokens = nonnegativeTokenCountSchema.parse(decision.admissionTargetTokens);
+    if (admissionTargetTokens > logicalCeilingTokens) throw new Error('invalid prompt budget decision limits');
+    const policy = decision.policy ? promptBudgetPolicySchema.parse(decision.policy) : undefined;
+    if (policy && (policy.logicalCeilingTokens !== logicalCeilingTokens || policy.admissionTargetTokens !== admissionTargetTokens)) {
+      throw new Error('prompt budget decision limits do not match policy');
+    }
+    const policyKey = policy ? sha256(stableJson(policy)) : undefined;
+    if (policyKey && !this.recordedBudgetPolicies.has(policyKey) && this.recordedBudgetPolicies.size >= MAX_RECORDED_BUDGET_POLICIES) {
+      this.recordAccountingFailure({ code: 'capacity-exceeded', resource: 'prompt-budget-policies', limit: MAX_RECORDED_BUDGET_POLICIES });
+      return false;
+    }
+    if (policy && policyKey) this.recordedBudgetPolicies.set(policyKey, policy);
+    this.recordedBudgetLimits = {
+      logicalCeilingTokens: Math.min(logicalCeilingTokens, this.recordedBudgetLimits?.logicalCeilingTokens ?? logicalCeilingTokens),
+      admissionTargetTokens: Math.min(admissionTargetTokens, this.recordedBudgetLimits?.admissionTargetTokens ?? admissionTargetTokens),
+    };
+    return true;
+  }
+
+  /** Call only after consumable output, not after admission or a failed provider attempt. */
+  recordBudgetWorkDelivered(input: BudgetSourceWorkIdentity): boolean {
+    const identity = budgetSourceWorkIdentitySchema.parse(input);
+    if (identity.startOffset === undefined) {
+      // Older callers lack offsets: never infer coverage from line overlap.
+      const key = stableJson(sourceWorkIdentity(identity));
+      const keyHash = sha256(key);
+      if (!this.deliveredLegacySourceIdentities.has(keyHash) &&
+          this.deliveredLegacySourceIdentities.size >= ACCOUNTING_CAPACITY_LIMITS['legacy-source-deliveries']) {
+        this.recordAccountingFailure({ code: 'capacity-exceeded', resource: 'legacy-source-deliveries', limit: 10_000 });
+        return false;
+      }
+      this.deliveredLegacySourceIdentities.add(keyHash);
+      for (const [blockedKey, work] of this.budgetBlockedWork) {
+        if (stableJson(sourceWorkIdentity(work)) === key) this.budgetBlockedWork.delete(blockedKey);
+      }
+      return true;
+    }
+    const family = sourceWorkFamily(identity);
+    const previous = this.deliveredSourceIntervals.get(family) ?? [];
+    const intervals = mergeSourceIntervals([...previous, [identity.startOffset, identity.endOffset!]]);
+    const count = this.deliveredSourceIntervalCount - previous.length + intervals.length;
+    if (count > MAX_BUDGET_DELIVERED_INTERVALS) {
+      this.recordAccountingFailure({ code: 'capacity-exceeded', resource: 'delivered-source-intervals', limit: MAX_BUDGET_DELIVERED_INTERVALS });
+      return false;
+    }
+    this.deliveredSourceIntervals.set(family, intervals);
+    this.deliveredSourceIntervalCount = count;
+    for (const [blockedKey, work] of this.budgetBlockedWork) {
+      if (work.startOffset === undefined || sourceWorkFamily(work) !== family) continue;
+      if (intervals.some(([start, end]) => start <= work.startOffset! && end >= work.endOffset!)) {
+        this.budgetBlockedWork.delete(blockedKey);
+      }
+    }
+    return true;
   }
 
   recordOutcome(callName: string, outputStatus: string, acceptedArtifacts: number): void {
@@ -1086,6 +1322,9 @@ export class ProtocolContextRoutingTracker {
 
   coverage(): ProtocolContextRoutingCoverage {
     this.budgetEstimator?.flushCalibration();
+    for (const manifest of this.projections.values()) {
+      if (manifest.promptBudget) this.recordBudgetDecision(manifest.promptBudget);
+    }
     const unitCoverage = this.catalog.units.map<ProtocolContextUnitCoverage>((contextUnit) => {
       if (contextUnit.consumer === 'deterministic') {
         return { unitId: contextUnit.id, disposition: 'deterministic-consumer', selectedCallNames: [], deliveredCallNames: [], degradedCallNames: [], omissionReasons: ['consumer-excluded'] };
@@ -1096,10 +1335,15 @@ export class ProtocolContextRoutingTracker {
       const selectedCallNames: string[] = [];
       const deliveredCallNames: string[] = [];
       const degradedCallNames: string[] = [];
+      let budgetRejectedCalls = 0;
       const omissionReasons = new Set<ProtocolContextSelectionReason>();
       for (const [callName, manifest] of this.projections) {
         if (manifest.selected.some((selection) => selection.unitId === contextUnit.id)) {
           selectedCallNames.push(callName);
+          if (manifest.promptBudget?.admitted === false) {
+            budgetRejectedCalls++;
+            continue;
+          }
           const delivery = this.deliveries.get(callName);
           if (delivery?.delivered) deliveredCallNames.push(callName);
           if (delivery?.degraded) degradedCallNames.push(callName);
@@ -1112,7 +1356,7 @@ export class ProtocolContextRoutingTracker {
       const disposition: ProtocolContextTerminalDisposition = deliveredCallNames.length > 0
         ? 'delivered'
         : selectedCallNames.length > 0
-          ? 'failed-delivery-only'
+          ? budgetRejectedCalls === selectedCallNames.length ? 'budget-rejected-only' : 'failed-delivery-only'
           : 'never-routed';
       return { unitId: contextUnit.id, disposition, selectedCallNames, deliveredCallNames, degradedCallNames, omissionReasons: [...omissionReasons].sort() };
     });
@@ -1128,6 +1372,8 @@ export class ProtocolContextRoutingTracker {
       contextUnit.broadHistorical,
     ).length;
     const count = (disposition: ProtocolContextTerminalDisposition) => unitCoverage.filter((value) => value.disposition === disposition).length;
+    const budgetBasis = this.recordedBudgetLimits ? [this.recordedBudgetLimits]
+      : this.budgetEstimator ? [this.budgetEstimator.decision([])] : [];
     return {
       schemaVersion: 1,
       profileId: this.catalog.profileId,
@@ -1136,16 +1382,25 @@ export class ProtocolContextRoutingTracker {
       totalUnits: unitCoverage.length,
       delivered: count('delivered'),
       failedDeliveryOnly: count('failed-delivery-only'),
+      budgetRejectedOnly: count('budget-rejected-only'),
+      budgetBlockedWork: [...this.budgetBlockedWork.entries()].sort(([left], [right]) => left.localeCompare(right))
+        .map(([, work]) => ({ ...work })),
+      accountingFailures: [...this.accountingFailures.entries()].sort(([left], [right]) => left.localeCompare(right))
+        .map(([, failure]) => ({ ...failure })),
       neverRouted: count('never-routed'),
       deterministicConsumer: count('deterministic-consumer'),
       manualOnly: count('manual-only'),
       routingMetadataCoverage: providerUnits.length > 0 ? metadataBound / providerUnits.length : 1,
-      ...(this.budgetEstimator ? {
+      ...(budgetBasis.length > 0 ? {
         promptBudget: {
           estimatorVersion: '1' as const,
-          logicalCeilingTokens: 100_000 as const,
-          admissionTargetTokens: 80_000 as const,
-          calibrationSamples: this.budgetEstimator.calibrationSamples(),
+          logicalCeilingTokens: Math.min(...budgetBasis.map((decision) => decision.logicalCeilingTokens)),
+          admissionTargetTokens: Math.min(...budgetBasis.map((decision) => decision.admissionTargetTokens)),
+          calibrationSamples: this.budgetEstimator?.calibrationSamples() ?? [],
+          ...(this.recordedBudgetPolicies.size > 0 ? {
+            policies: [...this.recordedBudgetPolicies.entries()].sort(([a], [b]) => a.localeCompare(b))
+              .map(([, policy]) => ({ ...policy, provenance: { ...policy.provenance } })),
+          } : {}),
         },
       } : {}),
       projections: [...this.projections.entries()]

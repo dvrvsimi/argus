@@ -200,6 +200,8 @@ const priorAuditCorpusSchema = z.object({
   }).passthrough()),
 }).passthrough();
 
+export const UNKNOWN_PROGRAM_ELIGIBILITY_GUIDANCE = 'Unknown eligibility or severity ceiling means policy evidence is missing, not that the asset is excluded or that technical severity is capped. It does not establish bounty eligibility or authorize execution.';
+
 const programContextSchema = z.object({
   platform: z.string().min(1),
   programUrl: z.string().url(),
@@ -207,9 +209,9 @@ const programContextSchema = z.object({
   asset: z.object({
     identifier: z.string().min(1),
     assetType: z.string().min(1),
-    eligibleForSubmission: z.boolean(),
-    eligibleForBounty: z.boolean(),
-    maxSeverity: z.enum(['none', 'low', 'medium', 'high', 'critical']),
+    eligibleForSubmission: z.union([z.boolean(), z.literal('unknown')]),
+    eligibleForBounty: z.union([z.boolean(), z.literal('unknown')]),
+    maxSeverity: z.enum(['unknown', 'none', 'low', 'medium', 'high', 'critical']),
   }).strict(),
   attackerModel: z.array(z.string().min(1)).min(1),
   validationBoundary: z.array(z.string().min(1)).min(1),

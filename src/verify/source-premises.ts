@@ -91,11 +91,33 @@ function validateOne(
     verdict = premise.snippet?.trim() ? 'verified' : 'unresolved';
     reason = verdict === 'verified' ? 'exact source span and snippet are hash-bound' : 'source-span premise requires an exact snippet';
   } else if (premise.kind === 'guard-presence') {
-    const graphMatch = callGraph?.guards.some((guard) =>
-      guard.file === premise.file &&
-      (!premise.subject || guard.condition.includes(premise.subject)),
-    ) ?? false;
-    const actual = graphMatch || bounded.includes(premise.subject);
+    if (!premise.subject.trim()) {
+      return { premise, verdict: 'unresolved', sourceHash, reason: 'guard-presence premise requires a concrete guard token' };
+    }
+    const boundedMatch = bounded.includes(premise.subject);
+    const sourceLineCount = content.split('\n').length;
+    const validGuardLine = (line: number) => Number.isInteger(line) && line >= 1 && line <= sourceLineCount;
+    const enclosing = callGraph?.functions.filter((fn) => fn.file === premise.file &&
+      fn.startLine <= premise.line && fn.endLine >= premise.endLine) ?? [];
+    const matchingGuards = callGraph?.guards.filter((guard) => guard.file === premise.file &&
+      guard.condition.includes(premise.subject) && enclosing.some((fn) => fn.name === guard.function &&
+        (!validGuardLine(guard.line) || (guard.line >= fn.startLine && guard.line <= fn.endLine)))) ?? [];
+    if (!boundedMatch && matchingGuards.length > 0 && (enclosing.length !== 1 || matchingGuards.some((guard) =>
+      !validGuardLine(guard.line) || !Array.isArray(guard.protectedRange) || guard.protectedRange.length !== 2 ||
+      !guard.protectedRange.every(Number.isInteger) || guard.protectedRange[0] > guard.protectedRange[1] ||
+      guard.protectedRange[0] < guard.line || guard.protectedRange[1] > enclosing[0]!.endLine
+    ))) {
+      return { premise, verdict: 'unresolved', sourceHash, reason: 'guard inventory lacks an unambiguous function and protected range for the bounded premise' };
+    }
+    const fn = enclosing.length === 1 ? enclosing[0] : undefined;
+    const graphMatch = fn !== undefined && matchingGuards.some((guard) =>
+      Array.isArray(guard.protectedRange) && guard.protectedRange.length === 2 &&
+      guard.protectedRange.every(Number.isInteger) &&
+      Number.isInteger(guard.line) && guard.line >= fn.startLine && guard.line <= fn.endLine &&
+      guard.protectedRange[0] >= guard.line && guard.protectedRange[1] <= fn.endLine &&
+      guard.protectedRange[0] <= premise.line && guard.protectedRange[1] >= premise.endLine,
+    );
+    const actual = graphMatch || boundedMatch;
     verdict = sourceExpectation(actual, premise.expectation);
     reason = `guard token ${actual ? 'is' : 'is not'} present in the bounded source/guard inventory`;
   } else if (premise.kind === 'modifier-presence') {

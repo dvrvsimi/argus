@@ -71,7 +71,7 @@ import { isAbsolute, posix, win32 } from 'path';
 
 import type { CandidateV2 } from '../agents/coordinator.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
-import { resolveCandidateProvenance } from '../context/source-provenance.js';
+import { hashFileContent, resolveCandidateProvenance } from '../context/source-provenance.js';
 import type { FindingV2, SourceProvenance } from '../types/index.js';
 
 // ─── Types (roadmap §Phase 4) ────────────────────────────────────────────────
@@ -167,6 +167,14 @@ export interface ClaimContribution {
   runtimeDependency?: string;
   falsificationCondition?: string;
   controlledVariables?: string[];
+  sourcePremises?: CandidateV2['sourcePremises'];
+  /** Identity of each premise's own cited source, not just the representative file. */
+  sourcePremiseEvidence?: Array<{
+    file: string;
+    sourceEvidence: CandidateSourceEvidenceRecord;
+    contentHash?: string;
+  }>;
+  sourcePremiseValidation?: CandidateV2['sourcePremiseValidation'];
   probeType?: CandidateV2['probeType'];
   auditRediscoveryMatch?: CandidateV2['auditRediscoveryMatch'];
   notABugRuleMatch?: CandidateV2['notABugRuleMatch'];
@@ -1141,6 +1149,17 @@ export function canonicalizeDiscoveryClaims(
           runtimeDependency: member.candidate.runtimeDependency,
           falsificationCondition: member.candidate.falsificationCondition,
           controlledVariables: member.candidate.controlledVariables,
+          sourcePremises: member.candidate.sourcePremises?.map((premise) => ({ ...premise })),
+          sourcePremiseEvidence: member.candidate.sourcePremises?.map((premise) => {
+            const sourceEvidence = resolveCandidateSourceEvidence({ ...member.candidate, file: premise.file }, sourceContext);
+            const contents = sourceEvidence.status === 'resolved-evidence'
+              ? sourceContext?.evidenceContents : sourceContext?.primaryContents;
+            const content = contents?.get(premise.file) ?? contents?.get(normalizeClaimPath(premise.file));
+            const contentHash = sourceEvidence.provenance?.contentHash ??
+              (sourceEvidence.status === 'loaded' && content !== undefined ? hashFileContent(content) : undefined);
+            return { file: premise.file, sourceEvidence, contentHash };
+          }),
+          sourcePremiseValidation: member.candidate.sourcePremiseValidation,
           probeType: member.candidate.probeType,
           auditRediscoveryMatch: member.candidate.auditRediscoveryMatch,
           notABugRuleMatch: member.candidate.notABugRuleMatch,
@@ -1225,6 +1244,9 @@ export function serializeCanonicalClaims(claims: CanonicalDiscoveryClaim[]): Arr
       runtimeDependency: contribution.runtimeDependency,
       falsificationCondition: contribution.falsificationCondition,
       controlledVariables: contribution.controlledVariables,
+      sourcePremises: contribution.sourcePremises,
+      sourcePremiseEvidence: contribution.sourcePremiseEvidence,
+      sourcePremiseValidation: contribution.sourcePremiseValidation,
       probeType: contribution.probeType,
       auditRediscoveryMatch: contribution.auditRediscoveryMatch,
       notABugRuleMatch: contribution.notABugRuleMatch,

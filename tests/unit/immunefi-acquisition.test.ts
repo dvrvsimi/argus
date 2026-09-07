@@ -9,6 +9,8 @@ import {
 } from '../../src/acquisition/immunefi.js';
 import { acquiredCodeDir } from '../../src/runtime/paths.js';
 import { TargetInspectionBroker } from '../../src/inspection/target-inspection.js';
+import { resolveScopeDeclaration } from '../../src/context/scope-resolver.js';
+import { resolveManifestScope } from '../../src/acquisition/acquisition-manifest.js';
 
 const syntheticAcquisitionRoots: string[] = [];
 
@@ -53,10 +55,12 @@ function jsonResponse(body: unknown) {
 describe('immunefi acquisition', () => {
   let runtimeRoot: string | undefined;
   let fetchMock: ReturnType<typeof vi.fn> | undefined;
+  const previousRuntimeRoot = process.env.ARGUS_RUNTIME_ROOT;
 
   afterEach(async () => {
     if (fetchMock) vi.unstubAllGlobals();
-    delete process.env.ARGUS_RUNTIME_ROOT;
+    if (previousRuntimeRoot === undefined) delete process.env.ARGUS_RUNTIME_ROOT;
+    else process.env.ARGUS_RUNTIME_ROOT = previousRuntimeRoot;
     if (runtimeRoot) await rm(runtimeRoot, { recursive: true, force: true });
     for (const root of syntheticAcquisitionRoots.splice(0)) {
       await rm(root, { recursive: true, force: true });
@@ -247,6 +251,233 @@ describe('immunefi acquisition', () => {
     ).rejects.toThrow(/partially matched locally/i);
   });
 
+  it('keeps remote helpers and dependencies evidence-only through unified scope resolution', async () => {
+    const repo = await setupTempRepo('argus-immunefi-dependency-scope-');
+    installFetchMock(async (input: string | URL) => {
+      if (String(input).includes('/project/demo.json')) return jsonResponse({
+        assets: [{ type: 'smart_contract', description: 'Bar.sol',
+          url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' }],
+      });
+      return jsonResponse({ result: [{ ContractName: 'Bar', Proxy: '0', SourceCode: JSON.stringify({
+        sources: {
+          'contracts/Bar.sol': { content: 'import "./Helper.sol"; contract Bar {}' },
+          'contracts/Helper.sol': { content: 'library Helper {}' },
+          '@openzeppelin/contracts/Ownable.sol': { content: 'contract Ownable {}' },
+        },
+      }) }] });
+    });
+    const result = await prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'dependency-scope');
+    expect(result.detectedScope.inScope).toHaveLength(1);
+    expect(result.detectedScope.inScope[0]).toMatch(/contracts\/Bar\.sol$/);
+    expect(result.evidenceFiles).toHaveLength(2);
+    const resolved = await resolveScopeDeclaration(result.effectiveRepoPath, {
+      source: 'synthetic program scope', kind: 'immunefi', platform: 'immunefi', authoritative: true,
+      includes: result.detectedScope.inScope, evidenceIncludes: result.evidenceFiles, excludes: [],
+    });
+    expect(resolved.primaryFiles).toEqual(result.detectedScope.inScope);
+    expect(resolved.evidenceFiles.sort()).toEqual(result.evidenceFiles.sort());
+  });
+
+  it('rejects a remote bundle with ambiguous deployed entry identity', async () => {
+    const repo = await setupTempRepo('argus-immunefi-ambiguous-entry-');
+    installFetchMock(async (input: string | URL) => {
+      if (String(input).includes('/project/demo.json')) return jsonResponse({
+        assets: [{ type: 'smart_contract', description: 'Bar.sol',
+          url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' }],
+      });
+      return jsonResponse({ result: [{ ContractName: 'Bar', Proxy: '0', SourceCode: JSON.stringify({
+        sources: {
+          'one/Bar.sol': { content: 'contract Bar {}' },
+          'two/Bar.sol': { content: 'contract Bar {}' },
+        },
+      }) }] });
+    });
+    await expect(prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'ambiguous-entry'))
+      .rejects.toThrow(/unique deployed entry/);
+  });
+
+  it.each([false, true])('selects the actual declaration independently of filenames and source order (reverse=%s)', async (reverse) => {
+    const repo = await setupTempRepo('argus-immunefi-declaration-entry-');
+    const sources = [
+      ['contracts/Bar.sol', { content: '// contract Bar {}\nlibrary Helper { string constant LABEL = "contract Bar {}"; }' }],
+      ['contracts/Implementation.sol', { content: 'contract Bar {}' }],
+    ];
+    if (reverse) sources.reverse();
+    installFetchMock(async (input: string | URL) => String(input).includes('/project/demo.json')
+      ? jsonResponse({ assets: [{ type: 'smart_contract', description: 'Bar.sol',
+        url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' }] })
+      : jsonResponse({ result: [{ ContractName: 'Bar', SourceCode: JSON.stringify({ sources: Object.fromEntries(sources) }) }] }));
+    const result = await prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'declaration-entry');
+    expect(result.detectedScope.inScope[0]).toMatch(/Implementation\.sol$/u);
+    expect(result.evidenceFiles[0]).toMatch(/Bar\.sol$/u);
+  });
+
+  it.each([
+    'contracts/Bar.sol/.', 'contracts/Bar.sol/../Bar.sol', 'CONTRACTS/bar.sol',
+    'argus-acquisition.metadata.json', 'bar.abi.json', 'contracts',
+    '../outside.txt', 'invalid\u0000.txt',
+  ])('rejects conflicting or unsafe written bundle path %j before sealing', async (conflictingPath) => {
+    const repo = await setupTempRepo('argus-immunefi-bundle-namespace-');
+    installFetchMock(async (input: string | URL) => String(input).includes('/project/demo.json')
+      ? jsonResponse({ assets: [{ type: 'smart_contract', description: 'Bar.sol',
+        url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' }] })
+      : jsonResponse({ result: [{ ContractName: 'Bar', ABI: '[]', SourceCode: JSON.stringify({ sources: {
+        'contracts/Bar.sol': { content: 'contract Bar {}' },
+        [conflictingPath]: { content: 'library Replacement {}' },
+      } }) }] }));
+    await expect(prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'bundle-namespace'))
+      .rejects.toThrow(/unsafe or aliased source paths/u);
+  });
+
+  it('never overwrites a previously materialized corpus file on a colliding acquisition', async () => {
+    const repo = await setupTempRepo('argus-immunefi-exclusive-write-');
+    let content = 'contract Bar {}';
+    installFetchMock(async (input: string | URL) => String(input).includes('/project/demo.json')
+      ? jsonResponse({ assets: [{ type: 'smart_contract', description: 'Bar.sol',
+        url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' }] })
+      : jsonResponse({ result: [{ ContractName: 'Bar', SourceCode: JSON.stringify({ sources: {
+        'contracts/Bar.sol': { content },
+      } }) }] }));
+    const acquired = await prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'exclusive-write');
+    const entry = join(acquired.effectiveRepoPath, acquired.detectedScope.inScope[0]!);
+    content = 'contract Bar { uint256 changed; }';
+    await expect(prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'exclusive-write'))
+      .rejects.toThrow(/EEXIST/u);
+    expect(await readFile(entry, 'utf8')).toBe('contract Bar {}');
+  });
+
+  it.each([false, true])('recognizes a storage-layout declaration (explicit metadata=%s)', async (explicit) => {
+    const repo = await setupTempRepo('argus-immunefi-layout-entry-');
+    installFetchMock(async (input: string | URL) => String(input).includes('/project/demo.json')
+      ? jsonResponse({ assets: [{ type: 'smart_contract', description: 'Bar.sol',
+        url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' }] })
+      : jsonResponse({ result: [{ ContractName: 'Bar', ...(explicit ? { FileName: 'Implementation.sol' } : {}),
+        SourceCode: JSON.stringify({ sources: {
+          'Bar.sol': { content: 'library Helper {}' },
+          'Implementation.sol': { content: 'pragma solidity ^0.8.29; contract Bar layout /* header */ at 42 {}' },
+        } }),
+      }] }));
+    const result = await prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'layout-entry');
+    expect(result.detectedScope.inScope[0]).toMatch(/Implementation\.sol$/u);
+    expect(result.evidenceFiles[0]).toMatch(/Bar\.sol$/u);
+  });
+
+  it.each(['filename', 'compilation-target', 'blockscout'])('preserves explicit %s entry identity when declarations share a name', async (surface) => {
+    const repo = await setupTempRepo('argus-immunefi-explicit-entry-');
+    installFetchMock(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/project/demo.json')) return jsonResponse({ assets: [{ type: 'smart_contract', description: 'Bar.sol',
+        url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' }] });
+      if (surface === 'blockscout') {
+        if (url.includes('/api?')) return jsonResponse({ result: [] });
+        return jsonResponse({ name: 'Bar', file_path: 'contracts/Implementation.sol', source_code: 'contract Bar {}',
+          additional_sources: [{ file_path: 'contracts/Bar.sol', source_code: 'contract Bar {}' }] });
+      }
+      return jsonResponse({ result: [{ ContractName: 'Bar',
+        ...(surface === 'filename' ? { FileName: 'contracts/Implementation.sol' } : {}),
+        SourceCode: JSON.stringify({ sources: {
+          'contracts/Bar.sol': { content: 'contract Bar {}' },
+          'contracts/Implementation.sol': { content: 'contract Bar {}' },
+        }, ...(surface === 'compilation-target' ? { settings: { compilationTarget: { 'contracts/Implementation.sol': 'Bar' } } } : {}) }),
+      }] });
+    });
+    const result = await prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'explicit-entry');
+    expect(result.detectedScope.inScope[0]).toMatch(/Implementation\.sol$/u);
+    expect(result.evidenceFiles[0]).toMatch(/Bar\.sol$/u);
+  });
+
+  it.each(['conflicting-paths', 'conflicting-name', 'duplicate-declarations', 'decoys-only'])('rejects %s entry evidence', async (failure) => {
+    const repo = await setupTempRepo('argus-immunefi-invalid-entry-');
+    installFetchMock(async (input: string | URL) => {
+      if (String(input).includes('/project/demo.json')) return jsonResponse({ assets: [{ type: 'smart_contract', description: 'Bar.sol',
+        url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' }] });
+      const content = failure === 'duplicate-declarations' ? 'contract Bar {} contract Bar {}'
+        : failure === 'decoys-only' ? '/* contract Bar {} */ library Helper { string constant LABEL = "contract Bar {}"; }'
+          : 'contract Bar {}';
+      return jsonResponse({ result: [{ ContractName: 'Bar',
+        ...(failure === 'conflicting-paths' ? { FileName: 'contracts/Bar.sol', ContractFileName: 'contracts/Implementation.sol' } : {}),
+        SourceCode: JSON.stringify({ sources: { 'contracts/Bar.sol': { content } },
+          ...(failure === 'conflicting-name' ? { settings: { compilationTarget: { 'contracts/Bar.sol': 'Other' } } } : {}) }),
+      }] });
+    });
+    await expect(prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'invalid-entry'))
+      .rejects.toThrow(/conflict|duplicate Solidity|unique deployed entry/u);
+  });
+
+  it.each(['field', 'compilation-target', 'missing', 'conflicting-fields'])('requires actual HTML entry identity (%s)', async (identity) => {
+    const repo = await setupTempRepo('argus-immunefi-html-entry-');
+    const payload = JSON.stringify({ sources: {
+      'contracts/Bar.sol': { content: 'library Helper {}' },
+      'contracts/Implementation.sol': { content: 'contract Bar {}' },
+    }, ...(['compilation-target', 'conflicting-fields'].includes(identity) ? { settings: { compilationTarget: { 'contracts/Implementation.sol': 'Bar' } } } : {}) });
+    installFetchMock(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/project/demo.json')) return jsonResponse({ assets: [{ type: 'smart_contract', description: 'Bar.sol',
+        url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' }] });
+      if (url.includes('/api')) return jsonResponse({ result: [] });
+      return { ok: true, text: async () => `<html><head><title>Helper | Address</title></head><body>
+        ${identity === 'field' ? '<h6>Contract Name</h6><h4>Bar</h4>' : ''}
+        ${identity === 'conflicting-fields' ? '<h6>Contract Name</h6><h4>Bar</h4><h6>Contract Name</h6><h4>Other</h4>' : ''}
+        <script>var editor_contractJsonData = '${payload}';</script></body></html>` } as Response;
+    });
+    const result = prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'html-entry');
+    if (identity === 'missing') await expect(result).rejects.toThrow(/authoritative deployed contract identity/u);
+    else if (identity === 'conflicting-fields') await expect(result).rejects.toThrow(/conflicting deployed contract identity/u);
+    else {
+      const acquired = await result;
+      expect(acquired.detectedScope.inScope[0]).toMatch(/Implementation\.sol$/u);
+      expect(acquired.evidenceFiles[0]).toMatch(/Bar\.sol$/u);
+      const metadata = acquired.resolvedAssets[0]!.files.find((path) => path.endsWith('argus-acquisition.metadata.json'))!;
+      expect(JSON.parse(await readFile(join(acquired.effectiveRepoPath, metadata), 'utf8')).entry).toBe('contracts/Implementation.sol');
+    }
+  });
+
+  it.each([false, true])('roundtrips generated corpus scope and hashes without widening (hybrid=%s)', async (hybrid) => {
+    const repo = await setupTempRepo('argus-immunefi-manifest-roundtrip-');
+    if (hybrid) {
+      await mkdir(join(repo, 'contracts'), { recursive: true });
+      // Acquisition already admits sources up to 4MiB; sealing must not reuse
+      // the smaller 2MiB import-closure parsing cap.
+      await writeFile(join(repo, 'contracts/Foo.sol'), `contract Foo {}\n/*${' '.repeat(2 * 1024 * 1024)}*/`);
+    }
+    installFetchMock(async (input: string | URL) => String(input).includes('/project/demo.json')
+      ? jsonResponse({ assets: [
+        ...(hybrid ? [{ type: 'smart_contract', description: 'Foo.sol' }] : []),
+        { type: 'smart_contract', description: 'Bar.sol', url: 'https://scan.example/address/0x00000000000000000000000000000000000000b0' },
+      ] })
+      : jsonResponse({ result: [{ ContractName: 'Bar', SourceCode: JSON.stringify({ sources: {
+        'contracts/Bar.sol': { content: 'contract Bar {}' },
+        'contracts/Helper.sol': { content: 'library Helper {}' },
+      } }) }] }));
+    const acquired = await prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'manifest-roundtrip');
+    // A child declaration and an unrelated file must not expand the saved corpus partition.
+    await mkdir(join(acquired.effectiveRepoPath, 'unrelated'));
+    await writeFile(join(acquired.effectiveRepoPath, 'unrelated/Extra.sol'), 'contract Extra {}');
+    await writeFile(join(acquired.effectiveRepoPath, 'unrelated/argus-acquisition.json'), JSON.stringify([{ entry: 'Extra.sol' }]));
+    const saved = await resolveManifestScope(acquired.effectiveRepoPath, new Set(), { required: true });
+    expect(saved.primaryFiles.sort()).toEqual([...acquired.detectedScope.inScope].sort());
+    expect(saved.evidenceFiles.sort()).toEqual([...acquired.evidenceFiles].sort());
+    expect(saved.resolved!.declaration.source).toContain('https://immunefi.com/bug-bounty/demo/scope/');
+    const excluded = new Set([acquired.evidenceFiles[0]!, ...(hybrid ? [acquired.detectedScope.inScope.find((path) => path.includes('Foo.sol'))!] : [])]);
+    const narrowed = await resolveManifestScope(acquired.effectiveRepoPath, excluded, { required: true });
+    expect(narrowed.primaryFiles.sort()).toEqual(acquired.detectedScope.inScope.filter((path) => !excluded.has(path)).sort());
+    expect(narrowed.evidenceFiles).toEqual([]);
+    await writeFile(join(acquired.effectiveRepoPath, acquired.evidenceFiles[0]!), 'library Changed {}');
+    await expect(resolveManifestScope(acquired.effectiveRepoPath, new Set(), { required: true })).rejects.toThrow(/identity.*stale/u);
+  });
+
+  it('does not treat an unresolved repository asset as complete local coverage', async () => {
+    const repo = await setupTempRepo('argus-immunefi-partial-repository-');
+    await mkdir(join(repo, 'contracts'), { recursive: true });
+    await writeFile(join(repo, 'contracts/Foo.sol'), 'contract Foo {}');
+    installFetchMock(async () => jsonResponse({ assets: [
+      { type: 'smart_contract', description: 'Foo.sol' },
+      { type: 'smart_contract', description: 'Bar.sol', url: 'https://github.com/synthetic/other-repo' },
+    ] }));
+    await expect(prepareImmunefiCodebase('https://immunefi.com/bug-bounty/demo/scope/', repo, 'partial-repository'))
+      .rejects.toThrow(/acquisition is incomplete/);
+  });
+
   it('fails closed when any in-scope smart contract asset remains unresolved', async () => {
     const repo = await setupTempRepo('argus-immunefi-acq-');
     await mkdir(join(repo, 'contracts'), { recursive: true });
@@ -325,6 +556,7 @@ describe('immunefi acquisition', () => {
             <html>
               <head><title>Collateral Registry | Address: ${implementationAddress}</title></head>
               <body>
+                <h6>Contract Name</h6><h4>CollateralRegistry</h4>
                 <pre id='js-copytextarea2'>[]</pre>
                 <script>
                   var editor_contractJsonData = '{"sources":{"src/CollateralRegistry.sol":{"content":"pragma solidity ^0.8.0; contract CollateralRegistry {}"}}}';
@@ -818,6 +1050,7 @@ describe('immunefi acquisition', () => {
           ok: true,
           text: async () => `
             <html><body>
+              <h6>Contract Name</h6><h4>BorrowerOperations</h4>
               <script>var editor_contractJsonData = '{"sources":{"src/BorrowerOperations.sol":{"content":"pragma solidity ^0.8.0; contract BorrowerOperations {}"}}}';</script>
             </body></html>
           `,

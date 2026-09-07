@@ -1,3 +1,5 @@
+import { projectProviderDiagnostics } from '../providers/outcomes.js';
+
 interface TraceSpanLike {
   id?: unknown;
   type?: unknown;
@@ -19,7 +21,8 @@ function safeAttributes(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   return Object.fromEntries(
     Object.entries(value as Record<string, unknown>)
-      .filter(([key]) => SAFE_ATTRIBUTE_KEYS.has(key)),
+      .filter(([key]) => SAFE_ATTRIBUTE_KEYS.has(key) || key === 'providerDiagnostics')
+      .map(([key, entry]) => [key, key === 'providerDiagnostics' ? projectProviderDiagnostics(entry) : entry]),
   );
 }
 

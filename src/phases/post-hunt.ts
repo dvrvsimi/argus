@@ -17,6 +17,7 @@ import {
   effectiveFindingStatus,
   finalizeOperationalArtifactExclusion,
   pocAttemptRecord,
+  reduceFindingEvidence,
   seedEvidenceFromFalsification,
 } from '../verify/evidence-ledger.js';
 import {
@@ -150,10 +151,23 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
     return !status || status === 'unknown';
   });
 
-  const survivedIds = new Set(survivedTotal.map((finding) => finding.id));
-  const submittableNow = [...deploymentDeployed, ...deploymentBoth].filter((finding) =>
-    survivedIds.has(finding.id) && !effectiveFindingExcluded(finding),
-  );
+  const submittableNow = survivedTotal.filter((finding) => {
+    const deploymentStatus = effectiveFindingDeploymentStatus(finding);
+    if (deploymentStatus !== 'deployed' && deploymentStatus !== 'both') return false;
+    // Survival and deployment do not discharge proof/context obligations.
+    // Recompute against the current claim/source instead of trusting a cached
+    // reportability label that may outlive the evidence it was derived from.
+    // This presentation boundary cannot revalidate harness identities. Preserve
+    // stale exclusions from an earlier, harness-aware evidence reduction.
+    const knownStale = new Set(finding.derived?.staleAttemptIds ?? []);
+    const attempts = (finding.proofAttempts ?? seedEvidenceFromFalsification(finding))
+      .filter((attempt) => !knownStale.has(attempt.id));
+    const state = reduceFindingEvidence(
+      { ...finding, deploymentStatus },
+      attempts,
+    );
+    return state.reportability === 'reportable' && state.status === 'confirmed' && !state.excluded;
+  });
 
   return {
     confirmed,
@@ -344,7 +358,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
   input.logger(`[FALSIFY] ${partitions.confirmed.length} proof-confirmed, ${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.unassessed.length} unassessed (provider refusal/failure), ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
   {
     const deployedButUnreviewed = (partitions.deploymentDeployed.length + partitions.deploymentBoth.length) - partitions.submittableNow.length;
-    const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but failed validation]` : '';
+    const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but not submission-ready]` : '';
     input.logger(`[FALSIFY] Deployment: ${partitions.submittableNow.length} immediately submittable${suffix} (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
   }
   if (artifactExcludedIds.size > 0) {

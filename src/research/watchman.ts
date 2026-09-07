@@ -9,7 +9,6 @@ import {
   readFile,
   realpath,
   rename,
-  stat,
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -23,6 +22,7 @@ import {
   sameDirectory,
   sha256File,
   verifyPinnedRoot,
+  verifyWatchmanWorkerRoots,
 } from './watchman-identity.js';
 import {
   DoerResultSchema,
@@ -96,12 +96,13 @@ function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
-async function artifactHandle(role: ArtifactHandle['role'], path: string, executionRoot: string): Promise<ArtifactHandle> {
+async function artifactHandle(role: ArtifactHandle['role'], path: string, executionRoot: string, maxBytes: number): Promise<ArtifactHandle> {
   const requested = resolve(path);
   const canonical = await realpath(requested);
   if (canonical !== requested || !containedBy(canonical, executionRoot)) throw new Error('artifact-path-invalid');
   const info = await lstat(canonical);
   if (!info.isFile() || info.isSymbolicLink()) throw new Error('artifact-not-regular');
+  if (info.size > maxBytes) throw new Error('artifact-byte-limit');
   const digest = await sha256File(canonical);
   return { role, path: canonical, bytes: digest.bytes, sha256: digest.sha256 };
 }
@@ -109,6 +110,7 @@ async function artifactHandle(role: ArtifactHandle['role'], path: string, execut
 async function preflight(plan: ResearchWatchmanPlan, executionRoot: string): Promise<void> {
   const outputParent = await canonicalDirectoryIdentity(plan.outputParent);
   if (!containedBy(executionRoot, outputParent.path)) throw new Error('execution-root-outside-parent');
+  await verifyWatchmanWorkerRoots(executionRoot);
   if (!plan.targetIdentity || !plan.harnessIdentity) return;
 
   const target = await verifyPinnedRoot(plan.targetIdentity);
@@ -149,12 +151,14 @@ async function spawnDoer(input: {
   nonce: string;
   timeoutMs: number;
   maxOutputBytes: number;
+  maxArtifactBytes: number;
   allowSynthetic: boolean;
 }): Promise<{
   pid: number | null;
   exitCode: number | null;
   timedOut: boolean;
   outputLimit: boolean;
+  streamError: boolean;
   stdoutPath: string;
   stderrPath: string;
 }> {
@@ -170,49 +174,71 @@ async function spawnDoer(input: {
       {
         cwd: repositoryRoot,
         detached: process.platform !== 'win32',
-        stdio: ['ignore', stdout.fd, stderr.fd],
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: {
           ARGUS_RESEARCH_WATCHMAN_NONCE: input.nonce,
           NODE_NO_WARNINGS: '1',
-          TMPDIR: join(input.executionRoot, 'scratch'),
+          TMPDIR: join(input.executionRoot, 'worker-tmp'),
           ...(input.allowSynthetic ? { ARGUS_RESEARCH_TEST_MODE: '1' } : {}),
         },
       },
     );
   } catch {
     await Promise.all([stdout.close(), stderr.close()]);
-    return { pid: null, exitCode: null, timedOut: false, outputLimit: false, stdoutPath, stderrPath };
+    return { pid: null, exitCode: null, timedOut: false, outputLimit: false, streamError: true, stdoutPath, stderrPath };
   }
 
   let timedOut = false;
   let outputLimit = false;
-  let finished = false;
-  const terminate = (reason: 'timeout' | 'output-limit'): void => {
-    if (finished) return;
+  let streamError = false;
+  let retainedBytes = 0;
+  let escalation: Promise<void> | undefined;
+  const terminate = (reason: 'timeout' | 'output-limit' | 'stream-error'): void => {
     if (reason === 'timeout') timedOut = true;
-    else outputLimit = true;
+    else if (reason === 'output-limit') outputLimit = true;
+    else streamError = true;
+    if (escalation) return;
     killGroup(child, 'SIGTERM');
-    setTimeout(() => {
-      if (!finished) killGroup(child, 'SIGKILL');
-    }, 1_500).unref();
+    // Keep escalation alive even if the group leader exits first. The doer's
+    // cancellation bridge has time to stop its separately grouped inner runner.
+    escalation = new Promise((resolveEscalation) => setTimeout(() => {
+      killGroup(child, 'SIGKILL');
+      resolveEscalation();
+    }, 2_000));
   };
   const deadline = setTimeout(() => terminate('timeout'), input.timeoutMs);
-  const monitor = setInterval(() => {
-    void Promise.all([stat(stdoutPath), stat(stderrPath)])
-      .then(([out, err]) => {
-        if (out.size + err.size > input.maxOutputBytes) terminate('output-limit');
-      })
-      .catch(() => terminate('output-limit'));
-  }, 100);
+  const consume = async (stream: NonNullable<ChildProcess['stdout']>, sink: typeof stdout): Promise<void> => {
+    let fileBytes = 0;
+    try {
+      for await (const chunk of stream) {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (outputLimit || streamError) continue;
+        const allowed = Math.min(bytes.length, input.maxOutputBytes - retainedBytes, input.maxArtifactBytes - fileBytes);
+        // Reserve before awaiting: stdout and stderr share one hard ceiling.
+        retainedBytes += allowed;
+        fileBytes += allowed;
+        if (allowed < bytes.length) terminate('output-limit');
+        let offset = 0;
+        while (offset < allowed) {
+          const written = await sink.write(bytes, offset, allowed - offset);
+          if (written.bytesWritten === 0) throw new Error('stream-sink-short-write');
+          offset += written.bytesWritten;
+        }
+      }
+    } catch {
+      terminate('stream-error');
+    }
+  };
+  const sinks = Promise.all([consume(child.stdout!, stdout), consume(child.stderr!, stderr)]);
   const exitCode = await new Promise<number | null>((resolveExit) => {
-    child.once('error', () => resolveExit(null));
-    child.once('exit', (code) => resolveExit(code));
+    child.once('error', () => { streamError = true; });
+    child.once('close', (code) => resolveExit(code));
   });
-  finished = true;
   clearTimeout(deadline);
-  clearInterval(monitor);
+  await sinks;
+  await escalation;
   await Promise.all([stdout.close(), stderr.close()]);
-  return { pid: child.pid ?? null, exitCode, timedOut, outputLimit, stdoutPath, stderrPath };
+  return { pid: child.pid ?? null, exitCode, timedOut, outputLimit, streamError, stdoutPath, stderrPath };
 }
 
 async function validateArtifacts(
@@ -225,7 +251,7 @@ async function validateArtifacts(
   const seen = new Set(artifacts.map((item) => item.path));
   for (const claimed of result.artifacts) {
     if (seen.has(claimed.path)) throw new Error('artifact-duplicate');
-    const observed = await artifactHandle(claimed.role, claimed.path, executionRoot);
+    const observed = await artifactHandle(claimed.role, claimed.path, executionRoot, plan.limits.maxArtifactBytes);
     if (observed.sha256 !== claimed.sha256 || observed.bytes !== claimed.bytes) throw new Error('artifact-claim-drift');
     artifacts.push(observed);
     seen.add(observed.path);
@@ -249,7 +275,7 @@ export async function runResearchWatchman(
   if (outputParent !== resolve(plan.outputParent)) throw new Error('output-parent-alias');
   const executionRoot = await mkdtemp(join(outputParent, `watchman-${plan.taskId}-`));
   await chmod(executionRoot, 0o700);
-  for (const directory of ['control', 'build', 'scratch', 'evidence']) {
+  for (const directory of ['control', 'worker-tmp', 'build', 'scratch', 'evidence']) {
     const path = join(executionRoot, directory);
     await mkdir(path, { mode: 0o700 });
     await chmod(path, 0o700);
@@ -296,11 +322,12 @@ export async function runResearchWatchman(
     nonce,
     timeoutMs: actionTimeout,
     maxOutputBytes: plan.limits.maxDoerOutputBytes,
+    maxArtifactBytes: plan.limits.maxArtifactBytes,
     allowSynthetic: options.allowSynthetic === true,
   });
   const fixedArtifacts: ArtifactHandle[] = await Promise.all([
-    artifactHandle('stdout', processResult.stdoutPath, executionRoot),
-    artifactHandle('stderr', processResult.stderrPath, executionRoot),
+    artifactHandle('stdout', processResult.stdoutPath, executionRoot, plan.limits.maxArtifactBytes),
+    artifactHandle('stderr', processResult.stderrPath, executionRoot, plan.limits.maxArtifactBytes),
   ]);
   const rawOutputLimit = processResult.outputLimit ||
     fixedArtifacts.reduce((sum, item) => sum + item.bytes, 0) > plan.limits.maxDoerOutputBytes;
@@ -311,8 +338,21 @@ export async function runResearchWatchman(
   let status: WatchmanSummary['status'] = 'ok';
   let metrics: Record<string, number> = {};
   let artifacts: ArtifactHandle[] = fixedArtifacts;
-  let doerResult: DoerResult | undefined;
   const doerResultPath = join(executionRoot, 'control/doer-result.json');
+  const collectDoerResult = async (): Promise<DoerResult> => {
+    const raw = await readBoundedJson(doerResultPath, Math.min(MAX_RESULT_BYTES, plan.limits.maxArtifactBytes));
+    const parsedResult = DoerResultSchema.safeParse(raw);
+    if (!parsedResult.success) throw new Error('doer-result-schema');
+    const result = parsedResult.data;
+    if (result.taskId !== plan.taskId || result.pid !== processResult.pid || result.pid === process.pid ||
+      result.action !== plan.action.kind) throw new Error('doer-result-process-binding');
+    const resultArtifact = await artifactHandle('doer-result', doerResultPath, executionRoot, plan.limits.maxArtifactBytes);
+    const validatedArtifacts = await validateArtifacts(result, executionRoot, plan, [...fixedArtifacts, resultArtifact]);
+    // Commit only after every handle passes: no partial claims survive a bad result.
+    artifacts = validatedArtifacts;
+    metrics = result.metrics;
+    return result;
+  };
 
   if (processResult.timedOut) {
     status = 'failed';
@@ -320,6 +360,9 @@ export async function runResearchWatchman(
   } else if (rawOutputLimit) {
     status = 'failed';
     diagnostic = 'doer-output-limit';
+  } else if (processResult.streamError) {
+    status = 'failed';
+    diagnostic = 'doer-process-failed';
   } else if (doerRuntimeAfter !== doerRuntimeBefore) {
     status = 'rejected';
     diagnostic = 'runtime-drift';
@@ -328,16 +371,7 @@ export async function runResearchWatchman(
     diagnostic = 'postflight-drift';
   } else {
     try {
-      const raw = await readBoundedJson(doerResultPath, MAX_RESULT_BYTES);
-      const parsedResult = DoerResultSchema.safeParse(raw);
-      if (!parsedResult.success) throw new Error('doer-result-schema');
-      doerResult = parsedResult.data;
-      if (doerResult.taskId !== plan.taskId || doerResult.pid !== processResult.pid || doerResult.pid === process.pid) {
-        throw new Error('doer-result-process-binding');
-      }
-      const resultArtifact = await artifactHandle('doer-result', doerResultPath, executionRoot);
-      artifacts = await validateArtifacts(doerResult, executionRoot, plan, [...fixedArtifacts, resultArtifact]);
-      metrics = doerResult.metrics;
+      const doerResult = await collectDoerResult();
       if (processResult.exitCode !== 0 || doerResult.status !== 'ok') {
         status = doerResult.status === 'rejected' ? 'rejected' : 'failed';
         diagnostic = 'action-failed';
@@ -346,6 +380,14 @@ export async function runResearchWatchman(
       status = processResult.pid === null ? 'failed' : 'rejected';
       diagnostic = processResult.pid === null ? 'doer-process-failed' : 'doer-result-invalid';
     }
+  }
+
+  if ((processResult.timedOut || rawOutputLimit || processResult.streamError) &&
+    identitiesStable && doerRuntimeAfter === doerRuntimeBefore) {
+    // Cooperative cancellation may finish an inner reducer before termination.
+    // Preserve its bounded fresh accounting/evidence without changing the
+    // supervisor's failure status or treating a worker's success claim as proof.
+    await collectDoerResult().catch(() => undefined);
   }
 
   const summary: WatchmanSummary = {

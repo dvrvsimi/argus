@@ -155,6 +155,7 @@ describe('TargetInspectionBroker', () => {
     const broker = new TargetInspectionBroker({
       ...policy(root),
       maxEntries: 5,
+      maxNamespaceEntries: 5,
       roots: [{ id: 'target', path: root, role: 'target', allowedDirectories: ['.'] }],
     });
     const result = await broker.inspect({

@@ -4,7 +4,7 @@ import {
   buildTargetedDiscoveryTasks,
   formatDiscoveryTaskPrompt,
 } from '../../src/agents/targeted-discovery.js';
-import type { AuditContext, FileContent, RelationalGraph } from '../../src/types/index.js';
+import type { AuditContext, FileContent, RelationalGraph, RelationalNode } from '../../src/types/index.js';
 
 const vaultSource = [
   'contract Vault {',
@@ -113,6 +113,165 @@ function graph(): RelationalGraph {
 }
 
 describe('targeted discovery task builder', () => {
+  it.each(['range', 'line-only', 'invalid-range', 'missing-location', 'missing-node', 'same-signature'] as const)(
+    'preserves exact related overload identity with %s metadata', (mode) => {
+      const weakFile = 'contracts/Weak.sol';
+      const relatedFile = 'contracts/Related.sol';
+      const weak: RelationalNode = { id: `${weakFile}::Weak::inspect()`, kind: 'function', file: weakFile,
+        name: 'inspect', contract: 'Weak', line: 1, reads: ['syntheticSlot'],
+        sourceRange: { startLine: 1, endLine: 1, extractor: 'fallback' } };
+      const first: RelationalNode = { id: `${relatedFile}::First::inspect(uint256)`, kind: 'function', file: relatedFile,
+        name: 'inspect', contract: 'First', signature: 'inspect(uint256)', line: 1,
+        sourceRange: { startLine: 1, endLine: 1, extractor: 'fallback' } };
+      const signature = mode === 'same-signature' ? 'inspect(uint256)' : 'inspect(address)';
+      const selected: RelationalNode = { id: `${relatedFile}::Second::${signature}`, kind: 'function', file: relatedFile,
+        name: 'inspect', contract: 'Second', signature,
+        ...(mode === 'missing-location' ? {} : { line: 32 }),
+        ...(['line-only', 'missing-location'].includes(mode) ? {} : {
+          sourceRange: { startLine: mode === 'invalid-range' ? 0 : 32, endLine: 32, extractor: 'fallback' as const },
+        }),
+      };
+      const source = ['function inspect(uint256 x) external { wrongRelatedMarker(); }',
+        ...(mode === 'missing-node' ? [] : [...Array.from({ length: 30 }, () => ''),
+          `function inspect(${mode === 'same-signature' ? 'uint256' : 'address'} x) external { selectedRelatedMarker(); }`])].join('\n');
+      const graphNodes = mode === 'missing-node' ? [weak, first] : [weak, first, selected];
+      const relationalGraph: RelationalGraph = { extractor: 'fallback', nodes: new Map(graphNodes.map((node) => [node.id, node])),
+        edges: [], stateMachines: [] };
+      const taskContext = { profile: { language: 'solidity' }, relationalGraph, guardAsymmetryLeads: [{
+        sinkKind: 'slot', sinkId: 'synthetic-slot', sinkName: 'synthetic-slot', weak: { ...weak, guards: [] },
+        strong: { ...selected, guards: ['synthetic-control'] }, missingGuards: ['synthetic-control'],
+        score: 0.9, rationale: 'synthetic-comparison',
+      }] } as unknown as AuditContext;
+      for (const reverse of [false, true]) {
+        if (reverse) relationalGraph.nodes = new Map([...relationalGraph.nodes].reverse());
+        const tasks = buildTargetedDiscoveryTasks(taskContext, [
+          { path: weakFile, content: 'function inspect() external {}\nuint256 syntheticSlot;', chars: 53 },
+          { path: relatedFile, content: source, chars: source.length },
+        ], { maxSlicesPerTask: 2, analysisFacts: [] });
+        expect(tasks).toHaveLength(1);
+        expect(tasks[0].sourceSlices.length).toBeLessThanOrEqual(2);
+        const related = tasks[0].sourceSlices.filter((slice) => slice.file === relatedFile);
+        if (mode === 'missing-location' || mode === 'missing-node') expect(related).toEqual([]);
+        else {
+          expect(related).toHaveLength(1);
+          expect(related[0].content).toContain('selectedRelatedMarker');
+          expect(related[0].content).not.toContain('wrongRelatedMarker');
+          expect(related[0].reason).toContain(selected.id);
+          if (mode === 'line-only' || mode === 'invalid-range') expect(related[0].reason).toContain('function line');
+        }
+      }
+    },
+  );
+
+  it('keeps distinct related identities when comparison seeds merge', () => {
+    const primaryFile = 'contracts/Primary.sol';
+    const relatedFile = 'contracts/Comparisons.sol';
+    const primary: RelationalNode = { id: `${primaryFile}::inspect()`, kind: 'function', file: primaryFile, name: 'inspect', contract: 'Primary', line: 1 };
+    const related: RelationalNode[] = [1, 32].map((line, index) => ({
+      id: `${relatedFile}::${index === 0 ? 'First' : 'Second'}::inspect(uint256)`, kind: 'function',
+      file: relatedFile, name: 'inspect', contract: index === 0 ? 'First' : 'Second', signature: 'inspect(uint256)', line,
+    }));
+    const source = ['function inspect(uint256 x) external { firstRelatedMarker(); }',
+      ...Array.from({ length: 30 }, () => ''), 'function inspect(uint256 x) external { secondRelatedMarker(); }'].join('\n');
+    const taskContext = { profile: { language: 'solidity' },
+      relationalGraph: { extractor: 'fallback', nodes: new Map([primary, ...related].map((node) => [node.id, node])), edges: [], stateMachines: [] },
+      guardAsymmetryLeads: related.map((strong) => ({ sinkKind: 'slot', sinkId: 'synthetic-slot', sinkName: 'synthetic-slot',
+        weak: { ...primary, guards: [] }, strong: { ...strong, guards: ['synthetic-control'] },
+        missingGuards: ['synthetic-control'], score: 0.9, rationale: 'synthetic-comparison' })),
+    } as unknown as AuditContext;
+    const tasks = buildTargetedDiscoveryTasks(taskContext, [
+      { path: primaryFile, content: 'function inspect() external {}', chars: 30 },
+      { path: relatedFile, content: source, chars: source.length },
+    ], { maxSlicesPerTask: 3, analysisFacts: [] });
+    expect(tasks).toHaveLength(1);
+    const relatedSlices = tasks[0].sourceSlices.filter((slice) => slice.file === relatedFile);
+    expect(relatedSlices).toHaveLength(2);
+    expect(relatedSlices.map((slice) => slice.content).join('\n')).toContain('firstRelatedMarker');
+    expect(relatedSlices.map((slice) => slice.content).join('\n')).toContain('secondRelatedMarker');
+  });
+
+  it.each(['signature', 'node-id', 'same-signature', 'line-only', 'missing-signature', 'bare-name'] as const)(
+    'selects bounded primary source by %s rather than graph insertion order', (mode) => {
+      const path = 'contracts/Overloaded.sol';
+      const source = [
+        'contract First {', 'function inspect(uint256 x) external { firstMarker(); }', '}',
+        ...Array.from({ length: 30 }, () => ''),
+        'contract Second {', 'function inspect(address x) external { selectedMarker(); }', '}',
+        ...Array.from({ length: 30 }, () => ''),
+        'contract Tail { function tail() external {} }',
+      ].join('\n');
+      const sourceFiles = [{ path, content: source, chars: source.length }];
+      const selectedLine = 35;
+      const wantedSignature = mode === 'same-signature' ? 'inspect(uint256)' : 'inspect(address)';
+      const first: RelationalNode = {
+        id: `${path}::First::inspect(uint256)`, kind: 'function', file: path, name: 'inspect', contract: 'First',
+        signature: 'inspect(uint256)', line: 2, sourceRange: { startLine: 2, endLine: 2, extractor: 'fallback' },
+      };
+      const selected: RelationalNode = {
+        id: `${path}::Second::${wantedSignature}`, kind: 'function', file: path, name: 'inspect', contract: 'Second',
+        signature: wantedSignature, line: selectedLine,
+        ...(mode === 'line-only' ? {} : { sourceRange: { startLine: selectedLine, endLine: selectedLine, extractor: 'fallback' as const } }),
+      };
+      const neighbor: RelationalNode = {
+        id: 'contracts/Other.sol::wrongNeighbor()', kind: 'function', file: 'contracts/Other.sol', name: 'wrongNeighbor', contract: 'Other', line: 1,
+      };
+      const relationalGraph: RelationalGraph = {
+        extractor: 'fallback', nodes: new Map([first, selected, neighbor].map((node) => [node.id, node])),
+        edges: [{ from: first.id, to: neighbor.id, kind: 'calls', line: 2 }], stateMachines: [],
+      };
+      const requestedFunction = mode === 'missing-signature' ? 'inspect(bytes32)'
+        : mode === 'bare-name' ? 'inspect' : wantedSignature;
+      const taskContext = {
+        profile: { language: 'solidity' }, relationalGraph,
+        ...(mode === 'node-id' ? { guardAsymmetryLeads: [{
+          sinkKind: 'slot', sinkId: 'synthetic-slot', sinkName: 'synthetic-slot',
+          weak: { id: selected.id, file: path, name: 'inspect', visibility: 'external', guards: [] },
+          strong: { id: first.id, name: 'inspect', guards: ['synthetic-control'] },
+          missingGuards: ['synthetic-control'], score: 0.9, rationale: 'synthetic-comparison',
+        }] } : { approvalDrainLeads: [{
+          contract: 'Second', function: requestedFunction, file: path, line: selectedLine,
+          slotId: 'synthetic-slot', score: 0.9,
+        }] }),
+      } as unknown as AuditContext;
+      for (const reverse of [false, true]) {
+        if (reverse) relationalGraph.nodes = new Map([...relationalGraph.nodes].reverse());
+        const tasks = buildTargetedDiscoveryTasks(taskContext, [
+          ...sourceFiles, { path: neighbor.file, content: 'function wrongNeighbor() external {}', chars: 36 },
+        ], { analysisFacts: [] });
+        expect(tasks).toHaveLength(1);
+        expect(tasks[0].sourceSlices[0].content).toContain('selectedMarker');
+        expect(tasks[0].sourceSlices[0].content).not.toContain('firstMarker');
+        if (mode !== 'node-id') expect(tasks[0].relatedFiles).not.toContain(neighbor.file);
+        if (mode === 'missing-signature') expect(tasks[0].sourceSlices[0].reason).toBe('primary suspicious line');
+      }
+    },
+  );
+
+  it('does not coalesce distinct relational nodes with the same bare name', () => {
+    const path = 'contracts/Two.sol';
+    const source = ['function inspect(uint256 x) external { firstMarker(); }',
+      ...Array.from({ length: 30 }, () => ''), 'function inspect(address x) external { secondMarker(); }'].join('\n');
+    const nodes: RelationalNode[] = [
+      { id: `${path}::One::inspect(uint256)`, contract: 'One', name: 'inspect', kind: 'function', file: path, line: 1 },
+      { id: `${path}::Two::inspect(address)`, contract: 'Two', name: 'inspect', kind: 'function', file: path, line: 32 },
+    ];
+    const taskContext = {
+      profile: { language: 'solidity' },
+      relationalGraph: { extractor: 'fallback', nodes: new Map(nodes.map((node) => [node.id, node])), edges: [], stateMachines: [] },
+      guardAsymmetryLeads: nodes.map((node) => ({
+        sinkKind: 'slot', sinkId: 'synthetic-slot', sinkName: 'synthetic-slot', weak: { ...node, guards: [] },
+        strong: { id: 'absent::strong()', name: 'strong', guards: ['synthetic-control'] },
+        missingGuards: ['synthetic-control'], score: 0.9, rationale: 'synthetic-comparison',
+      })),
+    } as unknown as AuditContext;
+    const tasks = buildTargetedDiscoveryTasks(taskContext, [{ path, content: source, chars: source.length }], { analysisFacts: [] });
+    expect(tasks).toHaveLength(2);
+    expect(new Set(tasks.map((task) => task.id)).size).toBe(2);
+    expect(tasks.some((task) => task.sourceSlices[0].content.includes('firstMarker'))).toBe(true);
+    expect(tasks.some((task) => task.sourceSlices[0].content.includes('secondMarker'))).toBe(true);
+    expect(tasks.every((task) => !(task.sourceSlices[0].content.includes('firstMarker') && task.sourceSlices[0].content.includes('secondMarker')))).toBe(true);
+  });
+
   it('turns guard-asymmetry leads into capped source-complete microtasks', () => {
     const context = {
       profile: { language: 'solidity' },

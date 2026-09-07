@@ -38,6 +38,7 @@ export {
   errorFromFailure,
   extractProviderFailure,
   interruptedFailureFromResult,
+  turnLimitFailureFromResult,
   providerFailureKindDefaults,
   redactDiagnostics,
   refusalFailureFromResult,

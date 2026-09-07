@@ -1090,6 +1090,8 @@ export interface AuditContext {
     catalog: import('../context/protocol-context-router.js').ProtocolContextCatalog;
     tracker: import('../context/protocol-context-router.js').ProtocolContextRoutingTracker;
     budgetEstimator: import('../context/prompt-budget.js').PromptBudgetEstimator;
+    /** Byte count only of the engine-owned prefix prepended before dispatch. */
+    systemPrefixBytes?: number;
   };
   /** Runtime protocol signals inferred from loaded code and deployment-facing structure. */
   protocolRuntimeSignals?: string[];

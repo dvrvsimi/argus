@@ -144,6 +144,8 @@ export function classifyKimiError(err: unknown): KimiProviderError {
         ? body.message
         : String(err);
   const combined = `${type} ${code} ${message}`;
+  const transportIdentity = [anyErr.name, anyErr.code, record(anyErr.cause)?.code, code]
+    .filter((value): value is string => typeof value === 'string').join(' ');
   const requestId = requestIdFrom(anyErr, body);
 
   if (type === 'content_filter' || code === 'content_filter' || /content[_ -]?filter/i.test(combined)) {
@@ -172,10 +174,12 @@ export function classifyKimiError(err: unknown): KimiProviderError {
   if (status !== undefined && status >= 500) {
     return preservePartial(new KimiProviderError('server', message, status, requestId), err);
   }
-  if (status === 408 || /ETIMEDOUT|idle timeout|request timed out|absolute timeout/i.test(message)) {
+  if (status === 408 || /ETIMEDOUT|idle timeout|request timed out|absolute timeout/i.test(message) ||
+    /\b(?:ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|APIConnectionTimeoutError)\b/.test(transportIdentity)) {
     return preservePartial(new KimiProviderError('timeout', message, status, requestId), err);
   }
-  if (/ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|connection error/i.test(message)) {
+  if (/ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|connection error/i.test(message) ||
+    /\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|UND_ERR_SOCKET|APIConnectionError)\b/.test(transportIdentity)) {
     return preservePartial(new KimiProviderError('network', message, status, requestId), err);
   }
   if (

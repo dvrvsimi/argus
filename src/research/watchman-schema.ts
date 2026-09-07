@@ -1,6 +1,7 @@
 import { isAbsolute, sep } from 'node:path';
 
 import { z } from 'zod';
+import { isNormalizedSourceInventoryPath } from '../inspection/source-inventory.js';
 
 export const SHA256_HEX = /^[a-f0-9]{64}$/u;
 const SAFE_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/u;
@@ -24,6 +25,9 @@ export const RootIdentitySchema = z.object({
   root: absolutePath,
   expectedSha256: z.string().regex(SHA256_HEX),
   files: z.array(IdentityFileSchema).min(1).max(20_000),
+  /** Explicit directory pins, including empty directories. File parents remain implied. */
+  directories: z.array(z.string().min(1).max(4096).refine(isNormalizedSourceInventoryPath))
+    .max(20_000).optional(),
 }).strict();
 
 export const HarnessIdentitySchema = z.object({
@@ -58,6 +62,7 @@ const syntheticFixtureActionSchema = z.object({
   stdoutSentinel: z.string().max(4096).optional(),
   stderrSentinel: z.string().max(4096).optional(),
   probeEnvNames: z.array(z.string().regex(SAFE_ENV_NAME)).max(32).optional(),
+  probeWorkerTemporaryRoot: z.boolean().optional(),
   mutateRelativeTargetFile: relativePath.optional(),
   resultMode: z.enum(['valid', 'malformed', 'missing']).default('valid'),
 }).strict();
@@ -144,6 +149,7 @@ export const DoerResultSchema = z.object({
     'sandbox-unavailable',
     'sandbox-failed',
     'output-invalid',
+    'action-cancelled',
     'fixture-complete',
   ]),
   exitCode: z.number().int().nullable(),

@@ -1,5 +1,8 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
@@ -11,6 +14,7 @@ import {
   type SpecificCheckEntry,
 } from '../../src/context/protocol-context.js';
 import { ProtocolEntrySchema } from '../../src/context/protocol-schema.js';
+import { resolveScopeDeclaration } from '../../src/context/scope-resolver.js';
 import {
   buildProtocolContextCatalog,
   projectProtocolContext,
@@ -20,9 +24,8 @@ import {
 } from '../../src/context/protocol-context-router.js';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
-const acquisitionRoot = resolve(testDir, '../../test/vulnerable-repos/Aerodrome');
-const targetRoot = join(acquisitionRoot, 'contracts');
 const scopePath = resolve(testDir, '../../src/knowledge/scopes/aerodrome-v2.scope');
+const profilePath = resolve(testDir, '../../src/knowledge/protocols/aerodrome.json');
 const PINNED_COMMIT = '1ba30815bba620f7e9faa34769ffd00c214c9b82';
 
 function profileMatch(entry: ProtocolEntry): ProtocolMatch {
@@ -30,7 +33,7 @@ function profileMatch(entry: ProtocolEntry): ProtocolMatch {
     entry,
     genericEntry: null,
     confidence: 1,
-    matchReason: 'pinned Aerodrome profile integration binding',
+    matchReason: 'synthetic Aerodrome profile routing input; not target revision verification',
     relevantExploits: [],
     overflowChecksEnabled: null,
     readmeSnippet: '',
@@ -51,22 +54,6 @@ function scopeFiles(): string[] {
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#'))
     .sort();
-}
-
-function productionSolidityFiles(directory: string): string[] {
-  const files: string[] = [];
-  const visit = (current: string): void => {
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
-      const absolute = join(current, entry.name);
-      if (entry.isDirectory()) {
-        visit(absolute);
-      } else if (entry.isFile() && entry.name.endsWith('.sol')) {
-        files.push(relative(targetRoot, absolute).replaceAll('\\', '/'));
-      }
-    }
-  };
-  visit(directory);
-  return files.sort();
 }
 
 describe('Aerodrome V2 profile integration context', () => {
@@ -93,9 +80,15 @@ describe('Aerodrome V2 profile integration context', () => {
     expect(entry).toBeDefined();
     expect(ProtocolEntrySchema.safeParse(entry).success).toBe(true);
     expect(entry!.programContext?.asset.identifier).toContain(PINNED_COMMIT);
+    expect(entry!.programContext?.asset).toMatchObject({
+      eligibleForSubmission: 'unknown',
+      eligibleForBounty: 'unknown',
+      maxSeverity: 'unknown',
+    });
+    expect(entry!.programContext?.acquiredAt).toBe('2026-09-04');
 
     const profileChecks = checks(entry!);
-    expect(profileChecks).toHaveLength(22);
+    expect(profileChecks).toHaveLength(24);
     const assigned = new Map<string, string[]>();
     for (const assignment of entry!.hunterAssignments ?? []) {
       const ids = Array.isArray(assignment.checkIds)
@@ -110,13 +103,106 @@ describe('Aerodrome V2 profile integration context', () => {
     }
   });
 
-  it('keeps the explicit scope equal to the acquired 62-file production source set', () => {
-    const scoped = scopeFiles();
-    const acquired = productionSolidityFiles(join(targetRoot, 'contracts'));
+  it('binds focused fee-custody, delayed-checkpoint, and zero-weight checks to source', async () => {
+    const entry = (await loadProtocols()).find(({ id }) => id === 'aerodrome')!;
+    const byId = new Map(checks(entry).map((check) => [check.id, check]));
 
+    expect(byId.get('aero-pool-fee-custody-accounting')?.targetFiles).toEqual([
+      'contracts/Pool.sol',
+      'contracts/PoolFees.sol',
+      'contracts/factories/PoolFactory.sol',
+      'contracts/Router.sol',
+    ]);
+    expect(byId.get('aero-rebase-week-cursors')?.check).toContain('20-iteration bound');
+    expect(byId.get('aero-zero-weight-emission-disposition')?.targetFiles).toEqual([
+      'contracts/Voter.sol',
+      'contracts/Minter.sol',
+      'contracts/Aero.sol',
+    ]);
+
+    const poolArea = entry.aggressiveSearchAreas?.find(({ surface }) => surface === 'amm.pool');
+    expect(poolArea?.functions).toEqual(expect.arrayContaining(['_update0', '_update1', 'claimFees']));
+    const rebaseArea = entry.aggressiveSearchAreas?.find(({ surface }) => surface === 'emissions.rebase');
+    expect(rebaseArea?.functions).toEqual(expect.arrayContaining(['checkpointToken', '_claim']));
+  });
+
+  it('pins a canonical 62-path scope manifest without implying acquired-source equality', async () => {
+    const scoped = scopeFiles();
     expect(scoped).toHaveLength(62);
-    expect(scoped).toEqual(acquired);
-    for (const file of scoped) expect(statSync(join(targetRoot, file)).isFile()).toBe(true);
+    expect(new Set(scoped).size).toBe(scoped.length);
+    for (const file of scoped) {
+      expect(file).toMatch(/^contracts\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.sol$/u);
+    }
+    const raw = JSON.parse(readFileSync(profilePath, 'utf8')) as {
+      scopeBoundary: {
+        sourceMap: string;
+        sourceRepository: string;
+        sourceRevision: string;
+        scopeFile: string;
+        scopeFileSha256: string;
+      };
+    };
+    const digest = createHash('sha256').update(readFileSync(scopePath)).digest('hex');
+    expect(raw.scopeBoundary).toMatchObject({
+      sourceMap: `https://github.com/aerodrome-finance/contracts/tree/${PINNED_COMMIT}/contracts`,
+      sourceRepository: 'https://github.com/aerodrome-finance/contracts',
+      sourceRevision: PINNED_COMMIT,
+      scopeFile: 'src/knowledge/scopes/aerodrome-v2.scope',
+      scopeFileSha256: digest,
+    });
+    const entry = (await loadProtocols()).find(({ id }) => id === 'aerodrome')!;
+    const source = entry.programContext?.policySources.find(({ kind }) => kind === 'asset-scope');
+    expect(source).toMatchObject({ reference: raw.scopeBoundary.scopeFile, sha256: digest });
+    expect(source?.appliesTo).toContain(PINNED_COMMIT);
+  });
+
+  it('resolves the manifest only against newly created synthetic source files', async () => {
+    // Disposable, test-owned source fixture; never reads an acquired checkout.
+    const root = await mkdtemp(join(tmpdir(), 'argus-aerodrome-synthetic-scope-'));
+    try {
+      const scoped = scopeFiles();
+      for (const file of [...scoped, 'contracts/UnscopedSynthetic.sol']) {
+        expect(file).toMatch(/^contracts\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.sol$/u);
+        const destination = join(root, file);
+        await mkdir(dirname(destination), { recursive: true });
+        await writeFile(destination, 'pragma solidity ^0.8.19; contract SyntheticFixture {}\n', 'utf8');
+      }
+      const declaration = {
+        source: scopePath,
+        kind: 'caller-file' as const,
+        platform: 'unknown' as const,
+        includes: scoped,
+        excludes: [],
+        authoritative: true,
+      };
+      const resolved = await resolveScopeDeclaration(root, declaration);
+      expect(resolved.primaryFiles).toEqual(scoped);
+      expect(resolved.evidenceFiles).toEqual([]);
+      expect(resolved.diagnostics.every(({ status }) => status === 'matched')).toBe(true);
+      expect(resolved.primaryFiles).not.toContain('contracts/UnscopedSynthetic.sol');
+
+      const narrowed = await resolveScopeDeclaration(root, declaration, {
+        callerExcludes: ['contracts/Pool.sol'],
+      });
+      expect(narrowed.primaryFiles).toEqual(scoped.filter((file) => file !== 'contracts/Pool.sol'));
+      expect(narrowed.excludedFiles).toContain('contracts/Pool.sol');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('binds each intended-design source and verification ID without loading target evidence', async () => {
+    const entry = (await loadProtocols()).find(({ id }) => id === 'aerodrome')!;
+    const scoped = new Set(scopeFiles());
+    const checkIds = new Set(checks(entry).map(({ id }) => id));
+    for (const claim of entry.intendedDesignClaims ?? []) {
+      expect(claim.source.pinnedRevision).toBe(PINNED_COMMIT);
+      for (const id of claim.verifyAgainst ?? []) expect(checkIds.has(id), claim.id).toBe(true);
+      const sourceFiles = claim.source.kind === 'source-code'
+        ? [claim.source.reference, ...(claim.source.additionalReferences ?? [])]
+        : (claim.source.additionalReferences ?? []).filter((file) => file.startsWith('contracts/'));
+      for (const file of sourceFiles) expect(scoped.has(file), `${claim.id}: ${file}`).toBe(true);
+    }
   });
 
   it('keeps every profile source binding inside the explicit scope', async () => {
@@ -170,7 +256,7 @@ describe('Aerodrome V2 profile integration context', () => {
     }
 
     const coverage = tracker.coverage();
-    expect(coverage.totalUnits).toBe(173);
+    expect(coverage.totalUnits).toBe(178);
     expect(coverage.neverRouted).toBe(0);
     expect(coverage.failedDeliveryOnly).toBe(0);
     expect(coverage.manualOnly).toBe(1);

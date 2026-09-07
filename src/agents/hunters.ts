@@ -18,6 +18,7 @@
  */
 
 import { DEFAULT_EFFORT, resolveModelForRole, type EffortLevel } from '../engine/sdk-client.js';
+import { createHash } from 'node:crypto';
 import type { ChainType, FileContent } from '../types/index.js';
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -600,6 +601,71 @@ export function partitionHunters(
 // FileContent imported from types/index.ts and re-exported for downstream consumers
 export type { FileContent };
 
+export interface PromptSourceRange {
+  sourceSha256: string;
+  startOffset: number;
+  endOffset: number;
+  totalSourceChars: number;
+  startLine: number;
+  endLine: number;
+  startColumn: number;
+  endColumn: number;
+}
+
+export type PromptSourceFile = FileContent & { promptSourceRange?: PromptSourceRange };
+
+/** Original source identity; offsets/columns use UTF-16 and ends are exclusive. */
+export function promptSourceRange(file: FileContent): PromptSourceRange {
+  const existing = (file as PromptSourceFile).promptSourceRange;
+  if (existing) return existing;
+  const lines = file.content.split('\n');
+  return {
+    sourceSha256: createHash('sha256').update(file.content).digest('hex'),
+    startOffset: 0, endOffset: file.content.length, totalSourceChars: file.content.length,
+    startLine: 1, endLine: lines.length, startColumn: 1, endColumn: lines.at(-1)!.length + 1,
+  };
+}
+
+/** Lossless bisection: semantic boundaries, then lines, then a safe code point. */
+export function splitPromptSourceFile(
+  file: FileContent,
+  functions: readonly { startLine: number; endLine: number }[] = [],
+): [PromptSourceFile, PromptSourceFile] | undefined {
+  if (file.content.length < 2) return undefined;
+  const identity = promptSourceRange(file);
+  const lineOffsets = new Map<number, number>();
+  let line = identity.startLine;
+  for (let index = 0; index < file.content.length; index++) {
+    if (file.content[index] === '\n') lineOffsets.set(++line, index + 1);
+  }
+  const middle = file.content.length / 2;
+  const interior = (offset: number) => offset > 0 && offset < file.content.length;
+  const nearest = (offsets: number[]) => offsets.filter(interior)
+    .sort((a, b) => Math.abs(a - middle) - Math.abs(b - middle) || a - b)[0];
+  const semantic = functions.flatMap((fn) => [lineOffsets.get(fn.startLine), lineOffsets.get(fn.endLine + 1)])
+    .filter((offset): offset is number => offset !== undefined && offset >= middle / 2 && offset <= middle * 1.5);
+  let split = nearest(semantic) ?? nearest([...lineOffsets.values()]) ?? Math.floor(middle);
+  // A surrogate pair is one code point; never corrupt UTF-8 on either side.
+  if (/[\uDC00-\uDFFF]/u.test(file.content[split]) && /[\uD800-\uDBFF]/u.test(file.content[split - 1])) {
+    split--;
+    if (split === 0) split = 2;
+  }
+  if (!interior(split)) return undefined;
+  const leftContent = file.content.slice(0, split);
+  const rightContent = file.content.slice(split);
+  const leftLines = leftContent.split('\n');
+  const middleLine = identity.startLine + leftLines.length - 1;
+  const middleColumn = leftLines.length > 1 ? leftLines.at(-1)!.length + 1 : identity.startColumn + split;
+  return [
+    { ...file, content: leftContent, chars: leftContent.length, promptSourceRange: {
+      ...identity, endOffset: identity.startOffset + split, endLine: middleLine, endColumn: middleColumn,
+    } },
+    { ...file, content: rightContent, chars: rightContent.length, promptSourceRange: {
+      ...identity, startOffset: identity.startOffset + split, startLine: middleLine, startColumn: middleColumn,
+    } },
+  ];
+}
+
 /**
  * Batch source files into groups that fit within MAX_CHARS_PER_BATCH.
  * Files are never split mid-content. Matches V1 batching logic exactly.
@@ -749,6 +815,15 @@ export function batchFilesSemantically(
  */
 export function formatBatchCode(batch: FileContent[], language: string): string {
   return batch
-    .map(f => `\n### ${f.path}\n\`\`\`${language}\n${f.content}\n\`\`\`\n`)
+    .map(f => {
+      const range = (f as PromptSourceFile).promptSourceRange;
+      if (!range) return `\n### ${f.path}\n\`\`\`${language}\n${f.content}\n\`\`\`\n`;
+      const numbered = f.content.split('\n').map((line, index) =>
+        `L${range.startLine + index}${index === 0 && range.startColumn !== 1 ? `:C${range.startColumn}` : ''} | ${line}`).join('\n');
+      return `\n### ${f.path}\nSource slice identity: ${JSON.stringify(range)}\n` +
+        'Cite original absolute L numbers, not excerpt-relative lines. Columns/offsets are UTF-16, end-exclusive. ' +
+        'This is partial source context, not a complete file or proof; never infer absence outside this range.\n' +
+        `\`\`\`${language}\n${numbered}\n\`\`\`\n`;
+    })
     .join('');
 }

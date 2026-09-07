@@ -30,9 +30,10 @@
  * presence: no manifest ⇒ caller falls back to its existing behavior.
  */
 
-import { readdir } from 'fs/promises';
+import { readdir, writeFile } from 'fs/promises';
 import { type Dirent } from 'fs';
 import { join, posix } from 'path';
+import { z } from 'zod';
 import {
   resolveScopeDeclaration,
   ScopeResolutionError,
@@ -60,6 +61,8 @@ export interface DiscoveredManifest {
   /** Absolute path to the manifest file. */
   manifestPath: string;
   entries: AcquisitionManifestEntry[];
+  /** A versioned producer manifest preserves exact source/evidence identities. */
+  corpus?: AcquiredCorpusManifest;
 }
 
 export interface ManifestScopeResult {
@@ -93,6 +96,55 @@ const MANIFEST_FILENAME = 'argus-acquisition.json';
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_BUILD_CONFIG_BYTES = 1024 * 1024;
 const MAX_CLOSURE_SOURCE_BYTES = 2 * 1024 * 1024;
+// Match the acquisition copy boundary; import-closure parsing has a smaller cap.
+const MAX_CORPUS_SOURCE_BYTES = 4 * 1024 * 1024;
+
+const literalCorpusPath = z.string().min(1).max(4096).refine((path) =>
+  !/[\\\p{Cc}*?{}[\]()!]/u.test(path) &&
+  path.split('/').every((part) => part.length > 0 && part !== '.' && part !== '..'),
+'must be a literal normalized corpus-relative path');
+const corpusFileIdentity = z.object({
+  path: literalCorpusPath,
+  sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+}).strict();
+const acquiredCorpusManifestSchema = z.object({
+  schemaVersion: z.literal(1),
+  kind: z.literal('immunefi-corpus'),
+  source: z.string().url().max(4096),
+  primaryFiles: z.array(corpusFileIdentity).min(1).max(10_000),
+  evidenceFiles: z.array(corpusFileIdentity).max(10_000),
+}).strict().superRefine((manifest, context) => {
+  const paths = [...manifest.primaryFiles, ...manifest.evidenceFiles].map((file) => file.path);
+  if (new Set(paths).size !== paths.length) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'corpus files must have unique, disjoint roles' });
+  }
+});
+type AcquiredCorpusManifest = z.infer<typeof acquiredCorpusManifestSchema>;
+
+/** Persist scope at the generated corpus root so it is consumable on re-audit. */
+export async function writeAcquiredCorpusManifest(
+  rootPath: string,
+  scope: { source: string; primaryFiles: string[]; evidenceFiles: string[] },
+): Promise<void> {
+  const identify = async (paths: string[]) => Promise.all([...paths].sort().map(async (path) => {
+    literalCorpusPath.parse(path);
+    const read = await readContainedTextFile(rootPath, path, { maxBytes: MAX_CORPUS_SOURCE_BYTES });
+    if (!read.ok) throw new ScopeResolutionError('Cannot seal acquired corpus source identity');
+    return { path, sha256: read.sha256 };
+  }));
+  const manifest = acquiredCorpusManifestSchema.parse({
+    schemaVersion: 1,
+    kind: 'immunefi-corpus',
+    source: scope.source,
+    primaryFiles: await identify(scope.primaryFiles),
+    evidenceFiles: await identify(scope.evidenceFiles),
+  });
+  const content = JSON.stringify(manifest, null, 2);
+  if (Buffer.byteLength(content, 'utf8') > MAX_MANIFEST_BYTES) {
+    throw new ScopeResolutionError('Acquired corpus manifest exceeds the bounded manifest limit');
+  }
+  await writeFile(join(rootPath, MANIFEST_FILENAME), content, { encoding: 'utf8', flag: 'wx' });
+}
 
 /** Directories we never recurse into when resolving the import closure. */
 const CLOSURE_SKIP_DIRS = new Set([
@@ -115,7 +167,7 @@ function isManifestEntry(value: unknown): value is AcquisitionManifestEntry {
  * fallback. Individual entries missing `entry` are dropped (tolerant of
  * extra/partial fields); entries pointing at stale or escaping paths are
  * skipped later during resolution. */
-function parseManifest(raw: string, manifestPath: string): AcquisitionManifestEntry[] {
+function parseManifest(raw: string, manifestPath: string): Pick<DiscoveredManifest, 'entries' | 'corpus'> {
   let data: unknown;
   try {
     data = JSON.parse(raw);
@@ -125,8 +177,15 @@ function parseManifest(raw: string, manifestPath: string): AcquisitionManifestEn
     );
   }
   if (!Array.isArray(data)) {
+    const corpus = acquiredCorpusManifestSchema.safeParse(data);
+    if (corpus.success) {
+      return {
+        entries: corpus.data.primaryFiles.map(({ path }) => ({ contract: '', address: '', entry: path })),
+        corpus: corpus.data,
+      };
+    }
     throw new ScopeResolutionError(
-      `Acquisition manifest ${manifestPath} is malformed: expected a JSON array of {contract, address, entry} entries`,
+      `Acquisition manifest ${manifestPath} is malformed: expected legacy entries or a valid versioned corpus identity`,
     );
   }
   const entries = data.filter(isManifestEntry).map((e) => ({
@@ -146,7 +205,7 @@ function parseManifest(raw: string, manifestPath: string): AcquisitionManifestEn
         : `Acquisition manifest ${manifestPath} is malformed: no entry has a usable \`entry\` path`,
     );
   }
-  return entries;
+  return { entries };
 }
 
 /**
@@ -172,14 +231,17 @@ export async function discoverManifests(rootPath: string): Promise<DiscoveredMan
         `Acquisition manifest ${manifestPath} exists but is not a safe bounded file: ${manifestRead.detail}`,
       );
     }
-    const entries = parseManifest(manifestRead.content, manifestPath);
+    const { entries, corpus } = parseManifest(manifestRead.content, manifestPath);
     if (entries.length > 0) {
-      found.push({ dirRel, manifestPath, entries });
+      found.push({ dirRel, manifestPath, entries, ...(corpus ? { corpus } : {}) });
     }
   };
 
   // Root-level manifest.
   await tryDir(rootPath, '');
+  // A generated corpus declares its complete role partition. Unrelated child
+  // manifests cannot expand that saved declaration on a later audit.
+  if (found[0]?.corpus) return found;
 
   // Immediate subdirectories.
   let entries: Dirent[] = [];
@@ -340,12 +402,15 @@ function safeTreeRelativePath(value: string): string | null {
 export async function resolveManifestScope(
   rootPath: string,
   excludedPaths: Set<string> = new Set(),
-  opts: { evidenceCap?: number } = {},
+  opts: { evidenceCap?: number; required?: boolean } = {},
 ): Promise<ManifestScopeResult> {
   const evidenceCap = opts.evidenceCap ?? DEFAULT_EVIDENCE_CAP;
   const manifests = await discoverManifests(rootPath);
 
   if (manifests.length === 0) {
+    if (opts.required) {
+      throw new ScopeResolutionError('Acquired targets require a valid acquisition manifest or explicit operator scope');
+    }
     return { found: false, manifests: [], contractCount: 0, primaryFiles: [], evidenceFiles: [], resolved: null };
   }
 
@@ -360,6 +425,15 @@ export async function resolveManifestScope(
   // manifest still contributes primary targets, but excluding/staling the
   // entire authoritative set fails closed.
   for (const manifest of manifests) {
+    if (manifest.corpus) {
+      const directory = manifest.dirRel ? join(rootPath, manifest.dirRel) : rootPath;
+      for (const file of [...manifest.corpus.primaryFiles, ...manifest.corpus.evidenceFiles]) {
+        const read = await readContainedTextFile(directory, file.path, { maxBytes: MAX_CORPUS_SOURCE_BYTES });
+        if (!read.ok || read.sha256 !== file.sha256) {
+          throw new ScopeResolutionError('Acquired corpus source identity is missing, unsafe, or stale');
+        }
+      }
+    }
     for (const entry of manifest.entries) {
       const entryTreeRel = safeTreeRelativePath(entry.entry);
       if (!entryTreeRel) {
@@ -377,7 +451,8 @@ export async function resolveManifestScope(
   }
 
   const declaration = {
-    source: manifests.map((manifest) => manifest.manifestPath).join(', '),
+    source: manifests.map((manifest) => manifest.corpus
+      ? `${manifest.manifestPath} (${manifest.corpus.source})` : manifest.manifestPath).join(', '),
     kind: 'acquisition-manifest' as const,
     platform: 'unknown' as const,
     includes: declaredEntries,
@@ -403,6 +478,16 @@ export async function resolveManifestScope(
     }
 
     if (validEntryTreeRel.length === 0) continue;
+
+    if (manifest.corpus) {
+      // Explicit evidence is part of the saved contract, not a request to infer
+      // a potentially broader import closure on a later run.
+      for (const file of manifest.corpus.evidenceFiles) {
+        const auditRel = toAuditRootRel(manifest.dirRel, file.path);
+        if (!primary.has(auditRel) && !excludedPaths.has(auditRel)) evidence.add(auditRel);
+      }
+      continue;
+    }
 
     // Remaining evidence budget shared across trees.
     const remaining = evidenceCap - evidence.size;
