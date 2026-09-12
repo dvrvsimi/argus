@@ -377,10 +377,10 @@ describe('evidence ledger: attempt recording per producer', () => {
     }
   });
 
-  it('maps deterministic failed-validation rejections to adjudicated-negative (deterministic-gate), not open candidates (M6)', () => {
+  it.each(['failed-validation', 'gate-rejected'] as const)('maps %s to eligibility failure, never a validity verdict', status => {
     const record = falsifierAttemptRecord(finding(), falsification({
       survived: false,
-      status: 'failed-validation',
+      status,
       proofLevel: 'none',
       attempts: [{
         method: 'invariant_check',
@@ -389,18 +389,34 @@ describe('evidence ledger: attempt recording per producer', () => {
         evidence: 'onlyOwner present at Vault.sol:2',
       }],
     }));
-    expect(record.result.disposition).toBe('adjudicated');
-    if (record.result.disposition === 'adjudicated') {
-      expect(record.result.artifact.polarity).toBe('negative');
-      expect(record.result.artifact.basis).toBe('deterministic-gate');
-    }
+    expect(record.result).toMatchObject({ disposition: 'inconclusive', code: 'eligibility-failed' });
 
     const f = finding();
     const derived = reduceFindingEvidence(f, [record]);
-    expect(derived.technical).toBe('disproved');
-    expect(derived.status).toBe('failed-validation');
-    expect(derived.verdictBasis).toBe('adjudicated-judgment');
+    expect(derived.technical).toBe('candidate');
+    expect(derived.status).toBe('gate-rejected');
+    expect(derived.verdictBasis).toBeUndefined();
     expect(derived.survived).toBe(false);
+  });
+
+  it('normalizes old negative gate ledger records without mutating them or manufacturing a conflict', () => {
+    const f = finding();
+    const binding = bindingForFinding(f);
+    const old: ProofAttemptRecord = {
+      id: 'legacy-gate', producer: 'falsifier', recordedAt: '2020-01-01T00:00:00.000Z',
+      outcomeStatus: 'failed-validation', proofLevel: 'static', result: {
+        disposition: 'adjudicated', binding, artifact: {
+          polarity: 'negative', basis: 'deterministic-gate', binding, rationale: 'legacy gate',
+        },
+      },
+    };
+    const before = JSON.stringify(old);
+    expect(reduceFindingEvidence(f, [old])).toMatchObject({ technical: 'candidate', status: 'gate-rejected', proofLevel: 'none' });
+    expect(reduceFindingEvidence(f, [old, provedRecord(f)])).toMatchObject({ technical: 'confirmed', proofLevel: 'executable' });
+    const proof = provedRecord(f);
+    proof.outcomeStatus = 'failed-validation';
+    expect(strongestVerifiedPositive([proof], f)).toBe(proof);
+    expect(JSON.stringify(old)).toBe(before);
   });
 
   it('records provider refusal and validator errors as inconclusive, never refuted', () => {

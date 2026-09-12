@@ -14,6 +14,7 @@ import { runCodexAppServer } from './codex-app-server.js';
 import { createCodexCredentialSource, hasCodexCredentialSignal } from './codex-auth.js';
 import { DEFAULT_CODEX_GATEWAY_LIMITS, nativeCodexUpstream } from './codex-gateway.js';
 import { resolveExecutable } from '../utils/subprocess.js';
+import { DEFAULT_PROVIDER_ATTEMPT_POLICY, ProviderAttemptDeadline } from './attempt-policy.js';
 
 type CodexFailureKind =
   | 'timeout'
@@ -62,9 +63,9 @@ export function codexTimeoutMsForCall(callName: string): number {
 
   const lower = callName.toLowerCase();
   if (lower.includes('_meta_') || lower.startsWith('falsify_') || lower.includes('valid')) {
-    return 15 * 60_000;
+    return DEFAULT_PROVIDER_ATTEMPT_POLICY.extendedTimeoutMs;
   }
-  return 10 * 60_000;
+  return DEFAULT_PROVIDER_ATTEMPT_POLICY.timeoutMs;
 }
 
 export function codexIdleTimeoutMsForCall(callName: string): number {
@@ -325,23 +326,25 @@ export class CodexProvider implements ModelProvider {
       throw codexFailure('capability_mismatch', 'Codex requires the preventive transport boundary and runner-owned dispatch admission', options.model);
     }
     const spanId = tracer && parentSpanId ? tracer.startSpan('agent_call', options.callName, parentSpanId) : undefined;
+    const timeoutMs = Math.min(options.attemptTimeoutMs ?? Infinity, codexTimeoutMsForCall(options.callName));
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw codexFailure('invalid_request', 'Codex brokered calls require a positive bounded timeout', options.model);
+    const deadline = new ProviderAttemptDeadline(timeoutMs, options.signal,
+      codexFailure('deadline_exceeded', 'Codex attempt exceeded its deadline', options.model));
     try {
-      await this.prepareConfiguration(options.model);
-      const runtime = await this.runtime!;
-      const timeoutMs = codexTimeoutMsForCall(options.callName);
-      if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw codexFailure('invalid_request', 'Codex brokered calls require a positive bounded timeout', options.model);
-      const credential = await this.credentialSource(runtime);
+      await deadline.run(() => this.prepareConfiguration(options.model));
+      const runtime = await deadline.run(() => this.runtime!);
+      const credential = await deadline.run(() => this.credentialSource(runtime));
       const tools = [...(options.tools ?? []), ...inspectionToolsForCall(options)];
       const names = new Set<string>();
       for (const tool of tools) {
         if (names.has(tool.name)) throw codexFailure('invalid_request', 'Duplicate Argus tool registration', options.model);
         names.add(tool.name);
       }
-      const result = await runCodexAppServer({ runtime, options, tools,
+      const result = await runCodexAppServer({ runtime, options: { ...options, signal: deadline.signal }, tools,
         upstream: nativeCodexUpstream(credential, DEFAULT_CODEX_GATEWAY_LIMITS.responseBytes, runtime.version.replace(/^codex-cli /, '')),
         redactionSecrets: Object.values(credential.headers).flatMap(value => [value, value.replace(/^Bearer /, '')]),
         marginalCostKnown: credential.surface === 'chatgpt',
-        timeoutMs });
+        timeoutMs: deadline.remainingMs(), idleTimeoutMs: codexIdleTimeoutMsForCall(options.callName) });
       result.diagnostics = { ...result.diagnostics, credentialSurface: credential.surface,
         costKnown: credential.surface === 'chatgpt', costBasis: credential.surface === 'chatgpt' ? 'subscription-marginal' : 'unknown' };
       if (spanId && tracer) tracer.endSpan(spanId, { ...providerCorrelationAttributes(options), provider: 'codex',
@@ -353,6 +356,8 @@ export class CodexProvider implements ModelProvider {
       if (spanId && tracer) tracer.endSpan(spanId, { ...providerCorrelationAttributes(options), provider: 'codex', failure_kind: failure.kind,
         providerDiagnostics: projectProviderDiagnostics(failure.diagnostics) });
       throw attachProviderFailure(error, failure);
+    } finally {
+      deadline.dispose();
     }
   }
   classifyError(err: unknown, model: string): ProviderFailure {

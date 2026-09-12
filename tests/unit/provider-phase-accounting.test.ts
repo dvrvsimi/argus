@@ -702,6 +702,14 @@ describe('providerExecution aggregation (roadmap §2.5)', () => {
     expect(summary.failed).toBe(1);
     expect(summary.retried).toBe(2); // calls 3 and 4 had >1 attempt
     expect(summary.fallbackSucceeded).toBe(1); // call 3 recovered on openai
+    expect(summary.logicalCalls[2].attempts.map((entry) => entry.decision)).toEqual([
+      { action: 'fallback-selected', cause: 'transport' },
+      { action: 'completed' },
+    ]);
+    expect(summary.logicalCalls[3].attempts.map((entry) => entry.decision)).toEqual([
+      { action: 'retry-same-provider', cause: 'rate_limit' },
+      { action: 'failed-terminal', cause: 'rate_limit' },
+    ]);
 
     expect(summary.failuresByKind).toEqual({
       policy_refusal: 2,

@@ -1,0 +1,28 @@
+# Origin pipeline readiness review
+
+- Task: offline readiness review for an Origin Protocol audit run.
+- Authorization: local defensive review; no provider dispatch, target execution, chain access, or external mutation.
+- Target allowlist:
+  - `test/vulnerable-repos/Origin/origin-dollar`
+  - `test/vulnerable-repos/Origin/arm-oeth`
+  - `test/vulnerable-repos/Origin/ousd-governance`
+- Hard exclusions: target `.git`, dependencies, vendored trees, build/cache/coverage outputs, docs and generated artifacts; all Argus runtime/report/manual-run/memory stores.
+- Scope identity after the concurrent profile/scope expansion and evidence update: `src/knowledge/scopes/origin-protocol.scope`, SHA-256 `a8341ac1420442775915147624a6f63a9b8e8966e006c44e9cb8efb562da5427`, 151 entries (142 primary Solidity files, 8 build descriptors, 1 referenced design document).
+- Profile identity: `src/knowledge/protocols/origin-protocol.json`, SHA-256 `b3be9a69f960125333e96534afe01bc946811e6ce7bf02f8f0b420a4c42eff70`, 35 specific checks.
+- Acquired commits:
+  - origin-dollar: `8b0cf08ab90dca90aef9fc1d302ac1c11496890d`
+  - arm-oeth: `098b387f2c53be8f6864e0d0bddfd72832e5ab8d`
+  - ousd-governance: `eff0d3d8221b5e1bbb3b6aacb5a1cfdd8626102a`
+- Scope preflight: exact-scope broker admitted all 151 declared paths (142 primary, 9 evidence); zero duplicate, escaping, symlink, or excluded entries.
+- Containment event: one implementation search included unrelated protocol-profile text because `src/knowledge` was broader than required. That output is excluded from evidence and the search path was stopped. Remaining searches are restricted to exact implementation/test files and `src/knowledge/protocols/origin-protocol.json`.
+- Implemented checks:
+  - acquisition-group roots require a non-empty exact authoritative scope; undeclared files remain inaccessible;
+  - sealed inventories consume snapshot-bound cursor pages and reject duplicates/non-progress/incomplete snapshots;
+  - checkout-relative protocol-profile paths canonicalize only against a unique scoped suffix; ambiguity fails closed;
+  - all 33 Origin specific-check bundles route with checkout-qualified batch paths;
+  - incomplete primary materialization becomes a persisted blocking coverage gap;
+  - Foundry/Hardhat/package descriptors are evidence-only recon inputs.
+  - cleanup non-settlement quarantines the audit-scoped provider lane, rejects queued/future acquisitions, retains the hung physical slot, and permits configured fallback only for replay-safe work.
+- Provider preflight: Codex offline conformance ready for `gpt-5.4-mini`, `gpt-5.5`, and `gpt-5.6-sol`; Kimi is not configured/available and must not be selected as fallback for this run.
+- Verification: exact real scope preflight returned 142 primary + 9 evidence = 151 inventory entries; focused readiness tests passed; typecheck and lint passed; final full offline suite passed 146 files / 2012 tests.
+- Remaining non-blocking limitations for this source-only Origin run: attempt ceilings remain provider/role inconsistent outside the Codex-only route; multi-turn transports retain only the latest attempt-level receipt; live program-policy acquisition failure is not yet a typed coverage gap. Target execution and compiler-backed slot graph remain intentionally disabled without a sealed execution manifest.

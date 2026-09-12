@@ -105,6 +105,8 @@ export interface ModelCallOptions {
   allowedTools?: string[];
   /** Max turns for the agent loop. Default: 1 (single response). */
   maxTurns?: number;
+  /** Runner-selected per-attempt role deadline; adapters may impose a smaller ceiling. */
+  attemptTimeoutMs?: number;
   /** Legacy tool root; explicit inspection authority takes precedence. */
   cwd?: string;
   /** Explicit authority takes precedence over legacy cwd-based file tools. */
@@ -120,6 +122,12 @@ export interface ModelCallOptions {
   effort?: EffortLevel;
   /** Progress callback for long-running operations. */
   onProgress?: (phase: string, progress: number, message?: string) => void;
+  /**
+   * Content-free liveness heartbeat. Adapters invoke this on transport bytes,
+   * stream events, and tool callbacks so orchestration can distinguish a
+   * stalled call from slow legitimate work. It must never carry payloads.
+   */
+  onActivity?: () => void;
   /** Strict structured output contract for providers that support JSON schemas. */
   outputSchema?: Record<string, unknown>;
 
@@ -352,9 +360,13 @@ export interface RouterConfig {
   /**
    * Runner-level retry budget per provider. Adapter-internal retry loops are
    * disabled so every physical attempt is visible here.
-   * The built-in default is 4; set 1 to disable same-provider retries.
+   * The built-in default is 2; set 1 to disable same-provider retries.
    */
   maxAttemptsPerProvider?: number;
+  /** Total recovery-route attempt budget for one logical call. Default: 1. */
+  maxFallbackAttempts?: number;
+  /** Audit-scoped coordinator wave parallelism for calls initially routed to each provider. */
+  maxConcurrentAttemptsByProvider?: Partial<Record<ConcreteProviderName, number>>;
   /** Initial delay before a same-provider transient retry. Default: 5 seconds. */
   retryBaseDelayMs?: number;
   /** Upper bound for exponential backoff / Retry-After delays. Default: 60 seconds. */

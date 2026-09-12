@@ -33,6 +33,7 @@ import {
 import type { Tracer } from '../trace/tracer.js';
 import type { ProtocolMatch } from '../context/protocol-context.js';
 import type { RepositoryAccessPolicy } from '../context/repository-access-policy.js';
+import type { ImmunefiProgramPolicy } from '../context/immunefi-program.js';
 import { isPolicyReadAllowed } from '../context/repository-access-policy.js';
 import type { CallGraph } from '../context/deterministic.js';
 import type { SandboxExecutionHarness } from '../verify/execution.js';
@@ -61,6 +62,8 @@ export interface FindingPartitions {
   needsPoc: FindingV2[];
   needsContext: FindingV2[];
   preDeploymentRegression: FindingV2[];
+  gateRejected: FindingV2[];
+  /** @deprecated Legacy bucket retained empty for wire compatibility. */
   failedValidation: FindingV2[];
   validatorError: FindingV2[];
   validatorParseError: FindingV2[];
@@ -75,6 +78,8 @@ export interface FindingPartitions {
   excludedNeedsPoc: FindingV2[];
   excludedNeedsContext: FindingV2[];
   excludedPreDeploymentRegression: FindingV2[];
+  excludedGateRejected: FindingV2[];
+  /** @deprecated Legacy bucket retained empty for wire compatibility. */
   excludedFailedValidation: FindingV2[];
   excludedValidatorError: FindingV2[];
   excludedValidatorParseError: FindingV2[];
@@ -103,7 +108,8 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const needsPoc = active('needs-poc');
   const needsContext = active('needs-context');
   const preDeploymentRegression = active('pre-deployment-regression');
-  const failedValidation = active('failed-validation');
+  const gateRejected = active('gate-rejected');
+  const failedValidation: FindingV2[] = [];
   const validatorError = active('validator-error');
   const validatorParseError = active('validator-parse-error');
   const validatorInconclusive = active('validator-inconclusive');
@@ -116,7 +122,8 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
   const excludedNeedsPoc = excluded('needs-poc');
   const excludedNeedsContext = excluded('needs-context');
   const excludedPreDeploymentRegression = excluded('pre-deployment-regression');
-  const excludedFailedValidation = excluded('failed-validation');
+  const excludedGateRejected = excluded('gate-rejected');
+  const excludedFailedValidation: FindingV2[] = [];
   const excludedValidatorError = excluded('validator-error');
   const excludedValidatorParseError = excluded('validator-parse-error');
   const excludedValidatorInconclusive = excluded('validator-inconclusive');
@@ -175,6 +182,7 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
     needsPoc,
     needsContext,
     preDeploymentRegression,
+    gateRejected,
     failedValidation,
     validatorError,
     validatorParseError,
@@ -187,6 +195,7 @@ export function partitionFindings(findings: FindingV2[]): FindingPartitions {
     excludedNeedsPoc,
     excludedNeedsContext,
     excludedPreDeploymentRegression,
+    excludedGateRejected,
     excludedFailedValidation,
     excludedValidatorError,
     excludedValidatorParseError,
@@ -217,6 +226,7 @@ export interface ExecutePostHuntInput {
   protocolMatch?: ProtocolMatch | null;
   surfaceContext: SurfaceContext;
   immunefiUrl?: string;
+  immunefiPolicy?: ImmunefiProgramPolicy;
   callGraph?: CallGraph;
   relationalGraph?: RelationalGraph;
   tracer: Tracer;
@@ -328,6 +338,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
     materializedProbeSet,
     surfaceContext: input.surfaceContext,
     immunefiUrl: input.immunefiUrl,
+    immunefiExclusions: input.immunefiPolicy?.exclusions,
     relationalGraph: input.relationalGraph,
     accessPolicy: input.accessPolicy,
     evidenceFiles: input.evidenceFiles,
@@ -355,7 +366,7 @@ export async function executePostHuntPhases(input: ExecutePostHuntInput): Promis
   }
 
   let partitions = partitionFindings(enrichedFindings);
-  input.logger(`[FALSIFY] ${partitions.confirmed.length} proof-confirmed, ${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.unassessed.length} unassessed (provider refusal/failure), ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
+  input.logger(`[FALSIFY] ${partitions.confirmed.length} proof-confirmed, ${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.gateRejected.length} gate-rejected, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.unassessed.length} unassessed (provider refusal/failure), ${partitions.disproved.length + partitions.excludedDisproved.length} disproved`);
   {
     const deployedButUnreviewed = (partitions.deploymentDeployed.length + partitions.deploymentBoth.length) - partitions.submittableNow.length;
     const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but not submission-ready]` : '';

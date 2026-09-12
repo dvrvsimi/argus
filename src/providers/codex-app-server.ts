@@ -44,13 +44,17 @@ export function codexAppServerArguments(baseUrl: string, options: ModelCallOptio
     ...Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`])];
 }
 
-export async function runCodexAppServer(input: {
+type CodexAppServerInput = {
   runtime: CodexRuntime; options: ModelCallOptions; tools: readonly ToolDefinition[];
   upstream: CodexUpstream; timeoutMs: number;
+  idleTimeoutMs?: number;
   evidenceBroker?: TargetInspectionBroker;
   redactionSecrets?: readonly string[];
   marginalCostKnown?: boolean;
-}): Promise<ModelCallResult> {
+};
+type CodexAttemptStage = 'worker-start' | 'qualification' | 'upstream' | 'tool-callback' | 'cleanup';
+
+export async function runCodexAppServer(input: CodexAppServerInput): Promise<ModelCallResult> {
   const { options, runtime } = input;
   const outputContract = options.outputSchema ? createCodexOutputSchemaContract(options.outputSchema) : undefined;
   if (options.resume || options.mcpServers && Object.keys(options.mcpServers).length) {
@@ -79,10 +83,17 @@ export async function runCodexAppServer(input: {
   let worker: CodexWorker | undefined;
   let rpc: CodexRpc | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let idleWatch: NodeJS.Timeout | undefined;
+  let lastLocalActivityMs = Date.now();
   let finalText = '';
   let threadId: string | undefined;
   let turnId: string | undefined;
   let turnComplete = false;
+  let codexStage: CodexAttemptStage = 'worker-start';
+  let failureStage: CodexAttemptStage | undefined;
+  let elapsedAtFailureMs: number | undefined;
+  let toolCallbackCount = 0;
+  let toolCallbackMs = 0;
   const earlyCompletions: Record<string, any>[] = [];
   const toolCalls: ToolCallRecord[] = [];
   let resolveTerminal!: () => void;
@@ -91,20 +102,22 @@ export async function runCodexAppServer(input: {
   // A startup failure may reject before turn/start; retain it without an unhandled rejection.
   void terminal.catch(() => {});
   const cancelled = () => {
-    const error = codexFailure('cancelled', 'Codex call cancelled', options.model);
+    const error = options.signal?.reason instanceof Error ? options.signal.reason : codexFailure('cancelled', 'Codex call cancelled', options.model);
     rejectTerminal(error); rpc?.fail(error); void worker?.close();
   };
   options.signal?.addEventListener('abort', cancelled, { once: true });
+  if (options.signal?.aborted) cancelled();
   try {
     worker = await launchCodexWorker({ runtime, gatewayPort: gateway.port, signal: options.signal,
       args: () => codexAppServerArguments(gateway.baseUrl, options),
       limits: { maxOutputBytes: 64 * 1024 * 1024, maxStderrBytes: 1024 * 1024, timeoutMs: input.timeoutMs } });
+    codexStage = 'qualification';
     rpc = new CodexRpc(worker.stdin, worker.stdout, MAX_PROTOCOL_MESSAGE_BYTES);
     const overflow = () => {
       const error = codexFailure('transport', 'Codex worker evidence output limit exceeded');
       rpc?.fail(error); rejectTerminal(error); void worker?.close();
     };
-    worker.stdout.on('data', (chunk: string | Buffer) => { if (!stdoutSink.write(chunk)) overflow(); });
+    worker.stdout.on('data', (chunk: string | Buffer) => { lastLocalActivityMs = Date.now(); if (!stdoutSink.write(chunk)) overflow(); });
     worker.stderr.on('data', (chunk: string | Buffer) => { if (!stderrSink.write(chunk)) overflow(); });
     worker.stderr.resume();
     rpc.onFailure = error => { if (!turnComplete) rejectTerminal(gateway.failure ?? error); };
@@ -115,9 +128,17 @@ export async function runCodexAppServer(input: {
         throw codexFailure('capability_mismatch', 'Native Codex operation denied by the Argus registry');
       }
       const args = record(params.arguments);
-      const result = await gateway.invokeTool(params.callId, params.tool, args);
-      toolCalls.push({ toolName: tools.get(params.tool)!.name, input: args });
-      return { contentItems: result.content.map(item => ({ type: 'inputText', text: item.text })), success: !result.isError };
+      const callbackStart = Date.now();
+      codexStage = 'tool-callback';
+      toolCallbackCount++;
+      try {
+        const result = await gateway.invokeTool(params.callId, params.tool, args);
+        toolCalls.push({ toolName: tools.get(params.tool)!.name, input: args });
+        return { contentItems: result.content.map(item => ({ type: 'inputText', text: item.text })), success: !result.isError };
+      } finally {
+        toolCallbackMs += Date.now() - callbackStart;
+        codexStage = 'upstream';
+      }
     };
     const completeTurn = (params: Record<string, any>) => {
       if (params.threadId !== threadId || params.turn?.id !== turnId) {
@@ -173,6 +194,21 @@ export async function runCodexAppServer(input: {
     turnId = turn.turn?.id;
     if (typeof turnId !== 'string') throw codexFailure('schema_contract', 'Codex omitted the admitted turn identity');
     for (const completion of earlyCompletions) completeTurn(completion);
+    codexStage = 'upstream';
+    // Stall watchdog: the absolute deadline alone lets a silently hung stream
+    // or tool callback burn the whole attempt budget and then hang cleanup.
+    // Activity means upstream bytes (gateway) or worker protocol traffic.
+    const idleMs = input.idleTimeoutMs ?? 0;
+    if (Number.isFinite(idleMs) && idleMs > 0) {
+      idleWatch = setInterval(() => {
+        const silentMs = Date.now() - Math.max(lastLocalActivityMs, gateway.lastActivityMs);
+        if (silentMs < idleMs || turnComplete) return;
+        const error = gateway.failure ?? codexFailure('deadline_exceeded',
+          `Codex upstream produced no stream or tool activity for ${Math.round(silentMs / 1000)}s`, options.model);
+        rpc?.fail(error); rejectTerminal(error); void worker?.close();
+      }, Math.min(30_000, Math.max(1_000, Math.floor(idleMs / 4))));
+      idleWatch.unref?.();
+    }
     await terminal;
     if (gateway.failure) throw gateway.failure;
     finalText = gateway.terminalText;
@@ -186,8 +222,13 @@ export async function runCodexAppServer(input: {
       diagnostics: { transport: 'brokered-app-server', nativeRepoInspection: false,
         runtimeSha256: runtime.executablePin.sha256, inferenceRequests: stats.inferenceRequests,
         catalogRequests: stats.catalogRequests, usageKnown: stats.usageKnown, costKnown: input.marginalCostKnown === true,
+        codex_stage: codexStage, tool_callback_count: toolCallbackCount, tool_callback_ms: toolCallbackMs,
+        continuation_count: Math.max(0, stats.inferenceRequests - 1),
+        transportReceipt: gateway.transportReceipt,
         transportEvidence: evidence } };
   } catch (error) {
+    failureStage = codexStage;
+    elapsedAtFailureMs = Date.now() - start;
     // Preserve committed tool effects for runner replay safety even when callbacks fail.
     const failure = gateway.failure ?? error;
     if (failure && typeof failure === 'object' && gateway.toolEffectsCommitted) {
@@ -195,18 +236,28 @@ export async function runCodexAppServer(input: {
     }
     failureToAnnotate = failure instanceof Error ? failure : codexFailure('transport', 'Codex transport failed');
   } finally {
+    codexStage = 'cleanup';
     if (timer) clearTimeout(timer);
+    if (idleWatch) clearInterval(idleWatch);
     options.signal?.removeEventListener('abort', cancelled);
-    await worker?.close();
-    await gateway.close();
-    for (const sink of [stdoutSink, stderrSink]) {
-      try { evidence.push(await sink.close()); } catch { evidenceCaptureFailed = true; }
+    // Worker and gateway own independent resources and tear down in parallel.
+    // This provider promise does not settle until both bounded owners report,
+    // so runner fallback cannot overlap an unfinished Codex attempt.
+    await Promise.allSettled([worker?.close(), gateway.close()]);
+    const sinkResults = await Promise.allSettled([stdoutSink.close(), stderrSink.close()]);
+    for (const result of sinkResults) {
+      if (result.status === 'fulfilled') evidence.push(result.value);
+      else evidenceCaptureFailed = true;
     }
     evidence.push(...gateway.evidence);
     if (failureToAnnotate) {
       const failure = classifyProviderError(failureToAnnotate, 'codex', options.model);
       attachProviderFailure(failureToAnnotate, { ...failure,
-        diagnostics: { ...failure.diagnostics, transportEvidence: evidence, ...(evidenceCaptureFailed ? { evidenceCaptureFailed: true } : {}) } });
+        diagnostics: { ...failure.diagnostics, codex_stage: failureStage, elapsed_at_failure_ms: elapsedAtFailureMs,
+          tool_callback_count: toolCallbackCount, tool_callback_ms: toolCallbackMs,
+          continuation_count: Math.max(0, gateway.stats.inferenceRequests - 1), transportEvidence: evidence,
+          transportReceipt: gateway.transportReceipt,
+          ...(evidenceCaptureFailed ? { evidenceCaptureFailed: true } : {}) } });
     }
   }
   if (failureToAnnotate) throw failureToAnnotate;

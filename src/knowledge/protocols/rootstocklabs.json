@@ -1,0 +1,2980 @@
+{
+  "id": "rootstocklabs",
+  "displayName": "RootstockLabs Smart Contracts",
+  "type": "Bitcoin-Rootstock liquidity bridge and ERC-20/ERC-677 token",
+  "immunefiSlug": "rootstocklabs",
+  "fingerprint": {
+    "deps": [
+      "@rsksmart/btc-transaction-solidity-helper",
+      "@openzeppelin/contracts"
+    ],
+    "dirs": [
+      "src",
+      "contracts"
+    ],
+    "symbols": [
+      "PegInContract",
+      "PegOutContract",
+      "CollateralManagementContract",
+      "RIFToken"
+    ],
+    "symbolGroups": [
+      [
+        "PegInContract",
+        "PegOutContract",
+        "CollateralManagementContract",
+        "FlyoverDiscovery",
+        "PauseRegistry"
+      ],
+      [
+        "BtcUtils",
+        "OpCodes",
+        "TxRawOutput",
+        "parseNullDataScript",
+        "validateP2SHAdress"
+      ],
+      [
+        "RIFToken",
+        "TokenManager",
+        "LockupAccount",
+        "AddressLinker",
+        "AddressHelper"
+      ],
+      [
+        "ERC677",
+        "IERC677",
+        "IERC677TransferReceiver",
+        "transferAndCall"
+      ]
+    ],
+    "testKeywordGroups": [
+      [
+        "PegInContract",
+        "RegisterPegIn",
+        "CallForUser",
+        "CollateralManagement"
+      ],
+      [
+        "PegOutContract",
+        "RefundPegOut",
+        "BtcTx",
+        "PauseRegistry"
+      ],
+      [
+        "RIFToken",
+        "Redeem",
+        "Bonus",
+        "LockupAccount"
+      ]
+    ]
+  },
+  "trustModel": "Flyover mediates users, liquidity providers, a Rootstock native Bridge precompile/interface, Bitcoin proof data, EIP-712 quotes, administrator and pauser roles, upgradeable proxies, and independently deployed linked libraries. The historical RIF Token adds an owner-selected one-time TokenManager, contributor signatures, redirect state, lockups, and an ERC-677 receiver callback. A candidate requires an unprivileged failure, a source-defined role escape, or a mismatch across quote, proof, accounting, lifecycle, library, or proxy identities; authorized administration within its declared bounds is not itself a defect.",
+  "programContext": {
+    "platform": "Immunefi",
+    "programUrl": "https://immunefi.com/bug-bounty/rootstocklabs/information/",
+    "acquiredAt": "2026-09-10",
+    "asset": {
+      "identifier": "rootstocklabs",
+      "assetType": "nine explicitly listed smart-contract deployments on Rootstock; exact asset selected by acquisition",
+      "eligibleForSubmission": "unknown",
+      "eligibleForBounty": "unknown",
+      "maxSeverity": "critical"
+    },
+    "attackerModel": [
+      "Unprivileged users and liquidity providers may compose public smart-contract entry points and adversarial quote, Bitcoin-transaction, proof, callback, timing, and value inputs in a controlled local reproduction.",
+      "Privileged operations matter only when an unprivileged path obtains the role, the role can exceed its source-defined authority, or proxy, library, registry, and implementation identities disagree."
+    ],
+    "validationBoundary": [
+      "Only the Immunefi smart-contract asset and impact lists determine eligibility; repository presence, a matching name, or a related node/server component does not expand scope.",
+      "The listed deployments are PegInContract 0x9270733402dc7c5730ea24268fc11039fd75e189, PegOutContract 0x9a0678742cfb567874eb4e99df2106bded78f5e4, CollateralManagementContract 0xbe4d93b3afd9921cac66704ffd3caf662886fb73, FlyoverDiscovery 0x9a48c6b18aa000d0bd35d55616bcc98ad3553e7a, PauseRegistry 0xb2c65bbf276cc5ccae73c0ab29b609a129080639, Quotes 0xAAFF2c6D3185ccd03d9781e689005c314b936AC1, BtcUtils 0xd8D956312222d8acaBB58569cc960a93b1aa2f7a, SignatureValidator 0xB0824559dF4a0872A61b228466bAd12E733f7dEC, and RIF Token 0x2aCc95758f8b5F583470bA265Eb685a8f45fC9D5.",
+      "The Flyover address manifest matches the eight listed Flyover addresses. Read-only Blockscout metadata identifies the five core addresses as EIP-1967 proxies and all nine primary verified sources match the pinned local source after deterministic normalization. Blockscout marks them verified and unchanged but not fully verified, so full dependency/build closure and runtime configuration remain unresolved.",
+      "Immunefi lists the deployed Quotes address while also excluding a Quotes.sol repository path. Treat Quotes as a required in-scope dependency for analysis, but keep bounty eligibility of a finding located solely in that library unresolved.",
+      "For the RIF Token asset, Immunefi accepts only Critical-severity vulnerabilities and requires a fork-test proof of concept. For the broader smart-contract category a PoC is required, and Critical/High eligibility follows primacy of impact.",
+      "Smart-contract impacts are: Critical—governance-result manipulation with direct changed effect, direct theft of user funds other than unclaimed yield, permanent fund freezing, or protocol insolvency; High—theft or permanent freezing of unclaimed yield/royalties, or temporary fund freezing; Medium—operation failure from missing token funds, block stuffing, griefing, gas theft, or unbounded gas; Low—failure to deliver promised returns without value loss.",
+      "Exclude candidates that require leaked credentials, ordinary privileged authority or operator misconfiguration, unsupported/self-inflicted use, basic economic/governance or Sybil assumptions, lack of liquidity, external oracle data without a code-level manipulation path, impractical transaction/capital/fee volume, known vulnerable libraries without a working PoC, or only theoretical/best-practice/test/config impact.",
+      "Proofs must use an unmodified local target or a separately authorized local fork. This profile authorizes no mainnet, public-testnet, node, oracle, HSM, server, website, API, or production interaction."
+    ],
+    "policySources": [
+      {
+        "kind": "program-policy",
+        "reference": "https://immunefi.com/bug-bounty/rootstocklabs/information/",
+        "priority": 1,
+        "appliesTo": "Program rules, proof requirements, and prohibited testing.",
+        "sha256": "29c3555839e96a34f1fc313a62f75ba2d33eb088f74be0ecbd29a754dc69ab80"
+      },
+      {
+        "kind": "asset-scope",
+        "reference": "https://immunefi.com/bug-bounty/rootstocklabs/scope/",
+        "priority": 2,
+        "appliesTo": "Exact smart-contract assets, impacts, and exclusions.",
+        "sha256": "f9b8cbda68fff148001a4c14116f306f3c3a270e9ba7dfc99a62ab38fef4d2c6"
+      },
+      {
+        "kind": "campaign-policy",
+        "reference": "https://immunefi.com/bug-bounty/rootstocklabs/resources/",
+        "priority": 3,
+        "appliesTo": "Official program resources.",
+        "sha256": "bfea560078cf0fdd5e4bcbe01c8ae3900c47047e221769006b2e7f5c2ec5f65f"
+      }
+    ],
+    "conflictRule": "Immunefi controls asset and impact eligibility; exact deployed code controls behavior. Source repositories, manifests, audits, and documentation provide evidence but cannot expand the asset list.",
+    "behaviorClaimPrecedence": "pinned-source"
+  },
+  "notABug": [],
+  "historicalExploitClasses": [
+    "Signed quote fields, chain IDs, verifying contracts, legacy encodings, and EIP-712 digests that identify different economic agreements.",
+    "Quote replay or split state across advance, bridge registration, refund, penalty, and completion paths.",
+    "RBTC held by the contract but omitted, duplicated, or assigned to the wrong LP, user, refund address, reward, or penalty balance.",
+    "Bitcoin transaction parsing, CompactSize, script classification, output indexing, endian, satoshi conversion, Merkle, or confirmation ambiguity.",
+    "Refund and slashing paths whose proof and timeliness premises disagree or can both settle the same quote.",
+    "Collateral registration, sufficiency, resignation, withdrawal delay, and provider-discovery state that disagree across contracts.",
+    "Central pause or proxy-upgrade configuration that leaves a value-changing sibling unpaused, uninitialized, or bound to a different registry.",
+    "External callback or payment failure that consumes one-time state, strands value, attributes unrelated inflow, or bypasses balance conservation.",
+    "RIF distribution, contributor redemption, redirect, and manager-disable transitions that unlock, duplicate, or permanently trap balances.",
+    "ERC-677 callback ordering or target behavior that diverges from ERC-20 transfer guarantees and receiver expectations.",
+    "Vesting installment, cliff, recovery, or beneficiary transitions that release more than the lockup balance once."
+  ],
+  "invariants": [
+    "A PegIn quote hash and EIP-712 digest bind every economic, identity, chain, contract, timing, Bitcoin-address, call, nonce, and fee field used to settle that quote.",
+    "A PegOut quote hash and EIP-712 digest bind every economic, identity, chain, contract, timing, confirmation, destination, refund, nonce, and fee field used to settle that quote.",
+    "Each quote advances through one coherent lifecycle and reaches a terminal state at most once across call, bridge registration, LP refund, user refund, and slashing paths.",
+    "PegIn contract value equals provider internal balances plus unsettled call/refund obligations; each successful call, bridge receipt, refund, and withdrawal changes those representations once.",
+    "PegOut contract value equals registered user deposits plus internal fallback balances; successful LP and user refund paths are mutually exclusive and transfer only the quote-bound amount.",
+    "A Bitcoin transaction accepted for PegOut pays the quote destination at output zero, commits the exact quote hash in the required output-one null-data script, pays sufficient value after explicit satoshi rounding, and satisfies the requested confirmations.",
+    "A derived PegIn deposit address commits the exact quote, refund address, LBC address, LP Bitcoin address, and active Powpeg redeem script for the selected network.",
+    "Collateral principal, slashed amount, punisher reward, retained penalties, and withdrawn collateral conserve received RBTC without crossing PegIn/PegOut ledgers.",
+    "A provider is operational only when its discovery record is enabled, its matching collateral category is sufficient, and it has not resigned.",
+    "Resignation immediately removes operational status and collateral becomes withdrawable exactly once only after the configured block delay.",
+    "All pausable Flyover value-entry paths consult the same initialized PauseRegistry; only its pauser role changes the shared pause state.",
+    "Each transparent proxy initializes exactly once, retains collision-free storage, and is upgraded only by its configured proxy administration authority.",
+    "BtcUtils rejects malformed or out-of-bounds transactions and scripts rather than interpreting bytes outside the committed transaction structure.",
+    "RIF Token total supply remains fixed and balances conserve that supply through distribution, redemption, redirection, transfer, allowance, bonus, and manager cleanup.",
+    "An initial contributor redeems at most once to a destination that was never an original or redeemed contributor, under the required contributor signature and redemption window.",
+    "The TokenManager receives its authority once, distributes and recovers each allocation once, and loses its special token authority only after required bonus and recovery lifecycle conditions.",
+    "A LockupAccount releases no more than its deposited token balance under its exact installment, cliff, beneficiary, and recovery schedule.",
+    "ERC-677 transferAndCall performs one ERC-20 transfer and one receiver callback atomically; callback failure reverts the transfer and the callback return value does not create a second settlement meaning."
+  ],
+  "entryPoints": [
+    "PegInContract.deposit",
+    "PegInContract.withdraw",
+    "PegInContract.callForUser",
+    "PegInContract.registerPegIn",
+    "PegInContract.validatePegInDepositAddress",
+    "PegInContract.hashPegInQuote",
+    "PegInContract.hashPegInQuoteEIP712",
+    "PegInContract.getQuoteStatus",
+    "PegOutContract.depositPegOut",
+    "PegOutContract.withdraw",
+    "PegOutContract.refundPegOut",
+    "PegOutContract.refundUserPegOut",
+    "PegOutContract.validatePegout",
+    "PegOutContract.hashPegOutQuote",
+    "PegOutContract.hashPegOutQuoteEIP712",
+    "PegOutContract.isQuoteCompleted",
+    "CollateralManagementContract.addPegInCollateral",
+    "CollateralManagementContract.addPegOutCollateral",
+    "CollateralManagementContract.addPegInCollateralTo",
+    "CollateralManagementContract.addPegOutCollateralTo",
+    "CollateralManagementContract.slashPegInCollateral",
+    "CollateralManagementContract.slashPegOutCollateral",
+    "CollateralManagementContract.resign",
+    "CollateralManagementContract.withdrawCollateral",
+    "CollateralManagementContract.withdrawRewards",
+    "FlyoverDiscovery.register",
+    "FlyoverDiscovery.setProviderStatus",
+    "FlyoverDiscovery.updateProvider",
+    "FlyoverDiscovery.getProviders",
+    "FlyoverDiscovery.getProvider",
+    "FlyoverDiscovery.isOperational",
+    "PauseRegistry.pause",
+    "PauseRegistry.unpause",
+    "PauseRegistry.pauseStatus",
+    "Quotes.checkAgreedAmount",
+    "Quotes.hashPegInQuoteEIP712",
+    "Quotes.hashPegOutQuoteEIP712",
+    "Quotes.encodeQuote",
+    "Quotes.encodePegOutQuote",
+    "SignatureValidator.verify",
+    "BtcUtils.getOutputs",
+    "BtcUtils.outputScriptToAddress",
+    "BtcUtils.parseNullDataScript",
+    "BtcUtils.hashBtcTx",
+    "BtcUtils.getBtcBlockTimestamp",
+    "BtcUtils.validateP2SHAdress",
+    "RIFToken.setAuthorizedManagerContract",
+    "RIFToken.closeTokenDistribution",
+    "RIFToken.disableManagerContract",
+    "RIFToken.redeemToSameAddress",
+    "RIFToken.redeem",
+    "RIFToken.contingentRedeem",
+    "RIFToken.transfer",
+    "RIFToken.transferFrom",
+    "RIFToken.transferAndCall",
+    "RIFToken.approve",
+    "TokenManager.distributeTokens",
+    "TokenManager.setShareholderAddress",
+    "TokenManager.recoverNoBeneficiaryShareholders",
+    "TokenManager.recoverUnusedFunds",
+    "TokenManager.payBonus",
+    "LockupAccount.setBeneficiary",
+    "LockupAccount.recover",
+    "LockupAccount.release",
+    "ERC677.transferAndCall"
+  ],
+  "aggressiveSearchAreas": [
+    {
+      "file": "src/PegInContract.sol",
+      "functions": [
+        "deposit",
+        "withdraw",
+        "callForUser",
+        "registerPegIn",
+        "_registerBridge",
+        "_registerCallDone",
+        "_registerCallNotDone"
+      ],
+      "vulnerabilities": [
+        "quote replay or state split",
+        "RBTC balance misattribution",
+        "callback/refund ordering",
+        "bridge error-code confusion"
+      ],
+      "searchPatterns": [
+        "_processedQuotes",
+        "_callRegistry",
+        "_balances"
+      ],
+      "surface": "flyover.pegin",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/PegInContract.sol",
+      "functions": [
+        "validatePegInDepositAddress",
+        "_validateRegisterParams",
+        "_hashPegInQuote",
+        "_hashPegInQuoteEIP712",
+        "_validatePegInQuote",
+        "_shouldPenalize"
+      ],
+      "vulnerabilities": [
+        "signature/domain mismatch",
+        "deposit-address derivation mismatch",
+        "timestamp or confirmation boundary",
+        "incorrect penalty premise"
+      ],
+      "searchPatterns": [
+        "chainId",
+        "lbcAddress",
+        "depositConfirmations",
+        "agreementTimestamp"
+      ],
+      "surface": "flyover.pegin-proof",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/PegOutContract.sol",
+      "functions": [
+        "depositPegOut",
+        "refundPegOut",
+        "refundUserPegOut",
+        "withdraw"
+      ],
+      "vulnerabilities": [
+        "double settlement",
+        "excess-value loss",
+        "expiry boundary disagreement",
+        "fallback-balance miscredit"
+      ],
+      "searchPatterns": [
+        "_pegOutQuotes",
+        "_pegOutRegistry",
+        "_balances"
+      ],
+      "surface": "flyover.pegout",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/PegOutContract.sol",
+      "functions": [
+        "_validatePegOutTransaction",
+        "_validateBtcTxConfirmations",
+        "_validateBtcTxDestination",
+        "_validateBtcTxAmount",
+        "_validateBtcTxNullData",
+        "_shouldPenalize"
+      ],
+      "vulnerabilities": [
+        "fixed-output confusion",
+        "satoshi rounding mismatch",
+        "confirmation/header ambiguity",
+        "quote-hash malleability"
+      ],
+      "searchPatterns": [
+        "_PAY_TO_ADDRESS_OUTPUT",
+        "_QUOTE_HASH_OUTPUT",
+        "_SAT_TO_WEI_CONVERSION"
+      ],
+      "surface": "flyover.pegout-proof",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/CollateralManagement.sol",
+      "functions": [
+        "addPegInCollateralTo",
+        "addPegOutCollateralTo",
+        "slashPegInCollateral",
+        "slashPegOutCollateral",
+        "resign",
+        "_withdrawCollateralTo",
+        "_withdrawRewardsTo",
+        "isCollateralSufficient"
+      ],
+      "vulnerabilities": [
+        "role bypass",
+        "principal/reward/penalty non-conservation",
+        "resignation-delay bypass",
+        "category confusion"
+      ],
+      "searchPatterns": [
+        "_pegInCollateral",
+        "_pegOutCollateral",
+        "_rewards",
+        "_penalties",
+        "_resignationBlockNum"
+      ],
+      "surface": "flyover.collateral",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/FlyoverDiscovery.sol",
+      "functions": [
+        "register",
+        "setProviderStatus",
+        "updateProvider",
+        "getProviders",
+        "isOperational",
+        "_addCollateral",
+        "_validateRegistration"
+      ],
+      "vulnerabilities": [
+        "provider identity aliasing",
+        "Both collateral split error",
+        "listing/collateral disagreement",
+        "metadata denial of service"
+      ],
+      "searchPatterns": [
+        "_providerIdByAddress",
+        "_liquidityProviders",
+        "lastProviderId"
+      ],
+      "surface": "flyover.discovery",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/PauseRegistry.sol",
+      "functions": [
+        "initialize",
+        "pause",
+        "unpause",
+        "pauseStatus"
+      ],
+      "vulnerabilities": [
+        "initializer takeover",
+        "pauser role escape",
+        "shared-state desynchronization"
+      ],
+      "searchPatterns": [
+        "PAUSER_ROLE",
+        "_PAUSE_REGISTRY_STORAGE"
+      ],
+      "surface": "flyover.pause",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/EmergencyPause/EmergencyPause.sol",
+      "functions": [
+        "whenNotPaused",
+        "__EmergencyPause_init",
+        "_setPauseRegistry",
+        "pauseStatus"
+      ],
+      "vulnerabilities": [
+        "uninitialized registry",
+        "registry substitution",
+        "pause bypass"
+      ],
+      "searchPatterns": [
+        "_EMERGENCY_PAUSE_STORAGE"
+      ],
+      "surface": "flyover.pause",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/libraries/Quotes.sol",
+      "functions": [
+        "checkAgreedAmount",
+        "hashPegInQuoteEIP712",
+        "hashPegOutQuoteEIP712",
+        "encodeQuote",
+        "encodePegOutQuote"
+      ],
+      "vulnerabilities": [
+        "omitted quote field",
+        "legacy/EIP-712 digest divergence",
+        "satoshi rounding boundary"
+      ],
+      "searchPatterns": [
+        "PEG_IN_QUOTE_TYPE_HASH",
+        "PEG_OUT_QUOTE_TYPE_HASH"
+      ],
+      "surface": "flyover.quotes",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "src/libraries/SignatureValidator.sol",
+      "functions": [
+        "verify"
+      ],
+      "vulnerabilities": [
+        "zero-signer acceptance",
+        "malleable or malformed signature",
+        "recover-error confusion"
+      ],
+      "searchPatterns": [
+        "tryRecover"
+      ],
+      "surface": "flyover.signature",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/BtcUtils.sol",
+      "functions": [
+        "getOutputs",
+        "extractRawOutput",
+        "outputScriptToAddress",
+        "parseNullDataScript",
+        "hashBtcTx",
+        "getBtcBlockTimestamp",
+        "validateP2SHAdress",
+        "parseCompactSizeInt"
+      ],
+      "vulnerabilities": [
+        "CompactSize overflow",
+        "out-of-bounds slice",
+        "script-type ambiguity",
+        "transaction-hash mismatch"
+      ],
+      "searchPatterns": [
+        "TxRawOutput",
+        "parseCompactSizeInt"
+      ],
+      "surface": "flyover.bitcoin-parser",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/RIF/RIFToken.sol",
+      "functions": [
+        "setAuthorizedManagerContract",
+        "closeTokenDistribution",
+        "disableManagerContract",
+        "redeemToSameAddress",
+        "redeem",
+        "contingentRedeem"
+      ],
+      "vulnerabilities": [
+        "manager lifecycle bypass",
+        "redemption replay",
+        "redirect aliasing",
+        "signature domain confusion"
+      ],
+      "searchPatterns": [
+        "isRedeemed",
+        "redirect",
+        "isOriginalOrRedeemedContributor",
+        "distributionTime"
+      ],
+      "surface": "rif.lifecycle",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/RIF/RIFToken.sol",
+      "functions": [
+        "transfer",
+        "transferFrom",
+        "transferAndCall",
+        "approve",
+        "increaseApproval",
+        "decreaseApproval",
+        "doTrackMinimums"
+      ],
+      "vulnerabilities": [
+        "distribution guard bypass",
+        "redirected-address lock",
+        "callback reentrancy or revert behavior",
+        "bonus-minimum drift"
+      ],
+      "searchPatterns": [
+        "minimumLeftFromSale",
+        "enableManagerContract"
+      ],
+      "surface": "rif.transfer",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/RIF/TokenManager.sol",
+      "functions": [
+        "distributeTokens",
+        "setShareholderAddress",
+        "recoverNoBeneficiaryShareholders",
+        "recoverUnusedFunds",
+        "payBonus"
+      ],
+      "vulnerabilities": [
+        "iterative index skip or duplication",
+        "shareholder allocation authorization",
+        "premature manager disable",
+        "bonus double payment"
+      ],
+      "searchPatterns": [
+        "distributedShareholders",
+        "distributedContributors",
+        "bonusContributorIndex",
+        "contributorRecoveryIndex"
+      ],
+      "surface": "rif.manager",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/RIF/LockupAccount.sol",
+      "functions": [
+        "setBeneficiary",
+        "recover",
+        "release",
+        "releasableAmount",
+        "vestedAmount"
+      ],
+      "vulnerabilities": [
+        "beneficiary race",
+        "cliff/installment rounding",
+        "double release",
+        "recovery boundary"
+      ],
+      "searchPatterns": [
+        "released",
+        "cliffEnd",
+        "end",
+        "recoveryTime"
+      ],
+      "surface": "rif.lockup",
+      "evidenceClass": "implementation"
+    },
+    {
+      "file": "contracts/ERC677.sol",
+      "functions": [
+        "transferAndCall"
+      ],
+      "vulnerabilities": [
+        "receiver callback atomicity",
+        "non-contract recipient behavior",
+        "return-value semantic mismatch"
+      ],
+      "searchPatterns": [
+        "tokenFallback"
+      ],
+      "surface": "rif.erc677-compatibility",
+      "evidenceClass": "implementation"
+    }
+  ],
+  "criticalFlows": [
+    {
+      "name": "PegIn quote to advance",
+      "path": "user/LP quote -> callForUser -> callback -> provider balance and call registry",
+      "check": "Bind the quote and caller, then reconcile success/failure, gas, value, processed state, and provider balance.",
+      "surface": "flyover.pegin",
+      "targetFiles": [
+        "src/PegInContract.sol",
+        "src/libraries/Quotes.sol"
+      ]
+    },
+    {
+      "name": "PegIn Bitcoin settlement",
+      "path": "Bitcoin proof -> native Bridge registration -> amount/error -> quote terminal state -> refund or LP credit",
+      "check": "Prove one bridge result drives one terminal quote transition and exactly one value attribution.",
+      "surface": "flyover.pegin-proof",
+      "targetFiles": [
+        "src/PegInContract.sol",
+        "src/interfaces/IBridge.sol",
+        "contracts/BtcUtils.sol"
+      ]
+    },
+    {
+      "name": "PegIn penalty decision",
+      "path": "quote timing and deposit height -> Bitcoin headers -> call registry -> collateral slash",
+      "check": "Confirm every penalty premise uses the same quote, deposit, confirmation height, and call timestamp.",
+      "surface": "flyover.penalty",
+      "targetFiles": [
+        "src/PegInContract.sol",
+        "src/CollateralManagement.sol",
+        "src/interfaces/IBridge.sol"
+      ]
+    },
+    {
+      "name": "PegOut user deposit",
+      "path": "signed quote -> depositPegOut -> quote registry -> excess change",
+      "check": "Reconcile required amount, expiry, signature, duplicate state, deposit timestamp, dust, and refund-address payment.",
+      "surface": "flyover.pegout",
+      "targetFiles": [
+        "src/PegOutContract.sol",
+        "src/libraries/Quotes.sol",
+        "src/libraries/SignatureValidator.sol"
+      ]
+    },
+    {
+      "name": "PegOut LP refund",
+      "path": "registered quote -> parsed Bitcoin outputs -> confirmation proof -> completion -> optional slash -> LP payment",
+      "check": "Require exact destination, value, quote commitment, confirmations, timing, one-time completion, and fallback balance.",
+      "surface": "flyover.pegout-proof",
+      "targetFiles": [
+        "src/PegOutContract.sol",
+        "contracts/BtcUtils.sol",
+        "src/interfaces/IBridge.sol",
+        "src/CollateralManagement.sol"
+      ]
+    },
+    {
+      "name": "PegOut user timeout",
+      "path": "registered quote -> dual time/block expiry -> completion -> collateral slash -> user refund",
+      "check": "Ensure the user path cannot race or overlap LP settlement and cannot refund before both expiry conditions.",
+      "surface": "flyover.pegout",
+      "targetFiles": [
+        "src/PegOutContract.sol",
+        "src/CollateralManagement.sol"
+      ]
+    },
+    {
+      "name": "Provider onboarding",
+      "path": "FlyoverDiscovery.register -> collateral category split -> collateral ledger -> operational listing",
+      "check": "Verify identity, uniqueness, category, minimum collateral, split rounding, role wiring, and listing state agree.",
+      "surface": "flyover.discovery",
+      "targetFiles": [
+        "src/FlyoverDiscovery.sol",
+        "src/CollateralManagement.sol",
+        "src/libraries/Flyover.sol"
+      ]
+    },
+    {
+      "name": "Provider exit",
+      "path": "resign -> operational removal -> block delay -> collateral withdrawal",
+      "check": "Verify exit removes both service categories immediately and principal is released once after the configured delay.",
+      "surface": "flyover.collateral",
+      "targetFiles": [
+        "src/CollateralManagement.sol",
+        "src/FlyoverDiscovery.sol"
+      ]
+    },
+    {
+      "name": "Shared emergency pause",
+      "path": "PauseRegistry role -> central state -> each Flyover value-entry modifier",
+      "check": "Trace the same registry identity through every proxy and identify value-changing paths intentionally left available.",
+      "surface": "flyover.pause",
+      "targetFiles": [
+        "src/PauseRegistry.sol",
+        "src/EmergencyPause/EmergencyPause.sol",
+        "src/PegInContract.sol",
+        "src/PegOutContract.sol",
+        "src/CollateralManagement.sol",
+        "src/FlyoverDiscovery.sol"
+      ]
+    },
+    {
+      "name": "Flyover proxy deployment",
+      "path": "implementation -> transparent proxy initializer -> proxy admin -> inter-contract roles",
+      "check": "Bind initializer arguments, storage, proxy/admin identity, shared registry, collateral roles, Bridge, and libraries.",
+      "surface": "flyover.upgrade",
+      "targetFiles": [
+        "script/deployment/DeployFlyover.s.sol",
+        "src/PegInContract.sol",
+        "src/PegOutContract.sol",
+        "src/CollateralManagement.sol",
+        "src/FlyoverDiscovery.sol",
+        "src/PauseRegistry.sol"
+      ]
+    },
+    {
+      "name": "RIF initial distribution",
+      "path": "fixed token supply -> one-time manager -> iterative allocations -> distribution close",
+      "check": "Account for total supply, every distribution index, the one-time manager authority, and transition to ordinary transfers.",
+      "surface": "rif.lifecycle",
+      "targetFiles": [
+        "contracts/RIF/RIFToken.sol",
+        "contracts/RIF/TokenManager.sol",
+        "contracts/RIF/LockupAccount.sol"
+      ]
+    },
+    {
+      "name": "RIF contributor redemption",
+      "path": "contributor signature -> destination parsing -> uniqueness state -> minimum migration -> balance redirect",
+      "check": "Require signer, chain message, address syntax, replay state, destination uniqueness, and full balance/minimum movement.",
+      "surface": "rif.redemption",
+      "targetFiles": [
+        "contracts/RIF/RIFToken.sol",
+        "contracts/RIF/AddressLinker.sol",
+        "contracts/util/AddressHelper.sol"
+      ]
+    },
+    {
+      "name": "RIF bonus and cleanup",
+      "path": "minimum retained balance -> staged bonus -> contributor recovery -> manager disable -> unused transfer",
+      "check": "Prove iterative indices, stages, redirect lookup, bonus amount, cleanup deadline, and one-way authority removal.",
+      "surface": "rif.manager",
+      "targetFiles": [
+        "contracts/RIF/RIFToken.sol",
+        "contracts/RIF/TokenManager.sol"
+      ]
+    },
+    {
+      "name": "ERC-677 receiver call",
+      "path": "ERC-20 transfer -> Transfer(data) event -> tokenFallback -> atomic completion",
+      "check": "Check callback target behavior, reentrancy interactions, revert propagation, and ignored callback return semantics.",
+      "surface": "rif.erc677",
+      "targetFiles": [
+        "contracts/RIF/RIFToken.sol",
+        "contracts/ERC677.sol",
+        "contracts/IERC677TransferReceiver.sol"
+      ]
+    }
+  ],
+  "specificChecks": [
+    {
+      "id": "rootstock-pegin-quote-binding",
+      "title": "PegIn quote field and domain binding",
+      "check": "Compare legacy encoding and EIP-712 hashing field-by-field; prove every settlement-relevant field is bound to chainId and this contract.",
+      "surface": "flyover.pegin-proof",
+      "targetFiles": [
+        "src/PegInContract.sol",
+        "src/libraries/Quotes.sol"
+      ],
+      "requiredEvidence": [
+        "exact field inventory",
+        "digest comparison",
+        "boundary values"
+      ],
+      "falsifiers": [
+        "all fields are committed once",
+        "domain separator binds chain and proxy address",
+        "legacy and typed hashes are used only in their intended roles"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pegin-lifecycle",
+      "title": "PegIn quote lifecycle exclusivity",
+      "check": "Enumerate UNPROCESSED, CALL_DONE, and PROCESSED transitions, including callback failure and Bridge refund/error branches.",
+      "surface": "flyover.pegin",
+      "targetFiles": [
+        "src/PegInContract.sol"
+      ],
+      "requiredEvidence": [
+        "state transition table",
+        "value ledger",
+        "external-call trace"
+      ],
+      "falsifiers": [
+        "every path reaches at most one terminal transition",
+        "reverts restore prior state",
+        "no path consumes or credits value twice"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "accounting-invariants",
+        "reentrancy",
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pegin-balance",
+      "title": "PegIn provider balance conservation",
+      "check": "Reconcile msg.value, quote.value, transferredAmount, fees, dust, user refunds, failed refunds, and LP withdrawals.",
+      "surface": "flyover.pegin",
+      "targetFiles": [
+        "src/PegInContract.sol",
+        "src/libraries/Quotes.sol"
+      ],
+      "requiredEvidence": [
+        "pre/post RBTC balance",
+        "internal balance delta",
+        "recipient settlement"
+      ],
+      "falsifiers": [
+        "contract balance covers internal liabilities",
+        "every successful payment decrements one liability",
+        "failed payments preserve a withdrawable credit"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "accounting-invariants",
+        "reentrancy",
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pegin-bridge-errors",
+      "title": "PegIn Bridge result and penalty classification",
+      "check": "Exercise all documented negative Bridge classes, positive rounded amounts, missing headers, and timing branches without conflating refund and failure.",
+      "surface": "flyover.pegin-proof",
+      "targetFiles": [
+        "src/PegInContract.sol",
+        "src/interfaces/IBridge.sol",
+        "contracts/BtcUtils.sol"
+      ],
+      "requiredEvidence": [
+        "Bridge return classification",
+        "quote status",
+        "penalty decision"
+      ],
+      "falsifiers": [
+        "each error class has one intended treatment",
+        "insufficient amount cannot trigger unsupported penalty",
+        "headers and heights bind the same deposit"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "access-control",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pegin-callback",
+      "title": "PegIn callback and refund ordering",
+      "check": "Trace callForUser and call-on-register callbacks with gas boundaries, success/failure, reverting recipients, and fallback balance credit.",
+      "surface": "flyover.pegin",
+      "targetFiles": [
+        "src/PegInContract.sol"
+      ],
+      "requiredEvidence": [
+        "gas ledger",
+        "call result",
+        "state/value ordering"
+      ],
+      "falsifiers": [
+        "gas guard covers retained overhead",
+        "nonReentrant spans callbacks",
+        "failed payments cannot erase value"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "reentrancy",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pegin-address",
+      "title": "PegIn deposit-address derivation",
+      "check": "Recompute the derivation and P2SH address for both network prefixes and exact active Powpeg script.",
+      "surface": "flyover.pegin-proof",
+      "targetFiles": [
+        "src/PegInContract.sol",
+        "src/interfaces/IBridge.sol",
+        "contracts/BtcUtils.sol",
+        "contracts/OpCodes.sol"
+      ],
+      "requiredEvidence": [
+        "quote digest",
+        "redeem script bytes",
+        "network address bytes"
+      ],
+      "falsifiers": [
+        "every input is committed in the expected order",
+        "wrong network or script fails",
+        "address comparison is exact"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "precision-boundaries",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pegout-deposit",
+      "title": "PegOut deposit amount, expiry, and change",
+      "check": "Test exact/over payment, dust boundaries, both time and block limits, duplicate hashes, and refund-address failure.",
+      "surface": "flyover.pegout",
+      "targetFiles": [
+        "src/PegOutContract.sol",
+        "src/libraries/Quotes.sol"
+      ],
+      "requiredEvidence": [
+        "required-value calculation",
+        "expiry truth table",
+        "change settlement"
+      ],
+      "falsifiers": [
+        "registered liability equals retained value",
+        "expired quotes always reject",
+        "change failure reverts registration"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "reentrancy",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pegout-proof",
+      "title": "PegOut Bitcoin transaction binding",
+      "check": "Challenge CompactSize, output counts/order, script forms, destination, satoshi rounding, OP_RETURN length/push byte, tx hash, and confirmation proof.",
+      "surface": "flyover.pegout-proof",
+      "targetFiles": [
+        "src/PegOutContract.sol",
+        "contracts/BtcUtils.sol",
+        "src/interfaces/IBridge.sol"
+      ],
+      "requiredEvidence": [
+        "raw transaction parser result",
+        "output/value commitments",
+        "confirmation result"
+      ],
+      "falsifiers": [
+        "malformed inputs reject before indexing",
+        "only exact output commitments pass",
+        "paid value meets one explicit rounding rule"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "precision-boundaries",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pegout-exclusivity",
+      "title": "PegOut settlement exclusivity",
+      "check": "Race LP refund, user timeout refund, validation calls, and repeated calls around timestamp and block boundaries.",
+      "surface": "flyover.pegout",
+      "targetFiles": [
+        "src/PegOutContract.sol"
+      ],
+      "requiredEvidence": [
+        "quote/completion transition table",
+        "recipient ledger",
+        "boundary schedule"
+      ],
+      "falsifiers": [
+        "one path deletes and completes atomically",
+        "the other path then rejects",
+        "view validation cannot alter lifecycle"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "accounting-invariants",
+        "reentrancy",
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pegout-penalty",
+      "title": "PegOut timeliness and slashing",
+      "check": "Bind deposit timestamp, transferTime, configured btcBlockTime, first-confirmation header, penaltyFee, collateral sufficiency, and punisher reward.",
+      "surface": "flyover.penalty",
+      "targetFiles": [
+        "src/PegOutContract.sol",
+        "src/CollateralManagement.sol",
+        "contracts/BtcUtils.sol"
+      ],
+      "requiredEvidence": [
+        "header timestamp",
+        "expected time",
+        "collateral/reward delta"
+      ],
+      "falsifiers": [
+        "penalty uses the proven transaction block",
+        "slash cannot exceed collateral",
+        "principal plus reward and retained penalties conserve value"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "access-control",
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-collateral-ledger",
+      "title": "Collateral category and value conservation",
+      "check": "Trace adds, slashes, rewards, penalties, resignations, and withdrawals independently for PegIn and PegOut categories.",
+      "surface": "flyover.collateral",
+      "targetFiles": [
+        "src/CollateralManagement.sol"
+      ],
+      "requiredEvidence": [
+        "role/caller map",
+        "per-provider ledger",
+        "contract balance"
+      ],
+      "falsifiers": [
+        "only wired roles add-to/slash",
+        "categories never cross unexpectedly",
+        "all received RBTC remains attributed"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "accounting-invariants",
+        "access-control",
+        "reentrancy",
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-provider-exit",
+      "title": "Provider operational and exit state",
+      "check": "Compare registration, sufficiency, discovery status, resignation, delay, top-up behavior, and withdrawal for PegIn, PegOut, and Both.",
+      "surface": "flyover.discovery",
+      "targetFiles": [
+        "src/CollateralManagement.sol",
+        "src/FlyoverDiscovery.sol"
+      ],
+      "requiredEvidence": [
+        "state matrix",
+        "block boundary",
+        "listing result"
+      ],
+      "falsifiers": [
+        "resigned providers are never operational",
+        "delay cannot underflow or bypass",
+        "withdrawal resets state once"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-discovery-registration",
+      "title": "Discovery registration identity and collateral split",
+      "check": "Test EOA identity, provider type bounds, duplicate records, data bounds, Both odd-value split, and downstream role checks.",
+      "surface": "flyover.discovery",
+      "targetFiles": [
+        "src/FlyoverDiscovery.sol",
+        "src/CollateralManagement.sol"
+      ],
+      "requiredEvidence": [
+        "identity checks",
+        "split arithmetic",
+        "role grants"
+      ],
+      "falsifiers": [
+        "each address owns one record",
+        "each category meets its minimum",
+        "only discovery can collateralize another address"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "precision-boundaries",
+        "access-control",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-pause-coverage",
+      "title": "Shared pause coverage",
+      "check": "Inventory every state-changing public Flyover function and establish which operations stop, which remain available for exit/refund, and why.",
+      "surface": "flyover.pause",
+      "targetFiles": [
+        "src/PauseRegistry.sol",
+        "src/EmergencyPause/EmergencyPause.sol",
+        "src/PegInContract.sol",
+        "src/PegOutContract.sol",
+        "src/CollateralManagement.sol",
+        "src/FlyoverDiscovery.sol"
+      ],
+      "requiredEvidence": [
+        "entry-point modifier inventory",
+        "registry identity",
+        "role graph"
+      ],
+      "falsifiers": [
+        "all intended value-entry paths share one registry",
+        "exit/refund availability is deliberate and safe",
+        "uninitialized or substituted registry is impossible"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "proxy-upgrade",
+        "access-control",
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-proxy-initialization",
+      "title": "Proxy initialization and role wiring",
+      "check": "Verify implementation constructors disable initialization, proxy initializers are atomic, namespaced storage is collision-free, and deployment grants only intended cross-contract roles.",
+      "surface": "flyover.upgrade",
+      "targetFiles": [
+        "script/deployment/DeployFlyover.s.sol",
+        "src/PegInContract.sol",
+        "src/PegOutContract.sol",
+        "src/CollateralManagement.sol",
+        "src/FlyoverDiscovery.sol",
+        "src/PauseRegistry.sol",
+        "src/EmergencyPause/EmergencyPause.sol"
+      ],
+      "requiredEvidence": [
+        "proxy/implementation identity",
+        "initializer arguments",
+        "storage and role map"
+      ],
+      "falsifiers": [
+        "every proxy initializes once",
+        "implementation cannot be seized",
+        "role and registry references use proxy addresses"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "proxy-upgrade",
+        "access-control",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-quotes-library",
+      "title": "Quotes library semantic parity",
+      "check": "Compare encoded field order, EIP-712 type hashes, amount rounding, and every call site in PegIn, PegOut, and collateral slashing.",
+      "surface": "flyover.quotes",
+      "targetFiles": [
+        "src/libraries/Quotes.sol",
+        "src/PegInContract.sol",
+        "src/PegOutContract.sol",
+        "src/CollateralManagement.sol"
+      ],
+      "requiredEvidence": [
+        "field/order matrix",
+        "hash vectors",
+        "call-site semantics"
+      ],
+      "falsifiers": [
+        "no field is omitted or aliased",
+        "rounding cannot approve underpayment outside the stated unit",
+        "callers use the same quote version"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-signature-validation",
+      "title": "Signature canonicality and signer binding",
+      "check": "Test zero signer, malformed length, high-s, invalid v, recover errors, and correct-but-wrong-domain signatures.",
+      "surface": "flyover.signature",
+      "targetFiles": [
+        "src/libraries/SignatureValidator.sol",
+        "src/PegInContract.sol",
+        "src/PegOutContract.sol"
+      ],
+      "requiredEvidence": [
+        "signature vectors",
+        "recover classification",
+        "domain digest"
+      ],
+      "falsifiers": [
+        "only canonical signature of quote LP passes",
+        "all recovery errors reject",
+        "chain/contract replay fails"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-btc-parser",
+      "title": "Bitcoin parser bounds and canonical interpretation",
+      "check": "Fuzz transaction length, CompactSize prefixes, input/output counts, scripts, endianness, overflow, and trailing/truncated bytes with deterministic oracles.",
+      "surface": "flyover.bitcoin-parser",
+      "targetFiles": [
+        "contracts/BtcUtils.sol",
+        "contracts/OpCodes.sol"
+      ],
+      "requiredEvidence": [
+        "parser oracle",
+        "bounds trace",
+        "round-trip/hash vectors"
+      ],
+      "falsifiers": [
+        "all malformed lengths reject",
+        "all accepted bytes have one interpretation",
+        "hash and numeric conversion match Bitcoin conventions"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "precision-boundaries",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-rif-supply-lifecycle",
+      "title": "RIF supply and manager lifecycle",
+      "check": "Reconcile the fixed supply through one-time manager authorization, iterative distribution, distribution close, ordinary transfer enablement, cleanup, and disable.",
+      "surface": "rif.lifecycle",
+      "targetFiles": [
+        "contracts/RIF/RIFToken.sol",
+        "contracts/RIF/TokenManager.sol"
+      ],
+      "requiredEvidence": [
+        "supply ledger",
+        "authority state machine",
+        "iteration coverage"
+      ],
+      "falsifiers": [
+        "all balances sum to fixed supply",
+        "manager is assigned once and disabled one way",
+        "each allocation index advances once"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "accounting-invariants",
+        "token-behavior",
+        "access-control",
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-rif-redemption",
+      "title": "RIF redemption and redirect uniqueness",
+      "check": "Test same-address, linked-address, and contingent redemption across signature chains, malformed addresses, reused destinations, repeat calls, and deadline boundaries.",
+      "surface": "rif.redemption",
+      "targetFiles": [
+        "contracts/RIF/RIFToken.sol",
+        "contracts/RIF/AddressLinker.sol",
+        "contracts/util/AddressHelper.sol"
+      ],
+      "requiredEvidence": [
+        "signature/address vectors",
+        "redemption state matrix",
+        "balance/minimum ledger"
+      ],
+      "falsifiers": [
+        "only contributor authorization passes",
+        "source and destination cannot be redeemed twice",
+        "full balance and minimum move together"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "precision-boundaries",
+        "token-behavior",
+        "reentrancy",
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-rif-transfer",
+      "title": "RIF transfer restrictions and bonus minima",
+      "check": "Test transfer, transferFrom, approvals, redirected recipients, initial contributors, minimum tracking, and manager-enabled/disabled behavior.",
+      "surface": "rif.transfer",
+      "targetFiles": [
+        "contracts/RIF/RIFToken.sol"
+      ],
+      "requiredEvidence": [
+        "caller/from restriction matrix",
+        "allowance delta",
+        "minimum balance delta"
+      ],
+      "falsifiers": [
+        "all value-moving and approval paths enforce lifecycle restrictions",
+        "redirected targets reject consistently",
+        "minimum never exceeds live balance"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "token-behavior",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-rif-manager",
+      "title": "RIF allocation, bonus, and recovery loops",
+      "check": "Challenge gas-bounded loop resumability, shareholder matching, beneficiary recovery, bonus stages, contributor recovery, and cleanup ordering.",
+      "surface": "rif.manager",
+      "targetFiles": [
+        "contracts/RIF/TokenManager.sol",
+        "contracts/RIF/LockupAccount.sol",
+        "contracts/RIF/RIFToken.sol"
+      ],
+      "requiredEvidence": [
+        "index transition trace",
+        "allocation identity",
+        "token delta"
+      ],
+      "falsifiers": [
+        "resume cannot skip or repeat records",
+        "only owner assigns shareholders",
+        "cleanup cannot precede all required stages"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "accounting-invariants",
+        "access-control",
+        "reentrancy",
+        "slot-graph",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-rif-lockup",
+      "title": "RIF lockup release arithmetic",
+      "check": "Test zero/nonzero initial installments, cliff edges, final edge, integer dust, repeated releases, late beneficiary assignment, and recovery.",
+      "surface": "rif.lockup",
+      "targetFiles": [
+        "contracts/RIF/LockupAccount.sol"
+      ],
+      "requiredEvidence": [
+        "schedule oracle",
+        "released/current balance",
+        "beneficiary state"
+      ],
+      "falsifiers": [
+        "cumulative release never exceeds total balance",
+        "final release includes division dust",
+        "beneficiary and recovery transitions are exclusive"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "accounting-invariants",
+        "precision-boundaries",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-erc677-callback",
+      "title": "ERC-677 callback atomicity",
+      "check": "Trace transferAndCall against EOAs and receivers that return true/false, revert, reenter token methods, or consume unusual gas.",
+      "surface": "rif.erc677",
+      "targetFiles": [
+        "contracts/RIF/RIFToken.sol",
+        "contracts/ERC677.sol",
+        "contracts/IERC677TransferReceiver.sol"
+      ],
+      "requiredEvidence": [
+        "token balance/allowance delta",
+        "callback trace",
+        "revert propagation"
+      ],
+      "falsifiers": [
+        "exactly one transfer and callback occur",
+        "callback revert restores transfer",
+        "ignored boolean return matches the documented contract behavior"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "token-behavior",
+        "reentrancy",
+        "chain-hunter",
+        "adversarial"
+      ]
+    },
+    {
+      "id": "rootstock-source-binding",
+      "title": "Deployed asset and source binding",
+      "check": "Before promoting any candidate, bind its address to exact proxy, implementation, linked-library, package, and source identities; preserve the Quotes conflict separately.",
+      "surface": "scope.binding",
+      "targetFiles": [
+        "src/PegInContract.sol",
+        "src/PegOutContract.sol",
+        "src/CollateralManagement.sol",
+        "src/FlyoverDiscovery.sol",
+        "src/PauseRegistry.sol",
+        "src/libraries/Quotes.sol",
+        "src/libraries/SignatureValidator.sol",
+        "contracts/BtcUtils.sol",
+        "contracts/RIF/RIFToken.sol"
+      ],
+      "requiredEvidence": [
+        "Immunefi asset record",
+        "address manifest",
+        "verified implementation/library evidence"
+      ],
+      "falsifiers": [
+        "exact code identity is established locally",
+        "the affected address is explicitly listed",
+        "no excluded legacy path or testing-only compatibility source is substituted"
+      ],
+      "evidenceClass": "implementation",
+      "hunters": [
+        "proxy-upgrade",
+        "access-control",
+        "chain-hunter",
+        "adversarial"
+      ]
+    }
+  ],
+  "criticalBugPatterns": [
+    {
+      "pattern": "Quote digest disagreement",
+      "whyCritical": "A signature can authorize different value, destination, timing, proof, or fee semantics across components.",
+      "attackerGoal": "Reuse a valid LP signature for terms the LP did not authorize.",
+      "mustTrace": [
+        "quote encoders",
+        "EIP-712 domain",
+        "all quote consumers"
+      ],
+      "invariantsToBreak": [
+        "quote identity",
+        "one-time settlement"
+      ],
+      "skepticalChecks": [
+        "field-by-field hash vectors",
+        "chain and proxy address replay"
+      ]
+    },
+    {
+      "pattern": "Cross-chain proof/parser ambiguity",
+      "whyCritical": "A malformed or differently interpreted Bitcoin transaction or header can release RBTC or avoid a penalty without the agreed BTC payment.",
+      "attackerGoal": "Make one byte sequence satisfy inconsistent payment or confirmation interpretations.",
+      "mustTrace": [
+        "BtcUtils parser",
+        "Bridge confirmation interface",
+        "PegOut validators"
+      ],
+      "invariantsToBreak": [
+        "exact Bitcoin payment binding"
+      ],
+      "skepticalChecks": [
+        "independent Bitcoin parser oracle",
+        "bounds and canonical encodings"
+      ]
+    },
+    {
+      "pattern": "Quote lifecycle double settlement",
+      "whyCritical": "The same user deposit or Bridge receipt could fund both LP and user/refund outcomes.",
+      "attackerGoal": "Reach two value-releasing terminal paths for one quote.",
+      "mustTrace": [
+        "processed/completed maps",
+        "external calls",
+        "delete ordering"
+      ],
+      "invariantsToBreak": [
+        "single terminal settlement"
+      ],
+      "skepticalChecks": [
+        "race schedule",
+        "revert rollback",
+        "reentrant callback"
+      ]
+    },
+    {
+      "pattern": "Collateral/accounting desynchronization",
+      "whyCritical": "Operational service or refunds may be allowed without sufficient slashable collateral, or principal can be credited twice.",
+      "attackerGoal": "Provide service or exit while external components observe stale/sufficient collateral.",
+      "mustTrace": [
+        "discovery record",
+        "category ledgers",
+        "resignation state",
+        "role wiring"
+      ],
+      "invariantsToBreak": [
+        "provider operational definition",
+        "collateral conservation"
+      ],
+      "skepticalChecks": [
+        "Both category split",
+        "slash then resign",
+        "threshold changes"
+      ]
+    },
+    {
+      "pattern": "Upgradeable identity or initializer drift",
+      "whyCritical": "A proxy can execute unexpected implementation logic, share the wrong pause registry, or expose initialization authority.",
+      "attackerGoal": "Gain administration or route funds through a mismatched implementation/library.",
+      "mustTrace": [
+        "proxy slots",
+        "initializer",
+        "role graph",
+        "linked libraries"
+      ],
+      "invariantsToBreak": [
+        "single initialization",
+        "source identity"
+      ],
+      "skepticalChecks": [
+        "implementation lock",
+        "storage layout",
+        "manifest versus deployment"
+      ]
+    },
+    {
+      "pattern": "Callback/payment liability loss",
+      "whyCritical": "Low-level calls can transfer control before a liability is finalized or strand funds after state is consumed.",
+      "attackerGoal": "Reenter a sibling path or force failed payment to erase/duplicate a claim.",
+      "mustTrace": [
+        "pre/post state",
+        "fallback balance",
+        "nonReentrant coverage"
+      ],
+      "invariantsToBreak": [
+        "RBTC/token conservation"
+      ],
+      "skepticalChecks": [
+        "receiver revert",
+        "reentry",
+        "gas exhaustion"
+      ]
+    },
+    {
+      "pattern": "RIF redemption identity reuse",
+      "whyCritical": "Distribution-era signatures and redirect state control full contributor balances and bonus entitlement.",
+      "attackerGoal": "Redeem one contribution twice or redirect another contributor balance.",
+      "mustTrace": [
+        "signature message",
+        "address parser",
+        "redeemed/original maps",
+        "balance movement"
+      ],
+      "invariantsToBreak": [
+        "unique redemption",
+        "fixed supply"
+      ],
+      "skepticalChecks": [
+        "chain message variant",
+        "destination reuse",
+        "deadline edge"
+      ]
+    },
+    {
+      "pattern": "Gas-bounded iteration skips state",
+      "whyCritical": "Distribution, bonus, and recovery loops must resume without omission or duplicate payment.",
+      "attackerGoal": "Manipulate partial progress so one allocation is paid twice, skipped, or cleaned up early.",
+      "mustTrace": [
+        "indices",
+        "loop condition",
+        "external calls",
+        "stage changes"
+      ],
+      "invariantsToBreak": [
+        "one-time allocation"
+      ],
+      "skepticalChecks": [
+        "minimum gas boundaries",
+        "revert rollback",
+        "last-item transitions"
+      ]
+    }
+  ],
+  "priorAuditCorpus": {
+    "status": "partial",
+    "asOf": "2026-09-11",
+    "limitation": "One direct public smart-contract audit was found: Coinspect reviewed the historical RIF Token distribution architecture in 2018 and reported seven fixed findings. Public RIFToken.sol and AddressHelper.sol hashes match report evidence; TokenManager.sol differs, and the private rc3 Git object is unavailable. No direct public audit of the current Flyover source was found. Related client, middleware, and native-platform assessments were excluded because they do not establish Solidity or Flyover coverage. Repository advisory absence is not proof that private audits or undisclosed issues do not exist.",
+    "sourcesChecked": [
+      {
+        "reference": "https://rif.technology/static/fb440d6f995c30199c85a82c2ef692e3/RIF2018v2006.pdf",
+        "result": "Direct historical RIF Token report acquired, hash-indexed, extracted locally, and mapped finding-by-finding to the public source."
+      },
+      {
+        "reference": "https://github.com/riflabs/RIF-Token/tree/8c4a514de6a36e81b5f4cf120ae3df78a01c9d51",
+        "result": "Official public historical source acquired; two audited file hashes match report evidence, TokenManager does not, and the report rc3 object is absent."
+      },
+      {
+        "reference": "https://github.com/rsksmart/liquidity-bridge-contract/tree/bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+        "result": "Current Flyover source and address manifest acquired; repository contains no direct public audit artifact and GitHub reports no published security advisory."
+      }
+    ],
+    "directReportCount": 1,
+    "directFindingCount": 7,
+    "localIndex": "test/vulnerable-repos/RootstockLabs/profile-research/audit-corpus/INDEX.json"
+  },
+  "knownIssueClaims": [
+    {
+      "id": "rootstock-rif-001-transfer-restrictions",
+      "title": "RIF-001: distribution-era transfer restrictions were incomplete",
+      "claim": "The first audit found token operations could bypass intended contributor restrictions. The fixed RIFToken applies distribution and address-usability guards to transfer, transferFrom, approve, increaseApproval, and decreaseApproval.",
+      "status": "fixed",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://rif.technology/static/fb440d6f995c30199c85a82c2ef692e3/RIF2018v2006.pdf",
+        "additionalReferences": [
+          "profile-research/audit-corpus/extracted/rif-token-coinspect-2018.txt"
+        ],
+        "date": "2018-10",
+        "pinnedRevision": "6194d7edca0abbcb5275350da7b225edd18b7573",
+        "pdfSha256": "acef025c441dac163b2d849e6ba82f3673b177f39d2e3886ec95f1b9167d4797",
+        "extractedTextSha256": "e8b5fe3f462140139866cfb1c730d0bfd730eb270fbd9fe01b20c99be7ed85ef",
+        "publicRepositoryRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.transfer"
+      ],
+      "auditTreatment": "Retain as a complete entry-point matrix regression; the historical fix does not suppress a candidate in an omitted or semantically different value/allowance path.",
+      "regressionChecks": [
+        "All balance and allowance entry points enforce the applicable distribution/redemption state",
+        "Redirected and unredeemed contributor addresses cannot bypass the same restriction"
+      ],
+      "applicability": "Historical distribution/redemption lifecycle; RIFToken.sol is an exact report-evidence hash match.",
+      "fixedIn": "6194d7edca0abbcb5275350da7b225edd18b7573"
+    },
+    {
+      "id": "rootstock-rif-002-shareholder-authorization",
+      "title": "RIF-002: shareholder beneficiary assignment lacked authorization",
+      "claim": "The audit found an external caller could assign a shareholder vesting beneficiary. The public TokenManager setShareholderAddress path is owner-only and also checks distribution and wallet state.",
+      "status": "fixed",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://rif.technology/static/fb440d6f995c30199c85a82c2ef692e3/RIF2018v2006.pdf",
+        "additionalReferences": [
+          "profile-research/audit-corpus/extracted/rif-token-coinspect-2018.txt"
+        ],
+        "date": "2018-10",
+        "pinnedRevision": "6194d7edca0abbcb5275350da7b225edd18b7573",
+        "pdfSha256": "acef025c441dac163b2d849e6ba82f3673b177f39d2e3886ec95f1b9167d4797",
+        "extractedTextSha256": "e8b5fe3f462140139866cfb1c730d0bfd730eb270fbd9fe01b20c99be7ed85ef",
+        "publicRepositoryRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.manager",
+        "rif.lockup"
+      ],
+      "auditTreatment": "Retain as a role and allocation-identity regression. TokenManager differs from the report-evidence hash, so the fix is supported by current source inspection rather than exact audit-file equality.",
+      "regressionChecks": [
+        "Only the owner can bind an unassigned shareholder lockup",
+        "The selected allocation and beneficiary remain unique and eligible"
+      ],
+      "applicability": "TokenManager public source differs from the private rc3 file hash; deployed TokenManager identity is not established.",
+      "fixedIn": "6194d7edca0abbcb5275350da7b225edd18b7573"
+    },
+    {
+      "id": "rootstock-rif-003-manager-lockout",
+      "title": "RIF-003: early manager disable could lock lifecycle funds",
+      "claim": "The audit identified premature manager disablement. The fixed token restricts disableManagerContract to its authorized manager, while the public manager cleanup gates disablement on distribution, bonus, deadline, and recovery progress.",
+      "status": "fixed",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://rif.technology/static/fb440d6f995c30199c85a82c2ef692e3/RIF2018v2006.pdf",
+        "additionalReferences": [
+          "profile-research/audit-corpus/extracted/rif-token-coinspect-2018.txt"
+        ],
+        "date": "2018-10",
+        "pinnedRevision": "6194d7edca0abbcb5275350da7b225edd18b7573",
+        "pdfSha256": "acef025c441dac163b2d849e6ba82f3673b177f39d2e3886ec95f1b9167d4797",
+        "extractedTextSha256": "e8b5fe3f462140139866cfb1c730d0bfd730eb270fbd9fe01b20c99be7ed85ef",
+        "publicRepositoryRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.lifecycle",
+        "rif.manager"
+      ],
+      "auditTreatment": "Retain as a one-way lifecycle regression; prove no other call or partial loop can remove authority while obligations remain.",
+      "regressionChecks": [
+        "Only the authorized manager disables the relationship",
+        "Cleanup cannot disable before all required stages and recoveries"
+      ],
+      "applicability": "Distribution cleanup only; RIFToken hash matches report evidence but TokenManager hash does not.",
+      "fixedIn": "6194d7edca0abbcb5275350da7b225edd18b7573"
+    },
+    {
+      "id": "rootstock-rif-004-redemption-reuse",
+      "title": "RIF-004: contributor redemption destination could be reused",
+      "claim": "The audit found redemption accounting could allow unintended bonus or balance outcomes. Fixed redeem paths reject already-used destinations and register each destination as original-or-redeemed before moving value.",
+      "status": "fixed",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://rif.technology/static/fb440d6f995c30199c85a82c2ef692e3/RIF2018v2006.pdf",
+        "additionalReferences": [
+          "profile-research/audit-corpus/extracted/rif-token-coinspect-2018.txt"
+        ],
+        "date": "2018-10",
+        "pinnedRevision": "6194d7edca0abbcb5275350da7b225edd18b7573",
+        "pdfSha256": "acef025c441dac163b2d849e6ba82f3673b177f39d2e3886ec95f1b9167d4797",
+        "extractedTextSha256": "e8b5fe3f462140139866cfb1c730d0bfd730eb270fbd9fe01b20c99be7ed85ef",
+        "publicRepositoryRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.redemption"
+      ],
+      "auditTreatment": "Retain as a signature, destination uniqueness, state-ordering, and minimum-balance migration regression.",
+      "regressionChecks": [
+        "A contributor redeems at most once",
+        "No original or redeemed contributor address can be reused as a destination"
+      ],
+      "applicability": "Redemption-window behavior; RIFToken.sol is an exact report-evidence hash match.",
+      "fixedIn": "6194d7edca0abbcb5275350da7b225edd18b7573"
+    },
+    {
+      "id": "rootstock-rif-005-transferandcall-visibility",
+      "title": "RIF-005: transferAndCall visibility was incorrect",
+      "claim": "The audit reported the ERC-677 entry point visibility mismatch. The fixed historical RIFToken declares transferAndCall public.",
+      "status": "fixed",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://rif.technology/static/fb440d6f995c30199c85a82c2ef692e3/RIF2018v2006.pdf",
+        "additionalReferences": [
+          "profile-research/audit-corpus/extracted/rif-token-coinspect-2018.txt"
+        ],
+        "date": "2018-10",
+        "pinnedRevision": "6194d7edca0abbcb5275350da7b225edd18b7573",
+        "pdfSha256": "acef025c441dac163b2d849e6ba82f3673b177f39d2e3886ec95f1b9167d4797",
+        "extractedTextSha256": "e8b5fe3f462140139866cfb1c730d0bfd730eb270fbd9fe01b20c99be7ed85ef",
+        "publicRepositoryRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.erc677"
+      ],
+      "auditTreatment": "Treat as an ABI and override regression only; public visibility itself is not evidence of callback safety.",
+      "regressionChecks": [
+        "The deployed ABI exposes the intended ERC-677 entry point",
+        "Internal transfer restrictions still execute before the callback"
+      ],
+      "applicability": "Persistent API surface; RIFToken.sol is an exact report-evidence hash match.",
+      "fixedIn": "6194d7edca0abbcb5275350da7b225edd18b7573"
+    },
+    {
+      "id": "rootstock-rif-006-redeem-return",
+      "title": "RIF-006: redeemToSameAddress did not return success",
+      "claim": "The audit reported missing success return semantics. The fixed redeemToSameAddress explicitly returns true after setting redemption state.",
+      "status": "fixed",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://rif.technology/static/fb440d6f995c30199c85a82c2ef692e3/RIF2018v2006.pdf",
+        "additionalReferences": [
+          "profile-research/audit-corpus/extracted/rif-token-coinspect-2018.txt"
+        ],
+        "date": "2018-10",
+        "pinnedRevision": "6194d7edca0abbcb5275350da7b225edd18b7573",
+        "pdfSha256": "acef025c441dac163b2d849e6ba82f3673b177f39d2e3886ec95f1b9167d4797",
+        "extractedTextSha256": "e8b5fe3f462140139866cfb1c730d0bfd730eb270fbd9fe01b20c99be7ed85ef",
+        "publicRepositoryRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.redemption"
+      ],
+      "auditTreatment": "Retain as a state/return atomicity regression; independently evaluate every other redemption failure.",
+      "regressionChecks": [
+        "Successful return follows the intended state change",
+        "Every revert leaves redemption state unchanged"
+      ],
+      "applicability": "Redemption-window behavior; RIFToken.sol is an exact report-evidence hash match.",
+      "fixedIn": "6194d7edca0abbcb5275350da7b225edd18b7573"
+    },
+    {
+      "id": "rootstock-rif-007-address-validation",
+      "title": "RIF-007: ASCII address conversion accepted invalid input",
+      "claim": "The audit found insufficient hexadecimal address validation. The fixed AddressHelper validates length, optional 0x prefix, and every hexadecimal character before conversion.",
+      "status": "fixed",
+      "source": {
+        "kind": "audit-report",
+        "reference": "https://rif.technology/static/fb440d6f995c30199c85a82c2ef692e3/RIF2018v2006.pdf",
+        "additionalReferences": [
+          "profile-research/audit-corpus/extracted/rif-token-coinspect-2018.txt"
+        ],
+        "date": "2018-10",
+        "pinnedRevision": "6194d7edca0abbcb5275350da7b225edd18b7573",
+        "pdfSha256": "acef025c441dac163b2d849e6ba82f3673b177f39d2e3886ec95f1b9167d4797",
+        "extractedTextSha256": "e8b5fe3f462140139866cfb1c730d0bfd730eb270fbd9fe01b20c99be7ed85ef",
+        "publicRepositoryRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.redemption"
+      ],
+      "auditTreatment": "Retain as parser canonicality and signature-message equivalence regression.",
+      "regressionChecks": [
+        "Only canonical 40-hex or prefixed 42-character inputs parse",
+        "Invalid characters and prefixes revert before redemption state changes"
+      ],
+      "applicability": "Redemption-window behavior; AddressHelper.sol is an exact report-evidence hash match.",
+      "fixedIn": "6194d7edca0abbcb5275350da7b225edd18b7573"
+    }
+  ],
+  "fixRegressionChecks": [
+    {
+      "issue": "RIF-001 transfer restriction completeness",
+      "lesson": "A lifecycle restriction is effective only when every balance and allowance mutation enforces it.",
+      "attackerObjective": "Reach an omitted token operation from an unredeemed or redirected contributor.",
+      "targets": [
+        "contracts/RIF/RIFToken.sol"
+      ],
+      "probeIdeas": [
+        "entry-point state matrix",
+        "transfer/allowance variants",
+        "redirected sender and recipient"
+      ],
+      "falsifiesIf": [
+        "all applicable methods share equivalent guards",
+        "no inherited bypass remains"
+      ]
+    },
+    {
+      "issue": "RIF-002 shareholder authorization",
+      "lesson": "Beneficiary assignment must bind an authorized caller to one exact unassigned allocation.",
+      "attackerObjective": "Claim or redirect another shareholder lockup.",
+      "targets": [
+        "contracts/RIF/TokenManager.sol",
+        "contracts/RIF/LockupAccount.sol"
+      ],
+      "probeIdeas": [
+        "unauthorized caller",
+        "duplicate amount records",
+        "deadline boundary"
+      ],
+      "falsifiesIf": [
+        "onlyOwner is enforced",
+        "allocation identity and eligibility are unique"
+      ]
+    },
+    {
+      "issue": "RIF-003 manager shutdown ordering",
+      "lesson": "One-way authority removal must follow completion of every obligation that depends on that authority.",
+      "attackerObjective": "Disable the manager while recoveries or bonuses remain.",
+      "targets": [
+        "contracts/RIF/RIFToken.sol",
+        "contracts/RIF/TokenManager.sol"
+      ],
+      "probeIdeas": [
+        "partial recovery loops",
+        "bonus stage edges",
+        "repeat cleanup"
+      ],
+      "falsifiesIf": [
+        "all prerequisites are monotonic and complete",
+        "no alternate disable path exists"
+      ]
+    },
+    {
+      "issue": "RIF-004 redemption destination uniqueness",
+      "lesson": "Source and destination identities must both be consumed before value can be reused.",
+      "attackerObjective": "Redeem two contributors through the same or aliased destination.",
+      "targets": [
+        "contracts/RIF/RIFToken.sol",
+        "contracts/RIF/AddressLinker.sol"
+      ],
+      "probeIdeas": [
+        "same destination",
+        "source/destination swap",
+        "callback or revert ordering"
+      ],
+      "falsifiesIf": [
+        "both identities are marked consistently",
+        "reverts cannot leave partial movement"
+      ]
+    },
+    {
+      "issue": "RIF-005 ERC-677 visibility and behavior",
+      "lesson": "ABI visibility must preserve all token lifecycle and callback semantics.",
+      "attackerObjective": "Reach transferAndCall with a state or caller that ordinary transfer would reject.",
+      "targets": [
+        "contracts/RIF/RIFToken.sol"
+      ],
+      "probeIdeas": [
+        "unredeemed caller",
+        "redirected recipient",
+        "receiver reentry"
+      ],
+      "falsifiesIf": [
+        "transferAndCall delegates through guarded transfer",
+        "callback cannot bypass token rules"
+      ]
+    },
+    {
+      "issue": "RIF-006 redemption state and return",
+      "lesson": "Success values must correspond exactly to completed state transitions.",
+      "attackerObjective": "Obtain success without redemption or redemption without observable success.",
+      "targets": [
+        "contracts/RIF/RIFToken.sol"
+      ],
+      "probeIdeas": [
+        "deadline boundaries",
+        "repeat call",
+        "gas/revert branch"
+      ],
+      "falsifiesIf": [
+        "true follows the state change",
+        "failed calls roll back"
+      ]
+    },
+    {
+      "issue": "RIF-007 address parser validation",
+      "lesson": "Signed address text and parsed destination must have one canonical interpretation.",
+      "attackerObjective": "Use malformed, prefixed, case, or length variants to redirect to an unintended address.",
+      "targets": [
+        "contracts/util/AddressHelper.sol",
+        "contracts/RIF/AddressLinker.sol",
+        "contracts/RIF/RIFToken.sol"
+      ],
+      "probeIdeas": [
+        "invalid hex alphabet",
+        "prefix variants",
+        "leading zeros and mixed case"
+      ],
+      "falsifiesIf": [
+        "parser accepts only defined forms",
+        "signature commits the same text that is parsed"
+      ]
+    }
+  ],
+  "intendedDesignClaims": [
+    {
+      "id": "rootstock-design-pegin-sequence",
+      "title": "Flyover PegIn advances RBTC before native bridge finality",
+      "claim": "The documented PegIn sequence has the user deposit BTC, the LP advance RBTC after confirmations, and the native Bridge later refund the LBC so the LP can be repaid.",
+      "status": "accepted",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "https://github.com/rsksmart/liquidity-bridge-contract/blob/bc01477a9eb108e45acf47b54ed6eb8db5a269b1/README.md",
+        "additionalReferences": [
+          "src/PegInContract.sol"
+        ],
+        "date": "2026-09-11"
+      },
+      "affectedSurfaces": [
+        "flyover.pegin"
+      ],
+      "auditTreatment": "Treat this as intended sequence, then verify exact confirmation, callback, refund, and penalty behavior in source.",
+      "verifyAgainst": [
+        "rootstock-pegin-lifecycle",
+        "rootstock-pegin-balance"
+      ],
+      "applicability": "Official documentation reviewed on 2026-09-11; current behavior must be verified against the pinned source and exact deployed implementation."
+    },
+    {
+      "id": "rootstock-design-pegout-sequence",
+      "title": "Flyover PegOut escrows RBTC before LP pays BTC",
+      "claim": "The documented PegOut sequence escrows the user RBTC, has the LP pay the quote Bitcoin address, and releases RBTC plus fees to the LP after proof and confirmations.",
+      "status": "accepted",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "https://github.com/rsksmart/liquidity-bridge-contract/blob/bc01477a9eb108e45acf47b54ed6eb8db5a269b1/README.md",
+        "additionalReferences": [
+          "src/PegOutContract.sol"
+        ],
+        "date": "2026-09-11"
+      },
+      "affectedSurfaces": [
+        "flyover.pegout"
+      ],
+      "auditTreatment": "Use the sequence as intent, but require source proof of exact quote, output, confirmation, refund, and completion binding.",
+      "verifyAgainst": [
+        "rootstock-pegout-proof",
+        "rootstock-pegout-exclusivity"
+      ],
+      "applicability": "Official documentation reviewed on 2026-09-11; current behavior must be verified against the pinned source and exact deployed implementation."
+    },
+    {
+      "id": "rootstock-design-quote-agreement",
+      "title": "A Flyover quote is the user-LP service agreement",
+      "claim": "Official documentation defines a quote as the conditions agreed by the user and liquidity provider.",
+      "status": "accepted",
+      "source": {
+        "kind": "project-documentation",
+        "reference": "https://github.com/rsksmart/liquidity-bridge-contract/blob/bc01477a9eb108e45acf47b54ed6eb8db5a269b1/README.md",
+        "additionalReferences": [
+          "src/libraries/Quotes.sol"
+        ],
+        "date": "2026-09-11"
+      },
+      "affectedSurfaces": [
+        "flyover.quotes"
+      ],
+      "auditTreatment": "A source field omitted from either hash or a settlement check is design-critical; user responsibility to review terms does not excuse digest disagreement.",
+      "verifyAgainst": [
+        "rootstock-pegin-quote-binding",
+        "rootstock-quotes-library"
+      ],
+      "applicability": "Official documentation reviewed on 2026-09-11; current behavior must be verified against the pinned source and exact deployed implementation."
+    },
+    {
+      "id": "rootstock-design-pegout-output-layout",
+      "title": "PegOut proof requires fixed Bitcoin output positions",
+      "claim": "Current source requires output zero to pay the quote destination and output one to carry the exact quote hash in a 32-byte null-data payload.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/PegOutContract.sol",
+        "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1"
+      },
+      "affectedSurfaces": [
+        "flyover.pegout-proof"
+      ],
+      "auditTreatment": "Treat fixed order as accepted behavior only for the pinned implementation and test malformed, additional, reordered, and truncated outputs.",
+      "verifyAgainst": [
+        "rootstock-pegout-proof"
+      ],
+      "applicability": "Pinned source at bc01477a9eb108e45acf47b54ed6eb8db5a269b1; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-collateral-per-operation",
+      "title": "Collateral minimum applies per service category",
+      "claim": "CollateralManagement maintains independent PegIn and PegOut collateral and requires each category minimum; a Both provider must fund both categories.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/CollateralManagement.sol",
+        "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1"
+      },
+      "affectedSurfaces": [
+        "flyover.collateral"
+      ],
+      "auditTreatment": "Do not combine the two ledgers when deciding service sufficiency. Verify discovery splitting and threshold changes.",
+      "verifyAgainst": [
+        "rootstock-collateral-ledger",
+        "rootstock-discovery-registration"
+      ],
+      "applicability": "Pinned source at bc01477a9eb108e45acf47b54ed6eb8db5a269b1; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-provider-operational",
+      "title": "Discovery operational status composes provider choice and collateral",
+      "claim": "FlyoverDiscovery considers a provider operational only when its stored status is enabled and CollateralManagement reports sufficient matching collateral.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/FlyoverDiscovery.sol",
+        "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1"
+      },
+      "affectedSurfaces": [
+        "flyover.discovery"
+      ],
+      "auditTreatment": "Treat metadata status and collateral state as separate required predicates and test resignation and category drift.",
+      "verifyAgainst": [
+        "rootstock-provider-exit",
+        "rootstock-discovery-registration"
+      ],
+      "applicability": "Pinned source at bc01477a9eb108e45acf47b54ed6eb8db5a269b1; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-resignation-delay",
+      "title": "Provider resignation disables service before delayed principal release",
+      "claim": "Resignation records the current block, makes registration/sufficiency false, and permits collateral withdrawal only after the configured block delay.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/CollateralManagement.sol",
+        "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1"
+      },
+      "affectedSurfaces": [
+        "flyover.collateral"
+      ],
+      "auditTreatment": "Treat the exit delay as intended slashing exposure; test both block edges and every top-up/withdraw path.",
+      "verifyAgainst": [
+        "rootstock-provider-exit"
+      ],
+      "applicability": "Pinned source at bc01477a9eb108e45acf47b54ed6eb8db5a269b1; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-central-pause",
+      "title": "Flyover uses one centralized PauseRegistry",
+      "claim": "Pausable Flyover contracts delegate pause reads to a namespaced PauseRegistry reference; pausing and unpausing occur only in the registry.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/EmergencyPause/EmergencyPause.sol",
+        "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1"
+      },
+      "affectedSurfaces": [
+        "flyover.pause"
+      ],
+      "auditTreatment": "Verify the same initialized registry address and explicit modifier coverage across all deployed proxies.",
+      "verifyAgainst": [
+        "rootstock-pause-coverage",
+        "rootstock-proxy-initialization"
+      ],
+      "applicability": "Pinned source at bc01477a9eb108e45acf47b54ed6eb8db5a269b1; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-eip712-domain",
+      "title": "PegIn and PegOut typed quotes bind their proxy domain",
+      "claim": "PegIn and PegOut initialize EIP-712 names/version and hash validated quote structs through the contract domain separator.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/libraries/Quotes.sol",
+        "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1"
+      },
+      "affectedSurfaces": [
+        "flyover.signature",
+        "flyover.quotes"
+      ],
+      "auditTreatment": "Verify proxy address and chain binding and compare every field with legacy quote encoding.",
+      "verifyAgainst": [
+        "rootstock-pegin-quote-binding",
+        "rootstock-signature-validation"
+      ],
+      "applicability": "Pinned source at bc01477a9eb108e45acf47b54ed6eb8db5a269b1; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-pegin-bridge-errors",
+      "title": "Specific native Bridge results are refund outcomes",
+      "claim": "PegIn treats the documented user-refund and LP-refund negative codes as non-fatal refund outcomes, while an unprocessable validation result is retryable and unexpected negative results revert.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/PegInContract.sol",
+        "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1"
+      },
+      "affectedSurfaces": [
+        "flyover.pegin-proof"
+      ],
+      "auditTreatment": "Verify exact deployed Bridge semantics before relying on numeric classes; interface/source constants are not native implementation proof.",
+      "verifyAgainst": [
+        "rootstock-pegin-bridge-errors"
+      ],
+      "applicability": "Pinned source at bc01477a9eb108e45acf47b54ed6eb8db5a269b1; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-pegout-rounding",
+      "title": "PegOut accepts explicit satoshi-unit floor rounding",
+      "claim": "When quote value exceeds one satoshi and is not satoshi-aligned, PegOut proof validation floors the required RBTC amount to the nearest satoshi.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "src/PegOutContract.sol",
+        "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1"
+      },
+      "affectedSurfaces": [
+        "flyover.pegout-proof"
+      ],
+      "auditTreatment": "Treat only this explicit conversion loss as intended and test the one-satoshi boundary and quote/deposit consistency.",
+      "verifyAgainst": [
+        "rootstock-pegout-proof"
+      ],
+      "applicability": "Pinned source at bc01477a9eb108e45acf47b54ed6eb8db5a269b1; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-proxy-role-topology",
+      "title": "Flyover components are separate transparent proxies with narrow cross-contract roles",
+      "claim": "The deployment orchestrator initializes five transparent proxies, shares one PauseRegistry, grants discovery the collateral-adder role, and grants PegIn/PegOut only the slasher role.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "script/deployment/DeployFlyover.s.sol",
+        "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1"
+      },
+      "affectedSurfaces": [
+        "flyover.upgrade"
+      ],
+      "auditTreatment": "Deployment script is intended topology, not deployed-state proof; bind actual proxy, admin, implementation, registry, and roles before relying on it.",
+      "verifyAgainst": [
+        "rootstock-proxy-initialization"
+      ],
+      "applicability": "Pinned source at bc01477a9eb108e45acf47b54ed6eb8db5a269b1; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-btc-script-support",
+      "title": "BtcUtils supports specific standard output scripts",
+      "claim": "The locked BtcUtils source recognizes P2PKH, P2SH, P2WPKH, P2WSH, and P2TR output scripts and extracts null-data payloads separately.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/BtcUtils.sol",
+        "pinnedRevision": "npm:@rsksmart/btc-transaction-solidity-helper@0.3.0"
+      },
+      "affectedSurfaces": [
+        "flyover.bitcoin-parser"
+      ],
+      "auditTreatment": "Accepted script classes still require exact length, network, and destination checks at the calling surface.",
+      "verifyAgainst": [
+        "rootstock-btc-parser",
+        "rootstock-pegout-proof"
+      ],
+      "applicability": "Exact npm 0.3.0 source; tarball integrity matches the Flyover lockfile."
+    },
+    {
+      "id": "rootstock-design-rif-fixed-supply",
+      "title": "RIF Token starts with a fixed one-billion-token supply",
+      "claim": "The historical RIFToken constructor creates 10^27 base units once and assigns them to the token contract for managed distribution.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/RIF/RIFToken.sol",
+        "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.lifecycle"
+      ],
+      "auditTreatment": "Treat all later flows as transfers of fixed supply; verify deployed token lifecycle state before applying distribution-era assumptions.",
+      "verifyAgainst": [
+        "rootstock-rif-supply-lifecycle"
+      ],
+      "applicability": "Public source file hash matches Coinspect report evidence and its contract body matches Blockscout verified source after normalization; Blockscout full-verification and runtime-state limits remain."
+    },
+    {
+      "id": "rootstock-design-rif-manager-once",
+      "title": "RIF Token manager authority is assigned once",
+      "claim": "setAuthorizedManagerContract requires the manager slot to be zero, enables it, and transfers the token-held supply to that manager.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/RIF/RIFToken.sol",
+        "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.lifecycle"
+      ],
+      "auditTreatment": "Verify one-time authority, ownership, full-supply movement, and irreversible cleanup.",
+      "verifyAgainst": [
+        "rootstock-rif-supply-lifecycle"
+      ],
+      "applicability": "Pinned source at 8c4a514de6a36e81b5f4cf120ae3df78a01c9d51; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-rif-redemption-window",
+      "title": "Contributor redirection is time-bounded and unique",
+      "claim": "RIF contributor redemption is limited to one year after distribution, permits same-address or signed redirection, and records consumed contributor and destination identities.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/RIF/RIFToken.sol",
+        "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.redemption"
+      ],
+      "auditTreatment": "Treat the lifecycle as intended, but challenge signature domain, address parsing, aliasing, state order, and deadline edges.",
+      "verifyAgainst": [
+        "rootstock-rif-redemption"
+      ],
+      "applicability": "Pinned source at 8c4a514de6a36e81b5f4cf120ae3df78a01c9d51; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-rif-minimum-bonus",
+      "title": "RIF contributor bonus follows minimum retained balance",
+      "claim": "While manager authority remains enabled, outgoing transfers reduce minimumLeftFromSale to the contributor current balance; staged bonuses use the redirected account minimum.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/RIF/RIFToken.sol",
+        "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.manager",
+        "rif.transfer"
+      ],
+      "auditTreatment": "Verify every balance-reducing path updates the minimum and each stage pays once.",
+      "verifyAgainst": [
+        "rootstock-rif-transfer",
+        "rootstock-rif-manager"
+      ],
+      "applicability": "Pinned source at 8c4a514de6a36e81b5f4cf120ae3df78a01c9d51; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-rif-lockup",
+      "title": "RIF shareholder allocations use installment lockups",
+      "claim": "LockupAccount computes vesting from initial installments, cliff installments, post-cliff installments, released amount, and current balance, with beneficiary recovery for initially unassigned accounts.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/RIF/LockupAccount.sol",
+        "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.lockup"
+      ],
+      "auditTreatment": "Test cumulative schedule arithmetic and beneficiary/recovery exclusivity rather than treating timestamp dependence as a defect by itself.",
+      "verifyAgainst": [
+        "rootstock-rif-lockup"
+      ],
+      "applicability": "Pinned source at 8c4a514de6a36e81b5f4cf120ae3df78a01c9d51; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    },
+    {
+      "id": "rootstock-design-erc677-return",
+      "title": "ERC-677 callback boolean is intentionally ignored",
+      "claim": "Both historical and modern compatibility implementations transfer first, invoke tokenFallback, and return true after a non-reverting callback without using the receiver boolean.",
+      "status": "accepted",
+      "source": {
+        "kind": "source-code",
+        "reference": "contracts/RIF/RIFToken.sol",
+        "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51"
+      },
+      "affectedSurfaces": [
+        "rif.erc677"
+      ],
+      "auditTreatment": "Treat ignored false as documented semantics, but verify revert atomicity, receiver target behavior, and token lifecycle guards.",
+      "verifyAgainst": [
+        "rootstock-erc677-callback"
+      ],
+      "applicability": "Pinned source at 8c4a514de6a36e81b5f4cf120ae3df78a01c9d51; where the contract is listed in verified-source/INDEX.json its primary source is reconciled to the 2026-09-12 Blockscout metadata, but full verification, dependency/build closure, and runtime configuration remain separate."
+    }
+  ],
+  "researchReferences": [
+    {
+      "title": "RootstockLabs Immunefi smart-contract scope",
+      "source": "https://immunefi.com/bug-bounty/rootstocklabs/scope/",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "snapshot sha256:f9b8cbda68fff148001a4c14116f306f3c3a270e9ba7dfc99a62ab38fef4d2c6",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Nine deployed contracts plus primacy-of-impact selector as of 2026-09-10.",
+      "confidence": "high",
+      "takeaway": "Eligibility is address and impact based.",
+      "offensiveUse": "Bind candidate address and impact before report promotion."
+    },
+    {
+      "title": "Blockscout verified-source binding",
+      "source": "https://rootstock.blockscout.com/api/v2/smart-contracts/{address}",
+      "sourceClass": "source-code",
+      "pinnedRevision": "local-index-sha256:a3460de1cdd6af409201f8baf9d305e36ece1d6ce7e7591cc1d42320749c4be1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Read-only chain ID 30 metadata acquired 2026-09-12 for all nine assets and five proxy implementations; all primary sources normalize to the pinned local source. Blockscout reports partial, unchanged verification.",
+      "confidence": "high",
+      "takeaway": "Closes primary source and proxy-implementation identity while preserving full-build and runtime-state limits.",
+      "offensiveUse": "Revalidate response hashes and implementation pointers before relying on any source candidate."
+    },
+    {
+      "title": "Flyover deployment address manifest",
+      "source": "addresses.json",
+      "sourceClass": "source-code",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Matches all eight Immunefi Flyover addresses; Blockscout independently identifies the five proxy implementations and three direct libraries.",
+      "confidence": "high",
+      "takeaway": "The source checkout names the deployed contract-address relationships.",
+      "offensiveUse": "Cross-check manifest, explorer metadata, and primary-source hashes before analysis."
+    },
+    {
+      "title": "Flyover protocol and ABI documentation",
+      "source": "https://github.com/rsksmart/liquidity-bridge-contract/blob/bc01477a9eb108e45acf47b54ed6eb8db5a269b1/README.md",
+      "sourceClass": "project-documentation",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Current repository documentation; some ABI names describe legacy spelling and must be checked against source.",
+      "confidence": "high",
+      "takeaway": "Documents intended PegIn/PegOut sequences and quote roles.",
+      "offensiveUse": "Use those sequences to drive source-state traces."
+    },
+    {
+      "title": "PegIn implementation",
+      "source": "src/PegInContract.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Pinned primary source matches the Blockscout-identified proxy implementation after normalization; full dependency/build verification and runtime state remain separate.",
+      "confidence": "high",
+      "takeaway": "Quote, call registry, Bridge result, penalty, refund, and LP balance form one lifecycle.",
+      "offensiveUse": "Trace every branch through one terminal value ledger."
+    },
+    {
+      "title": "PegOut implementation",
+      "source": "src/PegOutContract.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Pinned primary source matches the Blockscout-identified proxy implementation after normalization; full dependency/build verification and runtime state remain separate.",
+      "confidence": "high",
+      "takeaway": "Deposit, Bitcoin proof, completion, penalty, and refunds form one lifecycle.",
+      "offensiveUse": "Try to make LP and user settlement overlap or accept mismatched BTC payment."
+    },
+    {
+      "title": "Collateral management",
+      "source": "src/CollateralManagement.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Pinned primary source matches the Blockscout-identified proxy implementation after normalization; full dependency/build verification and runtime state remain separate.",
+      "confidence": "high",
+      "takeaway": "Category collateral, roles, slashing, rewards, penalties, resignation, and withdrawals share one RBTC ledger.",
+      "offensiveUse": "Reconcile every principal/reward/penalty delta and category transition."
+    },
+    {
+      "title": "Provider discovery",
+      "source": "src/FlyoverDiscovery.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Pinned primary source matches the Blockscout-identified proxy implementation after normalization; full dependency/build verification and runtime state remain separate.",
+      "confidence": "high",
+      "takeaway": "Discovery composes provider-owned metadata with external collateral sufficiency.",
+      "offensiveUse": "Challenge identity, Both split, operational status, enumeration, and data bounds."
+    },
+    {
+      "title": "Central pause registry",
+      "source": "src/PauseRegistry.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Pinned primary source matches the Blockscout-identified proxy implementation after normalization; full dependency/build verification and runtime state remain separate.",
+      "confidence": "high",
+      "takeaway": "One role-controlled registry is intended to serve all pausable Flyover components.",
+      "offensiveUse": "Bind registry identity and pause coverage across every proxy."
+    },
+    {
+      "title": "Quote encoding library",
+      "source": "src/libraries/Quotes.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Pinned source matches the deployed Quotes explorer source after normalization. Immunefi nevertheless lists the deployed address while separately excluding a Quotes.sol path, so eligibility for a library-only finding remains unresolved.",
+      "confidence": "high",
+      "takeaway": "The library defines quote structs, legacy encodings, typed hashes, and amount rounding.",
+      "offensiveUse": "Diff every field/order and trace all linked call sites."
+    },
+    {
+      "title": "Signature validation library",
+      "source": "src/libraries/SignatureValidator.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Pinned source matches the deployed SignatureValidator explorer source after normalization; full build and runtime linkage remain separate.",
+      "confidence": "high",
+      "takeaway": "ECDSA recovery errors and recovered signer decide quote authorization.",
+      "offensiveUse": "Exercise canonical signature errors and exact signer/domain binding."
+    },
+    {
+      "title": "Locked Bitcoin transaction helper",
+      "source": "contracts/BtcUtils.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "npm:@rsksmart/btc-transaction-solidity-helper@0.3.0",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Exact npm 0.3.0 tarball matches lock integrity and its primary source matches the deployed BtcUtils explorer source after normalization; full build linkage remains separate.",
+      "confidence": "high",
+      "takeaway": "This library parses transaction outputs, scripts, hashes, headers, and addresses.",
+      "offensiveUse": "Use independent Bitcoin parser/hash/address oracles against every accepted encoding."
+    },
+    {
+      "title": "Flyover proxy and role deployment",
+      "source": "script/deployment/DeployFlyover.s.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "bc01477a9eb108e45acf47b54ed6eb8db5a269b1",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Current deployment intent only, not live state.",
+      "confidence": "high",
+      "takeaway": "The script declares the transparent-proxy, shared-registry, and cross-contract-role topology.",
+      "offensiveUse": "Bind proxy/admin/implementation/registry and roles before candidate promotion."
+    },
+    {
+      "title": "Coinspect RIF Token audit",
+      "source": "https://rif.technology/static/fb440d6f995c30199c85a82c2ef692e3/RIF2018v2006.pdf",
+      "sourceClass": "audit-report",
+      "pinnedRevision": "6194d7edca0abbcb5275350da7b225edd18b7573",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Direct historical audit; seven findings fixed. Two public files match report hashes; TokenManager and complete tree equality are limited.",
+      "confidence": "high",
+      "takeaway": "The report provides seven narrow regression classes and file hashes.",
+      "offensiveUse": "Run each regression against historical source and require deployed-source binding."
+    },
+    {
+      "title": "Historical RIF Token implementation",
+      "source": "contracts/RIF/RIFToken.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Public file hash matches Coinspect report evidence and the contract body matches Blockscout verified source after normalization; full verification and runtime state remain separate.",
+      "confidence": "high",
+      "takeaway": "Fixed supply, manager, distribution, redemption, transfer restrictions, minima, and callback coexist.",
+      "offensiveUse": "Trace supply and identity through the complete lifecycle."
+    },
+    {
+      "title": "Historical RIF Token manager",
+      "source": "contracts/RIF/TokenManager.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Public file differs from report TokenManager hash and imports an unavailable PreSale source; use only bounded current-source and audit evidence.",
+      "confidence": "high",
+      "takeaway": "Gas-bounded allocation, beneficiary authorization, bonuses, recovery, and shutdown share progress indices.",
+      "offensiveUse": "Challenge resumability, authorization, completion, and one-way cleanup."
+    },
+    {
+      "title": "Historical RIF lockup",
+      "source": "contracts/RIF/LockupAccount.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Historical shareholder escrow source; deployed address not separately listed by Immunefi.",
+      "confidence": "high",
+      "takeaway": "Installment vesting shares state with beneficiary assignment and recovery.",
+      "offensiveUse": "Model cumulative release and exclusive beneficiary transitions."
+    },
+    {
+      "title": "Historical RIF address linkage",
+      "source": "contracts/RIF/AddressLinker.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "8c4a514de6a36e81b5f4cf120ae3df78a01c9d51",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Historical redemption dependency; deployment lifecycle may be over.",
+      "confidence": "high",
+      "takeaway": "Bitcoin- and Ethereum-style signed messages authorize address linkage.",
+      "offensiveUse": "Verify message variants and parser/destination equivalence."
+    },
+    {
+      "title": "Modern ERC-677 compatibility implementation",
+      "source": "contracts/ERC677.sol",
+      "sourceClass": "source-code",
+      "pinnedRevision": "eaefb508ef0902a6e22c9ffb3cf5a841bc3f605f",
+      "acquiredAt": "2026-09-11",
+      "applicability": "Official package explicitly marked testing-only; not evidence of deployed RIF implementation.",
+      "confidence": "high",
+      "takeaway": "Provides a modern semantic comparison for transferAndCall.",
+      "offensiveUse": "Use only as a compatibility cross-check, never as deployed source."
+    }
+  ],
+  "auditorHeuristics": [
+    "Start from the exact Immunefi address and bind proxy, implementation, and linked-library identities before using a repository candidate for eligibility.",
+    "Keep Flyover, the npm Bitcoin helper, historical RIF Token, and modern testing-only ERC-677 source identities separate; matching names or APIs do not establish equivalence.",
+    "For every quote, build one table of all fields, legacy encoding positions, EIP-712 encoding, validation, state key, settlement use, and event emission.",
+    "For every value path, reconcile contract balance, internal LP/user balance, registered quote liability, collateral principal, rewards, penalties, and actual recipient delta.",
+    "Use an independent Bitcoin parser and hash/address oracle for BtcUtils and PegOut proofs; source self-consistency alone cannot resolve parsing ambiguity.",
+    "Treat the native Bridge as an external trust/interface boundary: validate Flyover handling of each result, but do not infer native implementation behavior from Solidity declarations.",
+    "Separate intended time/block thresholds from off-by-one or mixed-clock disagreement, and evaluate both sides of every exact boundary.",
+    "Historical fixed findings are regression obligations, not automatic suppression; require the exact control on the exact affected source and lifecycle.",
+    "User-selected quote terms are intentional only when every term is visibly and cryptographically bound; user responsibility does not excuse omitted or reinterpreted fields."
+  ],
+  "compositeAttackProfile": {
+    "valueBearingSlots": [
+      "PegInContract::_balances",
+      "PegInContract::_processedQuotes",
+      "PegInContract::_callRegistry",
+      "PegOutContract::_pegOutQuotes",
+      "PegOutContract::_pegOutRegistry",
+      "PegOutContract::_balances",
+      "CollateralManagementContract::_pegInCollateral",
+      "CollateralManagementContract::_pegOutCollateral",
+      "CollateralManagementContract::_rewards",
+      "CollateralManagementContract::_penalties",
+      "CollateralManagementContract::_resignationBlockNum",
+      "FlyoverDiscovery::_liquidityProviders",
+      "FlyoverDiscovery::_providerIdByAddress",
+      "RIFToken::balances",
+      "RIFToken::minimumLeftFromSale",
+      "RIFToken::isRedeemed",
+      "RIFToken::redirect",
+      "RIFToken::enableManagerContract",
+      "TokenManager::bonusContributorIndex",
+      "TokenManager::contributorRecoveryIndex",
+      "TokenManager::distributedContributors",
+      "TokenManager::distributedShareholders",
+      "LockupAccount::released"
+    ],
+    "dispatcherFunctions": [
+      "PegInContract::registerPegIn",
+      "PegInContract::callForUser",
+      "PegOutContract::refundPegOut",
+      "PegOutContract::refundUserPegOut",
+      "CollateralManagementContract::slashPegInCollateral",
+      "CollateralManagementContract::slashPegOutCollateral",
+      "FlyoverDiscovery::register",
+      "RIFToken::redeem",
+      "RIFToken::transferAndCall",
+      "TokenManager::distributeTokens",
+      "TokenManager::recoverUnusedFunds"
+    ],
+    "snapshotBoundFunctions": [
+      "PegInContract::_shouldPenalize",
+      "PegOutContract::_shouldPenalize",
+      "PegOutContract::_validateBtcTxConfirmations",
+      "TokenManager::payBonus",
+      "LockupAccount::vestedAmount"
+    ],
+    "transientLockSlots": [
+      "PegInContract::_status",
+      "PegOutContract::_status",
+      "CollateralManagementContract::_status"
+    ],
+    "highLeverageInvariants": [
+      {
+        "slot": "PegInContract::_processedQuotes",
+        "claim": "One signed PegIn quote reaches one terminal settlement and cannot replay across call and registration paths."
+      },
+      {
+        "slot": "PegOutContract::_pegOutRegistry",
+        "claim": "One PegOut deposit releases value once to either the LP or user outcome."
+      },
+      {
+        "slot": "CollateralManagementContract::_pegInCollateral",
+        "claim": "Each collateral unit belongs to one provider/category and is slashed or withdrawn once."
+      },
+      {
+        "slot": "RIFToken::isRedeemed",
+        "claim": "Each original contributor and redemption destination participates in at most one balance redirect."
+      },
+      {
+        "slot": "TokenManager::bonusContributorIndex",
+        "claim": "Gas-bounded bonus progress neither skips nor repeats a contributor within a stage."
+      }
+    ],
+    "compositeChains": [
+      {
+        "id": "rootstock-pegin-bridge-collateral",
+        "description": "Signed PegIn terms drive an RBTC advance, native Bridge reimbursement, internal LP credit/refund, and optional collateral penalty.",
+        "dispatchers": [
+          "PegInContract::callForUser",
+          "PegInContract::registerPegIn"
+        ],
+        "levers": [
+          "CollateralManagementContract::slashPegInCollateral"
+        ],
+        "crossContractSlots": [
+          "PegInContract::_processedQuotes",
+          "PegInContract::_callRegistry",
+          "PegInContract::_balances",
+          "CollateralManagementContract::_pegInCollateral",
+          "CollateralManagementContract::_rewards"
+        ],
+        "breaksInvariant": "One quote and Bitcoin deposit produce one bounded settlement and penalty outcome."
+      },
+      {
+        "id": "rootstock-pegout-proof-refund",
+        "description": "A user escrowed quote is released after exact Bitcoin payment proof or after timeout, with collateral consequences.",
+        "dispatchers": [
+          "PegOutContract::refundPegOut",
+          "PegOutContract::refundUserPegOut"
+        ],
+        "levers": [
+          "CollateralManagementContract::slashPegOutCollateral"
+        ],
+        "crossContractSlots": [
+          "PegOutContract::_pegOutQuotes",
+          "PegOutContract::_pegOutRegistry",
+          "PegOutContract::_balances",
+          "CollateralManagementContract::_pegOutCollateral"
+        ],
+        "breaksInvariant": "One escrowed quote pays exactly one entitled recipient once."
+      },
+      {
+        "id": "rootstock-discovery-collateral-exit",
+        "description": "Provider registration splits collateral by category, discovery exposes operational state, and resignation delays principal exit.",
+        "dispatchers": [
+          "FlyoverDiscovery::register",
+          "CollateralManagementContract::resign"
+        ],
+        "levers": [
+          "CollateralManagementContract::withdrawCollateral"
+        ],
+        "crossContractSlots": [
+          "FlyoverDiscovery::_liquidityProviders",
+          "FlyoverDiscovery::_providerIdByAddress",
+          "CollateralManagementContract::_pegInCollateral",
+          "CollateralManagementContract::_pegOutCollateral",
+          "CollateralManagementContract::_resignationBlockNum"
+        ],
+        "breaksInvariant": "Only sufficiently collateralized, non-resigned providers are operational and collateral exits once after delay."
+      },
+      {
+        "id": "rootstock-rif-redemption-bonus",
+        "description": "Contributor signatures move balances and minimum-sale state to a unique destination later used for staged bonus payment.",
+        "dispatchers": [
+          "RIFToken::redeem",
+          "TokenManager::payBonus"
+        ],
+        "levers": [
+          "RIFToken::transfer",
+          "RIFToken::transferBonus"
+        ],
+        "crossContractSlots": [
+          "RIFToken::balances",
+          "RIFToken::minimumLeftFromSale",
+          "RIFToken::isRedeemed",
+          "RIFToken::redirect",
+          "TokenManager::bonusContributorIndex"
+        ],
+        "breaksInvariant": "One contributor balance and its retained-balance bonus entitlement move to one destination and are paid once per stage."
+      }
+    ]
+  },
+  "hunterAssignments": [
+    {
+      "hunter": "accounting-invariants",
+      "goal": "Reconcile every RBTC, BTC proof, collateral, quote liability, token balance, and vesting claim across the selected source bundle.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks",
+        "knownIssueClaims",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "source-bound premise",
+        "boundary and failure branch",
+        "disconfirming evidence"
+      ],
+      "checkIds": [
+        "rootstock-pegin-lifecycle",
+        "rootstock-pegin-balance",
+        "rootstock-pegout-deposit",
+        "rootstock-pegout-exclusivity",
+        "rootstock-pegout-penalty",
+        "rootstock-collateral-ledger",
+        "rootstock-rif-supply-lifecycle",
+        "rootstock-rif-manager",
+        "rootstock-rif-lockup"
+      ]
+    },
+    {
+      "hunter": "precision-boundaries",
+      "goal": "Challenge satoshi conversion, CompactSize, timestamps, blocks, confirmations, gas, installments, and exact threshold edges.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks",
+        "knownIssueClaims",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "source-bound premise",
+        "boundary and failure branch",
+        "disconfirming evidence"
+      ],
+      "checkIds": [
+        "rootstock-pegin-address",
+        "rootstock-pegout-deposit",
+        "rootstock-pegout-proof",
+        "rootstock-pegout-penalty",
+        "rootstock-discovery-registration",
+        "rootstock-btc-parser",
+        "rootstock-rif-redemption",
+        "rootstock-rif-lockup"
+      ]
+    },
+    {
+      "hunter": "token-behavior",
+      "goal": "Test RIF lifecycle restrictions, redirects, approvals, fixed supply, and ERC-677 callback behavior.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks",
+        "knownIssueClaims",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "source-bound premise",
+        "boundary and failure branch",
+        "disconfirming evidence"
+      ],
+      "checkIds": [
+        "rootstock-rif-supply-lifecycle",
+        "rootstock-rif-redemption",
+        "rootstock-rif-transfer",
+        "rootstock-erc677-callback"
+      ]
+    },
+    {
+      "hunter": "proxy-upgrade",
+      "goal": "Bind initializer, proxy/admin/implementation, linked libraries, storage, roles, and shared pause registry.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks",
+        "knownIssueClaims",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "source-bound premise",
+        "boundary and failure branch",
+        "disconfirming evidence"
+      ],
+      "checkIds": [
+        "rootstock-proxy-initialization",
+        "rootstock-pause-coverage",
+        "rootstock-source-binding"
+      ]
+    },
+    {
+      "hunter": "access-control",
+      "goal": "Prove each administrator, pauser, collateral, manager, owner, and signer authority is narrow and exact.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks",
+        "knownIssueClaims",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "source-bound premise",
+        "boundary and failure branch",
+        "disconfirming evidence"
+      ],
+      "checkIds": [
+        "rootstock-pegin-bridge-errors",
+        "rootstock-pegout-penalty",
+        "rootstock-collateral-ledger",
+        "rootstock-discovery-registration",
+        "rootstock-pause-coverage",
+        "rootstock-proxy-initialization",
+        "rootstock-rif-supply-lifecycle",
+        "rootstock-rif-manager",
+        "rootstock-source-binding"
+      ]
+    },
+    {
+      "hunter": "reentrancy",
+      "goal": "Inspect callback/payment ordering before quote, balance, collateral, redemption, and iteration state is finalized.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks",
+        "knownIssueClaims",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "source-bound premise",
+        "boundary and failure branch",
+        "disconfirming evidence"
+      ],
+      "checkIds": [
+        "rootstock-pegin-lifecycle",
+        "rootstock-pegin-balance",
+        "rootstock-pegin-callback",
+        "rootstock-pegout-deposit",
+        "rootstock-pegout-exclusivity",
+        "rootstock-collateral-ledger",
+        "rootstock-rif-redemption",
+        "rootstock-rif-manager",
+        "rootstock-erc677-callback"
+      ]
+    },
+    {
+      "hunter": "slot-graph",
+      "goal": "Prioritize the declared quote lifecycle, balance, collateral, redemption, and iteration storage relationships.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks",
+        "knownIssueClaims",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "source-bound premise",
+        "boundary and failure branch",
+        "disconfirming evidence"
+      ],
+      "checkIds": [
+        "rootstock-pegin-lifecycle",
+        "rootstock-pegin-balance",
+        "rootstock-pegout-exclusivity",
+        "rootstock-pegout-penalty",
+        "rootstock-collateral-ledger",
+        "rootstock-provider-exit",
+        "rootstock-pause-coverage",
+        "rootstock-rif-supply-lifecycle",
+        "rootstock-rif-redemption",
+        "rootstock-rif-manager"
+      ]
+    },
+    {
+      "hunter": "chain-hunter",
+      "goal": "Compose quote, Bitcoin proof, Bridge result, collateral, proxy, token lifecycle, and callback paths end to end.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks",
+        "knownIssueClaims",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "cross-contract settlement",
+        "identity and proof binding",
+        "one-time lifecycle completion"
+      ],
+      "checkIds": [
+        "rootstock-pegin-quote-binding",
+        "rootstock-pegin-lifecycle",
+        "rootstock-pegin-balance",
+        "rootstock-pegin-bridge-errors",
+        "rootstock-pegin-callback",
+        "rootstock-pegin-address",
+        "rootstock-pegout-deposit",
+        "rootstock-pegout-proof",
+        "rootstock-pegout-exclusivity",
+        "rootstock-pegout-penalty",
+        "rootstock-collateral-ledger",
+        "rootstock-provider-exit",
+        "rootstock-discovery-registration",
+        "rootstock-pause-coverage",
+        "rootstock-proxy-initialization",
+        "rootstock-quotes-library",
+        "rootstock-signature-validation",
+        "rootstock-btc-parser",
+        "rootstock-rif-supply-lifecycle",
+        "rootstock-rif-redemption",
+        "rootstock-rif-transfer",
+        "rootstock-rif-manager",
+        "rootstock-rif-lockup",
+        "rootstock-erc677-callback",
+        "rootstock-source-binding"
+      ]
+    },
+    {
+      "hunter": "adversarial",
+      "goal": "Try to falsify every source-bound check with independent parsers, boundary schedules, failure branches, and identity mismatches.",
+      "playbookInputs": [
+        "invariants",
+        "criticalFlows",
+        "aggressiveSearchAreas",
+        "specificChecks",
+        "knownIssueClaims",
+        "intendedDesignClaims"
+      ],
+      "passes": [
+        "source-bound premise",
+        "boundary and failure branch",
+        "disconfirming evidence"
+      ],
+      "checkIds": [
+        "rootstock-pegin-quote-binding",
+        "rootstock-pegin-lifecycle",
+        "rootstock-pegin-balance",
+        "rootstock-pegin-bridge-errors",
+        "rootstock-pegin-callback",
+        "rootstock-pegin-address",
+        "rootstock-pegout-deposit",
+        "rootstock-pegout-proof",
+        "rootstock-pegout-exclusivity",
+        "rootstock-pegout-penalty",
+        "rootstock-collateral-ledger",
+        "rootstock-provider-exit",
+        "rootstock-discovery-registration",
+        "rootstock-pause-coverage",
+        "rootstock-proxy-initialization",
+        "rootstock-quotes-library",
+        "rootstock-signature-validation",
+        "rootstock-btc-parser",
+        "rootstock-rif-supply-lifecycle",
+        "rootstock-rif-redemption",
+        "rootstock-rif-transfer",
+        "rootstock-rif-manager",
+        "rootstock-rif-lockup",
+        "rootstock-erc677-callback",
+        "rootstock-source-binding"
+      ]
+    }
+  ]
+}

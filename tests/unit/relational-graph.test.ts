@@ -1239,8 +1239,8 @@ describe('regression: 2026-05-30 critique fixes', () => {
 
   // D1 regression: chain-hunter findings with invented graph citations get
   // rejected by the falsifier-side citation validator.
-  it('rejects chain-hunter findings citing graph nodes that do not exist (D1)', async () => {
-    const { validateGraphCitations } = await import('../../src/verify/static-checks.js');
+  it('warns without rejecting when a graph citation is missing from an incomplete graph', async () => {
+    const { validateGraphCitations, assessGraphCitations } = await import('../../src/verify/static-checks.js');
     const SRC = `
       // SPDX-License-Identifier: MIT
       pragma solidity ^0.8.0;
@@ -1274,9 +1274,9 @@ describe('regression: 2026-05-30 critique fixes', () => {
       description: 'Steps: contracts/Vault.sol::Vault::FAKEMETHOD(uint256) calls into a phantom edge',
       brokenAssumption: 'something',
     } as never;
-    const invalidResult = validateGraphCitations(invalidFinding, graph, 'span-2');
-    expect(invalidResult).not.toBeNull();
-    expect(invalidResult!.attempts[0]?.evidence).toContain('invented-graph-citation');
+    const invalidResult = assessGraphCitations(invalidFinding, graph, 'span-2');
+    expect(invalidResult.rejection).toBeNull();
+    expect(invalidResult.warnings[0]).toContain('graph extraction may be incomplete');
 
     // Finding 3: non-chain-hunter perspective is exempt (no false rejections).
     const otherFinding = {

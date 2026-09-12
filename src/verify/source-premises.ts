@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import type { CallGraph } from '../context/deterministic.js';
+import { sourceSnippetMatches } from './source-snippet.js';
 
 export type SourcePremiseKind =
   | 'source-span'
@@ -81,8 +82,8 @@ function validateOne(
   if (bounded === null) {
     return { premise, verdict: 'unresolved', sourceHash, reason: 'premise line range is outside the sealed source file' };
   }
-  if (premise.snippet && !bounded.includes(premise.snippet.trim())) {
-    return { premise, verdict: 'contradicted', sourceHash, reason: 'premise snippet is not an exact substring of its declared source span' };
+  if (premise.snippet && !sourceSnippetMatches(bounded, premise.snippet)) {
+    return { premise, verdict: 'contradicted', sourceHash, reason: 'premise snippet does not match its declared source span after whitespace normalization' };
   }
 
   let verdict: SourcePremiseVerdict = 'unresolved';

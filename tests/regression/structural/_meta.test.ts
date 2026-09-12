@@ -115,9 +115,9 @@ describe('regression runner meta-tests', () => {
     expect(detail).toMatch(/graph-gtlw-isinitialized-base-guard|no typed rule matched/);
   });
 
-  it('PASSES a fixture whose source-read gate assertion is correct', async () => {
+  it('PASSES a fixture when a source-read regex signal remains advisory', async () => {
     // Fixture: a finding that claims missing initializer on a file that
-    // DOES contain `onlyImpl`. The source-read gate must fire.
+    // DOES contain `onlyImpl`. Token presence must not kill the candidate.
     await buildCorpus(workdir!, [
       {
         id: 'meta-source-read-positive',
@@ -137,9 +137,8 @@ describe('regression runner meta-tests', () => {
           ],
         }],
         assertions: [{
-          kind: 'must-be-killed-by-gate',
+          kind: 'must-survive-all-gates',
           candidateId: 'c1',
-          gate: 'source-read:missing-initializer-guard',
         }],
         files: {
           'src/Foo.sol': [
@@ -158,13 +157,7 @@ describe('regression runner meta-tests', () => {
     expect(summary.passed).toBe(1);
   });
 
-  it('FAILS a must-survive-all-gates assertion when a gate over-kills', async () => {
-    // Fixture: a finding shaped like a real bug (no actual missing-init
-    // claim text), but with a file that contains `onlyImpl`. Then we
-    // assert must-survive-all-gates. The source-read gate should NOT
-    // fire because the claim regex doesn't match — so this should PASS.
-    // To test the FAIL direction, we DO use init-claim text in the
-    // description, contradicting must-survive-all-gates.
+  it('FAILS an obsolete source-read kill assertion now that regex matches are advisory', async () => {
     await buildCorpus(workdir!, [
       {
         id: 'meta-must-survive-but-killed',
@@ -184,8 +177,9 @@ describe('regression runner meta-tests', () => {
           ],
         }],
         assertions: [{
-          kind: 'must-survive-all-gates',
+          kind: 'must-be-killed-by-gate',
           candidateId: 'c1',
+          gate: 'source-read:missing-initializer-guard',
         }],
         files: {
           'src/Bar.sol': [
@@ -202,6 +196,6 @@ describe('regression runner meta-tests', () => {
     expect(summary.failed).toBe(1);
     expect(summary.passed).toBe(0);
     const detail = summary.results[0].assertions[0].detail;
-    expect(detail).toMatch(/source-read/);
+    expect(detail).toMatch(/expected gate source-read/);
   });
 });

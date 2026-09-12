@@ -20,6 +20,7 @@ import { CodexProvider } from './codex.js';
 import { ClaudeDirectProvider } from './claude-direct.js';
 import { KimiProvider } from './kimi.js';
 import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
+import { DEFAULT_PROVIDER_ATTEMPT_POLICY } from './attempt-policy.js';
 
 // ─── Default Configuration ──────────────────────────────────────────────────
 
@@ -27,7 +28,9 @@ const DEFAULT_CONFIG: RouterConfig = {
   defaultProvider: 'anthropic',
   // Adapters execute one physical attempt. Transient retries are centralized
   // in ProviderCallRunner so every billed request is represented in the ledger.
-  maxAttemptsPerProvider: 4,
+  maxAttemptsPerProvider: DEFAULT_PROVIDER_ATTEMPT_POLICY.maxAttemptsPerProvider,
+  maxFallbackAttempts: DEFAULT_PROVIDER_ATTEMPT_POLICY.maxFallbackAttempts,
+  maxConcurrentAttemptsByProvider: { ...DEFAULT_PROVIDER_ATTEMPT_POLICY.maxConcurrentAttemptsByProvider },
   retryBaseDelayMs: 5_000,
   retryMaxDelayMs: 60_000,
   retryMaxElapsedMs: 180_000,
@@ -45,7 +48,9 @@ export class ModelRouter {
   private config: RouterConfig;
 
   constructor(config: Partial<RouterConfig> = {}) {
-    this.config = { ...DEFAULT_CONFIG, ...config };
+    this.config = { ...DEFAULT_CONFIG, ...config,
+      maxConcurrentAttemptsByProvider: { ...DEFAULT_CONFIG.maxConcurrentAttemptsByProvider, ...config.maxConcurrentAttemptsByProvider } };
+    this.validateAttemptPolicy(this.config);
     this.normalizePinnedRefusalFallback(config);
     this.normalizePinnedProviderFallback(config);
 
@@ -176,7 +181,7 @@ export class ModelRouter {
    * Get current configuration.
    */
   getConfig(): RouterConfig {
-    return { ...this.config };
+    return { ...this.config, maxConcurrentAttemptsByProvider: { ...this.config.maxConcurrentAttemptsByProvider } };
   }
 
   /**
@@ -186,10 +191,12 @@ export class ModelRouter {
     const nextConfig: RouterConfig = {
       ...this.config,
       ...config,
+      maxConcurrentAttemptsByProvider: { ...this.config.maxConcurrentAttemptsByProvider, ...config.maxConcurrentAttemptsByProvider },
       providerOverrides: config.providerOverrides
         ? { ...this.config.providerOverrides, ...config.providerOverrides }
         : this.config.providerOverrides,
     };
+    this.validateAttemptPolicy(nextConfig);
     if (nextConfig.refusalFallbackProvider && config.refusalFallback === false) {
       throw new Error('refusalFallbackProvider cannot be combined with refusalFallback=false');
     }
@@ -199,6 +206,14 @@ export class ModelRouter {
     this.config = nextConfig;
     this.normalizePinnedRefusalFallback(config);
     this.normalizePinnedProviderFallback(config);
+  }
+
+  private validateAttemptPolicy(config: RouterConfig): void {
+    const limits = [config.maxAttemptsPerProvider, config.maxFallbackAttempts,
+      ...Object.values(config.maxConcurrentAttemptsByProvider ?? {})];
+    if (limits.some(value => value !== undefined && (!Number.isSafeInteger(value) || value <= 0))) {
+      throw new Error('Provider attempt and concurrency limits must be positive integers');
+    }
   }
 
   private normalizePinnedRefusalFallback(config: Partial<RouterConfig>): void {
@@ -302,6 +317,8 @@ function configSignature(config: Partial<RouterConfig> | undefined): string {
     providerFallback: config.providerFallback ?? (config.providerFallbackProvider ? true : null),
     providerFallbackProvider: config.providerFallbackProvider ?? null,
     maxAttemptsPerProvider: config.maxAttemptsPerProvider ?? null,
+    maxFallbackAttempts: config.maxFallbackAttempts ?? null,
+    maxConcurrentAttemptsByProvider: Object.fromEntries(Object.entries(config.maxConcurrentAttemptsByProvider ?? {}).sort(([a], [b]) => a.localeCompare(b))),
     retryBaseDelayMs: config.retryBaseDelayMs ?? null,
     retryMaxDelayMs: config.retryMaxDelayMs ?? null,
     retryMaxElapsedMs: config.retryMaxElapsedMs ?? null,

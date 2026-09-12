@@ -38,12 +38,28 @@ import {
 } from '../../src/engine/sdk-client.js';
 import { falsifyFinding, type FalsificationContext } from '../../src/verify/falsifier.js';
 import { planCodexWorkingRoot } from '../../src/providers/codex.js';
-import { generateMarkdownReport } from '../../src/orchestrator-v2.js';
+import { buildDeterministicReconFallback, generateMarkdownReport } from '../../src/orchestrator-v2.js';
 import { Tracer } from '../../src/trace/tracer.js';
 import { createScopedFileTools } from '../../src/utils/file-tools.js';
 import type { CandidateV2 } from '../../src/agents/coordinator.js';
 import type { FindingV2 } from '../../src/types/index.js';
 import type { CodebaseProfile } from '../../src/types/index.js';
+
+describe('deterministic degraded recon', () => {
+  it('preserves the complete Solidity source inventory and infers Foundry without protocol hardcoding', () => {
+    const recon = buildDeterministicReconFallback([
+      'contracts/Pool.sol',
+      'contracts/Voter.sol',
+      'foundry.toml',
+      'README.md',
+    ]);
+    expect(recon).toMatchObject({ chain: 'evm', language: 'solidity', framework: 'foundry', hunters: [] });
+    expect(recon.fileSelection.priority1.map((entry) => entry.path)).toEqual([
+      'contracts/Pool.sol',
+      'contracts/Voter.sol',
+    ]);
+  });
+});
 
 // The LLM-backed falsifier path is mocked: a clean confirmed verdict. All
 // deterministic gates before it still run for real.
@@ -252,7 +268,7 @@ describe('fix 2: falsifier provenance attached on every return path', () => {
     const finding = makeFinding({ lines: [500, 510] }); // out of range → static failure
     const out = await falsifyFinding(finding, scopedCtx(), new Tracer(), new Tracer().startSpan('audit', 't'));
 
-    expect(out.falsification?.status).toBe('failed-validation');
+    expect(out.falsification?.status).toBe('gate-rejected');
     expect(out.provenance?.corpusRole).toBe('primary');
     expect(out.provenance?.contentHash).toBe(hashFileContent(VAULT_SOURCE));
   });
@@ -420,6 +436,7 @@ describe('fix 7: buildScopeReportMetadata', () => {
     const detectedScope = {
       platform: 'unknown' as const,
       source: 'scope.txt',
+      sourceSha256: 'a'.repeat(64),
       inScope: ['src/A.sol'],
       outOfScope: [],
       explicit: true,
@@ -435,6 +452,7 @@ describe('fix 7: buildScopeReportMetadata', () => {
     const metadata = buildScopeReportMetadata(detectedScope, finalCorpus.map((path) => ({ path })));
 
     expect(metadata?.evidence_files).toEqual(finalCorpus);
+    expect(metadata?.source_sha256).toBe('a'.repeat(64));
     expect(metadata?.declaration_kind).toBe('caller-globs');
     expect(buildScopeReportMetadata(null, [])).toBeNull();
   });

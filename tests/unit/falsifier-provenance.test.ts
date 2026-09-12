@@ -89,10 +89,27 @@ describe('falsification current-source provenance', () => {
     const { finding, ctx, tracer, span } = await fixture();
     finding.codeSnippet = 'function missing() external {}';
     const out = await falsifyFinding(finding, ctx, tracer, span);
-    expect(out.falsification?.status).toBe('failed-validation');
-    expect(out.falsification?.attempts[0]?.evidence).toContain('code snippet is not an exact substring');
+    expect(out.falsification?.status).toBe('gate-rejected');
+    expect(out.falsification?.attempts[0]?.evidence).toContain('code snippet does not match');
     expect(agentCallAuto).not.toHaveBeenCalled();
     expect(finding.provenance).toBeUndefined();
+  });
+
+  it('retains heuristic warnings but still calls the validator with normalized source snippets', async () => {
+    const { finding, ctx, tracer, span } = await fixture();
+    ctx.fileContentMap.set(finding.file, 'contract Synthetic {\n function selected() external onlyOwner {}\n}');
+    finding.codeSnippet = 'function selected ( ) external onlyOwner { }';
+    finding.description = 'The selected function has no access control and could potentially accept an unauthorized caller.';
+    const out = await falsifyFinding(finding, ctx, tracer, span);
+    expect(agentCallAuto).toHaveBeenCalledOnce();
+    expect(out.falsification?.status).toBe('needs-context');
+    expect(out.falsification?.coverageWarnings).toEqual(expect.arrayContaining([
+      expect.stringContaining('placeholder or hedging'), expect.stringContaining('Source-read heuristic'),
+    ]));
+    expect(out.falsification?.attempts).toContainEqual(expect.objectContaining({
+      description: 'Advisory evidence-gate observations', result: 'path-hint',
+    }));
+    expect(out.derived?.technical).toBe('candidate');
   });
 
   it.each(['gate', 'provider'] as const)('creates source-fresh evidence before %s reduction and remains idempotent', async (path) => {

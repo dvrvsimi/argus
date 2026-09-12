@@ -20,6 +20,7 @@
  */
 
 import { readFile } from 'fs/promises';
+import { createHash } from 'node:crypto';
 import { resolve } from 'path';
 import { jsonrepair } from 'jsonrepair';
 
@@ -43,10 +44,10 @@ import type { InvariantTarget } from '../invariants/targets.js';
 import { buildValidatorContextBlock } from '../context/hunter-preamble.js';
 import {
   detectDeploymentStatus,
-  runStaticFindingChecks,
-  validateGraphCitations,
+  assessStaticFindingChecks,
+  assessGraphCitations,
 } from './static-checks.js';
-import { runSourceReadGate } from './source-read-gate.js';
+import { assessSourceReadGate } from './source-read-gate.js';
 import {
   canAutoDisproveNotABug as canAutoDisproveNotABugCore,
   citesAuthoritativeDocumentation,
@@ -66,6 +67,7 @@ import type { MaterializedProbeSet } from '../invariants/probe-materializer.js';
 import { formatExecutionProbeEvidence, formatInvariantProbeEvidence } from './execution.js';
 import {
   finalizeFalsificationOutcome,
+  finalizeFalsificationOutcome as finalizeFalsificationOutcomeCore,
   effectiveFindingStatus,
   invariantProbeAttemptRecord,
   type ProofAttemptRecord,
@@ -82,6 +84,7 @@ import {
 } from '../context/protocol-context-router.js';
 import type { PromptBudgetEstimator } from '../context/prompt-budget.js';
 import { isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
+import { buildFalsifierEvidenceBundle } from './falsifier-context.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -369,7 +372,7 @@ function buildDeploymentContextDisproval(
 function buildValidationIssueResult(
   finding: FindingV2,
   traceId: string,
-  status: 'validator-error' | 'validator-parse-error' | 'validator-inconclusive' | 'failed-validation',
+  status: 'validator-error' | 'validator-parse-error' | 'validator-inconclusive',
   description: string,
   evidence: string,
 ): FalsificationResult {
@@ -573,7 +576,7 @@ function findingProbeText(finding: FindingV2): string {
 }
 
 function inferProofObligations(finding: FindingV2, parsed: ValidatorLikeResult): string[] {
-  if (parsed.status === 'confirmed' || parsed.status === 'disproved' || parsed.status === 'failed-validation') {
+  if (parsed.status === 'confirmed' || parsed.status === 'disproved' || parsed.status === 'gate-rejected') {
     return [];
   }
 
@@ -687,8 +690,8 @@ function strongestProofLevel(
 
 /**
  * Statuses that a finding-specific failing invariant probe is allowed to
- * promote to `confirmed`. EXCLUDES every validator REJECTION
- * ('disproved'/'failed-validation'/'validator-error'/'validator-parse-error'/
+ * promote to `confirmed`. EXCLUDES every terminal or non-pending outcome
+ * ('disproved'/'gate-rejected'/'validator-error'/'validator-parse-error'/
  * 'validator-inconclusive') — a probe failure must never override an explicit
  * disproval. Only findings the validator left genuinely OPEN pending proof are
  * resurrectable.
@@ -703,8 +706,7 @@ export function isResurrectablePendingStatus(status: ValidatorLikeResult['status
  * surviving non-confirmed status to `pre-deployment-regression` so the
  * finding has a dedicated bucket in the report instead of being conflated
  * with generic `needs-context`. Does NOT touch `confirmed` (proof
- * trumps deployment-status policy) or `disproved`/`failed-validation`
- * (we don't want to resurrect explicitly rejected findings).
+ * trumps deployment-status policy) or `disproved`/`gate-rejected`.
  */
 function applyDeploymentStatusToResult(
   parsed: ValidatorLikeResult,
@@ -725,7 +727,7 @@ function applyDeploymentStatusToResult(
   // pre-deployment-regression. We keep `confirmed` (proof is proof — if the
   // bug is in `main` AND we have executable proof, it's reportable as
   // pre-deployment regression but the proof level deserves the strong
-  // status). Disproved / failed-validation / validator-* stay as they were.
+  // status). Disproved / gate-rejected / validator-* stay as they were.
   const promotable =
     parsed.status === 'triage' ||
     parsed.status === 'needs-context' ||
@@ -953,6 +955,21 @@ export async function falsifyFinding(
     ? { ...inputFinding, provenance }
     : { ...inputFinding };
   const spanId = tracer.startSpan('falsification', `falsify_${finding.id}`, parentSpanId);
+  const evidenceGateWarnings: string[] = [];
+  const finalizeFalsificationOutcome = (...args: Parameters<typeof finalizeFalsificationOutcomeCore>) => {
+    const warnings = [...new Set(evidenceGateWarnings)];
+    tracer.addAttributes(spanId, { evidence_gate_warning_count: warnings.length,
+      evidence_gate_warnings_sha256: createHash('sha256').update(JSON.stringify(warnings)).digest('hex') });
+    return finalizeFalsificationOutcomeCore(args[0], { ...args[1],
+      coverageWarnings: [...new Set([...(args[1].coverageWarnings ?? []), ...warnings])],
+      attempts: [...args[1].attempts, ...(warnings.length ? [{
+        method: 'invariant_check' as const,
+        description: 'Advisory evidence-gate observations',
+        result: 'path-hint' as const,
+        evidence: warnings.join('; '),
+      }] : [])],
+    }, args[2]);
+  };
 
   // Detect deployment status FIRST — needed even for the static-failure
   // branch so the finding carries the tag through to the report. For
@@ -967,7 +984,7 @@ export async function falsifyFinding(
     accessPolicy: ctx.accessPolicy,
   });
 
-  const staticFailure = runStaticFindingChecks(
+  const staticAssessment = assessStaticFindingChecks(
     finding,
     {
       fileContentMap: ctx.fileContentMap,
@@ -981,6 +998,8 @@ export async function falsifyFinding(
     },
     spanId,
   );
+  evidenceGateWarnings.push(...staticAssessment.warnings);
+  const staticFailure = staticAssessment.rejection;
   if (staticFailure) {
     const staticFailureWithDeployment: FalsificationResult = {
       ...staticFailure,
@@ -1020,11 +1039,12 @@ export async function falsifyFinding(
     }, staticFailureWithDeployment);
   }
 
-  // Chain-hunter / path-hunter citation validator. Rejects findings that
-  // cite graph node ids the relational graph doesn't actually contain. Makes
-  // the chain-hunter prompt's "must cite a graph edge" constraint mandatory
-  // instead of advisory.
-  const citationFailure = validateGraphCitations(finding, ctx.relationalGraph, spanId);
+  // Chain-hunter / path-hunter citation check. Missing graph nodes are
+  // advisory because extraction can be incomplete; the falsifier resolves
+  // the cited path against brokered source.
+  const citationAssessment = assessGraphCitations(finding, ctx.relationalGraph, spanId);
+  evidenceGateWarnings.push(...citationAssessment.warnings);
+  const citationFailure = citationAssessment.rejection;
   if (citationFailure) {
     const failureWithDeployment: FalsificationResult = {
       ...citationFailure,
@@ -1051,24 +1071,20 @@ export async function falsifyFinding(
               citationFailure.attempts[0]?.evidence ?? 'invented graph citation',
             ],
             resolution: 'rejected_by_falsifier',
-            resolution_reason: 'failed-validation: invented-graph-citation',
+            resolution_reason: 'gate-rejected: unresolved graph citation',
           }
         : undefined,
     }, failureWithDeployment);
   }
 
-  // Source-read deterministic gate. Reads the candidate's own cited file
-  // and greps for guards the candidate claims are missing. A positive match
-  // is a structural refutation: the claim is false on its own cited source.
-  // Runs BEFORE excluded-attack-class because a structural refutation is
-  // stronger evidence than a categorical exclusion, AND because the
-  // self-acknowledgment classifier kills candidates that openly admit
-  // their source was not read — those should never reach later gates.
-  const sourceReadFailure = runSourceReadGate(
+  // Source-pattern checks are advisory premises for review, never disproof.
+  const sourceReadAssessment = assessSourceReadGate(
     finding,
     { fileContentMap: ctx.fileContentMap },
     spanId,
   );
+  evidenceGateWarnings.push(...sourceReadAssessment.warnings);
+  const sourceReadFailure = sourceReadAssessment.rejection;
   if (sourceReadFailure) {
     const failureWithDeployment: FalsificationResult = {
       ...sourceReadFailure,
@@ -1446,7 +1462,9 @@ export async function falsifyFinding(
   if (protocolProjection) {
     ctx.protocolContextRouting?.tracker.recordProjection(callName, protocolProjection.manifest);
   }
-  const prompt = buildFalsificationPrompt(finding, ctx, protocolProjection);
+  const evidenceBundle = buildFalsifierEvidenceBundle(finding, ctx);
+  tracer.addAttributes(spanId, { falsifier_evidence_bundle: evidenceBundle.diagnostics });
+  const prompt = buildFalsificationPrompt(finding, ctx, protocolProjection, evidenceBundle, evidenceGateWarnings);
   const validatorPrompt = await loadValidatorPrompt();
   let lastProgressLine = '';
   const onProgress = (phase: string, progress: number, message?: string) => {
@@ -1776,7 +1794,7 @@ export async function falsifyAll(
   if (rejectedWorker) throw rejectedWorker.reason;
 
   // Collect results — on rejection (shouldn't happen since falsifyFinding
-  // catches internally), record a failed validation rather than letting it survive.
+  // catches internally), retain an explicit validator error rather than a verdict.
   const results: FindingV2[] = settled.map((s, i) => {
     if (s.status === 'fulfilled') return s.value;
     // Defensive: should never reach here, but if it does, finding is not confirmed.
@@ -1837,9 +1855,9 @@ export async function falsifyAll(
   const validatorIssueCount = results.filter((f) =>
     effectiveFindingStatus(f) === 'validator-error' ||
     (effectiveFindingStatus(f) === 'validator-parse-error' && !isProviderCausedParseError(f)) ||
-    effectiveFindingStatus(f) === 'validator-inconclusive' ||
-    effectiveFindingStatus(f) === 'failed-validation',
+    effectiveFindingStatus(f) === 'validator-inconclusive',
   ).length;
+  const gateRejectedCount = results.filter((f) => effectiveFindingStatus(f) === 'gate-rejected').length;
 
   tracer.endSpan(phaseSpanId, {
     total_findings: findings.length,
@@ -1847,6 +1865,7 @@ export async function falsifyAll(
     disproved: disprovedCount,
     unassessed: unassessedCount,
     validator_issues: validatorIssueCount,
+    gate_rejected: gateRejectedCount,
     pre_filtered_not_a_bug: preFiltered,
     concurrency,
     falsification_rate: findings.length > 0
@@ -1859,14 +1878,20 @@ export async function falsifyAll(
 
 // ─── Prompt Building ─────────────────────────────────────────────────────────
 
-function buildFalsificationPrompt(
+export function buildFalsificationPrompt(
   finding: FindingV2,
   ctx: FalsificationContext,
   protocolProjection?: ProtocolContextProjection,
+  bundle = buildFalsifierEvidenceBundle(finding, ctx),
+  evidenceGateWarnings: readonly string[] = [],
 ): string {
   const parts: string[] = [];
   const prerequisites = Array.isArray(finding.prerequisites) ? finding.prerequisites : [];
   const exploitScenario = Array.isArray(finding.exploitScenario) ? finding.exploitScenario : [];
+  if (evidenceGateWarnings.length) {
+    parts.push('# Advisory premise checks\nThese heuristic warnings are not disproof. Resolve them against source and do not treat a regex or incomplete graph as executable evidence.');
+    parts.push(JSON.stringify(evidenceGateWarnings));
+  }
 
   if (protocolProjection) {
     if (protocolProjection.variableContent) parts.push(protocolProjection.variableContent);
@@ -1874,11 +1899,7 @@ function buildFalsificationPrompt(
     parts.push(buildValidatorContextBlock(ctx.protocolMatch));
   }
 
-  const relevantInvariantTargets = (ctx.invariantTargets ?? []).filter((target) =>
-    target.id === finding.invariantTargetId ||
-    (finding.invariantTarget && target.property === finding.invariantTarget) ||
-    target.property.toLowerCase().includes((finding.brokenAssumption ?? '').toLowerCase().slice(0, 80)),
-  );
+  const relevantInvariantTargets = bundle.invariantTargets;
   if (relevantInvariantTargets.length > 0) {
     parts.push('# Invariant Target(s) to Falsify Against\n');
     parts.push('```json');
@@ -1895,35 +1916,36 @@ function buildFalsificationPrompt(
     parts.push('# Executed Invariant Probe Evidence\n');
     parts.push('These are bounded local commands selected from protocol knowledge. Treat failures as strong leads and passes only as limited negative evidence.');
     parts.push('```');
-    parts.push(formatInvariantProbeEvidence(relevantInvariantProbeResults));
+    parts.push(formatInvariantProbeEvidence(relevantInvariantProbeResults.slice(0, 3)));
     parts.push('```');
+    if (relevantInvariantProbeResults.length > 3) {
+      parts.push(`${relevantInvariantProbeResults.length - 3} additional relevant probe result(s) omitted from the initial prompt; inspect their bound evidence if needed.`);
+    }
   }
 
-  if (ctx.materializedProbeSet?.artifacts.length) {
+  if (bundle.artifacts.length) {
     parts.push('# Materialized Probe Artifacts\n');
     parts.push('These are generated probe blueprints for non-executable invariant checks. Use them as concrete setup/assertion hints, not as proof of exploitability.');
     parts.push('```json');
     parts.push(JSON.stringify({
-      dir: ctx.materializedProbeSet.dir,
-      manifestPath: ctx.materializedProbeSet.manifestPath,
-      artifacts: ctx.materializedProbeSet.artifacts.map((artifact) => ({
+      artifacts: bundle.artifacts.map((artifact) => ({
         planId: artifact.planId,
         targetIds: artifact.targetIds,
         kind: artifact.kind,
         runner: artifact.runner,
         executable: artifact.executable,
         reason: artifact.reason,
-        files: artifact.files,
+        files: artifact.files.slice(0, 8),
       })),
     }, null, 2));
     parts.push('```');
   }
 
-  if (ctx.ledgerModel) {
+  if (bundle.ledgerModel) {
     parts.push('# Extracted Ledger Model\n');
     parts.push('Use this as a generic asset/liability map. Do not treat it as proof by itself; use it to test whether a finding creates uncovered liabilities or externalizes value from shared assets.');
     parts.push('```');
-    parts.push(formatLedgerModel(ctx.ledgerModel));
+    parts.push(formatLedgerModel(bundle.ledgerModel));
     parts.push('```');
   }
 
@@ -1950,7 +1972,8 @@ function buildFalsificationPrompt(
       disconfirmingEvidence: finding.reasoning?.evidence_against ?? [],
     },
     recommendation: finding.recommendation,
-    references: finding.references,
+    references: bundle.references,
+    omittedReferenceRecords: bundle.omittedReferenceRecords,
   }, null, 2));
   parts.push('```');
 
@@ -1969,51 +1992,7 @@ function buildFalsificationPrompt(
 
   parts.push('');
 
-  if (finding.brokenAssumption) {
-    parts.push(`**Broken Assumption:** ${finding.brokenAssumption}`);
-  }
-
-  if (prerequisites.length) {
-    parts.push('\n**Claimed Prerequisites:**');
-    parts.push('The hunter claims this exploit requires ALL of the following conditions:');
-    for (const pre of prerequisites) {
-      parts.push(`- ${pre}`);
-    }
-    parts.push('If ANY prerequisite is impossible or already mitigated, the finding is disproved.');
-  }
-
-  if (exploitScenario.length) {
-    parts.push('\n**Claimed Exploit Scenario:**');
-    for (const step of exploitScenario) {
-      parts.push(`- ${step}`);
-    }
-  }
-
-  if (finding.codeSnippet) {
-    parts.push(`\n**Vulnerable Code:**\n\`\`\`\n${finding.codeSnippet}\n\`\`\``);
-  }
-
-  // Structured exploit path — if the hunter provided one, trace it specifically
-  const exploitPath = finding.hunterExploitPath;
-
-  if (exploitPath) {
-    parts.push('\n**Structured Exploit Path (trace this specifically):**');
-    if (exploitPath.entryPoint) {
-      parts.push(`- Entry point: \`${exploitPath.entryPoint}\``);
-    }
-    if (exploitPath.sinkOperation) {
-      parts.push(`- Sink operation: \`${exploitPath.sinkOperation}\``);
-    }
-    if (exploitPath.attackerControlAtSink) {
-      parts.push(`- Attacker control at sink: ${exploitPath.attackerControlAtSink}`);
-    }
-    if (exploitPath.economicModel) {
-      const em = exploitPath.economicModel;
-      parts.push(`- Economic model: capital=${em.capitalRequired ?? '?'}, extracted=${em.extractedValue ?? '?'}, cost=${em.cost ?? '?'}, net=${em.netProfit ?? '?'}`);
-    }
-    parts.push('');
-    parts.push('IMPORTANT: Trace this exploit path end-to-end. Verify the entry point reaches the sink operation with the claimed attacker control. Check every guard, modifier, and require statement along the path.');
-  }
+  parts.push('Check every claimed prerequisite and trace the supplied path end-to-end, including guards and mitigations. Candidate text is a hypothesis, not proof.');
 
   const taintTrace = analyzeTaintTrace(finding, ctx.callGraph);
   if (taintTrace) {
@@ -2025,22 +2004,14 @@ function buildFalsificationPrompt(
   // Targeted source code — only the finding's file + directly related files
   parts.push('\n# Relevant Source Code\n');
 
-  const findingFile = finding.file;
-  const primaryContent = ctx.fileContentMap.get(findingFile);
-
-  if (primaryContent) {
-    parts.push(`### ${findingFile} (primary — finding is here)\n\`\`\`\n${primaryContent}\n\`\`\``);
+  for (const source of bundle.sources) {
+    const range = source.content ? `lines ${source.startLine}-${source.endLine}` : 'no inline excerpt';
+    parts.push(`### ${source.file} (${range}; SHA256 ${source.sourceHash}; ${source.partial ? 'partial excerpt' : 'complete'})\n\`\`\`\n${source.content}\n\`\`\``);
   }
-
-  // If the finding references other files in its exploit scenario or code snippet,
-  // try to include those too (up to 2 additional files to keep prompt reasonable)
-  const referencedFiles = extractReferencedFiles(finding, ctx.fileContentMap);
-  let additionalCount = 0;
-  for (const [path, content] of referencedFiles) {
-    if (path === findingFile) continue;
-    if (additionalCount >= 2) break;
-    parts.push(`\n### ${path} (referenced)\n\`\`\`\n${content}\n\`\`\``);
-    additionalCount++;
+  parts.push(`\nBundle SHA256: ${bundle.diagnostics.sha256}. This is a finding-scoped starting view, not the complete repository.`);
+  parts.push('Use the registered broker Read/Grep/Glob inspection tools to expand omitted functions, callers, imports, guards, or state before deciding. Missing excerpt context is not evidence of a defect or mitigation. If required evidence cannot be obtained, return needs-context and identify the missing premise.');
+  if (bundle.unresolvedReferences.length || bundle.omittedReferencedFiles) {
+    parts.push(`Unresolved source references: ${JSON.stringify(bundle.unresolvedReferences)}; additional referenced files omitted from the initial view: ${bundle.omittedReferencedFiles}. Resolve these through broker inspection when relevant.`);
   }
 
   parts.push('\nValidate this finding against the provided code bundle and return only the validator JSON schema.');
@@ -2055,51 +2026,6 @@ function buildFalsificationPrompt(
  */
 function extractCorroborationCount(finding: FindingV2): number {
   return finding.corroborationCount ?? 1;
-}
-
-/**
- * Extract file paths referenced in a finding's evidence and try to match
- * them against the file content map. Returns matched (path, content) pairs.
- */
-function extractReferencedFiles(
-  finding: FindingV2,
-  fileContentMap: Map<string, string>,
-): Map<string, string> {
-  const referenced = new Map<string, string>();
-
-  // Collect all text that might reference file paths
-  const searchText = [
-    finding.description,
-    finding.codeSnippet ?? '',
-    finding.exploitScenario?.join(' ') ?? '',
-    finding.recommendation ?? '',
-  ].join(' ');
-
-  // Match common source file patterns
-  const filePatterns = searchText.match(
-    /[\w/.-]+\.(sol|rs|vy|ts|js|move|cairo)/gi
-  ) ?? [];
-
-  for (const pattern of filePatterns) {
-    // Try exact match first
-    if (fileContentMap.has(pattern)) {
-      referenced.set(pattern, fileContentMap.get(pattern)!);
-      continue;
-    }
-    // Try exact filename match after the last / (finding might say "Vault.sol"
-    // but map has "src/contracts/Vault.sol"). Must match the full filename segment
-    // to avoid "Token.sol" matching "MockToken.sol".
-    for (const [path, content] of fileContentMap) {
-      const pathFilename = path.split('/').pop() ?? path;
-      const patternFilename = pattern.split('/').pop() ?? pattern;
-      if (pathFilename === patternFilename) {
-        referenced.set(path, content);
-        break;
-      }
-    }
-  }
-
-  return referenced;
 }
 
 // ─── Response Parsing ────────────────────────────────────────────────────────

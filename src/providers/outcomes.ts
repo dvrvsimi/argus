@@ -70,13 +70,15 @@ export function projectProviderDiagnostics(value: unknown): RedactedProviderDiag
   copyEnum('kimi_error_kind', ['content_filter', 'config', 'protocol', 'invalid_request', 'context_length',
     'rate_limit', 'quota_exhausted', 'auth', 'server', 'timeout', 'network', 'unknown']);
   copyEnum('retry_schedule', ['elapsed-cap']);
+  copyEnum('codex_stage', ['worker-start', 'qualification', 'upstream', 'tool-callback', 'cleanup']);
   if (hash(source.itemTypeSha256)) out.itemTypeSha256 = source.itemTypeSha256;
   for (const key of ['evidenceCaptureFailed', 'blocked_by_circuit', 'usageKnown', 'costKnown', 'history_size_warning']) {
     if (typeof source[key] === 'boolean') out[key] = source[key];
   }
   for (const key of ['status', 'inferenceRequests', 'catalogRequests', 'requests_dispatched',
     'partial_content_chars', 'partial_reasoning_chars', 'partial_tool_fragments', 'partial_tool_argument_chars',
-    'max_history_bytes_estimate', 'max_request_bytes_estimate', 'tool_results_truncated']) {
+    'max_history_bytes_estimate', 'max_request_bytes_estimate', 'tool_results_truncated',
+    'elapsed_at_failure_ms', 'tool_callback_count', 'tool_callback_ms', 'continuation_count']) {
     if (integer(source[key])) out[key] = source[key];
   }
   const dispatch = source.dispatchAdmission;
@@ -110,6 +112,39 @@ export function projectProviderDiagnostics(value: unknown): RedactedProviderDiag
       (integer(source.transportEvidenceOmitted) ? source.transportEvidenceOmitted : 0);
     if (omitted > 0) out.transportEvidenceOmitted = omitted;
   }
+  const transportReceipt = source.transportReceipt;
+  if (transportReceipt && typeof transportReceipt === 'object' && !Array.isArray(transportReceipt)) {
+    const input = transportReceipt as Record<string, unknown>;
+    const projected: Record<string, unknown> = {};
+    if (typeof input.stage === 'string' && [
+      'gateway-admission', 'upstream-dispatch', 'upstream-response', 'response-validation', 'terminal',
+    ].includes(input.stage)) projected.stage = input.stage;
+    if (typeof input.failureKind === 'string' && input.failureKind in PROVIDER_FAILURE_KIND_DEFAULTS) {
+      projected.failureKind = input.failureKind;
+    }
+    for (const key of ['inferenceRequest', 'requestBytes', 'responseBytes', 'httpStatus']) {
+      if (integer(input[key])) projected[key] = input[key];
+    }
+    for (const key of ['requestDispatched', 'responseStarted', 'terminalObserved']) {
+      if (typeof input[key] === 'boolean') projected[key] = input[key];
+    }
+    if (Object.keys(projected).length) out.transportReceipt = projected;
+  }
+  const rawOutputRef = source.raw_output_ref;
+  if (rawOutputRef && typeof rawOutputRef === 'object' && !Array.isArray(rawOutputRef)) {
+    const reference = rawOutputRef as Record<string, unknown>;
+    if (typeof reference.artifactId === 'string' && /^sha256:[a-f0-9]{64}$/.test(reference.artifactId) &&
+      hash(reference.sha256) && reference.artifactId === `sha256:${reference.sha256}` &&
+      integer(reference.bytes) && typeof reference.mediaType === 'string' &&
+      /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(reference.mediaType)) {
+      out.raw_output_ref = {
+        artifactId: reference.artifactId,
+        sha256: reference.sha256,
+        bytes: reference.bytes,
+        mediaType: reference.mediaType,
+      };
+    }
+  }
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -132,7 +167,7 @@ export interface ProviderFailure {
   rawStopReason?: string | null;
   rawProviderStatus?: string | null;
   /** Where the provider call terminated, without retaining response prose. */
-  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'unknown';
+  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'cleanup' | 'unknown';
   diagnostics?: RedactedProviderDiagnostics;
 }
 
@@ -315,7 +350,7 @@ export function redactDiagnostics(
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
     // These structured diagnostic contracts contain numeric token counts and
     // hash-bound handles; generic key/depth redaction otherwise destroys them.
-    const projected = key === 'dispatchAdmission' || key === 'transportEvidence'
+    const projected = key === 'dispatchAdmission' || key === 'transportEvidence' || key === 'raw_output_ref'
       ? projectProviderDiagnostics({ [key]: entry }) : undefined;
     out[key] = projected?.[key] ?? (SENSITIVE_DIAGNOSTIC_KEY.test(key)
       ? '[redacted]'

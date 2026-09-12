@@ -17,8 +17,9 @@
  *     finding from 2 years ago is just as valid as one from yesterday
  *     IF the verdict status and severity didn't change since. The
  *     audited code at the time-of-finding is what the memory captures.
- *   - NO HARD EXCLUDE. Disproved / false-positive / failed-validation
- *     findings flow through as NEGATIVE-SIGNAL EVIDENCE. The existing
+ *   - NO HARD EXCLUDE. Disproved / false-positive findings flow through as
+ *     NEGATIVE-SIGNAL EVIDENCE. Eligibility rejections remain unresolved.
+ *     The existing
  *     formatHuntMemoryContext shows the status in the prompt so the
  *     hunter can read "this pattern was disproved last time, don't
  *     re-discover".
@@ -79,11 +80,13 @@ const VERDICT_MODIFIER: Record<string, number> = {
   partial: 0.7,
   triage: 0.7,
   'needs-context': 0.7,
+  'gate-rejected': 0.7,
+  // Legacy wire value normalized semantically to gate-rejected.
+  'failed-validation': 0.7,
   'needs-poc': 0.6,
   // Negative-signal verdicts (kept as negative evidence).
   false_positive: 0.5,
   disproved: 0.5,
-  'failed-validation': 0.5,
   rejected: 0.5,
   // Validator-issue verdicts (ambiguous — kept low but non-zero).
   'validator-error': 0.4,

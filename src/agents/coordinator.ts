@@ -78,6 +78,7 @@ import {
 } from '../engine/sdk-client.js';
 import { isPolicyRefusalReason, isPolicyRefusalText } from '../providers/refusal.js';
 import { extractProviderFailure } from '../providers/outcomes.js';
+import type { ConcreteProviderName } from '../providers/types.js';
 import { getAttemptLedger } from '../providers/attempt-ledger.js';
 import { resolveModelContextBudget, type PromptBudgetPolicy } from '../providers/model-context-limits.js';
 import { kimiRoleCeiling } from '../providers/kimi-config.js';
@@ -1034,7 +1035,7 @@ export interface HunterRunResult {
   callId?: string;
   promptManifestId?: string;
   taskId?: string;
-  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'unknown';
+  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'cleanup' | 'unknown';
 }
 
 type HunterOutputStatus = 'ok' | 'partial-invalid' | 'parse-failed' | 'truncated' | 'policy-refusal' | 'content-filter' | 'empty-suspicious' | 'provider-failure';
@@ -1127,7 +1128,7 @@ export interface HunterOutputIssue {
   callId?: string;
   promptManifestId?: string;
   taskId?: string;
-  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'unknown';
+  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'cleanup' | 'unknown';
 }
 
 // Per-wave parallel-call caps. Membership-backed Kimi is deliberately lower:
@@ -1135,22 +1136,14 @@ export interface HunterOutputIssue {
 // Every hunter wave (pattern, targeted, and meta) must pass through the same
 // limiter so a graph-heavy meta phase cannot bypass the protection.
 //
-// The Anthropic default was 2,
-// then 8 — but polymarket-run1 dispatched 14 hunters and the trace shows the
-// cap throttling "14 requested → 8 actual", serializing the round and adding
-// wall-clock. Raised 8 → 14 so a full hunter slate runs in one wave. The
-// actual ceiling is the user's Anthropic-tier RPM/TPM limit, not this number;
-// lower ARGUS_PARALLEL_LIMIT if you hit 429s on a smaller tier.
-const ANTHROPIC_PARALLEL_LIMIT = envPositiveInt('ARGUS_PARALLEL_LIMIT') ?? 14;
-
 function providerParallelLimit(provider: string, requested: number): number {
   const configured = envPositiveInt('ARGUS_PARALLEL_LIMIT');
-  const defaultLimit = provider === 'anthropic'
-    ? 14
-    : provider === 'kimi'
-      ? 4
-      : 8;
-  return Math.max(1, Math.min(requested || 1, configured ?? defaultLimit));
+  const router = getRouter();
+  const auditScopedLimit = typeof router.getConfig === 'function'
+    ? router.getConfig().maxConcurrentAttemptsByProvider?.[provider as ConcreteProviderName]
+    : undefined;
+  const defaultLimit = provider === 'anthropic' ? 14 : 8;
+  return Math.max(1, Math.min(requested || 1, configured ?? auditScopedLimit ?? defaultLimit));
 }
 // ─── Prompt Loading ─────────────────────────────────────────────────────────
 
@@ -2455,9 +2448,7 @@ export async function runCoordinator(
   const batchCount = Math.max(...[...hunterBatches.values()].map((batches) => batches.length), 0);
   const hunterProvider = getRouter().getProviderForRole('hunter').name;
   const requestedParallelism = pattern.reduce((sum, config) => sum + (hunterBatches.get(config.type)?.length ?? 0), 0);
-  const perRoundParallelism = hunterProvider === 'anthropic'
-    ? Math.max(1, Math.min(requestedParallelism || 1, ANTHROPIC_PARALLEL_LIMIT))
-    : providerParallelLimit(hunterProvider, requestedParallelism);
+  const perRoundParallelism = providerParallelLimit(hunterProvider, requestedParallelism);
   const metaProvider = getRouter().getProviderForRole('meta_hunter').name;
   const requestedMetaParallelism = metaConfigs.reduce(
     (sum, config) => sum + (hunterBatches.get(config.type)?.length ?? 0),

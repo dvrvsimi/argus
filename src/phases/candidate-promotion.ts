@@ -2,6 +2,7 @@ import type { CandidateV2 } from '../agents/coordinator.js';
 import type { CallGraph } from '../context/deterministic.js';
 import type { AuditContext, FileContent, FindingV2 } from '../types/index.js';
 import { validateSourcePremises } from '../verify/source-premises.js';
+import { sourceSnippetMatchKind, locateSnippetSpan } from '../verify/source-snippet.js';
 import {
   claimFingerprintsMatch,
   claimFingerprintForFinding,
@@ -13,15 +14,42 @@ function slugify(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'candidate';
 }
 
-function extractCandidateSnippet(candidate: CandidateV2, files: FileContent[]): string {
-  const file = files.find((item) => item.path === candidate.file);
-  if (!file) return candidate.evidence;
+interface CandidateSnippetBinding {
+  snippet: string;
+  lines: [number, number];
+}
 
-  const lines = file.content.split('\n');
-  const [start, end] = candidate.lines ?? [1, Math.min(lines.length, 12)];
-  const from = Math.max(1, start - 2);
-  const to = Math.min(lines.length, end + 2);
-  return lines.slice(from - 1, to).join('\n').trim();
+function extractCandidateSnippet(
+  candidate: CandidateV2,
+  content: string,
+  preferredLines: [number, number] | undefined = candidate.lines,
+): CandidateSnippetBinding {
+  const sourceLines = content.split('\n');
+  const lineCount = Math.max(1, sourceLines.length);
+  const requested = preferredLines ?? [1, Math.min(lineCount, 12)];
+  let from = Math.min(lineCount, Math.max(1, Math.floor(requested[0])));
+  let to = Math.min(lineCount, Math.max(from, Math.floor(requested[1])));
+  let snippet = sourceLines.slice(from - 1, to).join('\n').trim();
+
+  // A locator may point at a blank or punctuation-only line. Expand only as
+  // far as needed to satisfy the evidence gate, and bind the finding to the
+  // actual expanded range. Never return a slice whose recorded range names
+  // different sealed bytes.
+  while (snippet.length < 8 && (from > 1 || to < lineCount)) {
+    if (from > 1) from--;
+    if (to < lineCount) to++;
+    snippet = sourceLines.slice(from - 1, to).join('\n').trim();
+  }
+
+  return { snippet, lines: [from, to] };
+}
+
+function candidateBrokenAssumption(candidate: CandidateV2): string {
+  for (const value of [candidate.rootCause, candidate.invariant, candidate.hypothesis]) {
+    const normalized = value?.trim();
+    if (normalized && normalized.length >= 10) return normalized;
+  }
+  return `Candidate premise: ${candidate.hypothesis.trim()}`;
 }
 
 /**
@@ -44,14 +72,15 @@ export function isCandidateAssessmentEligible(candidate: CandidateV2): boolean {
 function promoteCandidateToFinding(
   candidate: CandidateV2,
   context: AuditContext,
-  files: FileContent[],
+  /** Sealed content of the cited file, resolved at intake (never hunter text). */
+  content: string,
   /** The canonical claim being promoted — carries claimId (evidence binding)
    * and the claim-level policy reduction (runtime-blocker union). */
   claim: CanonicalDiscoveryClaim,
+  preferredLines?: [number, number],
 ): FindingV2 {
-  const snippet = extractCandidateSnippet(candidate, files);
-  const line = candidate.lines?.[0] ?? 1;
-  const endLine = candidate.lines?.[1] ?? line;
+  const binding = extractCandidateSnippet(candidate, content, preferredLines);
+  const [line, endLine] = binding.lines;
   const severity = (candidate.severityGuess ?? 'medium') as FindingV2['severity'];
   const type = candidate.type as FindingV2['type'];
   // Bind the assessment id to canonical claim identity. Candidate ids are
@@ -71,9 +100,9 @@ function promoteCandidateToFinding(
     file: candidate.file,
     lines: [line, endLine],
     function: candidate.function,
-    codeSnippet: snippet,
+    codeSnippet: binding.snippet,
     description: candidate.hypothesis,
-    brokenAssumption: candidate.rootCause ?? candidate.invariant,
+    brokenAssumption: candidateBrokenAssumption(candidate),
     exploitScenario: [],
     prerequisites: [],
     recommendation: `Resolve the candidate root cause and add a regression test that falsifies this path: ${candidate.falsificationCondition ?? candidate.nextProbe}`,
@@ -316,6 +345,37 @@ export function prepareCandidatesForFalsification(
       outOfScopeCandidates.push(candidate);
       continue;
     }
+    // Intake snippet binding (evidence integrity): the claim resolved to a
+    // loaded/primary source, so sealed bytes MUST be bound here. A citation
+    // whose bytes are unavailable at this point is an integrity failure — it
+    // must never reach the falsifier with hunter-authored text standing in as
+    // a code snippet.
+    const content = fileContentMap.get(candidate.file) ?? fileContentMap.get(normalizeClaimPath(candidate.file));
+    if (content === undefined) {
+      candidate.status = 'needs-context';
+      candidate.promotionReason =
+        'Cited source resolved as available but sealed content is not bound at intake — integrity failure, not promoted.';
+      needsContextCandidates.push(candidate);
+      continue;
+    }
+    // When the hunter's evidence IS a verbatim (or ordered-abbreviated) quote
+    // of the sealed source but the cited line range is wrong, relocate the
+    // range at intake instead of letting the falsifier gate discover it after
+    // an assessment slot is spent. Prose evidence simply does not match and
+    // leaves the cited range untouched.
+    let assessmentLines = candidate.lines;
+    const quoted = candidate.evidence.trim();
+    if (quoted.length >= 8 && sourceSnippetMatchKind(content, quoted) !== 'mismatch') {
+      const span = locateSnippetSpan(content, quoted);
+      if (span && (!candidate.lines || candidate.lines[0] !== span[0] || candidate.lines[1] !== span[1])) {
+        assessmentLines = span;
+        candidate.promotionReason = [
+          candidate.promotionReason,
+          'Cited line range corrected to the sealed span of the quoted evidence.',
+        ].filter(Boolean).join(' ');
+      }
+    }
+
     // Source-premise validation is evidence supplied to falsification, not a
     // pre-falsifier verdict. A hunter's missing, stale, or contradicted
     // premise must not prevent independent assessment of the underlying
@@ -360,7 +420,13 @@ export function prepareCandidatesForFalsification(
         `${candidate.file}:${candidate.function ?? '?'}; apply tighter source-read scrutiny.`
       : '';
     const reason = `${candidate.promotionReason ?? `Queued from ${candidate.lifecycleStage ?? 'candidate'} for falsifier assessment.`}${convergenceNote}`;
-    assessmentFindings.push(promoteCandidateToFinding({ ...candidate, promotionReason: reason }, context, files, claim));
+    assessmentFindings.push(promoteCandidateToFinding(
+      { ...candidate, promotionReason: reason },
+      context,
+      content,
+      claim,
+      assessmentLines,
+    ));
   }
 
   if (needsContextCandidates.length > 0) {

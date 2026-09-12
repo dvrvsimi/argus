@@ -16,11 +16,15 @@ import { fileURLToPath } from 'url';
 import type { DeterministicContext } from './deterministic.js';
 import { validateProtocolEntry } from './protocol-schema.js';
 import {
-  fetchImmunefiKnownIssues,
   exclusionsToNotABug,
   findKnownIssuesInRepo,
   repoKnownIssuesToNotABug,
 } from './scope-detector.js';
+import {
+  assertImmunefiPolicyMatchesUrl,
+  fetchImmunefiProgramPolicy,
+  type ImmunefiProgramPolicy,
+} from './immunefi-program.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -865,37 +869,123 @@ export async function matchProtocol(
 }
 
 /**
- * Augment a ProtocolMatch with auto-fetched public known-issues sources:
- * 1. Immunefi mirror `knownIssues` + `customOutOfScopeInformation` +
- *    `defaultOutOfScopeSmartContract` + `customProhibitedActivities`
+ * Augment a ProtocolMatch with public program-policy sources:
+ * 1. A pinned official Immunefi asset/policy snapshot, including known issues,
+ *    exclusions, impacts, rewards, proof requirements, and testing rules
  * 2. Repo-side known-issues / audit-notes / threat-model files
  *
- * Both sources are best-effort — network or filesystem failures do not
- * throw, they just produce zero augmentation. Protocol-agnostic: works
- * for any program ID and any repository.
+ * Official Immunefi acquisition is authoritative and fail-closed. The local
+ * repository scan remains best-effort because it is supporting context.
  *
  * Returns a new ProtocolMatch with `entry.notABug` extended. Original
  * entry is not mutated (cache safety).
  *
  * @param match The base ProtocolMatch from `matchProtocol`.
  * @param opts.immunefiUrl Optional Immunefi bounty URL. If provided,
- *                         pulls knownIssues from the public mirror.
+ *                         acquires the official program snapshot.
  * @param opts.repoRoot Optional repository root. If provided, scans for
  *                      KNOWN_ISSUES.md / AUDIT.md / SECURITY.md / etc.
  */
+function programSeverity(policy: ImmunefiProgramPolicy): ProtocolProgramContext['asset']['maxSeverity'] {
+  const order = ['none', 'low', 'medium', 'high', 'critical'] as const;
+  let maximum: ProtocolProgramContext['asset']['maxSeverity'] = 'unknown';
+  for (const impact of policy.impacts) {
+    const severity = impact.severity.toLowerCase() as typeof order[number];
+    if (!order.includes(severity)) continue;
+    if (maximum === 'unknown' || order.indexOf(severity) > order.indexOf(maximum as typeof order[number])) {
+      maximum = severity;
+    }
+  }
+  return maximum;
+}
+
+function officialProgramContext(
+  current: ProtocolProgramContext | undefined,
+  policy: ImmunefiProgramPolicy,
+): ProtocolProgramContext {
+  const contractAssets = policy.assets.filter((asset) => asset.type === 'smart_contract');
+  const officialBoundary = [
+    `Official smart-contract assets: ${contractAssets.map((asset) =>
+      `${asset.description || asset.id || 'unnamed'}${asset.url ? ` (${asset.url})` : ''}`
+    ).join('; ')}.`,
+    `Official smart-contract impacts: ${policy.impacts.map((impact) =>
+      `${impact.severity}: ${impact.description}`
+    ).join('; ')}.`,
+    ...(policy.rewards.length > 0 ? [`Official smart-contract rewards: ${policy.rewards.map((reward) => {
+      const range = [reward.minReward, reward.maxReward]
+        .filter((value): value is number => value !== undefined)
+        .join('-');
+      return `${reward.severity}${range ? ` ${range}` : ''}${reward.rewardModel ? ` (${reward.rewardModel})` : ''}`;
+    }).join('; ')}.`] : []),
+    `Proof-of-concept policy: ${policy.proofOfConceptType ?? 'unspecified'}; primacy: ${policy.primacy ?? 'unspecified'}.`,
+    ...(policy.prohibitedActivities ? [`Official prohibited activities: ${policy.prohibitedActivities}`] : []),
+    ...(policy.feasibilityLimitations ? [`Official feasibility limitations: ${policy.feasibilityLimitations}`] : []),
+  ];
+  const policySources: ProtocolProgramContext['policySources'] = [
+    {
+      kind: 'asset-scope',
+      reference: policy.sources.assetsUrl,
+      priority: 1,
+      appliesTo: 'Exact Immunefi asset inventory.',
+      sha256: policy.sources.assetsSha256,
+    },
+    {
+      kind: 'program-policy',
+      reference: policy.sources.scopeUrl,
+      priority: 2,
+      appliesTo: 'Impacts, rewards, proof requirements, exclusions, and testing rules.',
+      sha256: policy.sources.scopeSha256,
+    },
+  ];
+  if (!current) {
+    return {
+      platform: 'Immunefi',
+      programUrl: policy.programUrl,
+      acquiredAt: policy.acquiredAt,
+      asset: {
+        identifier: policy.programId,
+        assetType: 'official smart-contract asset inventory',
+        eligibleForSubmission: 'unknown',
+        eligibleForBounty: 'unknown',
+        maxSeverity: programSeverity(policy),
+      },
+      attackerModel: [
+        'Assess unprivileged smart-contract behavior against the exact official asset and impact lists; privileged actions count only when their authority boundary is bypassed.',
+      ],
+      validationBoundary: officialBoundary,
+      policySources,
+      conflictRule: 'The pinned official Immunefi snapshot controls bounty eligibility; exact deployed source controls behavior.',
+      behaviorClaimPrecedence: 'pinned-source',
+    };
+  }
+  const sourceByReference = new Map(current.policySources.map((source) => [source.reference, source]));
+  for (const source of policySources) sourceByReference.set(source.reference, source);
+  return {
+    ...current,
+    programUrl: policy.programUrl,
+    acquiredAt: policy.acquiredAt,
+    asset: { ...current.asset, maxSeverity: programSeverity(policy) },
+    validationBoundary: [...new Set([...current.validationBoundary, ...officialBoundary])],
+    policySources: [...sourceByReference.values()],
+  };
+}
+
 export async function augmentMatchWithPublicSources(
   match: ProtocolMatch,
-  opts: { immunefiUrl?: string; repoRoot?: string; repoAllowedPaths?: ReadonlySet<string> },
+  opts: {
+    immunefiUrl?: string;
+    immunefiPolicy?: ImmunefiProgramPolicy;
+    repoRoot?: string;
+    repoAllowedPaths?: ReadonlySet<string>;
+  },
 ): Promise<ProtocolMatch> {
   const added: string[] = [];
+  let policy = opts.immunefiPolicy;
 
   if (opts.immunefiUrl) {
-    try {
-      const exclusions = await fetchImmunefiKnownIssues(opts.immunefiUrl);
-      added.push(...exclusionsToNotABug(exclusions));
-    } catch (err) {
-      console.warn(`[protocol-context] Immunefi known-issues fetch failed (continuing): ${(err as Error).message}`);
-    }
+    policy ??= await fetchImmunefiProgramPolicy(opts.immunefiUrl);
+    assertImmunefiPolicyMatchesUrl(policy, opts.immunefiUrl);
+    added.push(...exclusionsToNotABug(policy.exclusions));
   }
 
   if (opts.repoRoot) {
@@ -907,21 +997,20 @@ export async function augmentMatchWithPublicSources(
     }
   }
 
-  if (added.length === 0) return match;
-
   // Dedup by case-insensitive exact match against the entry's existing notABug.
   const existing = new Set(match.entry.notABug.map((s) => s.toLowerCase()));
   const novel = added.filter((rule) => !existing.has(rule.toLowerCase()));
 
-  if (novel.length === 0) return match;
-
-  console.log(`[protocol-context] Augmented '${match.entry.id}' notABug with ${novel.length} auto-fetched rule(s) from public sources`);
+  if (novel.length > 0) {
+    console.log(`[protocol-context] Augmented '${match.entry.id}' notABug with ${novel.length} source-backed rule(s)`);
+  }
 
   return {
     ...match,
     entry: {
       ...match.entry,
       notABug: [...match.entry.notABug, ...novel],
+      ...(policy ? { programContext: officialProgramContext(match.entry.programContext, policy) } : {}),
     },
   };
 }

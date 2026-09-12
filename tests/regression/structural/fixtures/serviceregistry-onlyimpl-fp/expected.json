@@ -1,6 +1,6 @@
 {
   "id": "serviceregistry-onlyimpl-fp",
-  "description": "Recurring FP: ServiceRegistry.initialize flagged as 'missing OpenZeppelin initializer modifier'. The GraphProtocol project uses the `onlyImpl` modifier from GraphUpgradeable as the re-init guard, which is equivalent to OZ Initializable for the project's proxy pattern. Both gates fire here: (1) the source-read gate's missing-initializer-guard classifier kills the candidate because `onlyImpl` is on the initialize line, and (2) the typed rule `graph-managed-onlyimpl-reinit-equivalent` also matches. The runner asserts the SOURCE-READ kill happens first.",
+  "description": "Recurring FP: ServiceRegistry.initialize flagged as 'missing OpenZeppelin initializer modifier'. The source-read regex may identify `onlyImpl` as an advisory mitigation lead, but token presence alone must not kill the candidate before path-aware review.",
   "protocol": "graph-horizon",
   "candidates": [
     {
@@ -20,6 +20,6 @@
     }
   ],
   "assertions": [
-    { "kind": "must-be-killed-by-gate", "candidateId": "serviceregistry-missing-oz-initializer", "gate": "source-read:missing-initializer-guard" }
+    { "kind": "must-survive-all-gates", "candidateId": "serviceregistry-missing-oz-initializer" }
   ]
 }

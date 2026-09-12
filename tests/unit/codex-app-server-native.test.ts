@@ -120,6 +120,11 @@ describe.runIf(process.platform === 'darwin')('offline installed Codex app-serve
           ...(correctInitialQuery ? ['call_correction'] : []), ...sourceRequests.map((_, index) => `call_synthetic_${index}`),
         ].sort());
         expect(result.result!.toolCalls).toHaveLength(sourceRequests.length + (correctInitialQuery ? 1 : 0));
+        expect(result.result!.diagnostics).toMatchObject({
+          codex_stage: 'upstream',
+          tool_callback_count: sourceRequests.length + (correctInitialQuery ? 1 : 0),
+          continuation_count: requestCount - 1,
+        });
         expect(result.outcome.attempts).toHaveLength(1);
         expect(result.outcome.attempts[0].requests).toHaveLength(requestCount);
         expect(result.outcome.attempts[0].requests!.every((request) => request.visibility === 'direct' && request.admission?.budget.admitted)).toBe(true);

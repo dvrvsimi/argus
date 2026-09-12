@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildAuditReportV3, deriveAuditCoverage, parseAuditReportV3 } from '../../src/report/schema-v3.js';
+import {
+  buildAuditReportV3,
+  buildProofLedger,
+  deriveAuditCoverage,
+  parseAuditReportV3,
+  type SourceMaterializationOmissionReason,
+  type SourceMaterializationSummary,
+} from '../../src/report/schema-v3.js';
 import type { InvariantProbePlan } from '../../src/invariants/probe-planner.js';
 import type { FindingV2 } from '../../src/types/index.js';
 import type { InvariantExecutionProbeResult } from '../../src/verify/execution.js';
@@ -41,7 +48,45 @@ function probeResult(plan: InvariantProbePlan): InvariantExecutionProbeResult {
   };
 }
 
+function repositoryProbe(): InvariantExecutionProbeResult {
+  const plan = probePlan('synthetic-repository-probe');
+  return probeResult(plan);
+}
+
+function sourceMaterialization(
+  reason?: SourceMaterializationOmissionReason,
+): SourceMaterializationSummary {
+  return {
+    schemaVersion: 1,
+    explicitScope: true,
+    selectedPrimaryFiles: 2,
+    materializedPrimaryFiles: reason ? 1 : 2,
+    materializedPrimaryBytes: 128,
+    perFileByteLimit: 4 * 1024 * 1024,
+    corpusByteLimit: 64 * 1024 * 1024,
+    omittedPrimaryFiles: reason ? [{ path: 'src/Omitted.sol', reason }] : [],
+  };
+}
+
 describe('audit report schema v3', () => {
+  it.each(['gate-rejected', 'failed-validation'] as const)('reports %s as an eligibility gap, never disproof', status => {
+    const pending = finalizeFalsificationOutcome(finding(), {
+      finding_id: 'F-report', trace_id: 'trace', survived: false, status,
+      proofLevel: 'none', attempts: [],
+    });
+    const coverage = deriveAuditCoverage({ findings: [pending] });
+    expect(coverage).toMatchObject({ status: 'partial', findings: { gateRejected: 1, needsContext: 0 } });
+    expect(coverage.gaps).toContainEqual(expect.objectContaining({ code: 'finding-gate-rejected', count: 1 }));
+    expect(buildProofLedger([pending])[0]).toMatchObject({ technicalStatus: 'candidate', proofLevel: 'none' });
+    const report = buildAuditReportV3({ auditId: 'synthetic-gate', target: 'synthetic',
+      protocolContextMode: 'legacy-full',
+      timestamp: '2026-09-08T00:00:00.000Z', findings: [pending], coverage, body: {},
+      scopeResolution: { source: 'synthetic', platform: 'unknown', explicit: true,
+        declaration_kind: 'caller-globs', in_scope: ['src/Vault.sol'], out_of_scope: [], evidence_files: [], diagnostics: [] },
+    });
+    expect(parseAuditReportV3(report).coverage.findings.gateRejected).toBe(1);
+  });
+
   it('derives complete, partial, and degraded coverage from concrete gaps', () => {
     const zeroWork = deriveAuditCoverage({ findings: [] });
     expect(zeroWork.status).toBe('degraded');
@@ -239,5 +284,77 @@ describe('audit report schema v3', () => {
     const coverage = deriveAuditCoverage({ findings: [], invariantProbePlans: [blueprint] });
     expect(coverage.status).toBe('partial');
     expect(coverage.gaps.find((gap) => gap.code === 'invariant-probe-not-run')?.count).toBe(1);
+  });
+
+  it.each([
+    'per-file-byte-limit',
+    'corpus-byte-limit',
+    'inspection-rejected',
+  ] as const)('fails closed when explicit-scope source materialization omits a file: %s', (reason) => {
+    const materialization = sourceMaterialization(reason);
+    const coverage = deriveAuditCoverage({
+      findings: [],
+      repositoryExecutionProbe: repositoryProbe(),
+      sourceMaterialization: materialization,
+    });
+
+    expect(coverage.status).toBe('degraded');
+    expect(coverage.sourceMaterialization?.omittedPrimaryFiles).toEqual([
+      { path: 'src/Omitted.sol', reason },
+    ]);
+    expect(coverage.gaps).toContainEqual(expect.objectContaining({
+      code: 'primary-source-materialization-incomplete',
+      phase: 'scope',
+      blocking: true,
+      count: 1,
+    }));
+
+    const report = buildAuditReportV3({
+      auditId: `synthetic-materialization-${reason}`,
+      target: 'synthetic',
+      timestamp: '2026-09-10T00:00:00.000Z',
+      protocolContextMode: 'projected',
+      scopeResolution: null,
+      coverage,
+      findings: [],
+      body: {},
+    });
+    expect(parseAuditReportV3(report).coverage.sourceMaterialization)
+      .toEqual(materialization);
+  });
+
+  it('keeps complete source materialization free of a materialization gap', () => {
+    const coverage = deriveAuditCoverage({
+      findings: [],
+      repositoryExecutionProbe: repositoryProbe(),
+      sourceMaterialization: sourceMaterialization(),
+    });
+
+    expect(coverage.status).toBe('complete');
+    expect(coverage.gaps.map((gap) => gap.code))
+      .not.toContain('primary-source-materialization-incomplete');
+  });
+
+  it('rejects persisted materialization omissions without the matching degraded gap', () => {
+    const coverage = deriveAuditCoverage({
+      findings: [],
+      repositoryExecutionProbe: repositoryProbe(),
+      sourceMaterialization: sourceMaterialization('inspection-rejected'),
+    });
+    const report = buildAuditReportV3({
+      auditId: 'synthetic-materialization-contract',
+      target: 'synthetic',
+      timestamp: '2026-09-10T00:00:00.000Z',
+      protocolContextMode: 'projected',
+      scopeResolution: null,
+      coverage,
+      findings: [],
+      body: {},
+    });
+    report.coverage.gaps = [];
+
+    expect(() => parseAuditReportV3(report)).toThrow(
+      'omitted primary files require one matching blocking gap and degraded coverage',
+    );
   });
 });

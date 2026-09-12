@@ -1,33 +1,30 @@
 /**
- * Source-read deterministic gate.
+ * Source-read advisory checks.
  *
- * Reads the file the candidate cites and greps for the guard the candidate
- * claims is missing. A positive match structurally refutes the claim —
- * stronger evidence than a fuzzy notABug rule, and kills the candidate
- * BEFORE we burn LLM tokens on it.
+ * Reads the cited file and flags tokens related to a candidate premise.
+ * Regex presence is not proof that a guard dominates the claimed path;
+ * matches remain warnings for source-backed review, never disproofs.
  *
  * Scope (intentional): only the cited file. No parent-contract traversal
  * (user-selected v1 simplicity); the inherited-guard case (e.g., a
  * GraphTokenLockWallet claim where the guard lives in base GraphTokenLock)
  * is handled by typed notABug rules, not by this gate.
  *
- * Also includes a self-acknowledgment classifier that kills candidates
- * whose own evidence admits "source was not loaded" or equivalent. The
- * hunter is telling us its own evidence is incomplete; we should not
- * promote it to the LLM falsifier.
+ * Source-read self-acknowledgment prose is also advisory. Materialized
+ * source and provenance, not a prose regex, determine source availability.
  */
 
 import type { FalsificationResult, FindingV2 } from '../types/index.js';
 import type { SourceReadClaimClassifier } from '../types/notabug-rule.js';
+import type { EvidenceGateAssessment } from './static-checks.js';
 
 // ─── Classifiers ────────────────────────────────────────────────────────────
 
 /**
  * Each classifier owns:
  *   - claimRegex: shape of the claim it answers
- *   - presence patterns: regexes that, if found in the cited file, refute
- *     the claim
- *   - kill message renderer
+ *   - presence patterns: regexes that flag a possible mitigation in the cited file
+ *   - bounded advisory message renderer retained for compatibility
  */
 
 const CLAIM_TEXT_SEPARATOR = '\n----\n';
@@ -407,10 +404,8 @@ function claimTextFor(finding: FindingV2, excludeFields: string[] = []): string 
 
 /**
  * Public, finding-shape-free helper: detect a "source was not loaded /
- * could not read the file" self-acknowledgment in arbitrary text. The
- * candidate-promotion phase calls this BEFORE building a FindingV2 so the
- * gate kills self-admitted-incomplete candidates before they pollute the
- * candidate ledger and waste falsifier cycles.
+ * could not read the file" self-acknowledgment in arbitrary text. Detection
+ * is advisory; materialized provenance decides whether source is available.
  *
  * Returns the (truncated) matched quote, or null if no self-ack is found.
  */
@@ -431,8 +426,8 @@ export function detectSourceNotLoadedSelfAck(text: string): string | null {
 
 /**
  * Scan the candidate's own evidence_against / evidence_for / etc. for a
- * self-acknowledgment that the source was not loaded. Distinct from the
- * other classifiers because the refutation is in the FINDING, not the file.
+ * self-acknowledgment that the source was not loaded. This is an advisory
+ * signal in candidate prose, not a source-availability verdict.
  */
 function checkSourceNotLoadedSelfAck(finding: FindingV2): FalsificationResult | null {
   const text = claimTextFor(finding);
@@ -456,41 +451,35 @@ function checkSourceNotLoadedSelfAck(finding: FindingV2): FalsificationResult | 
     finding_id: finding.id,
     trace_id: '',
     survived: false,
-    status: 'failed-validation',
-    proofLevel: 'static',
+    status: 'gate-rejected',
+    proofLevel: 'none',
     reportabilityBlocker: 'Candidate self-acknowledges the source was not loaded/read; promotion requires actually reading the cited file first.',
     attempts: [
       {
         method: 'invariant_check',
         description: 'Source-read self-acknowledgment gate',
-        result: 'disproved',
-        evidence: `Candidate's own evidence admits source was not loaded/read: "${truncate(matchedQuote, 240)}". Pre-LLM kill — hunter should re-run with the file loaded before promotion.`,
+        result: 'inconclusive',
+        evidence: `Candidate prose suggests source was not loaded/read: "${truncate(matchedQuote, 240)}". Treat this only as an advisory prompt to verify brokered source evidence.`,
       },
     ],
   };
 }
 
 /**
- * Run all source-read classifiers against the finding. Returns:
- *   - null if no classifier applies, or if classifiers apply but no
- *     presence pattern matches in the cited file
- *   - a FalsificationResult with status='failed-validation' if any
- *     classifier's claim shape matches AND any presence pattern matches
- *     the cited file (structural refutation)
- *
- * Conservative ordering: self-acknowledgment kill runs first because it
- * requires no file content. Then file-bound classifiers run only if we
- * have file content for the cited path.
+ * Compatibility rejection view. Heuristic matches populate the optional
+ * warning sink and never return a validity verdict. New consumers should
+ * use assessSourceReadGate so advisory observations are retained.
  */
 export function runSourceReadGate(
   finding: FindingV2,
   ctx: { fileContentMap: Map<string, string> },
-  traceId: string,
+  _traceId: string,
+  warnings: string[] = [],
 ): FalsificationResult | null {
-  // (1) Self-acknowledgment — kills without needing the file.
+  // (1) Prose self-acknowledgment is not an authoritative source-read record.
   const selfAck = checkSourceNotLoadedSelfAck(finding);
   if (selfAck) {
-    return { ...selfAck, trace_id: traceId };
+    warnings.push('Candidate prose suggests incomplete source inspection; verify materialized source and the stated premise before deciding validity.');
   }
 
   // (2) File-bound classifiers — require the cited file to be loaded.
@@ -529,33 +518,17 @@ export function runSourceReadGate(
     }
     if (effectiveMatched.lineNumbers.length === 0) continue;
 
-    return {
-      finding_id: finding.id,
-      trace_id: traceId,
-      survived: false,
-      status: 'failed-validation',
-      proofLevel: 'static',
-      reportabilityBlocker: classifier.killMessageFor({
-        file: finding.file,
-        matchedLineNumbers: effectiveMatched.lineNumbers.slice(0, 6),
-        matchedSnippets: effectiveMatched.snippets.slice(0, 6),
-      }),
-      attempts: [
-        {
-          method: 'invariant_check',
-          description: `Source-read deterministic gate: ${classifier.id}`,
-          result: 'disproved',
-          evidence: classifier.killMessageFor({
-            file: finding.file,
-            matchedLineNumbers: effectiveMatched.lineNumbers.slice(0, 6),
-            matchedSnippets: effectiveMatched.snippets.slice(0, 6),
-          }),
-        },
-      ],
-    };
+    warnings.push(`Source-read heuristic ${classifier.id} matched source at line(s) ${effectiveMatched.lineNumbers.slice(0, 6).join(', ')}; token presence alone does not establish that a guard applies to the claimed path.`);
   }
 
   return null;
+}
+
+export function assessSourceReadGate(
+  finding: FindingV2, ctx: { fileContentMap: Map<string, string> }, traceId: string,
+): EvidenceGateAssessment {
+  const warnings: string[] = [];
+  return { rejection: runSourceReadGate(finding, ctx, traceId, warnings), warnings };
 }
 
 function CLAIM_BOUND_BY_FILE(): SourceReadClaimClassifier[] {

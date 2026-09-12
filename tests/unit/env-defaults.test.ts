@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -15,6 +15,7 @@ afterEach(async () => {
   delete process.env.ARGUS_ENV_TEST;
   delete process.env.ARGUS_ENV_POSITIVE_INT_TEST;
   delete process.env.ARGUS_MEMORY_TOP_K;
+  delete process.env.ARGUS_RUNTIME_ROOT;
   if (tempDir) await rm(tempDir, { recursive: true, force: true });
   tempDir = undefined;
 });
@@ -65,6 +66,28 @@ describe('numeric environment defaults', () => {
     expect(attackMemory.attackPatterns.length).toBeGreaterThan(0);
     expect(attackMemory.candidateLedger).toEqual([]);
     expect(attackMemory.blackboard).toBeUndefined();
+  });
+
+  it('does not learn negative policy from eligibility-gate rejections', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'argus-memory-gate-'));
+    process.env.ARGUS_RUNTIME_ROOT = tempDir;
+    const memoryPath = join(tempDir, 'data', 'memory');
+    await mkdir(memoryPath, { recursive: true });
+    const records = [1, 2].map((index) => ({
+      record_id: `r-${index}`, audit_id: `a-${index}`, finding_id: `f-${index}`,
+      target: '/synthetic', protocol_id: 'synthetic', protocol_type: 'vault', chain: 'evm',
+      type: 'accounting', severity: 'medium', description: 'synthetic out of scope warning',
+      file: 'Synthetic.sol', hunter: 'accounting-invariants', root_cause_key: 'same-root',
+      surface_families: ['vault'], evidence_classes: ['implementation'],
+      falsification_status: index === 1 ? 'gate-rejected' : 'failed-validation',
+      excluded: false, timestamp: new Date(index).toISOString(),
+    }));
+    await writeFile(join(memoryPath, 'findings.ndjson'), records.map((record) => JSON.stringify(record)).join('\n'));
+
+    const adjustment = await new MemoryStore(true, false).derivePolicy({
+      chain: 'evm', protocolType: 'vault', surfaceFamilies: ['vault'], evidenceClasses: ['implementation'],
+    });
+    expect(adjustment.reasons).not.toContain(expect.stringContaining('scope/evidence mismatch cluster'));
   });
 
   it('accepts an explicit verdict-store path without ambient configuration', async () => {

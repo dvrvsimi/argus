@@ -524,7 +524,7 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
 
     // Categorical reject even though the file exists — test/ is always
     // out of scope for auto-detected declarations.
-    expect(result?.status).toBe('failed-validation');
+    expect(result?.status).toBe('gate-rejected');
     expect(result?.attempts[0].evidence).toContain('categorically out-of-scope');
   });
 
@@ -536,7 +536,7 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
       'trace',
     );
 
-    expect(result?.status).toBe('failed-validation');
+    expect(result?.status).toBe('gate-rejected');
     expect(result?.attempts[0].evidence).toContain('categorically out-of-scope');
   });
 
@@ -584,7 +584,7 @@ describe('BUG-3: falsifier static gate — on-disk fail-open vs scoped policy', 
       'trace',
     );
 
-    expect(result?.status).toBe('failed-validation');
+    expect(result?.status).toBe('gate-rejected');
     expect(result?.attempts[0].evidence).toContain('categorically out-of-scope');
   });
 
@@ -906,7 +906,7 @@ describe('BUG-4: deployment status tag separates F1-class from generic needs-con
     // never gets past the static gate to apply the promotion. The
     // important contract is: the static rejection still wins.
     const staticResult = runStaticFindingChecks(finding({ file: testPath }), ctx, 'trace');
-    expect(staticResult?.status).toBe('failed-validation');
+    expect(staticResult?.status).toBe('gate-rejected');
     expect(staticResult?.attempts[0].evidence).toContain('categorically out-of-scope');
   });
 });

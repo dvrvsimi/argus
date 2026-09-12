@@ -80,6 +80,8 @@ export function createCliProgram(overrides: Partial<CliDependencies> = {}): Comm
     .option('--refusal-fallback').addOption(concreteProviderOption('--refusal-fallback-provider <name>', 'Refusal fallback provider'))
     .option('--provider-fallback').addOption(concreteProviderOption('--provider-fallback-provider <name>', 'Failure fallback provider'))
     .option('--provider-attempts <number>')
+    .option('--fallback-attempts <number>', 'Total recovery-route attempts per logical call')
+    .addOption(new Option('--provider-concurrency <provider=count...>', 'Audit-scoped hunter-wave parallelism by primary provider'))
     .option('--rpc-url <url>').option('--fork-block <number>').option('--chain-id <number>').option('--poc-work-dir <path>')
     .option('--recon-narrow').option('--slot-graph-refresh').option('--execute-target')
     .option('--execution-manifest <file>').option('--no-memory').option('--verdict-store <path>')

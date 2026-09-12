@@ -6,6 +6,7 @@
 
 import type { FindingV2 } from '../../types/index.js';
 import type { AuditOptions } from '../../orchestrator-v2.js';
+import type { ConcreteProviderName } from '../../providers/index.js';
 import { resolve } from 'path';
 import {
   getPersistedAuditReport,
@@ -71,6 +72,8 @@ export function mapMcpAuditArgsToOptions(args: {
   provider_fallback?: boolean;
   provider_fallback_provider?: 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
   max_attempts_per_provider?: number;
+  max_fallback_attempts?: number;
+  provider_concurrency?: Partial<Record<ConcreteProviderName, number>>;
   model?: string;
   recon_model?: string;
   hunter_model?: string;
@@ -137,6 +140,23 @@ export function mapMcpAuditArgsToOptions(args: {
       (!Number.isSafeInteger(args.max_attempts_per_provider) || args.max_attempts_per_provider <= 0)) {
     throw new Error('max_attempts_per_provider must be a positive safe integer');
   }
+  if (args.max_fallback_attempts !== undefined &&
+      (!Number.isSafeInteger(args.max_fallback_attempts) || args.max_fallback_attempts <= 0)) {
+    throw new Error('max_fallback_attempts must be a positive safe integer');
+  }
+  if (args.provider_concurrency !== undefined) {
+    const allowedProviders = new Set<ConcreteProviderName>([
+      'anthropic', 'claude-direct', 'openai', 'codex', 'kimi',
+    ]);
+    for (const [provider, limit] of Object.entries(args.provider_concurrency)) {
+      if (!allowedProviders.has(provider as ConcreteProviderName)) {
+        throw new Error(`provider_concurrency contains unknown provider '${provider}'`);
+      }
+      if (!Number.isSafeInteger(limit) || limit <= 0) {
+        throw new Error(`provider_concurrency.${provider} must be a positive safe integer`);
+      }
+    }
+  }
   if (args.refusal_fallback_provider && args.refusal_fallback === false) {
     throw new Error('refusal_fallback_provider cannot be combined with refusal_fallback=false');
   }
@@ -147,7 +167,8 @@ export function mapMcpAuditArgsToOptions(args: {
   const hasRoutingOptions = Object.keys(providerOverrides).length > 0 ||
     args.refusal_fallback !== undefined || args.refusal_fallback_provider !== undefined ||
     args.provider_fallback !== undefined || args.provider_fallback_provider !== undefined ||
-    args.max_attempts_per_provider !== undefined;
+    args.max_attempts_per_provider !== undefined || args.max_fallback_attempts !== undefined ||
+    args.provider_concurrency !== undefined;
 
   return {
     provider: args.provider,
@@ -167,6 +188,12 @@ export function mapMcpAuditArgsToOptions(args: {
         : {}),
       ...(args.max_attempts_per_provider !== undefined
         ? { maxAttemptsPerProvider: args.max_attempts_per_provider }
+        : {}),
+      ...(args.max_fallback_attempts !== undefined
+        ? { maxFallbackAttempts: args.max_fallback_attempts }
+        : {}),
+      ...(args.provider_concurrency !== undefined
+        ? { maxConcurrentAttemptsByProvider: { ...args.provider_concurrency } }
         : {}),
     } : undefined,
     modelOverrides: Object.keys(modelOverrides).length > 0 ? modelOverrides : undefined,
@@ -227,6 +254,19 @@ const auditCodebaseSchema = {
       description: 'Exact preflighted provider used after other fallback-eligible failures; implies provider_fallback=true.',
     },
     max_attempts_per_provider: { type: 'integer', minimum: 1, description: 'Maximum runner-visible attempts per provider and logical call.' },
+    max_fallback_attempts: { type: 'integer', minimum: 1, description: 'Total recovery-route attempts per logical call.' },
+    provider_concurrency: {
+      type: 'object',
+      description: 'Audit-scoped maximum concurrent physical attempts by provider.',
+      properties: {
+        anthropic: { type: 'integer', minimum: 1 },
+        'claude-direct': { type: 'integer', minimum: 1 },
+        openai: { type: 'integer', minimum: 1 },
+        codex: { type: 'integer', minimum: 1 },
+        kimi: { type: 'integer', minimum: 1 },
+      },
+      additionalProperties: false,
+    },
     model: { type: 'string', description: 'Model override for every task role.' },
     recon_model: { type: 'string', description: 'Model override for recon.' },
     hunter_model: { type: 'string', description: 'Model override for standard hunters.' },
@@ -313,6 +353,8 @@ Progress phases:
     provider_fallback?: boolean;
     provider_fallback_provider?: 'anthropic' | 'claude-direct' | 'openai' | 'codex' | 'kimi';
     max_attempts_per_provider?: number;
+    max_fallback_attempts?: number;
+    provider_concurrency?: Partial<Record<ConcreteProviderName, number>>;
     model?: string;
     recon_model?: string;
     hunter_model?: string;

@@ -1,0 +1,66 @@
+# RootstockLabs smart-contract profile scope.
+# Paths are relative to test/vulnerable-repos/RootstockLabs/.
+# Immunefi eligibility remains address/impact based; source paths are analysis evidence.
+
+# Flyover current source @ bc01477a9eb108e45acf47b54ed6eb8db5a269b1
+liquidity-bridge-contract/addresses.json
+liquidity-bridge-contract/foundry.toml
+liquidity-bridge-contract/package.json
+liquidity-bridge-contract/package-lock.json
+liquidity-bridge-contract/README.md
+liquidity-bridge-contract/script/deployment/DeployFlyover.s.sol
+liquidity-bridge-contract/src/CollateralManagement.sol
+liquidity-bridge-contract/src/EmergencyPause/EmergencyPause.sol
+liquidity-bridge-contract/src/FlyoverDiscovery.sol
+liquidity-bridge-contract/src/PauseRegistry.sol
+liquidity-bridge-contract/src/PegInContract.sol
+liquidity-bridge-contract/src/PegOutContract.sol
+liquidity-bridge-contract/src/interfaces/IBridge.sol
+liquidity-bridge-contract/src/interfaces/ICollateralManagement.sol
+liquidity-bridge-contract/src/interfaces/IFlyoverDiscovery.sol
+liquidity-bridge-contract/src/interfaces/IPausable.sol
+liquidity-bridge-contract/src/interfaces/IPauseRegistry.sol
+liquidity-bridge-contract/src/interfaces/IPegIn.sol
+liquidity-bridge-contract/src/interfaces/IPegOut.sol
+liquidity-bridge-contract/src/libraries/Flyover.sol
+liquidity-bridge-contract/src/libraries/Quotes.sol
+liquidity-bridge-contract/src/libraries/SignatureValidator.sol
+
+# Exact lockfile package source for BtcUtils deployment/dependency
+# npm @rsksmart/btc-transaction-solidity-helper 0.3.0
+btc-transaction-solidity-helper-0.3.0/package/package.json
+btc-transaction-solidity-helper-0.3.0/package/contracts/BtcUtils.sol
+btc-transaction-solidity-helper-0.3.0/package/contracts/OpCodes.sol
+
+# Historical RIF Token source @ 8c4a514de6a36e81b5f4cf120ae3df78a01c9d51
+RIF-Token/README.md
+RIF-Token/contracts/RIF/RIFToken.sol
+RIF-Token/contracts/RIF/TokenManager.sol
+RIF-Token/contracts/RIF/LockupAccount.sol
+RIF-Token/contracts/RIF/AddressLinker.sol
+RIF-Token/contracts/ERC677/ERC677TransferReceiver.sol
+RIF-Token/contracts/util/AddressHelper.sol
+RIF-Token/contracts/third-party/openzeppelin/math/SafeMath.sol
+RIF-Token/contracts/third-party/openzeppelin/ownership/Ownable.sol
+RIF-Token/contracts/third-party/openzeppelin/token/ERC20/BasicToken.sol
+RIF-Token/contracts/third-party/openzeppelin/token/ERC20/DetailedERC20.sol
+RIF-Token/contracts/third-party/openzeppelin/token/ERC20/ERC20.sol
+RIF-Token/contracts/third-party/openzeppelin/token/ERC20/ERC20Basic.sol
+RIF-Token/contracts/third-party/openzeppelin/token/ERC20/SafeERC20.sol
+RIF-Token/contracts/third-party/openzeppelin/token/ERC20/StandardToken.sol
+
+# Modern official ERC-677 compatibility source @ eaefb508ef0902a6e22c9ffb3cf5a841bc3f605f
+# The repository marks this implementation testing-only; it is comparison evidence.
+erc677/README.md
+erc677/contracts/ERC677.sol
+erc677/contracts/IERC677.sol
+erc677/contracts/IERC677TransferReceiver.sol
+
+# Explicitly excluded legacy Flyover implementation family and target test fixtures.
+!liquidity-bridge-contract/src/legacy/LiquidityBridgeContract.sol
+!liquidity-bridge-contract/src/legacy/LiquidityBridgeContractAdmin.sol
+!liquidity-bridge-contract/src/legacy/LiquidityBridgeContractProxy.sol
+!liquidity-bridge-contract/src/legacy/LiquidityBridgeContractV2.sol
+!liquidity-bridge-contract/src/legacy/Quotes.sol
+!liquidity-bridge-contract/src/legacy/QuotesV2.sol
+!liquidity-bridge-contract/src/legacy/SignatureValidator.sol

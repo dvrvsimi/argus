@@ -1,4 +1,5 @@
 import type { CallGraph } from '../context/deterministic.js';
+import { sourceSnippetMatchKind, locateSnippetSpan } from './source-snippet.js';
 import {
   classifyPolicyPath,
   type PolicyPathClass,
@@ -141,7 +142,7 @@ function failedStaticResult(finding: FindingV2, traceId: string, reasons: string
     finding_id: finding.id,
     trace_id: traceId,
     survived: false,
-    status: 'failed-validation',
+    status: 'gate-rejected',
     proofLevel: 'none',
     reportabilityBlocker: reasons.join('; '),
     attempts: [{
@@ -151,6 +152,21 @@ function failedStaticResult(finding: FindingV2, traceId: string, reasons: string
       evidence: reasons.join('; '),
     }],
   };
+}
+
+export interface EvidenceGateAssessment {
+  rejection: FalsificationResult | null;
+  /** Advisory observations; none constitutes a disproof or blocks model review. */
+  warnings: string[];
+}
+
+export function assessStaticFindingChecks(
+  finding: FindingV2,
+  ctx: Parameters<typeof runStaticFindingChecks>[1],
+  traceId: string,
+): EvidenceGateAssessment {
+  const warnings: string[] = [];
+  return { rejection: runStaticFindingChecks(finding, ctx, traceId, warnings), warnings };
 }
 
 /**
@@ -242,9 +258,9 @@ export function runStaticFindingChecks(
     accessPolicy?: RepositoryAccessPolicy | null;
   },
   traceId: string,
+  warnings: string[] = [],
 ): FalsificationResult | null {
   const reasons: string[] = [];
-  const warnings: string[] = [];
   const content = ctx.fileContentMap.get(finding.file);
   const policyClass = ctx.accessPolicy?.scoped
     ? classifyPolicyPath(ctx.accessPolicy, finding.file)
@@ -295,14 +311,50 @@ export function runStaticFindingChecks(
     }
   }
 
+  const sourceLines = content?.split('\n');
+  const hasValidBoundedRange = Boolean(sourceLines && finding.lines &&
+    Number.isInteger(finding.lines[0]) && Number.isInteger(finding.lines[1]) &&
+    finding.lines[0] >= 1 && finding.lines[1] >= finding.lines[0] && finding.lines[1] <= sourceLines.length);
+  const snippetSource = finding.provenance && sourceLines && hasValidBoundedRange
+    ? sourceLines.slice(finding.lines[0] - 1, finding.lines[1]).join('\n')
+    : content;
+
+  const snippetMatch = snippetSource && finding.codeSnippet
+    ? sourceSnippetMatchKind(snippetSource, finding.codeSnippet) : undefined;
   if (!finding.codeSnippet || finding.codeSnippet.trim().length < 8) {
     reasons.push('finding is missing a concrete code snippet');
-  } else if (content && !content.includes(finding.codeSnippet.trim())) {
+  } else if (snippetMatch === 'mismatch') {
     if (finding.provenance) {
-      reasons.push('code snippet is not an exact substring of the sealed loaded file');
+      // The cited line range is a locator, not evidence: hunters project
+      // source and routinely guess ranges a few lines off. If the snippet is
+      // verbatim elsewhere in the sealed file, relocate the range and
+      // continue to model adjudication with a warning. Only a snippet absent
+      // from the sealed file entirely is an admission failure.
+      const fullFileMatch = content && hasValidBoundedRange
+        ? sourceSnippetMatchKind(content, finding.codeSnippet)
+        : 'mismatch';
+      if (fullFileMatch !== 'mismatch') {
+        const cited = `${finding.lines![0]}-${finding.lines![1]}`;
+        const span = locateSnippetSpan(content!, finding.codeSnippet);
+        if (span) {
+          finding.lines = span;
+          warnings.push(
+            `cited line range ${cited} does not contain the quoted snippet; relocated to the actual sealed span ${span[0]}-${span[1]}` +
+            (fullFileMatch === 'ordered-abbreviation'
+              ? ' (ordered abbreviated quotation; falsification must review the full sealed source range)'
+              : ''));
+        } else {
+          warnings.push(
+            `cited line range ${cited} does not contain the quoted snippet; the snippet matches the sealed file but its span could not be computed`);
+        }
+      } else {
+        reasons.push('code snippet does not match its sealed source range after whitespace normalization');
+      }
     } else {
       warnings.push('code snippet is not an exact substring of the loaded file (legacy unbound finding)');
     }
+  } else if (snippetMatch === 'ordered-abbreviation') {
+    warnings.push('code snippet is an ordered abbreviated quotation; falsification must review the full sealed source range');
   }
 
   if (!finding.brokenAssumption || finding.brokenAssumption.trim().length < 10) {
@@ -310,7 +362,7 @@ export function runStaticFindingChecks(
   }
 
   if (content && finding.lines) {
-    const lineCount = content.split('\n').length;
+    const lineCount = sourceLines!.length;
     if (!Number.isInteger(finding.lines[0]) || !Number.isInteger(finding.lines[1])) {
       reasons.push(`finding line range must use integer line numbers: ${finding.lines[0]}-${finding.lines[1]}`);
     }
@@ -344,7 +396,7 @@ export function runStaticFindingChecks(
   for (const str of strings) {
     const matched = PLACEHOLDER_PATTERNS.find((pattern) => pattern.test(str));
     if (matched) {
-      reasons.push(`placeholder/hedging language detected: "${str.slice(0, 100)}" matched ${matched}`);
+      warnings.push('Candidate prose contains placeholder or hedging language; assess the stated premise against source.');
       break;
     }
   }
@@ -384,7 +436,6 @@ export function runStaticFindingChecks(
   }
 
   if (reasons.length > 0) {
-    if (warnings.length > 0) reasons.push(...warnings);
     return failedStaticResult(finding, traceId, reasons);
   }
 
@@ -397,14 +448,12 @@ export function runStaticFindingChecks(
  * Parse finding text for graph node-id citations matching the pattern
  * `<file>::<contract>::<sig>` (the chain-hunter prompt's required citation
  * format) AND qualified `Contract.function` references. Assert each cited
- * identifier resolves to a real RelationalNode. Returns a failure result if
- * any citation is invented; null if all citations resolve (or none exist).
+ * identifier resolves to an available RelationalNode. Missing nodes produce
+ * warnings, not validity verdicts: graph extraction may be incomplete.
  *
  * Rationale: the chain-hunter prompt at src/prompts/hunters/chain-hunter.md
- * requires every step in a chain finding to "cite a graph edge that exists
- * in <relational_context>" — but nothing enforces this. Without validation,
- * the model can hallucinate edges and the report ships. This validator
- * makes the prompt constraint mandatory.
+ * requests citations to graph edges. Unresolved citations are review work,
+ * not deterministic evidence that a source-level path does not exist.
  *
  * Scope: applied only to findings whose `perspective` starts with
  * 'chain-hunter' or 'path-hunter'. Other hunters don't claim to cite graph
@@ -413,7 +462,8 @@ export function runStaticFindingChecks(
 export function validateGraphCitations(
   finding: FindingV2,
   graph: RelationalGraph | undefined,
-  traceId: string,
+  _traceId: string,
+  warnings: string[] = [],
 ): FalsificationResult | null {
   if (!graph || graph.nodes.size === 0) return null;
   const perspective = (finding.perspective ?? '').toLowerCase();
@@ -462,14 +512,15 @@ export function validateGraphCitations(
   }
 
   if (invalidIds.length > 0) {
-    return failedStaticResult(finding, traceId, [
-      `chain-hunter finding cites graph node id(s) that do not exist: ${invalidIds.slice(0, 3).join(', ')}${invalidIds.length > 3 ? `, +${invalidIds.length - 3} more` : ''}`,
-      'failed-validation: invented-graph-citation',
-    ]);
+    warnings.push(`${invalidIds.length} graph citation(s) did not resolve in the available graph; verify against source because graph extraction may be incomplete.`);
   }
-  // Unknown pairs are soft — don't fail.
-  void unknownPairs;
+  if (unknownPairs.length) warnings.push(`${unknownPairs.length} qualified function citation(s) did not resolve in the available graph.`);
   return null;
+}
+
+export function assessGraphCitations(finding: FindingV2, graph: RelationalGraph | undefined, traceId: string): EvidenceGateAssessment {
+  const warnings: string[] = [];
+  return { rejection: validateGraphCitations(finding, graph, traceId, warnings), warnings };
 }
 
 /**

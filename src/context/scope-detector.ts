@@ -22,9 +22,20 @@ import {
   type ScopeDeclaration,
   type ScopePlatform,
 } from './scope-resolver.js';
-import { isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
+import {
+  fetchImmunefiProgramPolicy,
+  fetchOfficialImmunefiAssets,
+  parseImmunefiProgramUrl,
+  type ImmunefiProgramAsset,
+  type ImmunefiPublicExclusions,
+} from './immunefi-program.js';
 
 export type { ScopePlatform } from './scope-resolver.js';
+export type {
+  ImmunefiKnownIssue,
+  ImmunefiProgramAsset,
+  ImmunefiPublicExclusions,
+} from './immunefi-program.js';
 
 const MAX_SCOPE_DECLARATION_BYTES = 1024 * 1024;
 const MAX_CONTRACT_DISCOVERY_BYTES = 4 * 1024 * 1024;
@@ -42,15 +53,6 @@ function inventoryMatches(inventory: SealedScopeInventory, pattern: string): str
 }
 
 // ─── Types ───────────────────────────────────────────────────────────────────
-
-export interface ImmunefiProgramAsset {
-  id?: string;
-  type: string;
-  url?: string;
-  description: string;
-  isPrimacyOfImpact?: boolean;
-  contractNames: string[];
-}
 
 export function isLikelyNonCodeImmunefiAsset(asset: Pick<ImmunefiProgramAsset, 'description' | 'url'>): boolean {
   const description = asset.description.trim().toLowerCase();
@@ -74,7 +76,7 @@ export function isLikelyNonCodeImmunefiAsset(asset: Pick<ImmunefiProgramAsset, '
   // verified deployment. Some programs list their assets this way —
   // descriptions like "Smart Contracts" or "<project> contracts" with
   // URLs at github.com/<org>/<repo>/wiki/* or .../releases. The Immunefi
-  // mirror's description-to-contract-name normalizer slugifies the
+  // description-to-contract-name normalizer slugifies the
   // description to a synthetic identifier (e.g. "SmartContracts") that
   // never matches any real source file, and the remote explorer fetcher
   // can't follow a wiki page either, so these would hard-abort the audit
@@ -109,6 +111,8 @@ export function isLikelyNonCodeImmunefiAsset(asset: Pick<ImmunefiProgramAsset, '
 export interface DetectedScope {
   platform: ScopePlatform;
   source: string;           // file path or URL
+  /** SHA-256 of the authoritative scope declaration bytes, when acquired. */
+  sourceSha256?: string;
   inScope: string[];        // file paths (relative to repo root)
   outOfScope: string[];     // explicitly excluded paths
   explicit: boolean;        // true if from scope file, false if guessed
@@ -421,53 +425,14 @@ function parseScopeMd(content: string): ParsedScopeFile {
 
 // ─── Immunefi Support ────────────────────────────────────────────────────────
 
-/**
- * Fetch Immunefi scope from community-maintained JSON mirror.
- *
- * Immunefi pages are client-side rendered (Next.js RSC), so we can't scrape
- * directly. Instead, we use the infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial
- * mirror which is updated daily via bot.
- *
- * Data source: https://github.com/infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial
- * URL pattern: https://cdn.jsdelivr.net/gh/infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial/project/{program-id}.json
- *
- * @param immunefiUrl - Full Immunefi URL (e.g., https://immunefi.com/bug-bounty/layerzero/scope/)
- * @returns Array of contract names from the scope
- */
-export async function fetchImmunefiAssets(immunefiUrl: string, signal?: AbortSignal): Promise<ImmunefiProgramAsset[]> {
-  // Extract program ID: immunefi.com/bug-bounty/{id}/... → {id}
-  const match = immunefiUrl.match(/bug-bounty\/([^\/]+)/);
-  if (!match) {
-    throw new Error(`Invalid Immunefi URL: ${immunefiUrl}. Expected format: https://immunefi.com/bug-bounty/{program}/...`);
-  }
-  const programId = match[1];
-
-  // Use actively maintained mirror via jsDelivr CDN
-  const jsonUrl = `https://cdn.jsdelivr.net/gh/infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial/project/${programId}.json`;
-
-  console.log(`[SCOPE] Fetching Immunefi scope for '${programId}' from mirror...`);
-
-  const response = await fetch(jsonUrl, { signal });
-  if (!response.ok) {
-    throw new Error(`Immunefi program not found: ${programId}. URL: ${jsonUrl} (status: ${response.status})`);
-  }
-
-  const data = await response.json() as {
-    id: string;
-    project: string;
-    assets: Array<{
-      id?: string;
-      type: string;
-      url?: string;
-      description?: string;  // Contract name is in description, not name
-      isPrimacyOfImpact?: boolean;
-    }>;
-  };
-
+/** Fetch smart-contract assets from Immunefi's official program API. */
+export function normalizeImmunefiAssets(
+  officialAssets: readonly ImmunefiProgramAsset[],
+): ImmunefiProgramAsset[] {
   // Extract contract names from smart_contract assets.
   // Immunefi descriptions are not consistently filename-shaped:
   // examples include "Foo.sol V2", "Bar V2", or "Baz.sol (EVM)".
-  const assets = data.assets
+  const assets = officialAssets
     .filter(a => a.type === 'smart_contract')
     .map((asset) => ({
       id: asset.id,
@@ -479,7 +444,18 @@ export async function fetchImmunefiAssets(immunefiUrl: string, signal?: AbortSig
     }))
     .filter((asset) => !isLikelyNonCodeImmunefiAsset(asset));
 
-  console.log(`[SCOPE] Found ${assets.length} smart contract assets in Immunefi scope for '${data.project}'`);
+  return assets;
+}
+
+export async function fetchImmunefiAssets(immunefiUrl: string, signal?: AbortSignal): Promise<ImmunefiProgramAsset[]> {
+  const { programId } = parseImmunefiProgramUrl(immunefiUrl);
+  console.log(`[SCOPE] Fetching official Immunefi assets for '${programId}'...`);
+  const { assets: officialAssets } = await fetchOfficialImmunefiAssets(immunefiUrl, signal);
+  const assets = normalizeImmunefiAssets(officialAssets);
+  if (assets.length === 0) {
+    throw new Error(`Official Immunefi program '${programId}' resolved zero code-backed smart-contract assets`);
+  }
+  console.log(`[SCOPE] Found ${assets.length} smart-contract assets in official Immunefi scope for '${programId}'`);
 
   return assets;
 }
@@ -492,123 +468,17 @@ export async function fetchImmunefiScope(immunefiUrl: string, signal?: AbortSign
 // ─── Known Issues / Out-of-Scope Auto-Acquisition ──────────────────────────
 //
 // Pulls the program's published known-issues, custom out-of-scope text, and
-// custom prohibited activities from the same Immunefi mirror used for scope.
+// custom prohibited activities from the official scope page.
 // Protocol-agnostic: works for ANY program-id. The output feeds the
 // protocol-context loader, which augments `notABug` so falsifier auto-reject
 // catches re-discoveries grounded in the program's own published exclusions.
 
-export interface ImmunefiKnownIssue {
-  id?: number;
-  link?: string;
-  description: string;
-  lastUpdatedAt?: string;
-  relatedImpactInScope?: string;
-}
-
-export interface ImmunefiPublicExclusions {
-  programId: string;
-  /** Structured `knownIssues` entries — pre-disclosed bugs / acknowledged limitations. */
-  knownIssues: ImmunefiKnownIssue[];
-  /** Free-text `customOutOfScopeInformation`. */
-  customOutOfScopeInformation: string;
-  /** Free-text `defaultOutOfScopeSmartContract` (Immunefi's standard SC exclusions). */
-  defaultOutOfScopeSmartContract: string;
-  /** Custom prohibited activities (array of strings). */
-  customProhibitedActivities: string[];
-}
-
 /**
  * Fetch the published "out-of-scope" / "known-issues" surface for an
- * Immunefi program. Best-effort: returns empty fields if the mirror is
- * unreachable or the program has no published exclusions.
- *
- * Same mirror, same URL pattern, same protocol-agnostic design as
- * fetchImmunefiAssets — just pulling different fields.
+ * Immunefi program. This path is authoritative and fail-closed.
  */
 export async function fetchImmunefiKnownIssues(immunefiUrl: string, signal?: AbortSignal): Promise<ImmunefiPublicExclusions> {
-  const match = immunefiUrl.match(/bug-bounty\/([^\/]+)/);
-  if (!match) {
-    throw new Error(`Invalid Immunefi URL: ${immunefiUrl}. Expected format: https://immunefi.com/bug-bounty/{program}/...`);
-  }
-  const programId = match[1];
-  const jsonUrl = `https://cdn.jsdelivr.net/gh/infosec-us-team/Immunefi-Bug-Bounty-Programs-Unofficial/project/${programId}.json`;
-
-  console.log(`[KNOWN-ISSUES] Fetching Immunefi exclusions for '${programId}'...`);
-
-  let response: Response;
-  try {
-    response = await fetch(jsonUrl, { signal });
-  } catch (err) {
-    if (isAuditCancellation(err, signal)) {
-      throwIfAuditCancelled(signal);
-      throw err;
-    }
-    console.warn(`[KNOWN-ISSUES] Network error for '${programId}': ${(err as Error).message}. Returning empty exclusions.`);
-    return emptyExclusions(programId);
-  }
-  if (!response.ok) {
-    console.warn(`[KNOWN-ISSUES] Mirror returned ${response.status} for '${programId}'. Returning empty exclusions.`);
-    return emptyExclusions(programId);
-  }
-
-  const data = await response.json() as Partial<{
-    knownIssues: unknown;
-    customOutOfScopeInformation: unknown;
-    defaultOutOfScopeSmartContract: unknown;
-    customProhibitedActivities: unknown;
-  }>;
-
-  const knownIssues = Array.isArray(data.knownIssues)
-    ? (data.knownIssues as unknown[])
-        .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
-        .filter((item) => typeof item.description === 'string' && (item.description as string).trim().length > 0)
-        .map((item) => ({
-          id: typeof item.id === 'number' ? item.id : undefined,
-          link: typeof item.link === 'string' ? item.link : undefined,
-          description: (item.description as string).trim(),
-          lastUpdatedAt: typeof item.lastUpdatedAt === 'string' ? item.lastUpdatedAt : undefined,
-          relatedImpactInScope: typeof item.relatedImpactInScope === 'string'
-            ? item.relatedImpactInScope
-            : undefined,
-        }))
-    : [];
-
-  const customProhibitedActivities = Array.isArray(data.customProhibitedActivities)
-    ? (data.customProhibitedActivities as unknown[])
-        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-        .map((item) => item.trim())
-    : [];
-
-  const exclusions: ImmunefiPublicExclusions = {
-    programId,
-    knownIssues,
-    customOutOfScopeInformation: typeof data.customOutOfScopeInformation === 'string'
-      ? data.customOutOfScopeInformation
-      : '',
-    defaultOutOfScopeSmartContract: typeof data.defaultOutOfScopeSmartContract === 'string'
-      ? data.defaultOutOfScopeSmartContract
-      : '',
-    customProhibitedActivities,
-  };
-
-  console.log(
-    `[KNOWN-ISSUES] '${programId}': ${knownIssues.length} knownIssues, ` +
-    `${customProhibitedActivities.length} prohibited activities, ` +
-    `${exclusions.customOutOfScopeInformation.length}b customOutOfScope, ` +
-    `${exclusions.defaultOutOfScopeSmartContract.length}b defaultOutOfScope`
-  );
-
-  return exclusions;
-}
-
-function emptyExclusions(programId: string): ImmunefiPublicExclusions {
-  return {
-    programId,
-    knownIssues: [],
-    customOutOfScopeInformation: '',
-    defaultOutOfScopeSmartContract: '',
-    customProhibitedActivities: [],
-  };
+  return (await fetchImmunefiProgramPolicy(immunefiUrl, signal)).exclusions;
 }
 
 /**
@@ -1472,7 +1342,7 @@ export function formatScopeForRecon(scope: DetectedScope): string {
 
 /**
  * Create a DetectedScope from Immunefi URL + repo path.
- * Fetches contract names from Immunefi mirror, matches to source files in repo.
+ * Fetches contract names from Immunefi's official API and matches them to source files in repo.
  *
  * @param immunefiUrl - Immunefi bounty URL (e.g., https://immunefi.com/bug-bounty/layerzero/scope/)
  * @param repoPath - Path to the repository to search

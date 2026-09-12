@@ -133,6 +133,8 @@ describe('content-free provider diagnostics', () => {
   it('rejects prose, secret-bearing fields, malformed handles and nonnumeric budget values', () => {
     const diagnostics = projectProviderDiagnostics({
       codexReason: 'callback-arguments', itemTypeSha256: 'c'.repeat(64),
+      codex_stage: 'tool-callback', elapsed_at_failure_ms: 123,
+      tool_callback_count: 2, tool_callback_ms: 17, continuation_count: 1,
       raw: 'synthetic private response', apiKey: 'synthetic-private-key',
       transportEvidence: [{ ...handle, path: '/synthetic/private', authorization: 'Bearer sentinel' },
         { ...handle, id: '../outside' }, { ...handle, sha256: 'synthetic-secret' }],
@@ -140,6 +142,8 @@ describe('content-free provider diagnostics', () => {
         reason: 'untrusted prose', raw: 'synthetic private request', payloadBytes: Infinity },
     });
     expect(diagnostics).toEqual({ codexReason: 'callback-arguments', itemTypeSha256: 'c'.repeat(64),
+      codex_stage: 'tool-callback', elapsed_at_failure_ms: 123,
+      tool_callback_count: 2, tool_callback_ms: 17, continuation_count: 1,
       transportEvidence: [handle], transportEvidenceOmitted: 2,
       dispatchAdmission: { requestNumber: 2, payloadSha256: 'b'.repeat(64), admissionTargetTokens: 200,
         logicalCeilingTokens: 256, outputReserveTokens: 40, safetyMarginTokens: 16 } });
@@ -395,7 +399,10 @@ describe('ProviderCallRunner state machine', () => {
     let calls = 0;
     const anthropic = mockProvider('anthropic', async () => {
       calls++;
-      if (calls === 1) throw new Error('429 rate limit exceeded');
+      if (calls === 1) {
+        const error = new Error('429 rate limit exceeded');
+        throw attachProviderFailure(error, { ...classifyProviderError(error, 'anthropic', 'synthetic'), terminationStage: 'before_output' });
+      }
       return okResult();
     });
     const runner = new ProviderCallRunner(
@@ -413,7 +420,10 @@ describe('ProviderCallRunner state machine', () => {
     const callTimes: number[] = [];
     const anthropic = mockProvider('anthropic', async () => {
       callTimes.push(Date.now());
-      if (callTimes.length === 1) throw new Error('429 rate limit exceeded');
+      if (callTimes.length === 1) {
+        const error = new Error('429 rate limit exceeded');
+        throw attachProviderFailure(error, { ...classifyProviderError(error, 'anthropic', 'synthetic'), terminationStage: 'before_output' });
+      }
       return okResult();
     });
     const runner = new ProviderCallRunner(makeRouter(

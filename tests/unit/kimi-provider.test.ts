@@ -15,6 +15,7 @@ import {
   KimiConfigError,
   KimiContentFilterError,
   KimiProviderError,
+  KimiQuotaCircuitOpenError,
 } from '../../src/providers/kimi-errors.js';
 import {
   applyKimiRepeatGuard,
@@ -44,6 +45,7 @@ import type {
   ModelProvider,
   ToolDefinition,
 } from '../../src/providers/types.js';
+import { Tracer } from '../../src/trace/tracer.js';
 
 function env(values: Record<string, string | undefined>): NodeJS.ProcessEnv {
   return { ...values };
@@ -85,6 +87,25 @@ function stream(chunks: unknown[]): AsyncIterable<unknown> {
     },
   };
 }
+
+describe('Kimi observed retry stage', () => {
+  it.each([false, true])('classifies interrupted streams from observed output (partial=%s)', async partial => {
+    const create = vi.fn(async () => (async function* () {
+      if (partial) yield { choices: [{ delta: { content: 'synthetic partial' } }] };
+      throw new Error('Connection error.');
+    })());
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => ({ chat: { completions: { create } } }) });
+    const error = await provider.call(options()).catch(error => error);
+    expect(extractProviderFailure(error)).toMatchObject({ kind: 'transport', terminationStage: partial ? 'after_partial_output' : 'before_output' });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+  it('classifies a request rejected before response as before_output', async () => {
+    const create = vi.fn(async () => { throw new Error('Connection error.'); });
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => ({ chat: { completions: { create } } }) });
+    const error = await provider.call(options()).catch(error => error);
+    expect(extractProviderFailure(error)?.terminationStage).toBe('before_output');
+  });
+});
 
 function streamingClient(responses: Array<AsyncIterable<unknown> | (() => AsyncIterable<unknown>)>) {
   const bodies: Record<string, unknown>[] = [];
@@ -179,9 +200,17 @@ describe('Kimi tool-capable final JSON validation', () => {
     expect(tool.handler).not.toHaveBeenCalled();
   });
 
+  it('accepts one exact JSON fence without changing the returned provider text', async () => {
+    const fenced = '```json\n{"value":17}\n```';
+    const { client } = streamingClient([reply(fenced)]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const result = await provider.call(options({ tools: [makeTool()], outputSchema: schema }));
+    expect(result.text).toBe(fenced);
+  });
+
   it.each([
     ['malformed JSON', schema, '{"value":'],
-    ['code fence', schema, '```json\n{"value":17}\n```'],
+    ['prose wrapper', schema, 'Here is the result: {"value":17}'],
     ['missing required', schema, '{}'],
     ['extra property', schema, '{"value":17,"extra":true}'],
     ['coercion', schema, '{"value":"17"}'],
@@ -205,6 +234,27 @@ describe('Kimi tool-capable final JSON validation', () => {
     expect(error.toolEffectsCommitted).toBe(true);
     expect(bodies).toHaveLength(2);
     expect(String(error)).not.toContain(content);
+  });
+
+  it('retains malformed terminal bytes behind a hash reference before validation fails', async () => {
+    const content = 'SYNTHETIC_NON_JSON_PROVIDER_OUTPUT';
+    const { client } = streamingClient([reply(content)]);
+    const provider = new KimiProvider({ loadConfig: () => config(), createClient: () => client });
+    const tracer = new Tracer();
+    const root = tracer.startSpan('audit', 'synthetic-kimi-schema-failure');
+    const error = await provider.call(
+      options({ tools: [makeTool()], outputSchema: schema }),
+      tracer,
+      root,
+    ).catch(error => error);
+    const failure = extractProviderFailure(error);
+    expect(failure).toMatchObject({
+      kind: 'schema_contract',
+      terminationStage: 'terminal_validation',
+      diagnostics: { raw_output_ref: { bytes: Buffer.byteLength(content), mediaType: 'text/plain' } },
+    });
+    expect(tracer.getRawArtifactCount()).toBe(1);
+    expect(JSON.stringify(failure)).not.toContain(content);
   });
 
   it('supports local references and explicit draft-2020-12 schemas without adding omitted fields', async () => {
@@ -402,6 +452,10 @@ describe('Kimi error, effort, cost, and loop guards', () => {
     expect(filter).toBeInstanceOf(KimiContentFilterError);
     expect(isKimiRetryable(filter)).toBe(false);
     expect(classifyKimiError({ status: 401, message: 'bad key' }).kind).toBe('auth');
+    expect(classifyKimiError({
+      status: 403,
+      message: "You've reached your weekly (7-day) usage limit.",
+    }).kind).toBe('quota_exhausted');
     expect(classifyKimiError({ status: 429, message: 'membership quota exhausted' }).kind).toBe('quota_exhausted');
     expect(isKimiRetryable(classifyKimiError({ status: 429, message: 'rate limit' }))).toBe(true);
     expect(isKimiRetryable(classifyKimiError({ status: 503, message: 'unavailable' }))).toBe(true);
@@ -830,6 +884,32 @@ describe('Kimi provider transport', () => {
     expect(create).toHaveBeenCalledTimes(2);
   });
 
+  it('opens an audit-local quota circuit after the first quota response', async () => {
+    const create = vi.fn(async () => {
+      throw { status: 403, message: "You've reached your weekly (7-day) usage limit." };
+    });
+    const provider = new KimiProvider({
+      loadConfig: () => config({ surface: 'kimi-code', baseUrl: 'https://api.kimi.com/coding/v1', model: 'k3' }),
+      createClient: () => ({ chat: { completions: { create } } }),
+    });
+    const callOptions = options({ model: 'k3' });
+
+    await expect(provider.call(callOptions)).rejects.toBeInstanceOf(KimiProviderError);
+    let blocked: unknown;
+    try {
+      await provider.call(callOptions);
+    } catch (error) {
+      blocked = error;
+    }
+
+    expect(blocked).toBeInstanceOf(KimiQuotaCircuitOpenError);
+    expect(extractProviderFailure(blocked)).toMatchObject({
+      kind: 'quota_exhausted',
+      diagnostics: { blocked_by_circuit: true },
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
   it('does not dilute circuit samples with unrelated transport failures', async () => {
     const filtered = () => (async function* (): AsyncIterable<unknown> {
       throw { status: 400, error: { type: 'content_filter' }, message: 'filtered' };
@@ -870,6 +950,28 @@ describe('Kimi provider transport', () => {
     });
     await expect(provider.call(options())).rejects.toThrow('absolute timeout');
     expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies the idle deadline while waiting for the initial response', async () => {
+    vi.useFakeTimers();
+    try {
+      const create = vi.fn(() => new Promise<unknown>(() => {}));
+      const provider = new KimiProvider({
+        loadConfig: () => config({ idleTimeoutMs: 5, absoluteTimeoutMs: 1_000 }),
+        createClient: () => ({ chat: { completions: { create } } }),
+      });
+      const result = provider.call(options()).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(await result).toMatchObject({
+        kind: 'timeout',
+        message: expect.stringContaining('initial response'),
+        terminationStage: 'before_output',
+      });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not dispatch a pre-cancelled call', async () => {

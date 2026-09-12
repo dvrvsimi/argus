@@ -23,12 +23,20 @@ export interface KimiPartialDiagnostics {
 export interface KimiErrorMetadata {
   completionId?: string;
   partial?: KimiPartialDiagnostics;
+  rawOutputRef?: {
+    artifactId: string;
+    sha256: string;
+    bytes: number;
+    mediaType: string;
+  };
 }
 
 export class KimiProviderError extends Error {
   readonly name: string = 'KimiProviderError';
   completionId?: string;
   partial?: KimiPartialDiagnostics;
+  rawOutputRef?: KimiErrorMetadata['rawOutputRef'];
+  terminationStage?: 'before_output' | 'after_partial_output' | 'terminal_validation' | 'unknown';
 
   constructor(
     readonly kind: KimiErrorKind,
@@ -40,6 +48,7 @@ export class KimiProviderError extends Error {
     super(message);
     this.completionId = metadata.completionId;
     this.partial = metadata.partial;
+    this.rawOutputRef = metadata.rawOutputRef;
   }
 }
 
@@ -70,6 +79,15 @@ export class KimiCircuitOpenError extends KimiContentFilterError {
 
   constructor(readonly lane: string) {
     super(`[kimi] content-filter circuit is open for lane '${lane}' in this audit`);
+  }
+}
+
+export class KimiQuotaCircuitOpenError extends KimiProviderError {
+  override readonly name = 'KimiQuotaCircuitOpenError';
+  readonly blockedByCircuit = true as const;
+
+  constructor(readonly surface: string) {
+    super('quota_exhausted', `[kimi] quota circuit is open for surface '${surface}' in this audit`);
   }
 }
 
@@ -155,6 +173,12 @@ export function classifyKimiError(err: unknown): KimiProviderError {
     return preservePartial(new KimiProviderError('context_length', message, status, requestId), err);
   }
   if (
+    /quota|membership|rolling window|weekly|usage limit|balance|insufficient/i.test(combined) &&
+    (status === 403 || status === 429 || /quota|limit|balance/i.test(code))
+  ) {
+    return preservePartial(new KimiProviderError('quota_exhausted', message, status, requestId), err);
+  }
+  if (
     status === 401 ||
     status === 403 ||
     /invalid api key|authentication|set (?:moonshot|kimi_code)_api_key|requires .*api_key/i.test(combined)
@@ -163,7 +187,7 @@ export function classifyKimiError(err: unknown): KimiProviderError {
   }
   if (status === 429) {
     return preservePartial(new KimiProviderError(
-      /quota|membership|rolling window|balance|insufficient/i.test(combined)
+      /quota|membership|rolling window|weekly|usage limit|balance|insufficient/i.test(combined)
         ? 'quota_exhausted'
         : 'rate_limit',
       message,

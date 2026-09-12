@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'vitest';
 
-import { detectSourceNotLoadedSelfAck, runSourceReadGate, __test } from '../../src/verify/source-read-gate.js';
+import { detectSourceNotLoadedSelfAck, assessSourceReadGate, runSourceReadGate, __test } from '../../src/verify/source-read-gate.js';
 import type { FindingV2 } from '../../src/types/index.js';
 
 const { CLASSIFIERS, claimTextFor, checkSourceNotLoadedSelfAck, findPresence } = __test;
+
+function sourceReadWarnings(...args: Parameters<typeof runSourceReadGate>): string[] | null {
+  const assessment = assessSourceReadGate(args[0], args[1], args[2]);
+  expect(assessment.rejection).toBeNull();
+  expect(runSourceReadGate(args[0], args[1], args[2])).toBeNull();
+  return assessment.warnings.length ? assessment.warnings : null;
+}
+
 
 function makeFinding(overrides: Partial<FindingV2> = {}): FindingV2 {
   return {
@@ -66,11 +74,10 @@ describe('source-read gate — missing-initializer', () => {
         '}',
       ].join('\n'),
     );
-    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.status).toBe('failed-validation');
-    expect(result!.attempts[0].description).toContain('missing-initializer-guard');
-    expect(result!.attempts[0].evidence).toMatch(/line\(s\)\s+\d+/);
+    expect(result![0]).toContain('missing-initializer-guard');
+    expect(result![0]).toMatch(/line\(s\)\s+\d+/);
   });
 
   it('kills on initializer modifier presence in deployed signature line', () => {
@@ -83,9 +90,9 @@ describe('source-read gate — missing-initializer', () => {
       'contracts/Foo.sol',
       'function initialize() initializer public {\n  // ...\n}',
     );
-    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('missing-initializer-guard');
+    expect(result![0]).toContain('missing-initializer-guard');
   });
 
   it('does not fire on a finding that does not claim missing initializer', () => {
@@ -95,7 +102,7 @@ describe('source-read gate — missing-initializer', () => {
     });
     const fileContentMap = new Map<string, string>();
     fileContentMap.set('contracts/Foo.sol', 'function foo() public {}');
-    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap }, 'span-1');
     expect(result).toBeNull();
   });
 });
@@ -111,9 +118,9 @@ describe('source-read gate — missing-reentrancy-guard', () => {
       'contracts/Foo.sol',
       'function collect() external nonReentrant {\n  // ...\n}',
     );
-    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('missing-reentrancy-guard');
+    expect(result![0]).toContain('missing-reentrancy-guard');
   });
 
   it('does not fire when the file does not include any reentrancy primitive', () => {
@@ -122,7 +129,7 @@ describe('source-read gate — missing-reentrancy-guard', () => {
     });
     const fileContentMap = new Map<string, string>();
     fileContentMap.set('contracts/Foo.sol', 'function foo() public {}');
-    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap }, 'span-1');
     expect(result).toBeNull();
   });
 });
@@ -138,9 +145,9 @@ describe('source-read gate — missing-access-control', () => {
       'contracts/Foo.sol',
       'function setReclaimAddress(address a) external onlyOwner {\n  reclaim = a;\n}',
     );
-    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('missing-access-control');
+    expect(result![0]).toContain('missing-access-control');
   });
 
   it('kills when require(msg.sender == ...) is present', () => {
@@ -152,7 +159,7 @@ describe('source-read gate — missing-access-control', () => {
       'contracts/Foo.sol',
       'function setX(uint x) external {\n  require(msg.sender == governor, "only governor");\n}',
     );
-    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap }, 'span-1');
     expect(result).not.toBeNull();
   });
 
@@ -178,7 +185,7 @@ describe('source-read gate — missing-access-control', () => {
     const fileContentMap = new Map<string, string>();
     fileContentMap.set('contracts/Foo.sol', lines.join('\n'));
 
-    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap }, 'span-1');
     expect(result).toBeNull();
   });
 
@@ -204,7 +211,7 @@ describe('source-read gate — missing-access-control', () => {
       ].join('\n'),
     ]]);
 
-    expect(runSourceReadGate(finding, { fileContentMap }, 'span-1')).toBeNull();
+    expect(sourceReadWarnings(finding, { fileContentMap }, 'span-1')).toBeNull();
   });
 
   it('does not let braces in a string widen the cited function into its neighbour', () => {
@@ -226,7 +233,7 @@ describe('source-read gate — missing-access-control', () => {
       ].join('\n'),
     ]]);
 
-    expect(runSourceReadGate(finding, { fileContentMap }, 'span-1')).toBeNull();
+    expect(sourceReadWarnings(finding, { fileContentMap }, 'span-1')).toBeNull();
   });
 });
 
@@ -247,9 +254,9 @@ describe('source-read gate — selector collision', () => {
         '}',
       ].join('\n'),
     );
-    const result = runSourceReadGate(finding, { fileContentMap }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('selector-collision-documented');
+    expect(result![0]).toContain('selector-collision-documented');
   });
 });
 
@@ -284,7 +291,7 @@ describe('source-read gate — self-acknowledgment', () => {
     });
     const result = checkSourceNotLoadedSelfAck(finding);
     expect(result).not.toBeNull();
-    expect(result!.status).toBe('failed-validation');
+    expect(result!.status).toBe('gate-rejected');
     expect(result!.attempts[0].evidence).toContain('source was not loaded');
   });
 
@@ -292,9 +299,9 @@ describe('source-read gate — self-acknowledgment', () => {
     const finding = makeFinding({
       brokenAssumption: 'did not read RecurringCollector.sol before flagging',
     });
-    const result = runSourceReadGate(finding, { fileContentMap: new Map() }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: new Map() }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('self-acknowledgment');
+    expect(result![0]).toContain('incomplete source inspection');
   });
 
   it('does not fire on neutral text', () => {
@@ -361,7 +368,7 @@ describe('source-read gate — returns null when file not in map', () => {
       file: 'contracts/Unknown.sol',
       description: 'missing reentrancy guard',
     });
-    const result = runSourceReadGate(finding, { fileContentMap: new Map() }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: new Map() }, 'span-1');
     expect(result).toBeNull();
   });
 });
@@ -376,9 +383,9 @@ describe('source-read gate — missing-deadline', () => {
       'contracts/Router.sol',
       'function swap(uint256 amount, uint256 deadline) external {\n  require(block.timestamp <= deadline, "expired");\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('missing-deadline');
+    expect(result![0]).toContain('missing-deadline');
   });
 
   it('kills on Expired custom error', () => {
@@ -389,7 +396,7 @@ describe('source-read gate — missing-deadline', () => {
       'contracts/Foo.sol',
       'function permit(uint256 deadline) external {\n  if (block.timestamp > deadline) revert Expired();\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
   });
 
@@ -399,7 +406,7 @@ describe('source-read gate — missing-deadline', () => {
       'contracts/Foo.sol',
       'function f() external { require(block.timestamp <= deadline); }',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).toBeNull();
   });
 });
@@ -414,9 +421,9 @@ describe('source-read gate — missing-zero-address', () => {
       'contracts/Vault.sol',
       'constructor(address _owner) {\n  require(_owner != address(0), "zero");\n  owner = _owner;\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('missing-zero-address');
+    expect(result![0]).toContain('missing-zero-address');
   });
 
   it('kills on InvalidAddress custom error', () => {
@@ -427,7 +434,7 @@ describe('source-read gate — missing-zero-address', () => {
       'contracts/Foo.sol',
       'function setRecipient(address r) external {\n  if (r == address(0)) revert InvalidAddress();\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
   });
 
@@ -437,7 +444,7 @@ describe('source-read gate — missing-zero-address', () => {
       'contracts/Foo.sol',
       'constructor(address _o) { require(_o != address(0)); }',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).toBeNull();
   });
 });
@@ -452,9 +459,9 @@ describe('source-read gate — fee-bps-uncapped', () => {
       'contracts/Treasury.sol',
       'uint256 constant MAX_FEE_BPS = 1000;\nfunction setFee(uint256 f) external onlyOwner {\n  require(f <= MAX_FEE_BPS, "too high");\n  fee = f;\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('fee-bps-uncapped');
+    expect(result![0]).toContain('fee-bps-uncapped');
   });
 
   it('kills on FeeTooHigh custom error', () => {
@@ -465,7 +472,7 @@ describe('source-read gate — fee-bps-uncapped', () => {
       'contracts/Foo.sol',
       'function setBps(uint256 b) external {\n  if (b > 10000) revert FeeTooHigh();\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
   });
 });
@@ -480,9 +487,9 @@ describe('source-read gate — safemath-not-needed-0.8', () => {
       'contracts/Token.sol',
       '// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\ncontract Token {\n  function transfer(uint256 amt) external {}\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('safemath-not-needed-0.8');
+    expect(result![0]).toContain('safemath-not-needed-0.8');
   });
 
   it('kills on explicit SafeMath import for pre-0.8 code', () => {
@@ -493,7 +500,7 @@ describe('source-read gate — safemath-not-needed-0.8', () => {
       'contracts/Foo.sol',
       'pragma solidity ^0.7.6;\nimport "@openzeppelin/contracts/math/SafeMath.sol";\ncontract Foo {\n  using SafeMath for uint256;\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
   });
 
@@ -505,7 +512,7 @@ describe('source-read gate — safemath-not-needed-0.8', () => {
       'contracts/Foo.sol',
       'pragma solidity ^0.7.0;\ncontract Foo { function f(uint256 a, uint256 b) external pure returns (uint256) { return a + b; } }',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).toBeNull();
   });
 });
@@ -520,9 +527,9 @@ describe('source-read gate — unchecked-signature', () => {
       'contracts/Permit.sol',
       'function permit(bytes32 digest, uint8 v, bytes32 r, bytes32 s) external {\n  address signer = ecrecover(digest, v, r, s);\n  require(signer == owner, "bad sig");\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
-    expect(result!.attempts[0].description).toContain('unchecked-signature');
+    expect(result![0]).toContain('unchecked-signature');
   });
 
   it('kills when ECDSA.recover is used', () => {
@@ -533,7 +540,7 @@ describe('source-read gate — unchecked-signature', () => {
       'contracts/Foo.sol',
       'import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";\nfunction submit(bytes32 h, bytes calldata sig) external {\n  address s = ECDSA.recover(h, sig);\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
   });
 
@@ -545,7 +552,7 @@ describe('source-read gate — unchecked-signature', () => {
       'contracts/Foo.sol',
       'function check(address signer, bytes32 h, bytes calldata sig) external view {\n  require(SignatureChecker.isValidSignatureNow(signer, h, sig));\n}',
     ]]);
-    const result = runSourceReadGate(finding, { fileContentMap: map }, 'span-1');
+    const result = sourceReadWarnings(finding, { fileContentMap: map }, 'span-1');
     expect(result).not.toBeNull();
   });
 });

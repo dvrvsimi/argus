@@ -187,6 +187,9 @@ function normalizedRootCause(record: MemoryFindingRecord): string {
 function classifyMemoryOutcome(record: MemoryFindingRecord): MemoryOutcomeClass {
   if (record.verdict_status && TP_STATUSES.includes(record.verdict_status)) return 'true_positive';
   if (isValidatorIssue(record.falsification_status)) return 'validator_issue';
+  if (record.falsification_status === 'gate-rejected' || record.falsification_status === 'failed-validation') {
+    return 'unknown';
+  }
 
   const reasonBlob = [
     record.verdict_reason ?? '',
@@ -974,8 +977,9 @@ export class MemoryStore {
       .map((entry) => entry.lesson);
 
     // Top-K relevance-scored findings. No hard-exclude (per 2026-06-02
-    // design review): disproved / false-positive / failed-validation
-    // findings flow through as NEGATIVE-SIGNAL evidence and the
+    // design review): disproved / false-positive findings flow through as
+    // NEGATIVE-SIGNAL evidence. Eligibility rejections remain unresolved
+    // context, never negative evidence, and the
     // formatter shows the status to differentiate them. Cap at top-K
     // (default 70 from ARGUS_MEMORY_TOP_K).
     const scoredFindings = topKByRelevance(
@@ -1026,7 +1030,7 @@ export class MemoryStore {
     const findings = snapshot.findings
       .filter((finding) => {
         const status = finding.verdict_status ?? finding.falsification_status;
-        return status !== 'failed-validation' && !isValidatorIssue(status);
+        return !isValidatorIssue(status);
       })
       .map((finding) => ({ finding, score: scoreFinding(finding, query) }))
       .filter((entry) => entry.score > 1.1)

@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { mkdir, writeFile } from 'fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import { posix } from 'path';
@@ -8,10 +11,15 @@ import {
   fetchImmunefiAssets,
   isLikelyNonCodeImmunefiAsset,
   matchContractNamesToFiles,
+  normalizeImmunefiAssets,
   type DetectedScope,
   type ImmunefiProgramAsset,
   type SealedScopeInventory,
 } from '../context/scope-detector.js';
+import {
+  assertImmunefiPolicyMatchesUrl,
+  type ImmunefiProgramPolicy,
+} from '../context/immunefi-program.js';
 import { getAuditRuntimeState } from '../runtime/audit-runtime-state.js';
 import { combineAbortSignals, isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
 import { acquiredCodeDir } from '../runtime/paths.js';
@@ -19,7 +27,9 @@ import { getExplorerOriginCandidates } from './explorer-host-aliases.js';
 import { writeAcquiredCorpusManifest } from './acquisition-manifest.js';
 
 export interface ImmunefiResolvedAsset {
+  assetId?: string;
   assetName: string;
+  assetUrl?: string;
   contractNames: string[];
   mode: 'local' | 'verified-explorer';
   files: string[];
@@ -28,6 +38,7 @@ export interface ImmunefiResolvedAsset {
   resolutionOrigin?: string;
   implementationAddress?: string;
   matchedNames?: string[];
+  localSourceSha256?: Record<string, string>;
 }
 
 export interface ImmunefiUnresolvedAsset {
@@ -46,6 +57,8 @@ export interface ImmunefiAcquisitionResult {
   unresolvedAssets: ImmunefiUnresolvedAsset[];
   /** Bundle dependencies are supporting context, never originating targets. */
   evidenceFiles: string[];
+  programPolicy?: ImmunefiProgramPolicy;
+  programPolicyPath?: string;
 }
 
 interface ExplorerResolvedFile {
@@ -211,10 +224,61 @@ function assetDisplayName(asset: ImmunefiProgramAsset): string {
   return asset.description.trim() || asset.contractNames[0] || asset.id || 'unknown-asset';
 }
 
+function isPrivateIpv4(hostname: string): boolean {
+  const parts = hostname.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+    return false;
+  }
+  return parts[0] === 10 || parts[0] === 127 || parts[0] === 0 ||
+    (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) ||
+    (parts[0] === 169 && parts[1] === 254) ||
+    (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+    (parts[0] === 192 && parts[1] === 0 && (parts[2] === 0 || parts[2] === 2)) ||
+    (parts[0] === 192 && parts[1] === 88 && parts[2] === 99) ||
+    (parts[0] === 192 && parts[1] === 168) ||
+    (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) ||
+    (parts[0] === 198 && parts[1] === 51 && parts[2] === 100) ||
+    (parts[0] === 203 && parts[1] === 0 && parts[2] === 113) ||
+    parts[0] >= 224;
+}
+
+function isPrivateExplorerHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/gu, '');
+  if (
+    normalized === 'localhost' || normalized.endsWith('.localhost') ||
+    normalized.endsWith('.local') || normalized.endsWith('.internal')
+  ) return true;
+  const ipVersion = isIP(normalized);
+  if (ipVersion === 4) return isPrivateIpv4(normalized);
+  if (ipVersion === 6) {
+    return normalized === '::' || normalized === '::1' ||
+      normalized.startsWith('fc') || normalized.startsWith('fd') ||
+      /^fe[89ab]/u.test(normalized) || normalized.startsWith('::ffff:');
+  }
+  return !normalized.includes('.');
+}
+
+async function assertPublicExplorerUrl(url: string): Promise<void> {
+  const parsed = new URL(url);
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, '');
+  if (isPrivateExplorerHost(hostname)) {
+    throw new Error(`Explorer URL is not on a public host: ${hostname}`);
+  }
+  if (isIP(hostname) !== 0) return;
+  const addresses = await lookup(hostname, { all: true, verbatim: true });
+  if (addresses.length === 0 || addresses.some(({ address }) => isPrivateExplorerHost(address))) {
+    throw new Error(`Explorer hostname does not resolve exclusively to public addresses: ${hostname}`);
+  }
+}
+
 function parseExplorerAddress(url: string): { origin: string; address: string } | null {
   try {
     const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/address\/(0x[a-fA-F0-9]{40})/);
+    if (
+      parsed.protocol !== 'https:' || parsed.username || parsed.password ||
+      (parsed.port && parsed.port !== '443') || isPrivateExplorerHost(parsed.hostname)
+    ) return null;
+    const match = parsed.pathname.match(/\/(?:address|token)\/(0x[a-fA-F0-9]{40})(?:\/|$)/u);
     if (!match) return null;
     return {
       origin: parsed.origin,
@@ -222,6 +286,15 @@ function parseExplorerAddress(url: string): { origin: string; address: string } 
     };
   } catch {
     return null;
+  }
+}
+
+function declaresDeployedAddress(url: string | undefined): boolean {
+  if (!url) return false;
+  try {
+    return /\/(?:address|token)\/0x[a-fA-F0-9]{40}(?:\/|$)/u.test(new URL(url).pathname);
+  } catch {
+    return false;
   }
 }
 
@@ -302,6 +375,7 @@ function parseBlockscoutSourceCode(payload: Record<string, unknown>): ExplorerRe
 }
 
 const EXPLORER_FETCH_TIMEOUT_MS = 20_000;
+const MAX_EXPLORER_RESPONSE_BYTES = 16 * 1024 * 1024;
 const REMOTE_ACQUISITION_CONCURRENCY = 4;
 
 async function mapWithConcurrency<T, R>(
@@ -332,31 +406,60 @@ async function mapWithConcurrency<T, R>(
 }
 
 async function fetchWithTimeout(url: string, signal?: AbortSignal): Promise<Response> {
+  await assertPublicExplorerUrl(url);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), EXPLORER_FETCH_TIMEOUT_MS);
   try {
     return await fetch(url, {
       signal: combineAbortSignals(controller.signal, signal, getAuditRuntimeState()?.signal),
+      redirect: 'error',
     });
   } finally {
     clearTimeout(timeout);
   }
 }
 
+async function readResponseTextBounded(response: Response): Promise<string> {
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const reader = response.body?.getReader();
+  if (reader) {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > MAX_EXPLORER_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Explorer response exceeds ${MAX_EXPLORER_RESPONSE_BYTES} bytes`);
+      }
+      chunks.push(Buffer.from(chunk.value));
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  const fallback = typeof response.text === 'function'
+    ? await response.text()
+    : JSON.stringify(await response.json());
+  if (Buffer.byteLength(fallback) > MAX_EXPLORER_RESPONSE_BYTES) {
+    throw new Error(`Explorer response exceeds ${MAX_EXPLORER_RESPONSE_BYTES} bytes`);
+  }
+  return fallback;
+}
+
 async function fetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
   const response = await fetchWithTimeout(url, signal);
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} from ${url}`);
+  let raw: string;
+  try {
+    raw = await readResponseTextBounded(response);
+    return JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`Invalid explorer JSON from ${url}: ${error instanceof Error ? error.message : String(error)}`);
   }
-  return response.json();
 }
 
 async function fetchText(url: string, signal?: AbortSignal): Promise<string> {
   const response = await fetchWithTimeout(url, signal);
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} from ${url}`);
-  }
-  return response.text();
+  return readResponseTextBounded(response);
 }
 
 // [SEC-1] Decode a single-quoted JS string literal scraped from block-explorer HTML
@@ -589,6 +692,7 @@ async function fetchBlockscoutBundle(
   visited.add(normalizedAddress);
   const url = `${origin}/api/v2/smart-contracts/${address}`;
   const payload = await fetchJson(url, signal) as Record<string, unknown>;
+  if (payload.is_verified !== true || payload.is_changed_bytecode === true) return null;
   const files = parseBlockscoutSourceCode(payload);
   const implementationAddress = typeof payload.implementation_address === 'string'
     ? payload.implementation_address
@@ -596,9 +700,12 @@ async function fetchBlockscoutBundle(
       ? (() => {
           const first = payload.implementations?.[0];
           if (!first || typeof first !== 'object') return '';
-          return typeof (first as Record<string, unknown>).address === 'string'
-            ? String((first as Record<string, unknown>).address)
-            : '';
+          const implementation = first as Record<string, unknown>;
+          return typeof implementation.address_hash === 'string'
+            ? implementation.address_hash
+            : typeof implementation.address === 'string'
+              ? implementation.address
+              : '';
         })()
       : '';
   const isProxy = Boolean(payload.is_proxy) || Boolean(implementationAddress);
@@ -902,11 +1009,27 @@ function dedupeScopePaths(paths: string[]): string[] {
   return unique(paths.map((path) => path.replace(/\\/g, '/')));
 }
 
+async function writeProgramPolicySnapshot(
+  auditId: string,
+  policy: ImmunefiProgramPolicy | undefined,
+): Promise<string | undefined> {
+  if (!policy) return undefined;
+  const path = join(acquiredCodeDir(auditId), 'program-policy.json');
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, `${JSON.stringify(policy, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+  return path;
+}
+
 async function resolveAssetLocally(
   asset: ImmunefiProgramAsset,
   repoPath: string,
   inspection: SealedScopeInventory,
-): Promise<{ matchedFiles: string[]; matchedNames: string[]; unresolvedNames: string[] }> {
+): Promise<{
+  matchedFiles: string[];
+  matchedNames: string[];
+  unresolvedNames: string[];
+  sourceSha256: Record<string, string>;
+}> {
   const matchedFiles: string[] = [];
   const matchedNames: string[] = [];
   const unresolvedNames: string[] = [];
@@ -921,10 +1044,18 @@ async function resolveAssetLocally(
     }
   }
 
+  const uniqueFiles = unique(matchedFiles);
+  const sourceSha256: Record<string, string> = {};
+  for (const file of uniqueFiles) {
+    const content = await inspection.readText(file, 4 * 1024 * 1024);
+    if (content === null) continue;
+    sourceSha256[file] = createHash('sha256').update(content).digest('hex');
+  }
   return {
-    matchedFiles: unique(matchedFiles),
+    matchedFiles: uniqueFiles,
     matchedNames: unique(matchedNames),
     unresolvedNames: unique(unresolvedNames),
+    sourceSha256,
   };
 }
 
@@ -935,12 +1066,19 @@ export async function prepareImmunefiCodebase(
   logger?: (message: string) => void,
   localInspection?: SealedScopeInventory,
   signal?: AbortSignal,
+  programPolicy?: ImmunefiProgramPolicy,
 ): Promise<ImmunefiAcquisitionResult> {
   if (!localInspection) {
     throw new Error('Immunefi acquisition requires a sealed local target inventory and bounded reader');
   }
-  const assets = (await fetchImmunefiAssets(immunefiUrl, signal))
+  if (programPolicy) assertImmunefiPolicyMatchesUrl(programPolicy, immunefiUrl);
+  const assets = (programPolicy
+    ? normalizeImmunefiAssets(programPolicy.assets)
+    : await fetchImmunefiAssets(immunefiUrl, signal))
     .filter((asset) => !isLikelyNonCodeImmunefiAsset(asset));
+  if (assets.length === 0) {
+    throw new Error('Immunefi acquisition resolved zero code-backed smart-contract assets');
+  }
   const contractNames = unique(assets.flatMap((asset) => asset.contractNames));
   const locallyResolved: ImmunefiResolvedAsset[] = [];
   const unresolvedAssets: ImmunefiProgramAsset[] = [];
@@ -950,22 +1088,27 @@ export async function prepareImmunefiCodebase(
   for (const asset of assets) {
     throwIfAuditCancelled(signal);
     const localResolution = await resolveAssetLocally(asset, repoPath, localInspection);
-    if (localResolution.matchedFiles.length > 0) {
+    const deployedAddressBacked = declaresDeployedAddress(asset.url);
+    if (!deployedAddressBacked && localResolution.matchedFiles.length > 0) {
       localMatchedFiles.push(...localResolution.matchedFiles);
     }
 
     const fullyMatchedLocally =
+      !deployedAddressBacked &&
       asset.contractNames.length > 0 &&
       localResolution.unresolvedNames.length === 0;
 
     if (fullyMatchedLocally) {
       locallyResolved.push({
+        ...(asset.id ? { assetId: asset.id } : {}),
         assetName: assetDisplayName(asset),
+        ...(asset.url ? { assetUrl: asset.url } : {}),
         contractNames: asset.contractNames,
         matchedNames: localResolution.matchedNames,
         mode: 'local',
         files: localResolution.matchedFiles,
         source: repoPath,
+        localSourceSha256: localResolution.sourceSha256,
       });
     } else {
       unresolvedAssets.push(asset);
@@ -974,7 +1117,9 @@ export async function prepareImmunefiCodebase(
         contractNames: asset.contractNames,
         source: asset.url,
         reason:
-          asset.contractNames.length === 0
+            deployedAddressBacked
+              ? 'deployed address requires verified explorer source identity'
+              : asset.contractNames.length === 0
             ? 'asset has no parseable contract names; local resolution requires verified source URL'
             : localResolution.matchedNames.length > 0
               ? `only partially matched locally (${localResolution.matchedNames.join(', ')}); unresolved: ${localResolution.unresolvedNames.join(', ')}`
@@ -985,6 +1130,7 @@ export async function prepareImmunefiCodebase(
 
   const completedLocalFiles = await completeScopedContractFamilies(contractNames, unique(localMatchedFiles), repoPath, localInspection);
   const expandedLocalFiles = await expandArtifactBackedScope(completedLocalFiles, repoPath, localInspection);
+  const programPolicyPath = await writeProgramPolicySnapshot(auditId, programPolicy);
 
   if (unresolved.length === 0) {
     const manifestPath = join(acquiredCodeDir(auditId), 'manifest.local.json');
@@ -996,6 +1142,7 @@ export async function prepareImmunefiCodebase(
       resolvedAssets: locallyResolved,
       unresolvedAssets: [],
       evidenceFiles: [],
+      ...(programPolicyPath ? { programPolicyPath } : {}),
       scopeFiles: dedupeScopePaths(expandedLocalFiles),
     }, null, 2), 'utf-8');
     await writeAcquisitionIndex(auditId, immunefiUrl, repoPath, locallyResolved);
@@ -1004,6 +1151,7 @@ export async function prepareImmunefiCodebase(
       detectedScope: {
         platform: 'immunefi',
         source: immunefiUrl,
+        ...(programPolicy ? { sourceSha256: programPolicy.sources.scopeSha256 } : {}),
         inScope: dedupeScopePaths(expandedLocalFiles),
         outOfScope: [],
         explicit: expandedLocalFiles.length > 0,
@@ -1013,6 +1161,8 @@ export async function prepareImmunefiCodebase(
       resolvedAssets: locallyResolved,
       unresolvedAssets: [],
       evidenceFiles: [],
+      ...(programPolicy ? { programPolicy } : {}),
+      ...(programPolicyPath ? { programPolicyPath } : {}),
     };
   }
 
@@ -1044,7 +1194,9 @@ export async function prepareImmunefiCodebase(
 
       return {
         resolved: {
+          ...(asset.id ? { assetId: asset.id } : {}),
           assetName: assetDisplayName(asset),
+          ...(asset.url ? { assetUrl: asset.url } : {}),
           contractNames: asset.contractNames,
           mode: 'verified-explorer',
           files: materialized.files,
@@ -1084,6 +1236,7 @@ export async function prepareImmunefiCodebase(
     unresolvedAssets: stillUnresolved,
     scopeFiles,
     evidenceFiles,
+    ...(programPolicyPath ? { programPolicyPath } : {}),
   }, null, 2), 'utf-8');
   await writeAcquisitionIndex(
     auditId,
@@ -1115,6 +1268,7 @@ export async function prepareImmunefiCodebase(
     detectedScope: {
       platform: 'immunefi',
       source: immunefiUrl,
+      ...(programPolicy ? { sourceSha256: programPolicy.sources.scopeSha256 } : {}),
       inScope: scopeFiles,
       outOfScope: [],
       explicit: scopeFiles.length > 0,
@@ -1124,5 +1278,7 @@ export async function prepareImmunefiCodebase(
     resolvedAssets: [...locallyResolved, ...remotelyResolved],
     unresolvedAssets: [],
     evidenceFiles,
+    ...(programPolicy ? { programPolicy } : {}),
+    ...(programPolicyPath ? { programPolicyPath } : {}),
   };
 }

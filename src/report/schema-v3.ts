@@ -3,7 +3,7 @@ import type { InvariantProbePlan } from '../invariants/probe-planner.js';
 import type { ProviderExecutionSummary } from '../providers/attempt-ledger.js';
 import type { FindingV2, ProofLevel } from '../types/index.js';
 import type { ExecutionProbeResult, InvariantExecutionProbeResult } from '../verify/execution.js';
-import { effectiveFindingExcluded, effectiveFindingStatus } from '../verify/evidence-ledger.js';
+import { effectiveFindingExcluded, effectiveFindingStatus, reduceFindingEvidence, seedEvidenceFromFalsification } from '../verify/evidence-ledger.js';
 import { z } from 'zod';
 import { budgetBlockedSourceWorkSchema, promptBudgetPolicySchema, protocolContextAccountingFailureSchema } from '../context/protocol-context-router.js';
 import type {
@@ -15,6 +15,26 @@ export const AUDIT_REPORT_SCHEMA_VERSION = '3.0' as const;
 export type ProtocolContextMode = 'projected' | 'legacy-full';
 
 export type AuditCoverageStatus = 'complete' | 'partial' | 'degraded';
+
+export type SourceMaterializationOmissionReason =
+  | 'corpus-byte-limit'
+  | 'per-file-byte-limit'
+  | 'inspection-rejected'
+  | 'not-primary-at-report';
+
+export interface SourceMaterializationSummary {
+  schemaVersion: 1;
+  explicitScope: boolean;
+  selectedPrimaryFiles: number;
+  materializedPrimaryFiles: number;
+  materializedPrimaryBytes: number;
+  perFileByteLimit: number;
+  corpusByteLimit: number;
+  omittedPrimaryFiles: Array<{
+    path: string;
+    reason: SourceMaterializationOmissionReason;
+  }>;
+}
 
 export interface AuditCoverageGap {
   code:
@@ -29,6 +49,7 @@ export interface AuditCoverageGap {
     | 'protocol-context-accounting-failed'
     | 'protocol-context-manifest-incomplete'
     | 'protocol-context-scope-filtered'
+    | 'primary-source-materialization-incomplete'
     | 'finding-unassessed'
     | 'scope-resolution-diagnostic'
     | 'repository-execution-not-run'
@@ -37,6 +58,7 @@ export interface AuditCoverageGap {
     | 'invariant-probe-no-work'
     | 'probe-identity-mismatch'
     | 'finding-context-unresolved'
+    | 'finding-gate-rejected'
     | 'invalid-proof-artifact'
     | 'stale-proof-binding';
   phase: 'scope' | 'provider' | 'hunt' | 'verification' | 'reportability';
@@ -65,9 +87,11 @@ export interface AuditCoverageSummary {
     total: number;
     unassessed: number;
     needsContext: number;
+    gateRejected?: number;
     invalidArtifacts: number;
     staleBindings: number;
   };
+  sourceMaterialization?: SourceMaterializationSummary;
   protocolContext?: ProtocolContextRoutingCoverage;
   protocolScope?: ProtocolContextScopeAlignment;
 }
@@ -79,6 +103,7 @@ export interface DeriveAuditCoverageInput {
   protocolContextRouting?: ProtocolContextRoutingCoverage;
   protocolContextRoutingExpected?: boolean;
   protocolContextScope?: ProtocolContextScopeAlignment;
+  sourceMaterialization?: SourceMaterializationSummary;
   scopeDiagnostics?: ResolvedScope['diagnostics'];
   repositoryExecutionProbe?: ExecutionProbeResult | null;
   invariantProbePlans?: readonly InvariantProbePlan[];
@@ -117,9 +142,11 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
   const identityMismatch = results.filter((result) => result.verification?.verdict === 'identity-mismatch').length;
   const noWorkProbeExecutions = results.filter((result) => result.failureKind === 'no-test-work').length;
   const unassessed = input.findings.filter((finding) => effectiveFindingStatus(finding) === 'unassessed').length;
-  const terminalNegativeStatuses = new Set(['disproved', 'excluded_notabug', 'failed-validation']);
+  const gateRejected = input.findings.filter((finding) => effectiveFindingStatus(finding) === 'gate-rejected').length;
+  const terminalNegativeStatuses = new Set(['disproved', 'excluded_notabug']);
   const needsContext = input.findings.filter((finding) => {
     const status = effectiveFindingStatus(finding);
+    if (status === 'gate-rejected') return false; // separately reported below
     if (effectiveFindingExcluded(finding) || finding.derived?.technical === 'disproved') return false;
     if (status && terminalNegativeStatuses.has(status)) return false;
     return status === 'needs-context' || finding.derived?.reportability === 'needs-context';
@@ -189,6 +216,11 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
     detail: 'File-bound protocol-profile units outside the explicit audit scope were excluded from provider prompts and retained as manual-only accounting.',
   });
   pushGap(gaps, {
+    code: 'primary-source-materialization-incomplete', phase: 'scope', blocking: true,
+    count: input.sourceMaterialization?.omittedPrimaryFiles.length ?? 0,
+    detail: 'One or more selected primary files were not materialized as primary audit input; omitted files remain unaudited.',
+  });
+  pushGap(gaps, {
     code: 'finding-unassessed', phase: 'verification', blocking: true, count: unassessed,
     detail: 'Findings remain unassessed because their falsification lane did not complete.',
   });
@@ -231,6 +263,10 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
     detail: 'One or more findings still require source, deployment, or exploitability context.',
   });
   pushGap(gaps, {
+    code: 'finding-gate-rejected', phase: 'verification', blocking: false, count: gateRejected,
+    detail: 'One or more candidates failed evidence eligibility checks; this is not a disproof of their validity.',
+  });
+  pushGap(gaps, {
     code: 'invalid-proof-artifact', phase: 'verification', blocking: false, count: invalidArtifacts,
     detail: 'Proof-shaped artifacts failed substance validation and were excluded from verdict reduction.',
   });
@@ -264,9 +300,11 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
       total: input.findings.length,
       unassessed,
       needsContext,
+      gateRejected,
       invalidArtifacts,
       staleBindings,
     },
+    ...(input.sourceMaterialization ? { sourceMaterialization: input.sourceMaterialization } : {}),
     ...(input.protocolContextRouting ? { protocolContext: input.protocolContextRouting } : {}),
     ...(input.protocolContextScope ? { protocolScope: input.protocolContextScope } : {}),
   };
@@ -274,6 +312,7 @@ export function deriveAuditCoverage(input: DeriveAuditCoverageInput): AuditCover
 
 export interface ReportScopeResolution {
   source: string;
+  source_sha256?: string;
   platform: ResolvedScope['declaration']['platform'];
   explicit: boolean;
   declaration_kind: ResolvedScope['declaration']['kind'] | null;
@@ -293,6 +332,7 @@ const scopePatternDiagnosticSchema = z.object({
 
 export const reportScopeResolutionSchema = z.object({
   source: z.string(),
+  source_sha256: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   platform: z.enum(['code4rena', 'sherlock', 'codehawks', 'immunefi', 'unknown']),
   explicit: z.boolean(),
   declaration_kind: z.enum([
@@ -350,7 +390,13 @@ function reportProofLevel(finding: FindingV2): ProofLedgerEntry['proofLevel'] {
 }
 
 export function buildProofLedger(findings: readonly FindingV2[]): ProofLedgerEntry[] {
-  return findings.map((finding) => ({
+  return findings.map((original) => {
+    // Old reports may already carry a derived negative for an eligibility
+    // gate. Re-reduce the original evidence instead of trusting that label.
+    const finding = effectiveFindingStatus(original) === 'gate-rejected'
+      ? { ...original, derived: reduceFindingEvidence(original, original.proofAttempts ?? seedEvidenceFromFalsification(original)) }
+      : original;
+    return {
     findingId: finding.id,
     ...(finding.affectedAsset ? { affectedAsset: finding.affectedAsset } : {}),
     ...(finding.claimId ? { claimId: finding.claimId } : {}),
@@ -364,7 +410,8 @@ export function buildProofLedger(findings: readonly FindingV2[]): ProofLedgerEnt
     attempts: [...(finding.proofAttempts ?? [])],
     staleAttemptIds: [...(finding.derived?.staleAttemptIds ?? [])],
     invalidArtifacts: [...(finding.derived?.invalidArtifacts ?? [])],
-  }));
+    };
+  });
 }
 
 /**
@@ -444,10 +491,11 @@ const auditCoverageGapSchema = z.object({
     'protocol-context-accounting-failed',
     'protocol-context-manifest-incomplete',
     'protocol-context-scope-filtered',
+    'primary-source-materialization-incomplete',
     'scope-resolution-diagnostic', 'repository-execution-not-run',
     'slot-graph-extraction-failed',
     'invariant-probe-not-run', 'invariant-probe-no-work', 'probe-identity-mismatch',
-    'finding-context-unresolved', 'invalid-proof-artifact',
+    'finding-context-unresolved', 'finding-gate-rejected', 'invalid-proof-artifact',
     'stale-proof-binding',
   ]),
   phase: z.enum(['scope', 'provider', 'hunt', 'verification', 'reportability']),
@@ -456,6 +504,46 @@ const auditCoverageGapSchema = z.object({
 
 const tokenCountSchema = z.number().int().positive().safe();
 const nonnegativeTokenCountSchema = z.number().int().nonnegative().safe();
+const sourceMaterializationSchema = z.object({
+  schemaVersion: z.literal(1),
+  explicitScope: z.boolean(),
+  selectedPrimaryFiles: z.number().int().nonnegative().safe(),
+  materializedPrimaryFiles: z.number().int().nonnegative().safe(),
+  materializedPrimaryBytes: z.number().int().nonnegative().safe(),
+  perFileByteLimit: z.number().int().positive().safe(),
+  corpusByteLimit: z.number().int().positive().safe(),
+  omittedPrimaryFiles: z.array(z.object({
+    path: z.string().min(1).max(4_096),
+    reason: z.enum([
+      'corpus-byte-limit',
+      'per-file-byte-limit',
+      'inspection-rejected',
+      'not-primary-at-report',
+    ]),
+  }).strict()).max(10_000),
+}).strict().superRefine((summary, ctx) => {
+  if (summary.materializedPrimaryFiles + summary.omittedPrimaryFiles.length !== summary.selectedPrimaryFiles) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['selectedPrimaryFiles'],
+      message: 'selected primary count must equal materialized plus omitted primary files',
+    });
+  }
+  if (summary.materializedPrimaryBytes > summary.corpusByteLimit) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['materializedPrimaryBytes'],
+      message: 'materialized primary bytes exceed the declared corpus limit',
+    });
+  }
+  if (new Set(summary.omittedPrimaryFiles.map((entry) => entry.path)).size !== summary.omittedPrimaryFiles.length) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['omittedPrimaryFiles'],
+      message: 'omitted primary paths must be unique',
+    });
+  }
+});
 const auditCoverageSchema = z.object({
   status: z.enum(['complete', 'partial', 'degraded']),
   gaps: z.array(auditCoverageGapSchema),
@@ -471,8 +559,10 @@ const auditCoverageSchema = z.object({
   findings: z.object({
     total: z.number().int().nonnegative(), unassessed: z.number().int().nonnegative(),
     needsContext: z.number().int().nonnegative(), invalidArtifacts: z.number().int().nonnegative(),
+    gateRejected: z.number().int().nonnegative().optional(),
     staleBindings: z.number().int().nonnegative(),
   }).strict(),
+  sourceMaterialization: sourceMaterializationSchema.optional(),
   protocolContext: z.object({
     schemaVersion: z.literal(1),
     profileId: z.string().min(1),
@@ -593,7 +683,30 @@ const auditCoverageSchema = z.object({
     excludedFromProvider: z.number().int().nonnegative(),
     excludedUnitIds: z.array(z.string()),
   }).strict().optional(),
-}).strict();
+}).strict().superRefine((coverage, ctx) => {
+  const materializationGaps = coverage.gaps.filter((gap) =>
+    gap.code === 'primary-source-materialization-incomplete');
+  const omitted = coverage.sourceMaterialization?.omittedPrimaryFiles.length ?? 0;
+  if (omitted === 0 && materializationGaps.length > 0) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['gaps'],
+      message: 'source-materialization gap requires at least one omitted primary file',
+    });
+  }
+  if (omitted > 0 && (
+    materializationGaps.length !== 1 ||
+    materializationGaps[0].count !== omitted ||
+    materializationGaps[0].blocking !== true ||
+    coverage.status !== 'degraded'
+  )) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['sourceMaterialization'],
+      message: 'omitted primary files require one matching blocking gap and degraded coverage',
+    });
+  }
+});
 
 const reportProofCeilingSchema = z.object({
   level: z.enum(['none', 'path-hint', 'static', 'executable', 'fork', 'invariant', 'deterministic']),

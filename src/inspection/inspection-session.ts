@@ -62,6 +62,14 @@ export function getInspectionSession(cwd: string, policy?: RepositoryAccessPolic
   if (existing) return existing;
   const acquisitionGroup = immunefiAcquisitionDir();
   const vulnerableGroup = acquisitionGroupRootFor(root, vulnerableReposDir());
+  const allowedFiles = policy?.scoped
+    ? [...new Set([...policy.primary, ...policy.evidence])]
+      .filter((file) => !policy.excluded.has(file))
+      .sort()
+    : undefined;
+  const exactScopedVulnerableGroup = Boolean(
+    allowedFiles?.length && vulnerableGroup && root === resolve(vulnerableGroup),
+  );
   const relativeToGroup = relative(acquisitionGroup, root).split('\\').join('/');
   const auditGroup = relativeToGroup && !relativeToGroup.startsWith('../')
     ? join(acquisitionGroup, relativeToGroup.split('/')[0]) : undefined;
@@ -71,10 +79,10 @@ export function getInspectionSession(cwd: string, policy?: RepositoryAccessPolic
     broker: createPlatformTargetInspectionBroker({
       auditId,
       roots: [{ id: 'repo', path: root, role: 'target', allowedDirectories: ['.'],
-        ...(policy?.scoped ? { allowedFiles: [...new Set([...policy.primary, ...policy.evidence])].filter((file) => !policy.excluded.has(file)).sort() } : {}),
+        ...(allowedFiles ? { allowedFiles } : {}),
         excludedFiles: [...(policy?.excluded ?? [])],
       }],
-      forbiddenRoots: [vulnerableReposDir(), ...(vulnerableGroup ? [vulnerableGroup] : []),
+      forbiddenRoots: [vulnerableReposDir(), ...(!exactScopedVulnerableGroup && vulnerableGroup ? [vulnerableGroup] : []),
         acquisitionGroup, ...(auditGroup ? [auditGroup] : [])],
       excludedPrefixes: ['test/vulnerable-repos'],
     }),

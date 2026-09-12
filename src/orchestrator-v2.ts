@@ -20,7 +20,7 @@ import 'dotenv/config';
 import { readFile, mkdir, open } from 'fs/promises';
 import { resolve, dirname, basename, sep } from 'path';
 import { existsSync } from 'fs';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import chalk from 'chalk';
 
 // Engine
@@ -29,6 +29,7 @@ import { AttemptLedger, clearAttemptLedger, getAttemptLedger, setAttemptLedger, 
 import { errorFromFailure, extractProviderFailure, refusalFailureFromResult } from './providers/outcomes.js';
 import { isPolicyRefusalReason, isPolicyRefusalStopReason } from './providers/refusal.js';
 import { getRouter, type ConcreteProviderName, type ProviderName, type ProviderRole } from './providers/index.js';
+import { startProviderLivenessMonitor, clearProviderLivenessScope } from './providers/liveness.js';
 
 // Tracing
 import { Tracer } from './trace/tracer.js';
@@ -70,6 +71,7 @@ import {
   deriveAuditCoverage,
   deriveReportProofCeiling,
   type AuditCoverageSummary,
+  type SourceMaterializationSummary,
 } from './report/schema-v3.js';
 import { prepareCandidatesForFalsification, type CandidateFalsificationPreparationRejection } from './phases/candidate-promotion.js';
 import { summarizeDiscoveryRecall } from './phases/discovery-recall.js';
@@ -158,6 +160,10 @@ export {
   normalizeContainedRepoPath,
 } from './context/scope-resolver.js';
 import { prepareImmunefiCodebase } from './acquisition/immunefi.js';
+import {
+  fetchImmunefiProgramPolicy,
+  type ImmunefiProgramPolicy,
+} from './context/immunefi-program.js';
 import { resolveManifestScope, describeManifestScope } from './acquisition/acquisition-manifest.js';
 import { filterScope } from './scope-filter.js';
 import {
@@ -356,35 +362,99 @@ async function readBoundedLocalTextFile(path: string, maxBytes: number): Promise
   }
 }
 
-async function getAllInspectedFiles(inspection: TargetInspectionBroker): Promise<string[]> {
-  const inventory = await inspection.inspect({
-    operation: 'enumerate',
-    rootId: 'repo',
-    relativeDir: '.',
-    recursive: true,
-    maxEntries: 10_000,
-  });
-  if (inventory.status !== 'ok' || inventory.omitted) {
-    throw new Error(
-      inventory.omitted?.reason === 'entry_limit'
-        ? 'Sealed target inventory exceeded its hard entry limit; narrow the declared target root'
-        : `Sealed target inventory failed closed (${inventory.status})`,
-    );
+export async function getAllInspectedFiles(inspection: TargetInspectionBroker): Promise<string[]> {
+  const entries: string[] = [];
+  const seenEntries = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  let cursorBinding: string | undefined;
+
+  for (;;) {
+    const inventory = await inspection.inspect({
+      operation: 'enumerate',
+      rootId: 'repo',
+      relativeDir: '.',
+      recursive: true,
+      maxEntries: 10_000,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (inventory.status !== 'ok') {
+      throw new Error(`Sealed target inventory failed closed (${inventory.status})`);
+    }
+    if (cursorBinding && inventory.cursorBinding !== cursorBinding) {
+      throw new Error('Sealed target inventory snapshot changed between pages');
+    }
+    cursorBinding ??= inventory.cursorBinding;
+    for (const entry of inventory.entries ?? []) {
+      if (seenEntries.has(entry)) {
+        throw new Error('Sealed target inventory returned a duplicate entry across pages');
+      }
+      seenEntries.add(entry);
+      entries.push(entry);
+    }
+    if (!inventory.nextCursor) {
+      if (inventory.omitted || inventory.complete !== true) {
+        throw new Error(
+          inventory.omitted?.reason === 'entry_limit'
+            ? 'Sealed target inventory exceeded its hard entry limit; narrow the declared target root'
+            : 'Sealed target inventory ended without a complete snapshot',
+        );
+      }
+      return entries;
+    }
+    if ((inventory.entries?.length ?? 0) === 0 || seenCursors.has(inventory.nextCursor)) {
+      throw new Error('Sealed target inventory cursor did not make progress');
+    }
+    seenCursors.add(inventory.nextCursor);
+    cursor = inventory.nextCursor;
   }
-  return inventory.entries ?? [];
 }
 
-function createAuditTargetInspection(repoPath: string, auditId: string): TargetInspectionBroker {
-  const acquisitionGroupRoot = acquisitionGroupRootFor(repoPath, vulnerableReposDir());
+const EXACT_SCOPE_GLOB_MAGIC = /[*?[\]{}()]/u;
+
+interface AuditTargetInspectionOptions {
+  /** Exact resolved scope. Supplying an empty or pattern-bearing set is invalid. */
+  allowedFiles?: readonly string[];
+  /** Injectable only for fresh synthetic tests; production uses the repository acquisition root. */
+  vulnerableAcquisitionRoot?: string;
+}
+
+export function createAuditTargetInspection(
+  repoPath: string,
+  auditId: string,
+  options: AuditTargetInspectionOptions = {},
+): TargetInspectionBroker {
+  const acquisitionRoot = resolve(options.vulnerableAcquisitionRoot ?? vulnerableReposDir());
+  const acquisitionGroupRoot = acquisitionGroupRootFor(repoPath, acquisitionRoot);
+  const normalizedAllowedFiles = options.allowedFiles === undefined
+    ? undefined
+    : [...new Set(options.allowedFiles.map((file) => normalizeContainedRepoPath(repoPath, file)))];
+  if (
+    normalizedAllowedFiles?.some((file) => file === null) ||
+    options.allowedFiles?.some((file) => EXACT_SCOPE_GLOB_MAGIC.test(file)) ||
+    normalizedAllowedFiles?.length === 0
+  ) {
+    throw new Error('Exact scoped inspection requires a non-empty contained file inventory');
+  }
+  const allowedFiles = normalizedAllowedFiles as string[] | undefined;
+  const exactScopedGroupRoot = Boolean(
+    allowedFiles && acquisitionGroupRoot && resolve(repoPath) === resolve(acquisitionGroupRoot),
+  );
   return createPlatformTargetInspectionBroker({
     auditId,
-    roots: [{ id: 'repo', path: repoPath, role: 'target', allowedDirectories: ['.'] }],
-    // An acquisition root or its first-level group is never a valid audit
-    // root. A child checkout remains bindable because the broker rejects
-    // only exact forbidden-root equality.
+    roots: [{
+      id: 'repo',
+      path: repoPath,
+      role: 'target',
+      allowedDirectories: ['.'],
+      ...(allowedFiles ? { allowedFiles } : {}),
+    }],
+    // An acquisition root is never valid. A first-level group is valid only
+    // when an authoritative scope has already resolved to an exact file set;
+    // the broker then grants no directory-wide read authority.
     forbiddenRoots: [
-      vulnerableReposDir(),
-      ...(acquisitionGroupRoot ? [acquisitionGroupRoot] : []),
+      acquisitionRoot,
+      ...(!exactScopedGroupRoot && acquisitionGroupRoot ? [acquisitionGroupRoot] : []),
       acquiredCodeDir(),
       acquiredCodeDir(auditId),
     ],
@@ -694,6 +764,94 @@ interface ReconResult {
   hunters: string[];
 }
 
+const RECON_DEGRADED_FAILURES = new Set([
+  'content_filter',
+  'provider_unavailable',
+  'rate_limit',
+  'quota_exhausted',
+  'overloaded',
+  'transport',
+  'startup_timeout',
+  'deadline_exceeded',
+  'schema_contract',
+  'output_parse',
+  'tool_execution',
+  'provider_internal',
+]);
+
+/**
+ * Produce the minimum conservative recon needed to keep deterministic scope
+ * and routing operational when every configured recon provider fails.
+ */
+export function buildDeterministicReconFallback(
+  files: readonly string[],
+  preferredChain?: ChainType,
+): ReconResult {
+  const normalized = [...new Set(files.map(normalizeRepoPath))].sort();
+  const sourceFiles = normalized.filter(isContractFile);
+  const counts: Record<Language, number> = {
+    solidity: sourceFiles.filter((file) => file.endsWith('.sol')).length,
+    rust: sourceFiles.filter((file) => file.endsWith('.rs')).length,
+    vyper: sourceFiles.filter((file) => file.endsWith('.vy')).length,
+  };
+  const languageOrder: Language[] = preferredChain === 'evm'
+    ? ['solidity', 'vyper', 'rust']
+    : ['rust', 'solidity', 'vyper'];
+  const language = languageOrder.reduce((selected, candidate) =>
+    counts[candidate] > counts[selected] ? candidate : selected,
+  languageOrder[0]);
+  const has = (path: string) => normalized.includes(path);
+  const compatiblePreferred = language === 'rust'
+    ? (preferredChain === 'solana' || preferredChain === 'stellar' ? preferredChain : undefined)
+    : (preferredChain === 'evm' ? preferredChain : undefined);
+  const chain: ChainType = compatiblePreferred ?? (language === 'rust'
+    ? (has('soroban.toml') || normalized.some((file) => /(^|\/)soroban(\/|$)/i.test(file)) ? 'stellar' : 'solana')
+    : 'evm');
+  let framework: Framework | 'unknown' = 'native';
+  if (language === 'solidity' || language === 'vyper') {
+    if (has('foundry.toml')) framework = 'foundry';
+    else if (has('hardhat.config.ts') || has('hardhat.config.js')) framework = 'hardhat';
+    else if (has('brownie-config.yaml') || has('brownie-config.yml')) framework = 'brownie';
+  } else if (has('Anchor.toml')) {
+    framework = 'anchor';
+  } else if (chain === 'stellar') {
+    framework = 'soroban';
+  }
+
+  return {
+    chain,
+    framework,
+    language,
+    surfaceContext: {
+      surfaceFamilies: [],
+      evidenceClassesPresent: sourceFiles.length > 0 ? ['implementation'] : [],
+      scopeSufficiency: sourceFiles.length > 0 ? 'implementation-bearing' : undefined,
+      notes: ['Model recon unavailable; deterministic extension/config fallback used.'],
+    },
+    protocolContext: null,
+    scope: { inScope: sourceFiles, outOfScope: [], scopeFile: null },
+    invariants: [],
+    fileSelection: {
+      priority1: sourceFiles.map((path) => ({ path, reason: 'deterministic source inventory' })),
+      priority2: [],
+      skip: [],
+    },
+    programs: [],
+    hunters: [],
+  };
+}
+
+function providerAttemptChain(callName?: string): string | null {
+  const records = getAttemptLedger()?.getAll();
+  const record = callName
+    ? records?.filter((entry) => entry.callName === callName).at(-1)
+    : records?.at(-1);
+  if (!record) return null;
+  return record.outcome.attempts.map((attempt) =>
+    `${attempt.provider}/${attempt.failure?.kind ?? attempt.outcome}`
+  ).join(' -> ') || null;
+}
+
 /** Filter the repository index before it is rendered into the recon prompt. */
 export function selectReconVisibleFiles(
   files: readonly string[],
@@ -930,21 +1088,42 @@ async function runRecon(
 
   const reconEffort: EffortLevel = auditEffortDefaults(effortProfile).reconEffort;
 
-  const result = await agentCallAuto(
-    {
-      prompt,
-      model: resolveModelForRole('recon'),
-      systemPrompt: reconPrompt,
-      callName: 'recon',
-      maxTurns: 1,
-      effort: reconEffort,
-      cwd: repoPath,
-      outputSchema: RECON_OUTPUT_SCHEMA,
-      onProgress: onReconProgress,
-    },
-    tracer,
-    spanId,
-  );
+  let result: Awaited<ReturnType<typeof agentCallAuto>>;
+  try {
+    result = await agentCallAuto(
+      {
+        prompt,
+        model: resolveModelForRole('recon'),
+        systemPrompt: reconPrompt,
+        callName: 'recon',
+        maxTurns: 1,
+        effort: reconEffort,
+        cwd: repoPath,
+        outputSchema: RECON_OUTPUT_SCHEMA,
+        onProgress: onReconProgress,
+      },
+      tracer,
+      spanId,
+    );
+  } catch (error) {
+    if (isAuditCancellation(error)) throw error;
+    const failure = extractProviderFailure(error);
+    if (!failure || !RECON_DEGRADED_FAILURES.has(failure.kind)) throw error;
+    const recon = buildDeterministicReconFallback(allFiles, preferredChain);
+    const attemptChain = providerAttemptChain('recon');
+    log(`[RECON] Provider recon unavailable${attemptChain ? ` (${attemptChain})` : ''}; continuing with deterministic degraded recon`);
+    log(`[RECON] Deterministic fallback: ${recon.chain}/${recon.framework} (${recon.language}), ${recon.fileSelection.priority1.length} source file(s)`);
+    tracer.endSpan(spanId, {
+      status: 'degraded-provider-failure',
+      failure_kind: failure.kind,
+      failure_provider: failure.provider,
+      chain: recon.chain,
+      framework: recon.framework,
+      language: recon.language,
+      files_selected: recon.fileSelection.priority1.length,
+    });
+    return recon;
+  }
 
   if (isPolicyRefusalStopReason(result.stopReason)) {
     tracer.endSpan(spanId, {
@@ -983,10 +1162,19 @@ async function runRecon(
     recon = JSON.parse(extractAndRepairJSON(text)) as ReconResult;
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
-    log(`[RECON] JSON parse failed: ${msg}`);
-    log(`[RECON] First 400 chars of model output: ${JSON.stringify(text.slice(0, 400))}`);
-    log(`[RECON] Last 200 chars of model output: ${JSON.stringify(text.slice(-200))}`);
-    throw new Error(`Recon model returned unparseable output. Run with --recon-model claude-sonnet-4-6 (or the equivalent API/MCP model override) to get strict JSON. Original error: ${msg}`);
+    const rawOutputRef = tracer.captureRawArtifact(result.text, 'text/plain');
+    recon = buildDeterministicReconFallback(allFiles, preferredChain);
+    log(`[RECON] Provider returned unparseable recon output (${msg}); continuing with deterministic degraded recon`);
+    tracer.endSpan(spanId, {
+      status: 'degraded-output-parse',
+      raw_output_ref: rawOutputRef,
+      chain: recon.chain,
+      framework: recon.framework,
+      language: recon.language,
+      files_selected: recon.fileSelection.priority1.length,
+      cost_usd: result.costUsd,
+    });
+    return recon;
   }
 
   // Defaults
@@ -1178,6 +1366,7 @@ export function buildScopeReportMetadata(
   finalResolvedScope?: ResolvedScope | null,
 ): {
   source: string;
+  source_sha256?: string;
   platform: ScopePlatform;
   explicit: boolean;
   declaration_kind: ScopeDeclaration['kind'] | null;
@@ -1193,6 +1382,7 @@ export function buildScopeReportMetadata(
   const useFinalResolution = finalResolvedScope !== undefined && resolvedScope !== null;
   return {
     source: resolvedScope?.declaration.source ?? detectedScope.source,
+    ...(detectedScope.sourceSha256 ? { source_sha256: detectedScope.sourceSha256 } : {}),
     platform: resolvedScope?.declaration.platform ?? detectedScope.platform,
     explicit: detectedScope.explicit,
     declaration_kind: resolvedScope?.declaration.kind ?? null,
@@ -1283,7 +1473,7 @@ export function generateMarkdownReport(
     needsPoc,
     needsContext,
     preDeploymentRegression,
-    failedValidation,
+    gateRejected,
     validatorError,
     validatorParseError,
     validatorInconclusive,
@@ -1320,9 +1510,9 @@ export function generateMarkdownReport(
     }
   }
   lines.push('');
-  lines.push(`**Falsifier inputs/results:** ${rawFindingCount} raw direct-finding artifact(s) → ${directFindingInputs} unique direct finding input(s) + ${candidateAssessmentFindings} canonical candidate assessment input(s) = ${findings.length} total; ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${failedValidation.length} failed validation, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${unassessed.length + partitions.excludedUnassessed.length} unassessed (provider refusal/failure), ${disproved.length + partitions.excludedDisproved.length} disproved, ${excludedNotABug.length} excluded (known-OOS / already-refuted — typed not_a_bug rule)`);
+  lines.push(`**Falsifier inputs/results:** ${rawFindingCount} raw direct-finding artifact(s) → ${directFindingInputs} unique direct finding input(s) + ${candidateAssessmentFindings} canonical candidate assessment input(s) = ${findings.length} total; ${survivedTotal.length} survived falsification (${confirmed.length} proof-confirmed, ${triage.length} triage, ${needsPoc.length} need PoC, ${needsContext.length} need context, ${preDeploymentRegression.length} pre-deployment regression), ${gateRejected.length} gate-rejected, ${validatorError.length} validator error, ${validatorParseError.length} validator parse error, ${validatorInconclusive.length} validator inconclusive, ${unassessed.length + partitions.excludedUnassessed.length} unassessed (provider refusal/failure), ${disproved.length + partitions.excludedDisproved.length} disproved, ${excludedNotABug.length} excluded (known-OOS / already-refuted — typed not_a_bug rule)`);
   // Deployment-status counters. "Immediately submittable" intersects
-  // deployment status with validation status — a failed-validation finding
+  // deployment status with validation status — a gate-rejected finding
   // is NOT submittable even on a deployed contract. local-only = real bug
   // pending the next contract upgrade (F1-class); unknown = couldn't
   // verify either way.
@@ -1348,6 +1538,13 @@ export function generateMarkdownReport(
   lines.push(`**Excluded after validation:** ${survivedExcluded.length} surviving findings excluded (${excludedArtifact.length} artifact/context, ${excludedBreaker.length} circuit breaker)`);
   if (coverage) {
     lines.push(`**Audit coverage status:** ${coverage.status.toUpperCase()} (${coverage.gaps.length} explicit gap class${coverage.gaps.length === 1 ? '' : 'es'})`);
+    if (coverage.sourceMaterialization) {
+      const source = coverage.sourceMaterialization;
+      lines.push(
+        `**Primary source materialization:** ${source.materializedPrimaryFiles}/${source.selectedPrimaryFiles} selected file(s) ` +
+        `materialized as primary input; ${source.omittedPrimaryFiles.length} omitted`,
+      );
+    }
     if (coverage.protocolContext) {
       const routing = coverage.protocolContext;
       lines.push(
@@ -1438,10 +1635,9 @@ export function generateMarkdownReport(
     const validatorGap =
       validatorError.length +
       (validatorParseError.length - providerCausedParseErrors.length) +
-      validatorInconclusive.length +
-      failedValidation.length;
+      validatorInconclusive.length;
     if (validatorGap > 0) {
-      lines.push(`**Validator issues:** ${validatorGap} finding(s) could not be conclusively validated (${validatorError.length} runtime error, ${validatorParseError.length - providerCausedParseErrors.length} parse error, ${validatorInconclusive.length} inconclusive, ${failedValidation.length} failed validation). These are not negative evidence.`);
+      lines.push(`**Validator issues:** ${validatorGap} finding(s) could not be conclusively validated (${validatorError.length} runtime error, ${validatorParseError.length - providerCausedParseErrors.length} parse error, ${validatorInconclusive.length} inconclusive). These are not negative evidence.`);
       lines.push('');
     }
     if (providerHealth?.protocolContextDegraded) {
@@ -1663,12 +1859,12 @@ export function generateMarkdownReport(
     }
   }
 
-  if (failedValidation.length > 0) {
-    lines.push(`## Failed Validation (${failedValidation.length})`);
+  if (gateRejected.length > 0) {
+    lines.push(`## Evidence Gate Rejections (${gateRejected.length})`);
     lines.push('');
-    lines.push('These findings did not survive confirmation. Validation failed due to parser/runtime issues and they require re-run or manual review before trust.');
+    lines.push('These candidates did not satisfy structural evidence admission. Their validity was not adjudicated; correct the cited evidence or review them manually before rerunning falsification.');
     lines.push('');
-    for (const f of failedValidation) {
+    for (const f of gateRejected) {
       renderFinding(f, lines);
     }
   }
@@ -1899,6 +2095,8 @@ export interface AuditOptions {
     providerFallback?: boolean;
     providerFallbackProvider?: ConcreteProviderName;
     maxAttemptsPerProvider?: number;
+    maxFallbackAttempts?: number;
+    maxConcurrentAttemptsByProvider?: Partial<Record<ConcreteProviderName, number>>;
     providerOverrides?: Partial<Record<ProviderRole, ProviderName>>;
   };
   /** Per-task model choices scoped to this audit invocation. */
@@ -2173,6 +2371,113 @@ export async function resolveExplicitScopeFile(
   };
 }
 
+export interface ExplicitScopeInspectionPreparation {
+  resolution: ExplicitScopeFileResolution;
+  inspection: TargetInspectionBroker;
+  inventory: Set<string>;
+  excludedPaths: Set<string>;
+}
+
+/**
+ * Resolve an explicit scope before granting any inspection authority.
+ *
+ * An acquisition-group root may contain several independent checkouts, so it
+ * is admitted only for a scope file made entirely of exact paths. Resolution
+ * uses path containment and regular-file identity checks first; the resulting
+ * primary/evidence set then becomes the broker's complete file allowlist.
+ * Caller exclusion globs are evaluated only against that finite set.
+ */
+export async function prepareExplicitScopeInspection(
+  repoPath: string,
+  content: string,
+  options: {
+    auditId: string;
+    source?: string;
+    callerExcludes?: readonly string[];
+    vulnerableAcquisitionRoot?: string;
+  },
+): Promise<ExplicitScopeInspectionPreparation> {
+  const acquisitionRoot = resolve(options.vulnerableAcquisitionRoot ?? vulnerableReposDir());
+  const acquisitionGroupRoot = acquisitionGroupRootFor(repoPath, acquisitionRoot);
+  const isAcquisitionGroupRoot = Boolean(
+    acquisitionGroupRoot && resolve(repoPath) === resolve(acquisitionGroupRoot),
+  );
+  const parsed = parseScopeTxt(content);
+  const containsGlob = [...parsed.inScope, ...parsed.outOfScope]
+    .some((path) => EXACT_SCOPE_GLOB_MAGIC.test(path));
+  if (
+    isAcquisitionGroupRoot &&
+    containsGlob
+  ) {
+    throw new CliConfigurationError(
+      'An acquisition-group target requires an explicit scope file containing exact file paths; glob patterns are not permitted',
+    );
+  }
+
+  // Preserve glob support for an exact child checkout, but expand it only
+  // against a brokered snapshot. Group roots cannot take this broad path.
+  const availableFiles = containsGlob
+    ? new Set(await getAllInspectedFiles(createAuditTargetInspection(
+      repoPath,
+      options.auditId,
+      options.vulnerableAcquisitionRoot
+        ? { vulnerableAcquisitionRoot: options.vulnerableAcquisitionRoot }
+        : {},
+    )))
+    : undefined;
+  const initial = await resolveExplicitScopeFile(
+    repoPath,
+    content,
+    [],
+    options.source,
+    availableFiles,
+  );
+  const resolvedCandidates = new Set([
+    ...initial.resolved.primaryFiles,
+    ...initial.resolved.evidenceFiles,
+    ...initial.resolved.excludedFiles,
+  ]);
+  let callerExcludedPaths = new Set<string>();
+  if (options.callerExcludes && options.callerExcludes.length > 0) {
+    const callerExclusions = await resolveCallerExclusions(
+      repoPath,
+      [...options.callerExcludes],
+      resolvedCandidates,
+    );
+    callerExcludedPaths = new Set(callerExclusions.excludedFiles);
+  }
+  const resolution = await resolveExplicitScopeFile(
+    repoPath,
+    content,
+    callerExcludedPaths,
+    options.source,
+    resolvedCandidates,
+  );
+  const allowedFiles = [...new Set([
+    ...resolution.resolved.primaryFiles,
+    ...resolution.resolved.evidenceFiles,
+  ])].sort();
+  const inspection = createAuditTargetInspection(repoPath, options.auditId, {
+    allowedFiles,
+    ...(options.vulnerableAcquisitionRoot
+      ? { vulnerableAcquisitionRoot: options.vulnerableAcquisitionRoot }
+      : {}),
+  });
+  const inventory = new Set(await getAllInspectedFiles(inspection));
+  if (
+    inventory.size !== allowedFiles.length ||
+    allowedFiles.some((file) => !inventory.has(file))
+  ) {
+    throw new Error('Exact scoped inspection inventory did not match the resolved scope');
+  }
+  return {
+    resolution,
+    inspection,
+    inventory,
+    excludedPaths: new Set(resolution.outOfScope),
+  };
+}
+
 // applyExclusions removed — V2 pipeline applies exclusions directly against
 // selectedPaths before loading, so recon's fileSelection is never mutated.
 
@@ -2231,6 +2536,8 @@ export interface AuditResult {
     needsContext: FindingV2[];
     needsPoc: FindingV2[];
     preDeploymentRegression: FindingV2[];
+    gateRejected: FindingV2[];
+    /** @deprecated Retained empty for compatibility with older consumers. */
     failedValidation: FindingV2[];
     validatorError: FindingV2[];
     validatorParseError: FindingV2[];
@@ -2243,6 +2550,8 @@ export interface AuditResult {
     excludedNeedsPoc?: FindingV2[];
     excludedNeedsContext?: FindingV2[];
     excludedPreDeploymentRegression?: FindingV2[];
+    excludedGateRejected?: FindingV2[];
+    /** @deprecated Retained empty for compatibility with older consumers. */
     excludedFailedValidation?: FindingV2[];
     excludedValidatorError?: FindingV2[];
     excludedValidatorParseError?: FindingV2[];
@@ -2270,6 +2579,8 @@ export interface AuditResult {
     needsContext: number;
     needsPoc: number;
     preDeploymentRegression: number;
+    gateRejected: number;
+    /** @deprecated Retained as zero for compatibility with older consumers. */
     failedValidation: number;
     validatorError: number;
     validatorParseError: number;
@@ -2315,15 +2626,33 @@ export async function audit(
 ): Promise<AuditResult> {
   validateAuditScopeOptions(options ?? {});
   const auditId = randomUUID();
-  return runWithAuditRuntimeState({
-    auditId,
-    routerEnabled: true,
-    accessPolicy: null,
-    attemptLedger: null,
-    providerState: new Map(),
-    modelOverrides: options?.modelOverrides,
-    signal: options?.signal,
-  }, () => runAudit(repoPath, outputPath, options, auditId));
+  // Liveness canary scoped to this audit. STALL-SUSPECT receipts are retained
+  // (bounded) so CLI and MCP callers see them in postRunWarnings instead of
+  // only on process stderr.
+  const livenessStallReceipts: string[] = [];
+  const stopLivenessMonitor = startProviderLivenessMonitor({
+    scopeKey: auditId,
+    log: (line) => {
+      console.error(line);
+      if (line.includes('STALL-SUSPECT') && livenessStallReceipts.length < 20) livenessStallReceipts.push(line);
+    },
+  });
+  try {
+    const result = await runWithAuditRuntimeState({
+      auditId,
+      routerEnabled: true,
+      accessPolicy: null,
+      attemptLedger: null,
+      providerState: new Map(),
+      modelOverrides: options?.modelOverrides,
+      signal: options?.signal,
+    }, () => runAudit(repoPath, outputPath, options, auditId));
+    result.postRunWarnings.push(...livenessStallReceipts);
+    return result;
+  } finally {
+    stopLivenessMonitor();
+    clearProviderLivenessScope(auditId);
+  }
 }
 
 async function runAudit(
@@ -2436,20 +2765,50 @@ async function runAudit(
 
     // ─── Scope Detection (pre-recon) ────────────────────────────────────
     let detectedScope: DetectedScope | null = null;
+    let immunefiProgramPolicy: ImmunefiProgramPolicy | undefined;
     let excludedPaths = new Set<string>();
     let effectiveRepoPath = repoPath;
-    let targetInspection = createAuditTargetInspection(effectiveRepoPath, auditId);
-    let targetInventory = new Set(await getAllInspectedFiles(targetInspection));
+    let explicitScopePreparation: ExplicitScopeInspectionPreparation | undefined;
+    let explicitScopeSourceSha256: string | undefined;
+    let targetInspection: TargetInspectionBroker;
+    let targetInventory: Set<string>;
+    if (_options?.scopeFile) {
+      let content: string;
+      try {
+        content = await readBoundedLocalTextFile(_options.scopeFile, MAX_RECON_CONFIG_BYTES);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new Error(`Could not read explicit scope file ${_options.scopeFile}: ${msg}`);
+      }
+      explicitScopeSourceSha256 = createHash('sha256').update(content).digest('hex');
+      explicitScopePreparation = await prepareExplicitScopeInspection(
+        effectiveRepoPath,
+        content,
+        {
+          auditId,
+          source: _options.scopeFile,
+          callerExcludes: _options.exclude ?? [],
+        },
+      );
+      targetInspection = explicitScopePreparation.inspection;
+      targetInventory = explicitScopePreparation.inventory;
+      excludedPaths = explicitScopePreparation.excludedPaths;
+      if (_options.exclude && _options.exclude.length > 0) {
+        log(`\n[SCOPE] Applying ${excludedPaths.size} scope-file/caller exclusion(s)`);
+      }
+    } else {
+      targetInspection = createAuditTargetInspection(effectiveRepoPath, auditId);
+      targetInventory = new Set(await getAllInspectedFiles(targetInspection));
+      if (_options?.exclude && _options.exclude.length > 0) {
+        const resolvedExcludes = await resolveCallerExclusions(effectiveRepoPath, _options.exclude, targetInventory);
+        excludedPaths = new Set(resolvedExcludes.excludedFiles);
+        log(`\n[SCOPE] Applying ${resolvedExcludes.excludedFiles.length} caller-specified exclusions`);
+      }
+    }
     // Acquisition-manifest evidence (import closure of in-scope entries),
     // captured here when a manifest drives scope and merged into the
     // evidence corpus below. Empty unless a manifest scoped the audit.
     let manifestEvidencePaths: string[] = [];
-
-    if (_options?.exclude && _options.exclude.length > 0) {
-      const resolvedExcludes = await resolveCallerExclusions(effectiveRepoPath, _options.exclude, targetInventory);
-      excludedPaths = new Set(resolvedExcludes.excludedFiles);
-      log(`\n[SCOPE] Applying ${resolvedExcludes.excludedFiles.length} caller-specified exclusions`);
-    }
 
     // ─── Acquisition-manifest scoping (primary scope fix) ─────────────────
     // A verified-source acquisition writes `argus-acquisition.json` next to
@@ -2494,6 +2853,10 @@ async function runAudit(
       // A nonempty local subset is not evidence of complete program coverage.
       {
         log(`\n[ACQUIRE] Resolving full in-scope code corpus from Immunefi assets: ${_options.immunefiUrl}`);
+        immunefiProgramPolicy = await fetchImmunefiProgramPolicy(
+          _options.immunefiUrl,
+          _options?.signal,
+        );
         const acquisition = await prepareImmunefiCodebase(
           _options.immunefiUrl,
           repoPath,
@@ -2501,6 +2864,7 @@ async function runAudit(
           (message) => log(message),
           sealedScopeInventory(targetInspection, targetInventory),
           _options?.signal,
+          immunefiProgramPolicy,
         );
         effectiveRepoPath = acquisition.effectiveRepoPath;
         targetInspection = createAuditTargetInspection(effectiveRepoPath, auditId);
@@ -2508,6 +2872,7 @@ async function runAudit(
         detectedScope = acquisition.detectedScope;
         log(`[ACQUIRE] Mode: ${acquisition.mode}. Resolved ${acquisition.resolvedAssets.length} in-scope assets.`);
         log(`[ACQUIRE] Manifest: ${acquisition.manifestPath}`);
+        log(`[ACQUIRE] Official policy snapshot: ${acquisition.programPolicyPath}`);
         if (effectiveRepoPath !== repoPath) {
           log(`[ACQUIRE] Using materialized corpus: ${effectiveRepoPath}`);
         }
@@ -2531,6 +2896,7 @@ async function runAudit(
         );
         detectedScope = {
           ...detectedScope,
+          sourceSha256: immunefiProgramPolicy.sources.scopeSha256,
           inScope: acquiredResolved.primaryFiles,
           outOfScope: acquiredResolved.excludedFiles,
           explicit: true,
@@ -2560,21 +2926,7 @@ async function runAudit(
       };
       log(`\n[SCOPE] Using caller-specified scope globs (${detectedScope.inScope.length} files)`);
     } else if (_options?.scopeFile) {
-      let content: string;
-      try {
-        content = await readBoundedLocalTextFile(_options.scopeFile, MAX_RECON_CONFIG_BYTES);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        throw new Error(`Could not read explicit scope file ${_options.scopeFile}: ${msg}`);
-      }
-
-      const resolvedScope = await resolveExplicitScopeFile(
-        effectiveRepoPath,
-        content,
-        excludedPaths,
-        _options.scopeFile,
-        targetInventory,
-      );
+      const resolvedScope = explicitScopePreparation!.resolution;
 
       // Scope-file negations become first-class exclusions for every later
       // loading/context-expansion path, rather than merely report metadata.
@@ -2582,6 +2934,7 @@ async function runAudit(
       detectedScope = {
         platform: 'unknown',
         source: _options.scopeFile,
+        ...(explicitScopeSourceSha256 ? { sourceSha256: explicitScopeSourceSha256 } : {}),
         inScope: resolvedScope.inScope,
         outOfScope: resolvedScope.outOfScope,
         explicit: true,
@@ -2765,13 +3118,22 @@ async function runAudit(
         log(`[FILES] Excluded ${before - selectedPaths.length} files via --exclude`);
       }
     }
+    selectedPaths = [...new Set(selectedPaths)];
 
     // ─── Step 3: Load Files From Disk ────────────────────────────────────
     let loadedFiles: FileContent[] = [];
     let primaryCorpusBytes = 0;
+    const initialPrimaryMaterializationOmissions = new Map<
+      string,
+      SourceMaterializationSummary['omittedPrimaryFiles'][number]
+    >();
     for (const filePath of selectedPaths) {
       const remainingBytes = MAX_PRIMARY_CORPUS_BYTES - primaryCorpusBytes;
       if (remainingBytes <= 0) {
+        initialPrimaryMaterializationOmissions.set(filePath, {
+          path: filePath,
+          reason: 'corpus-byte-limit',
+        });
         log(`  Warning: Primary corpus reached the ${MAX_PRIMARY_CORPUS_BYTES}-byte materialization limit; skipped ${filePath}`);
         continue;
       }
@@ -2784,6 +3146,14 @@ async function runAudit(
         loadedFiles.push({ path: filePath, content: sourceRead.content, chars: sourceRead.content.length });
         primaryCorpusBytes += sourceRead.bytes;
       } else {
+        initialPrimaryMaterializationOmissions.set(filePath, {
+          path: filePath,
+          reason: remainingBytes < MAX_SOURCE_FILE_BYTES
+            ? 'corpus-byte-limit'
+            : sourceRead.reason === 'too-large'
+              ? 'per-file-byte-limit'
+              : 'inspection-rejected',
+        });
         log(`  Warning: Could not load ${filePath}: ${sourceRead.reason} (${sourceRead.detail})`);
       }
     }
@@ -3101,12 +3471,13 @@ async function runAudit(
     }
     protocolMatch = maybeApplySurfaceConditioning(protocolMatch, loadedFiles, hasExplicitScope);
 
-    // Auto-augment notABug with public sources (Immunefi knownIssues mirror +
-    // repo-side KNOWN_ISSUES/AUDIT/SECURITY files). Protocol-agnostic;
-    // best-effort. Never fails the run.
+    // Augment the matched profile from the pinned official Immunefi policy and
+    // repo-side KNOWN_ISSUES/AUDIT/SECURITY files. The Immunefi snapshot is
+    // authoritative and fail-closed; repository notes remain best-effort.
     const notABugBeforeAugment = protocolMatch.entry.notABug.length;
     protocolMatch = await augmentMatchWithPublicSources(protocolMatch, {
       immunefiUrl: _options?.immunefiUrl,
+      immunefiPolicy: immunefiProgramPolicy,
       repoRoot: effectiveRepoPath,
       repoAllowedPaths: activeRepositoryAccessPolicy.scoped
         ? new Set([
@@ -4063,18 +4434,19 @@ async function runAudit(
       log(`[HUNT] Queued ${candidateAssessmentInputs.length} canonical candidate(s) for falsification`);
     }
 
-    // Aggregate per-hunter stats for logging. Also keep first error
-    // message per hunter so the summary surfaces WHY the hunter errored —
-    // the previous behavior emitted only `1 errors` which sent operators
-    // hunting through trace JSON to diagnose. See midnight-run3 where 5
-    // hunters errored with no visible message in the live log.
+    // Aggregate typed failure categories. Completion order is nondeterministic
+    // under concurrency, so a "first error" is not a stable diagnostic.
     const hunterStats = new Map<string, {
       count: number; candidates: number; cost: number;
-      errors: number; issues: number; firstError?: string; firstIssue?: string;
+      errors: number; issues: number; firstIssue?: string;
+      failureKinds: Map<string, number>; terminationStages: Map<string, number>;
     }>();
     for (const hr of coordResult.hunterResults) {
       const key = hr.hunter;
-      const s = hunterStats.get(key) ?? { count: 0, candidates: 0, cost: 0, errors: 0, issues: 0 };
+      const s = hunterStats.get(key) ?? {
+        count: 0, candidates: 0, cost: 0, errors: 0, issues: 0,
+        failureKinds: new Map<string, number>(), terminationStages: new Map<string, number>(),
+      };
       s.count += hr.findingsCount;
       s.candidates += hr.candidatesCount;
       s.cost += hr.costUsd;
@@ -4084,7 +4456,10 @@ async function runAudit(
       }
       if (hr.error) {
         s.errors++;
-        if (!s.firstError) s.firstError = hr.error;
+        const kind = hr.failureKind ?? 'unclassified';
+        s.failureKinds.set(kind, (s.failureKinds.get(kind) ?? 0) + 1);
+        const stage = hr.terminationStage ?? 'unknown';
+        s.terminationStages.set(stage, (s.terminationStages.get(stage) ?? 0) + 1);
       }
       hunterStats.set(key, s);
     }
@@ -4097,12 +4472,13 @@ async function runAudit(
           ? chalk.yellow(`${s.count} findings, ${s.candidates} candidates${issueSuffix}`)
         : chalk.green(`${s.count} findings, ${s.candidates} candidates`);
       log(`  [${hunter}] ${status} ($${s.cost.toFixed(4)})`);
-      if (s.errors > 0 && s.firstError) {
-        // First error in full; gate downstream truncation behind the
-        // ARGUS_TRACE_TRUNCATE_CHARS env (default = unlimited). Indent so
-        // it's clearly attached to the hunter line above.
-        const lines = s.firstError.split('\n').slice(0, 6);
-        for (const line of lines) log(chalk.red(`     ⮑ ${line}`));
+      if (s.errors > 0) {
+        const renderCounts = (counts: Map<string, number>): string => [...counts]
+          .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+          .map(([name, count]) => `${name}=${count}`)
+          .join(', ');
+        log(chalk.red(`     ⮑ failure categories: ${renderCounts(s.failureKinds)}`));
+        log(chalk.red(`     ⮑ termination stages: ${renderCounts(s.terminationStages)}`));
       }
       // Protocol-agnostic burn detector: any hunter that spent above the
       // threshold without producing a single finding OR candidate is almost
@@ -4143,6 +4519,7 @@ async function runAudit(
       protocolMatch,
       surfaceContext,
       immunefiUrl: _options?.immunefiUrl,
+      immunefiPolicy: immunefiProgramPolicy,
       callGraph: deterministicCtx.callGraph,
       relationalGraph,
       tracer,
@@ -4200,6 +4577,28 @@ async function runAudit(
     const protocolContextRouting = context.protocolContextRouting?.mode === 'projected'
       ? context.protocolContextRouting.tracker.coverage()
       : undefined;
+    const selectedPrimaryPathSet = new Set(selectedPaths);
+    const finalPrimaryPathSet = new Set(loadedFiles.map((file) => file.path));
+    const omittedPrimaryFiles = selectedPaths
+      .filter((path) => !finalPrimaryPathSet.has(path))
+      .map((path) => initialPrimaryMaterializationOmissions.get(path) ?? {
+        path,
+        reason: 'not-primary-at-report' as const,
+      });
+    const sourceMaterialization: SourceMaterializationSummary = {
+      schemaVersion: 1,
+      explicitScope: hasExplicitScope,
+      selectedPrimaryFiles: selectedPaths.length,
+      materializedPrimaryFiles: selectedPaths.length - omittedPrimaryFiles.length,
+      materializedPrimaryBytes: loadedFiles.reduce((bytes, file) =>
+        selectedPrimaryPathSet.has(file.path)
+          ? bytes + Buffer.byteLength(file.content, 'utf8')
+          : bytes,
+      0),
+      perFileByteLimit: MAX_SOURCE_FILE_BYTES,
+      corpusByteLimit: MAX_PRIMARY_CORPUS_BYTES,
+      omittedPrimaryFiles,
+    };
     const coverage = deriveAuditCoverage({
       providerExecution,
       hunterOutputIssues: coordResult.hunterOutputIssues,
@@ -4214,6 +4613,7 @@ async function runAudit(
       invariantProbeResults,
       invariantProbeExecutionSkippedReason,
       slotGraphFailureReason: context.slotGraphFailureReason,
+      sourceMaterialization,
       findings: enrichedFindings,
     });
 
@@ -4268,7 +4668,8 @@ async function runAudit(
       findings_needs_context: partitions.needsContext.length,
       findings_needs_poc: partitions.needsPoc.length,
       findings_pre_deployment_regression: partitions.preDeploymentRegression.length,
-      findings_failed_validation: partitions.failedValidation.length,
+      findings_gate_rejected: partitions.gateRejected.length,
+      findings_failed_validation: 0,
       findings_validator_error: partitions.validatorError.length,
       findings_validator_parse_error: partitions.validatorParseError.length,
       findings_validator_inconclusive: partitions.validatorInconclusive.length,
@@ -4291,6 +4692,9 @@ async function runAudit(
       provider_execution: providerExecution,
       coverage_status: coverage.status,
       coverage_gaps: coverage.gaps.length,
+      source_materialization_selected: sourceMaterialization.selectedPrimaryFiles,
+      source_materialization_materialized: sourceMaterialization.materializedPrimaryFiles,
+      source_materialization_omitted: sourceMaterialization.omittedPrimaryFiles.length,
       source_bundle_sha256: sourceBundleIdentity.sha256,
     });
 
@@ -4354,7 +4758,8 @@ async function runAudit(
         needs_context: partitions.needsContext.length,
         needs_poc: partitions.needsPoc.length,
         pre_deployment_regression: partitions.preDeploymentRegression.length,
-        failed_validation: partitions.failedValidation.length,
+        gate_rejected: partitions.gateRejected.length,
+        failed_validation: 0,
         validator_error: partitions.validatorError.length,
         validator_parse_error: partitions.validatorParseError.length,
         validator_inconclusive: partitions.validatorInconclusive.length,
@@ -4409,7 +4814,8 @@ async function runAudit(
         needs_context: partitions.needsContext.map(f => f.id),
         needs_poc: partitions.needsPoc.map(f => f.id),
         pre_deployment_regression: partitions.preDeploymentRegression.map(f => f.id),
-        failed_validation: partitions.failedValidation.map(f => f.id),
+        gate_rejected: partitions.gateRejected.map(f => f.id),
+        failed_validation: [],
         validator_error: partitions.validatorError.map(f => f.id),
         validator_parse_error: partitions.validatorParseError.map(f => f.id),
         validator_inconclusive: partitions.validatorInconclusive.map(f => f.id),
@@ -4420,7 +4826,8 @@ async function runAudit(
         excluded_triage: partitions.excludedTriage.map(f => f.id),
         excluded_confirmed: partitions.excludedConfirmed.map(f => f.id),
         excluded_pre_deployment_regression: partitions.excludedPreDeploymentRegression.map(f => f.id),
-        excluded_failed_validation: partitions.excludedFailedValidation.map(f => f.id),
+        excluded_gate_rejected: partitions.excludedGateRejected.map(f => f.id),
+        excluded_failed_validation: [],
         excluded_validator_error: partitions.excludedValidatorError.map(f => f.id),
         excluded_validator_parse_error: partitions.excludedValidatorParseError.map(f => f.id),
         excluded_validator_inconclusive: partitions.excludedValidatorInconclusive.map(f => f.id),
@@ -4524,13 +4931,18 @@ async function runAudit(
 
     log(`\n${chalk.bold('═'.repeat(60))}`);
     log(chalk.bold(`AUDIT COMPLETE`));
-    log(`Findings: ${activeConfirmed.length} proof-confirmed (${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.failedValidation.length} failed validation, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.unassessed.length + partitions.excludedUnassessed.length} unassessed, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
+    log(`Findings: ${activeConfirmed.length} proof-confirmed (${partitions.triage.length} triage, ${partitions.needsPoc.length} need PoC, ${partitions.needsContext.length} need context, ${partitions.preDeploymentRegression.length} pre-deployment regression, ${partitions.gateRejected.length} gate-rejected, ${partitions.validatorError.length} validator error, ${partitions.validatorParseError.length} validator parse error, ${partitions.validatorInconclusive.length} validator inconclusive, ${partitions.unassessed.length + partitions.excludedUnassessed.length} unassessed, ${partitions.disproved.length + partitions.excludedDisproved.length} disproved, ${partitions.survivedExcluded.length} survived-but-excluded)`);
     {
       const deployedButUnreviewed = (partitions.deploymentDeployed.length + partitions.deploymentBoth.length) - partitions.submittableNow.length;
       const suffix = deployedButUnreviewed > 0 ? ` [${deployedButUnreviewed} on deployed code but not submittable after validation/exclusion]` : '';
       log(`Deployment: ${partitions.submittableNow.length} immediately submittable${suffix} (${partitions.deploymentDeployed.length} deployed, ${partitions.deploymentBoth.length} both), ${partitions.deploymentLocalOnly.length} pending deployment (local-only/F1-class), ${partitions.deploymentUnknown.length} unknown`);
     }
     log(`Candidates: ${coordResult.candidates.length}`);
+    log(
+      `Coverage: ${coverage.status.toUpperCase()} (${coverage.gaps.length} gap class${coverage.gaps.length === 1 ? '' : 'es'}); ` +
+      `primary source ${sourceMaterialization.materializedPrimaryFiles}/${sourceMaterialization.selectedPrimaryFiles} materialized ` +
+      `(${sourceMaterialization.omittedPrimaryFiles.length} omitted)`,
+    );
     log(
       `Cost: $${auditTotalCostUsd.toFixed(4)} known` +
       (providerExecution.unpricedAttempts > 0
@@ -4568,7 +4980,8 @@ async function runAudit(
         needsContext: partitions.needsContext,
         needsPoc: partitions.needsPoc,
         preDeploymentRegression: partitions.preDeploymentRegression,
-        failedValidation: partitions.failedValidation,
+        gateRejected: partitions.gateRejected,
+        failedValidation: [],
         validatorError: partitions.validatorError,
         validatorParseError: partitions.validatorParseError,
         validatorInconclusive: partitions.validatorInconclusive,
@@ -4579,7 +4992,8 @@ async function runAudit(
         excludedNeedsPoc: partitions.excludedNeedsPoc,
         excludedNeedsContext: partitions.excludedNeedsContext,
         excludedPreDeploymentRegression: partitions.excludedPreDeploymentRegression,
-        excludedFailedValidation: partitions.excludedFailedValidation,
+        excludedGateRejected: partitions.excludedGateRejected,
+        excludedFailedValidation: [],
         excludedValidatorError: partitions.excludedValidatorError,
         excludedValidatorParseError: partitions.excludedValidatorParseError,
         excludedValidatorInconclusive: partitions.excludedValidatorInconclusive,
@@ -4600,7 +5014,8 @@ async function runAudit(
         needsContext: partitions.needsContext.length,
         needsPoc: partitions.needsPoc.length,
         preDeploymentRegression: partitions.preDeploymentRegression.length,
-        failedValidation: partitions.failedValidation.length,
+        gateRejected: partitions.gateRejected.length,
+        failedValidation: 0,
         validatorError: partitions.validatorError.length,
         validatorParseError: partitions.validatorParseError.length,
         validatorInconclusive: partitions.validatorInconclusive.length,
@@ -4650,22 +5065,28 @@ async function runAudit(
     // Best-effort trace flush so partial spans are preserved for debugging.
     // If tracer was already flushed (error in post-flush output section),
     // skip — the trace is already saved at the normal path.
-    const failureSuffix = terminalFailure
-      ? ` [provider ${terminalFailure.kind}: ${terminalFailure.provider}/${terminalFailure.model}]`
-      : '';
+    const attemptChain = providerAttemptChain();
+    const failureSuffix = attemptChain
+      ? ` [provider chain: ${attemptChain}]`
+      : terminalFailure
+        ? ` [provider ${terminalFailure.kind}: ${terminalFailure.provider}/${terminalFailure.model}]`
+        : '';
     const hasSpans = tracer.getSpanCount() > 0;
     if (hasSpans) {
       const crashTracePath = planAuditCrashTracePath(auditId, outputPath);
       const crashRawProviderOutputPath = planAuditCrashRawProviderOutputPath(auditId, outputPath);
       const crashTraceDir = resolve(dirname(crashTracePath));
       try {
+        const rawArtifactCount = tracer.getRawArtifactCount();
         if (!existsSync(crashTraceDir)) {
           await mkdir(crashTraceDir, { recursive: true });
         }
         await tracer.flush(crashTracePath, true, crashRawProviderOutputPath);
         log(`\n[ERROR] Pipeline failed: ${errorMsg}${failureSuffix}`);
         log(`[ERROR] Partial trace saved: ${crashTracePath}`);
-        log(`[ERROR] Raw provider output saved separately: ${crashRawProviderOutputPath}`);
+        log(rawArtifactCount > 0
+          ? `[ERROR] Raw provider output saved separately: ${crashRawProviderOutputPath}`
+          : '[ERROR] Raw provider output unavailable: no terminal provider bytes were captured');
       } catch {
         log(`\n[ERROR] Pipeline failed: ${errorMsg}${failureSuffix}`);
         log(`[ERROR] Could not save crash trace`);

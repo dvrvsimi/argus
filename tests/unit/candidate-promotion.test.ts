@@ -8,6 +8,7 @@ import { hashFileContent } from '../../src/context/source-provenance.js';
 import { isCandidateAssessmentEligible, prepareCandidatesForFalsification } from '../../src/phases/candidate-promotion.js';
 import { canonicalizeDiscoveryClaims, serializeCanonicalClaims } from '../../src/phases/canonical-claims.js';
 import { claimHashForFinding } from '../../src/verify/evidence-ledger.js';
+import { runStaticFindingChecks } from '../../src/verify/static-checks.js';
 import type { AuditContext, FileContent, FindingV2 } from '../../src/types/index.js';
 
 // Phase 4 rework (deliberate signature change): prepareCandidatesForFalsification
@@ -226,6 +227,65 @@ describe('candidate promotion phase', () => {
     expect(promoted[0].invariantTargetId).toBe('target-asset-conservation');
     expect(promoted[0].affectedAsset).toEqual({ name: 'token principal', chain: 'evm' });
     expect(promoted[0].hunterExploitPath?.entryPoint).toContain('contracts/Vault.sol:10');
+    expect(runStaticFindingChecks(promoted[0], {
+      fileContentMap: new Map(files.map((file) => [file.path, file.content])),
+    }, 'trace-1')).toBeNull();
+  });
+
+  it('derives a substantive broken assumption when optional candidate fields are absent', () => {
+    const promoted = prepareCandidatesForFalsification(
+      claimsFor([candidate({ rootCause: undefined, invariant: undefined })], files),
+      [],
+      context,
+      files,
+    ).assessmentFindings[0];
+
+    expect(promoted.brokenAssumption).toBe(promoted.description);
+    expect(promoted.brokenAssumption!.length).toBeGreaterThanOrEqual(10);
+    expect(runStaticFindingChecks(promoted, {
+      fileContentMap: new Map(files.map((file) => [file.path, file.content])),
+    }, 'trace-2')).toBeNull();
+  });
+
+  it('binds the intake snippet to sealed content under a normalized citation path', () => {
+    // Regression: an exact-match lookup let './'-prefixed citations fall back
+    // to hunter-authored evidence as codeSnippet, which the falsifier gate
+    // then rejected as absent from the sealed file.
+    const denormalized = candidate({ file: './contracts/Vault.sol', evidence: 'fabricated code not in the sealed file' });
+    const result = prepareCandidatesForFalsification(claimsFor([denormalized], files), [], context, files);
+    expect(result.assessmentFindings).toHaveLength(1);
+    expect(result.assessmentFindings[0].file).toBe('./contracts/Vault.sol');
+    expect(result.assessmentFindings[0].codeSnippet).toContain('withdraw');
+    expect(result.assessmentFindings[0].codeSnippet).not.toContain('fabricated');
+  });
+
+  it('relocates a mis-cited line range to the sealed span of a verbatim evidence quote', () => {
+    const quote = [
+      '  function withdraw(uint256 amount) external {',
+      '    require(totalBalance >= amount);',
+      '    token.transfer(msg.sender, amount);',
+      '  }',
+    ].join('\n');
+    const miscited = candidate({ lines: [2, 4], evidence: quote });
+    const result = prepareCandidatesForFalsification(claimsFor([miscited], files), [], context, files);
+    expect(result.assessmentFindings).toHaveLength(1);
+    expect(result.assessmentFindings[0].lines).toEqual([10, 13]);
+    expect(result.assessmentFindings[0].codeSnippet).toContain('require(totalBalance >= amount);');
+    expect(miscited.lines).toEqual([2, 4]);
+    expect(runStaticFindingChecks(result.assessmentFindings[0], {
+      fileContentMap: new Map(files.map((file) => [file.path, file.content])),
+    }, 'trace-3')).toBeNull();
+  });
+
+  it('routes resolved-but-unbound citations to needs-context as an intake integrity failure', () => {
+    // Claim resolution saw the bytes (status loaded) but the falsification
+    // delivery set does not carry them: never promote with unbound text.
+    const claims = claimsFor([candidate()], files);
+    expect(claims[0].sourceEvidence.status).toBe('loaded');
+    const result = prepareCandidatesForFalsification(claims, [], context, []);
+    expect(result.assessmentFindings).toHaveLength(0);
+    expect(result.needsContextCandidates).toHaveLength(1);
+    expect(result.needsContextCandidates[0].promotionReason).toContain('integrity failure');
   });
 
   it('queues low-severity and hunter-falsified candidates for independent falsification', () => {

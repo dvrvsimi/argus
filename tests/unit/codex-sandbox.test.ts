@@ -158,7 +158,9 @@ int main(int argc,char **argv) {
   it.each(['timeout', 'cancelled'] as const)('awaits worker termination on %s', async (mode) => {
     const abort = new AbortController();
     const worker = await launchCodexWorker({ runtime, gatewayPort: null, args: () => ['wait'], signal: abort.signal,
-      limits: { timeoutMs: mode === 'timeout' ? 1000 : 10_000 } });
+      // Full-suite CPU contention can delay sandbox-exec startup beyond one
+      // second; the assertion is about termination/reaping after readiness.
+      limits: { timeoutMs: mode === 'timeout' ? 5000 : 10_000 } });
     live.push(worker);
     let pid = 0;
     worker.stdout.once('data', (chunk: Buffer) => { pid = Number(chunk.toString().trim()); if (mode === 'cancelled') abort.abort(); });
@@ -168,6 +170,33 @@ int main(int argc,char **argv) {
     expect(pid).toBeGreaterThan(0);
     expect(() => process.kill(pid, 0)).toThrow();
   }, 20_000);
+
+  it('bounds close when the guardian never reports: supervisor kills it and reaps the worker group', async () => {
+    const worker = await launchCodexWorker({ runtime, gatewayPort: null, args: () => ['wait'],
+      limits: { timeoutMs: 60_000 } });
+    live.push(worker);
+    let nativePid = 0;
+    worker.stderr.resume();
+    await new Promise<void>((resolve) => worker.stdout.once('data', (chunk: Buffer) => {
+      nativePid = Number(chunk.toString().trim()); resolve();
+    }));
+    expect(nativePid).toBeGreaterThan(0);
+    // Freeze the trusted guardian so it cannot process the cancel message or
+    // report: the same observable state as a guardian stuck on pipe teardown.
+    const { stdout: guardianOut } = await execFileAsync('pgrep', ['-P', String(process.pid), '-f', 'guardian.mjs']);
+    const guardianPid = Number(guardianOut.trim().split('\n')[0]);
+    expect(guardianPid).toBeGreaterThan(0);
+    process.kill(guardianPid, 'SIGSTOP');
+    const before = Date.now();
+    const result = await worker.close();
+    const elapsed = Date.now() - before;
+    // Previously close() awaited the guardian forever and parked provider
+    // capacity behind teardown. Now the supervisor escalates.
+    expect(result.status).toBe('guardian-lost');
+    expect(elapsed).toBeLessThan(15_000);
+    expect(() => process.kill(guardianPid, 0)).toThrow();
+    expect(() => process.kill(nativePid, 0)).toThrow();
+  }, 30_000);
 
   it('rejects changed or hardlinked runtime bytes before launch', async () => {
     const copyRoot = await fixture();

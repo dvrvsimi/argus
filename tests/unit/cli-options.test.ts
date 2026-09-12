@@ -23,6 +23,13 @@ describe('cli audit options', () => {
       .toThrow('exactly one authoritative scope source');
   });
 
+  it('rejects non-canonical Immunefi scope origins before audit execution', () => {
+    expect(() => buildAuditOptions({ immunefi: 'http://immunefi.com/bug-bounty/example/' }))
+      .toThrow(/HTTPS/u);
+    expect(() => buildAuditOptions({ immunefi: 'https://example.test/bug-bounty/example/' }))
+      .toThrow(/immunefi\.com/u);
+  });
+
   it('rejects legacy PoC runtime options before audit execution', () => {
     expect(() => buildAuditOptions({
       rpcUrl: 'http://127.0.0.1:8545',
@@ -85,13 +92,31 @@ describe('cli audit options', () => {
       refusalFallback: true,
       providerFallback: true,
       providerAttempts: '3',
+      fallbackAttempts: '2',
     }).providerRouting).toEqual({
       refusalFallback: true,
       providerFallback: true,
       maxAttemptsPerProvider: 3,
+      maxFallbackAttempts: 2,
     });
     expect(() => buildAuditOptions({ providerAttempts: '0' }))
       .toThrow('--provider-attempts');
+    expect(() => buildAuditOptions({ fallbackAttempts: '0' }))
+      .toThrow('--fallback-attempts');
+  });
+
+  it('normalizes audit-scoped provider concurrency limits', () => {
+    expect(buildAuditOptions({
+      providerConcurrency: ['codex=8', 'kimi=4'],
+    }).providerRouting).toEqual({
+      maxConcurrentAttemptsByProvider: { codex: 8, kimi: 4 },
+    });
+    expect(() => buildAuditOptions({ providerConcurrency: ['kimi=0'] }))
+      .toThrow('--provider-concurrency kimi');
+    expect(() => buildAuditOptions({ providerConcurrency: ['auto=4'] }))
+      .toThrow('--provider-concurrency provider must be one of');
+    expect(() => buildAuditOptions({ providerConcurrency: ['kimi=4', 'kimi=3'] }))
+      .toThrow("specifies 'kimi' more than once");
   });
 
   it('pins refusal fallback to one concrete audit-scoped provider', () => {

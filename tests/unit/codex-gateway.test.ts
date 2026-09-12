@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createCodexGateway, nativeCodexUpstream, type CodexUpstream } from '../../src/providers/codex-gateway.js';
+import { createCodexGateway, nativeCodexUpstream, codexStreamIdleMs, type CodexUpstream } from '../../src/providers/codex-gateway.js';
 import { syntheticCodexResponse } from '../../src/providers/codex-conformance.js';
 import { ProviderDispatchAdmission } from '../../src/providers/dispatch-admission.js';
 import { extractProviderFailure } from '../../src/providers/outcomes.js';
@@ -43,6 +43,10 @@ describe('trusted Codex gateway', () => {
       `data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output: [message()] } })}\n\n` });
     expect((await f.send()).status).toBe(200);
     expect(f.gateway.terminalText).toBe('{"complete":true}');
+    expect(f.gateway.transportReceipt).toMatchObject({
+      stage: 'terminal', requestDispatched: true, responseStarted: true,
+      httpStatus: 200, terminalObserved: true,
+    });
   });
 
   it('authorizes streamed completed items when the terminal envelope omits repeated output', async () => {
@@ -81,6 +85,10 @@ describe('trusted Codex gateway', () => {
     expect(extractProviderFailure(f.gateway.failure)?.diagnostics?.codexReason).toBe('response-item-conflict');
     expect(f.handler).not.toHaveBeenCalled();
     expect(f.requests[0].outcome).toBe('failed');
+    expect(f.gateway.transportReceipt).toMatchObject({
+      stage: 'response-validation', requestDispatched: true, responseStarted: true,
+      httpStatus: 200, terminalObserved: false, failureKind: 'schema_contract',
+    });
   });
 
   it('records bounded callback mismatch reasons without callback values', async () => {
@@ -161,6 +169,10 @@ describe('trusted Codex gateway', () => {
     expect(f.requests[0].outcome).toBe('failed');
     expect(String(f.gateway.failure)).not.toContain('SYNTHETIC_SECRET');
     expect(f.gateway.terminal).toBe(false);
+    expect(f.gateway.transportReceipt).toMatchObject({
+      stage: 'response-validation', requestDispatched: true, responseStarted: true,
+      httpStatus: Number(status), terminalObserved: false, failureKind: kind,
+    });
   });
 
   it.each(['response.failed', 'response.incomplete'])('preserves filtering in a %s stream', async type => {
@@ -283,6 +295,19 @@ describe('trusted Codex gateway', () => {
     expect(f.gateway.terminal).toBe(false);
   });
 
+  it('settles close within its bound when a tool handler never resolves', async () => {
+    const f = await fixture([[toolCall()]], vi.fn(() => new Promise<ToolResult>(() => {})));
+    expect((await f.send()).status).toBe(200);
+    const callback = f.gateway.invokeTool('call-1', 'argus_tool_0', {});
+    void callback.catch(() => {});
+    const before = Date.now();
+    await f.gateway.close();
+    // Previously close() awaited the hung handler forever and parked the
+    // provider attempt lane behind teardown.
+    expect(Date.now() - before).toBeLessThan(10_000);
+    expect(f.gateway.lastActivityMs).toBeGreaterThan(0);
+  }, 15_000);
+
   it('injects credentials only into a fixed native destination with redirects denied', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('synthetic', { status: 200 }));
     const upstream = nativeCodexUpstream({ surface: 'chatgpt', identity: 'synthetic-id',
@@ -291,5 +316,81 @@ describe('trusted Codex gateway', () => {
     expect(fetchMock).toHaveBeenCalledWith('https://chatgpt.com/backend-api/codex/responses', expect.objectContaining({ redirect: 'error',
       headers: expect.objectContaining({ Authorization: 'Bearer SYNTHETIC_SENTINEL', originator: 'argus' }) }));
     expect(() => nativeCodexUpstream({ surface: 'chatgpt', identity: 'synthetic', baseUrl: 'https://unrelated.invalid', headers: {} }, 100)).toThrow('destination');
+  });
+
+  it.each(['headers', 'empty-body', 'partial-body'])('classifies native transport interruption at %s from observed bytes', async phase => {
+    const upstream = nativeCodexUpstream({ surface: 'chatgpt', identity: 'synthetic',
+      baseUrl: 'https://chatgpt.com/backend-api/codex', headers: {} }, 1000);
+    if (phase === 'headers') vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch failed'));
+    else {
+      let reads = 0;
+      const body = new ReadableStream({ pull(controller) {
+        if (phase === 'partial-body' && reads++ === 0) controller.enqueue(new TextEncoder().encode('synthetic partial'));
+        else controller.error(new Error('fetch failed'));
+      } });
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body));
+    }
+    const error = await upstream('responses', '{}', new AbortController().signal).catch(error => error);
+    expect(extractProviderFailure(error)).toMatchObject({ kind: 'transport',
+      terminationStage: phase === 'partial-body' ? 'after_partial_output' : 'before_output' });
+  });
+
+  it('does not mark a continuation rejection as pre-output after an earlier tool response', async () => {
+    const f = await fixture([[toolCall()]]);
+    expect((await f.send()).status).toBe(200);
+    const toolResult = await f.gateway.invokeTool('call-1', 'argus_tool_0', {});
+    f.upstream.mockResolvedValueOnce({ status: 503, contentType: 'application/json', body: '{"error":{}}' });
+    expect((await f.send({ input: [{ type: 'function_call_output', call_id: 'call-1', output: JSON.stringify(toolResult.content) }] })).status).toBe(502);
+    expect(extractProviderFailure(f.gateway.failure)?.terminationStage).toBe('after_partial_output');
+  });
+});
+
+describe('codex stream inactivity abort', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  const credential = { surface: 'chatgpt' as const, identity: 'synthetic',
+    baseUrl: 'https://chatgpt.com/backend-api/codex', headers: {} };
+
+  it('aborts a stream that never emits bytes as before_output transport', async () => {
+    vi.stubEnv('ARGUS_CODEX_STREAM_IDLE_MS', '50');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new ReadableStream({ start() { /* never enqueues */ } })));
+    const upstream = nativeCodexUpstream(credential, 1000);
+    const error = await upstream('responses', '{}', new AbortController().signal).catch(caught => caught);
+    expect(extractProviderFailure(error)).toMatchObject({ kind: 'transport', terminationStage: 'before_output' });
+  });
+
+  it('aborts a stream that goes silent after partial output as after_partial_output', async () => {
+    vi.stubEnv('ARGUS_CODEX_STREAM_IDLE_MS', '50');
+    let sent = false;
+    const body = new ReadableStream({ pull(controller) {
+      if (!sent) { sent = true; controller.enqueue(new TextEncoder().encode('data: partial')); }
+      // Never enqueues again — the silent half-open stream shape.
+    } });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body));
+    const upstream = nativeCodexUpstream(credential, 1000);
+    const error = await upstream('responses', '{}', new AbortController().signal).catch(caught => caught);
+    expect(extractProviderFailure(error)).toMatchObject({ kind: 'transport', terminationStage: 'after_partial_output' });
+  });
+
+  it('aborts a fetch that never delivers response headers', async () => {
+    vi.stubEnv('ARGUS_CODEX_STREAM_IDLE_MS', '50');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(((_url: string, init?: RequestInit) =>
+      new Promise<Response>((_, reject) => {
+        const signal = init?.signal;
+        signal?.addEventListener('abort', () => reject(signal.reason));
+      })) as typeof fetch);
+    const upstream = nativeCodexUpstream(credential, 1000);
+    const error = await upstream('responses', '{}', new AbortController().signal).catch(caught => caught);
+    expect(extractProviderFailure(error)).toMatchObject({ kind: 'transport', terminationStage: 'before_output' });
+  });
+
+  it('parses ARGUS_CODEX_STREAM_IDLE_MS with disable and fallback semantics', () => {
+    expect(codexStreamIdleMs()).toBe(120_000);
+    vi.stubEnv('ARGUS_CODEX_STREAM_IDLE_MS', '0');
+    expect(codexStreamIdleMs()).toBe(0);
+    vi.stubEnv('ARGUS_CODEX_STREAM_IDLE_MS', 'not-a-number');
+    expect(codexStreamIdleMs()).toBe(120_000);
+    vi.stubEnv('ARGUS_CODEX_STREAM_IDLE_MS', '5000');
+    expect(codexStreamIdleMs()).toBe(5000);
   });
 });

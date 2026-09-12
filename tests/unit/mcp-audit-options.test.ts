@@ -10,7 +10,7 @@ describe('MCP audit option mapping', () => {
       'recon_provider', 'hunter_provider', 'meta_hunter_provider',
       'falsifier_provider', 'validator_provider', 'refusal_fallback',
       'refusal_fallback_provider',
-      'provider_fallback', 'provider_fallback_provider', 'max_attempts_per_provider', 'model', 'recon_model',
+      'provider_fallback', 'provider_fallback_provider', 'max_attempts_per_provider', 'provider_concurrency', 'model', 'recon_model',
       'hunter_model', 'hunter_adversarial_model', 'meta_hunter_model',
       'falsifier_model', 'validator_model', 'execution_manifest',
     ]) {
@@ -74,13 +74,28 @@ describe('MCP audit option mapping', () => {
       refusal_fallback: false,
       provider_fallback: true,
       max_attempts_per_provider: 4,
+      max_fallback_attempts: 2,
     }).providerRouting).toEqual({
       refusalFallback: false,
       providerFallback: true,
       maxAttemptsPerProvider: 4,
+      maxFallbackAttempts: 2,
     });
     expect(() => mapMcpAuditArgsToOptions({ max_attempts_per_provider: 0 }))
       .toThrow('positive safe integer');
+    expect(() => mapMcpAuditArgsToOptions({ max_fallback_attempts: 0 }))
+      .toThrow('positive safe integer');
+  });
+
+  it('maps and validates provider concurrency independently per audit', () => {
+    expect(mapMcpAuditArgsToOptions({
+      provider_concurrency: { codex: 8, kimi: 4 },
+    }).providerRouting).toEqual({
+      maxConcurrentAttemptsByProvider: { codex: 8, kimi: 4 },
+    });
+    expect(() => mapMcpAuditArgsToOptions({
+      provider_concurrency: { kimi: 0 },
+    })).toThrow('provider_concurrency.kimi');
   });
 
   it('pins refusal fallback and aliases validator options to falsification', () => {

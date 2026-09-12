@@ -67,6 +67,8 @@ import { buildPromptManifest } from './prompt-manifest.js';
 import type { ModelRouter } from './router.js';
 import type { Tracer } from '../trace/tracer.js';
 import { ProviderDispatchAdmission } from './dispatch-admission.js';
+import { DEFAULT_PROVIDER_ATTEMPT_POLICY } from './attempt-policy.js';
+import { registerLogicalCall, touchLogicalCall, unregisterLogicalCall, updateLogicalCallPhase } from './liveness.js';
 
 /**
  * Return of runForResult(): the typed outcome plus the terminal attempt's raw
@@ -86,6 +88,7 @@ interface RouteSelection {
   provider: ModelProvider;
   model: string;
   routeReason: string;
+  recoveryRoute: boolean;
 }
 
 function safeErrorMessage(value: unknown): string {
@@ -205,13 +208,31 @@ export class ProviderCallRunner {
     parentSpanId?: string,
   ): Promise<ProviderRunResult> {
     const callId = `call_${randomUUID()}`;
+    registerLogicalCall(callId, options.callName, intent.role);
+    try {
+      return await this.runForResultRegistered(callId, intent, options, tracer, parentSpanId);
+    } finally {
+      // Single guaranteed cleanup point: neither typed terminal paths nor an
+      // unexpected internal throw may leak a stale in-flight registry entry.
+      unregisterLogicalCall(callId);
+    }
+  }
+
+  private async runForResultRegistered(
+    callId: string,
+    intent: CallIntent,
+    options: ModelCallOptions,
+    tracer?: Tracer,
+    parentSpanId?: string,
+  ): Promise<ProviderRunResult> {
     const callStartedAt = new Date().toISOString();
     const callStartMs = this.now();
     const promptManifest = buildPromptManifest(options);
     const attempts: ProviderAttempt[] = [];
     const triedProviders = new Set<string>();
     const config = this.router.getConfig();
-    const maxAttemptsPerProvider = Math.max(1, config.maxAttemptsPerProvider ?? 1);
+    const maxAttemptsPerProvider = Math.max(1, config.maxAttemptsPerProvider ?? DEFAULT_PROVIDER_ATTEMPT_POLICY.maxAttemptsPerProvider);
+    const maxFallbackAttempts = Math.max(1, config.maxFallbackAttempts ?? DEFAULT_PROVIDER_ATTEMPT_POLICY.maxFallbackAttempts);
     // Conservative fallback gate: once a non-idempotent logical call commits
     // ANY tool effect, replaying the task against another provider could
     // double-apply side effects (roadmap §2.3).
@@ -272,34 +293,64 @@ export class ProviderCallRunner {
     let selection: RouteSelection = initialRoute;
     let attemptCounter = 0;
     let attemptsOnCurrentProvider = 0;
+    let fallbackAttempts = 0;
+    let onFallbackRoute = initialRoute.recoveryRoute;
 
     // ── attempting ──
     for (;;) {
       const provider = selection.provider;
       const providerName = provider.name as ConcreteProviderName;
       const attemptModel = selection.model;
-      try {
-        await provider.prepareConfiguration?.(attemptModel, intent.role);
-      } catch (error) {
-        if (options.signal?.aborted) return failTerminal({
-          kind: 'cancelled', provider: providerName, model: attemptModel,
-          message: 'Provider call cancelled during transport preflight', retryableSameProvider: false, fallbackEligible: false,
-        });
-        return failTerminal(this.classify(provider, error, attemptModel), errorFromUnknown(error, 'Provider transport preflight failed'));
-      }
-      if (options.signal?.aborted) return failTerminal({
-        kind: 'cancelled', provider: providerName, model: attemptModel,
-        message: 'Provider call cancelled during transport preflight', retryableSameProvider: false, fallbackEligible: false,
-      });
       const requestedEffort = intent.requirements.effort ?? options.effort;
       const effectiveEffort = this.resolveEffectiveEffort(
         provider,
         attemptModel,
         requestedEffort,
       );
+      try {
+        await provider.prepareConfiguration?.(attemptModel, intent.role);
+      } catch (caught) {
+        const failure: ProviderFailure = options.signal?.aborted
+          ? { kind: 'cancelled', provider: providerName, model: attemptModel,
+              message: 'Provider call cancelled during transport preflight',
+              retryableSameProvider: false, fallbackEligible: false }
+          : this.classify(provider, caught, attemptModel);
+        const error = ensureTypedError(
+          caught instanceof Error ? caught : new Error(failure.message), failure,
+        );
+        triedProviders.add(providerName);
+        if (
+          failure.fallbackEligible &&
+          (intent.providerMode === 'auto' || config.providerFallback === true) &&
+          fallbackAttempts < maxFallbackAttempts
+        ) {
+          const next = this.selectFallback(
+            intent,
+            options,
+            triedProviders,
+            config.providerFallbackProvider,
+          );
+          if (next) {
+            attemptsOnCurrentProvider = 0;
+            onFallbackRoute = true;
+            selection = {
+              ...next,
+              routeReason: `fallback-after-preparation-${failure.kind}:${next.routeReason}`,
+            };
+            continue;
+          }
+        }
+        return failTerminal(failure, error);
+      }
+      if (options.signal?.aborted) return failTerminal({
+        kind: 'cancelled', provider: providerName, model: attemptModel,
+        message: 'Provider call cancelled during transport preflight',
+        retryableSameProvider: false, fallbackEligible: false,
+      });
+      updateLogicalCallPhase(callId, `attempt:${providerName}/${attemptModel}`, providerName, attemptModel);
       triedProviders.add(providerName);
       attemptsOnCurrentProvider++;
-
+      if (onFallbackRoute) fallbackAttempts++;
       const attemptStartedAt = new Date().toISOString();
       const attemptStartMs = this.now();
       const attemptId = `${callId}_attempt_${++attemptCounter}`;
@@ -308,19 +359,13 @@ export class ProviderCallRunner {
         callId, attemptId, routeReason: selection.routeReason, promptManifestId: promptManifest.id,
         record: (request) => requests.push(request),
       };
-      let contextCapacityTrusted = false;
-      try { contextCapacityTrusted = provider.contextCapacityTrusted?.(attemptModel, intent.role) === true; } catch { /* conservative */ }
-      const dispatchAdmission = new ProviderDispatchAdmission({
-        provider: providerName, model: attemptModel, callName: options.callName, context: requestContext,
-        signal: options.signal, contextCapacityTrusted,
-        maxRequests: Number.isSafeInteger(options.maxTurns) && options.maxTurns! > 0 ? options.maxTurns! : 1,
-      });
-      requestContext.dispatchAdmission = dispatchAdmission;
+      let dispatchAdmission: ProviderDispatchAdmission | undefined;
+      let invocationStarted = false;
       const finalizedRequests = (
         outcome: import('./types.js').ProviderRequestRecord['outcome'],
         error?: unknown,
       ): ProviderAttempt['requests'] => {
-        if (requests.length === 0 && !dispatchAdmission.used && provider.usesDispatchAdmission?.() !== true) {
+        if (invocationStarted && requests.length === 0 && !dispatchAdmission?.used && provider.usesDispatchAdmission?.() !== true) {
           requests.push({
             requestId: `request_${randomUUID()}`,
             callId,
@@ -349,9 +394,20 @@ export class ProviderCallRunner {
       let result: ModelCallResult;
       try {
         try {
-          result = await provider.call({ ...options, model: attemptModel, providerRequestContext: requestContext }, tracer, parentSpanId);
+          let contextCapacityTrusted = false;
+          try { contextCapacityTrusted = provider.contextCapacityTrusted?.(attemptModel, intent.role) === true; } catch { /* conservative */ }
+          dispatchAdmission = new ProviderDispatchAdmission({
+            provider: providerName, model: attemptModel, callName: options.callName, context: requestContext,
+            signal: options.signal, contextCapacityTrusted,
+            maxRequests: Number.isSafeInteger(options.maxTurns) && options.maxTurns! > 0 ? options.maxTurns! : 1,
+          });
+          requestContext.dispatchAdmission = dispatchAdmission;
+          invocationStarted = true;
+          result = await provider.call({ ...options,
+            onActivity: () => { options.onActivity?.(); touchLogicalCall(callId); },
+            model: attemptModel, providerRequestContext: requestContext }, tracer, parentSpanId);
         } finally {
-          await dispatchAdmission.close();
+          await dispatchAdmission?.close();
         }
       } catch (caught) {
         const classified = this.classify(provider, caught, attemptModel);
@@ -398,7 +454,7 @@ export class ProviderCallRunner {
           caught !== null && typeof caught === 'object' &&
           (caught as { toolEffectsCommitted?: unknown }).toolEffectsCommitted === true;
         const toolEffectsCommitted =
-          reportedToolEffects || intent.sideEffectClass === 'non-idempotent';
+          reportedToolEffects || (invocationStarted && intent.sideEffectClass === 'non-idempotent');
         if (toolEffectsCommitted && intent.sideEffectClass === 'non-idempotent') {
           nonIdempotentEffectsCommitted = true;
         }
@@ -430,6 +486,7 @@ export class ProviderCallRunner {
           const refusalFallbackAllowed =
             config.refusalFallback === true &&
             !policyDenialForwarded &&
+            fallbackAttempts < maxFallbackAttempts &&
             !nonIdempotentEffectsCommitted;
           if (refusalFallbackAllowed) {
             const next = this.selectFallback(
@@ -441,6 +498,7 @@ export class ProviderCallRunner {
             if (next) {
               policyDenialForwarded = true;
               attemptsOnCurrentProvider = 0;
+              onFallbackRoute = true;
               selection = { ...next, routeReason: `refusal-fallback:${next.routeReason}` };
               continue;
             }
@@ -462,9 +520,15 @@ export class ProviderCallRunner {
         // Retry-After or the configured exponential backoff. ──
         if (
           failure.retryableSameProvider &&
+          !toolEffectsCommitted &&
+          failure.terminationStage === 'before_output' &&
+          !['partial_content_chars', 'partial_reasoning_chars', 'partial_tool_fragments', 'partial_tool_argument_chars']
+            .some(key => typeof failure.diagnostics?.[key] === 'number' && (failure.diagnostics[key] as number) > 0) &&
           !nonIdempotentEffectsCommitted &&
+          (!onFallbackRoute || fallbackAttempts < maxFallbackAttempts) &&
           attemptsOnCurrentProvider < maxAttemptsPerProvider
         ) {
+          updateLogicalCallPhase(callId, `retry-wait:${providerName}`, providerName, attemptModel);
           const retryWait = await this.waitBeforeRetry(
             failure,
             attemptsOnCurrentProvider,
@@ -473,7 +537,7 @@ export class ProviderCallRunner {
             options.signal,
           );
           if (retryWait === 'scheduled') {
-            selection = { provider, model: attemptModel, routeReason: `retry-same-provider:${failure.kind}` };
+            selection = { provider, model: attemptModel, routeReason: `retry-same-provider:${failure.kind}`, recoveryRoute: onFallbackRoute };
             continue;
           }
           if (retryWait === 'cancelled') {
@@ -505,6 +569,7 @@ export class ProviderCallRunner {
         if (
           failure.fallbackEligible &&
           failureFallbackAllowed &&
+          fallbackAttempts < maxFallbackAttempts &&
           !nonIdempotentEffectsCommitted
         ) {
           const next = this.selectFallback(
@@ -516,6 +581,7 @@ export class ProviderCallRunner {
           if (next) {
             if (policyFilterFallback) policyDenialForwarded = true;
             attemptsOnCurrentProvider = 0;
+            onFallbackRoute = true;
             selection = {
               ...next,
               routeReason: policyFilterFallback
@@ -576,6 +642,7 @@ export class ProviderCallRunner {
           if (
             !salvagedMultiTurnWork &&
             filterFallbackAllowed &&
+            fallbackAttempts < maxFallbackAttempts &&
             !nonIdempotentEffectsCommitted
           ) {
             const next = this.selectFallback(
@@ -587,6 +654,7 @@ export class ProviderCallRunner {
             if (next) {
               if (policyFilterFallback) policyDenialForwarded = true;
               attemptsOnCurrentProvider = 0;
+              onFallbackRoute = true;
               selection = {
                 ...next,
                 routeReason: policyFilterFallback
@@ -607,6 +675,7 @@ export class ProviderCallRunner {
           const refusalFallbackAllowed =
             config.refusalFallback === true &&
             !policyDenialForwarded &&
+            fallbackAttempts < maxFallbackAttempts &&
             !nonIdempotentEffectsCommitted;
           if (refusalFallbackAllowed) {
             const next = this.selectFallback(
@@ -618,6 +687,7 @@ export class ProviderCallRunner {
             if (next) {
               policyDenialForwarded = true;
               attemptsOnCurrentProvider = 0;
+              onFallbackRoute = true;
               selection = { ...next, routeReason: `refusal-fallback:${next.routeReason}` };
               continue;
             }
@@ -634,6 +704,7 @@ export class ProviderCallRunner {
           attempts.push({ ...attemptBase, outcome: 'failed', failure: outputLimit });
           const fallbackAllowed =
             (intent.providerMode === 'auto' || config.providerFallback === true) &&
+            fallbackAttempts < maxFallbackAttempts &&
             !nonIdempotentEffectsCommitted;
           if (fallbackAllowed) {
             const next = this.selectFallback(
@@ -644,6 +715,7 @@ export class ProviderCallRunner {
             );
             if (next) {
               attemptsOnCurrentProvider = 0;
+              onFallbackRoute = true;
               selection = {
                 ...next,
                 routeReason: `fallback-after-output_parse:${next.routeReason}`,
@@ -837,7 +909,7 @@ export class ProviderCallRunner {
       return { failure: requirementFailure };
     }
 
-    return { provider, model, routeReason };
+    return { provider, model, routeReason, recoveryRoute: false };
   }
 
   /**
@@ -900,6 +972,7 @@ export class ProviderCallRunner {
       provider,
       model,
       routeReason: exactProvider ? `pinned-fallback:${exactProvider}` : 'fallback-candidate',
+      recoveryRoute: true,
     };
   }
 

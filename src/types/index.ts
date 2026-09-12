@@ -815,6 +815,9 @@ export type FalsificationStatus =
   | 'validator-error'
   | 'validator-parse-error'
   | 'validator-inconclusive'
+  /** Eligibility/citation rejection, not a verdict about candidate validity. */
+  | 'gate-rejected'
+  /** Legacy serialized gate outcome; readers normalize it to gate-rejected. */
   | 'failed-validation'
   /**
    * The falsifier could not assess the finding at all because the provider

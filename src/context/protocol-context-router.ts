@@ -789,18 +789,34 @@ export function scopeProtocolContextCatalog(
   allowedFiles: readonly string[],
 ): { catalog: ProtocolContextCatalog; alignment: ProtocolContextScopeAlignment } {
   const allowed = new Set(allowedFiles.map(normalizeProtocolRoutingPath).filter(Boolean));
+  const resolveAllowedFile = (file: string): string | undefined => {
+    const normalized = normalizeProtocolRoutingPath(file);
+    if (!normalized) return undefined;
+    if (allowed.has(normalized)) return normalized;
+
+    // Multi-checkout scopes qualify each path with its checkout directory,
+    // while protocol profiles intentionally remain checkout-relative. Admit a
+    // relative profile identity only when it resolves to exactly one scoped
+    // file. Ambiguous suffixes fail closed instead of guessing a checkout.
+    const suffix = `/${normalized}`;
+    const matches = [...allowed].filter((candidate) => candidate.endsWith(suffix));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
   const excludedUnitIds: string[] = [];
   let fileBoundProviderUnits = 0;
   let inScopeProviderUnits = 0;
   const units = catalog.units.map((contextUnit) => {
     if (contextUnit.consumer !== 'provider' || contextUnit.files.length === 0) return contextUnit;
     fileBoundProviderUnits += 1;
+    const resolvedFiles = contextUnit.files
+      .map(resolveAllowedFile)
+      .filter((file): file is string => Boolean(file));
     const inScope = contextUnit.kind === 'specific-check'
-      ? contextUnit.files.every((file) => allowed.has(file))
-      : contextUnit.files.some((file) => allowed.has(file));
+      ? resolvedFiles.length === contextUnit.files.length
+      : resolvedFiles.length > 0;
     if (inScope) {
       inScopeProviderUnits += 1;
-      return contextUnit;
+      return { ...contextUnit, files: [...new Set(resolvedFiles)] };
     }
     excludedUnitIds.push(contextUnit.id);
     return { ...contextUnit, consumer: 'manual' as const };

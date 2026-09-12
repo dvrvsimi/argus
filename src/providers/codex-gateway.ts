@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import type { CodexCredential } from './codex-auth.js';
 import type { ModelCallOptions, ModelCallResult, ToolDefinition, ToolResult } from './types.js';
 import { codexFailure, record, validateJson } from './codex-protocol.js';
-import { attachProviderFailure, extractProviderFailure, type ProviderFailureKind } from './outcomes.js';
+import { attachProviderFailure, classifyProviderError, extractProviderFailure, type ProviderFailureKind } from './outcomes.js';
 import { attachDispatchFailureSummary } from './dispatch-admission.js';
 import type { TargetInspectionBroker, InspectionEvidenceHandle, InspectionEvidenceSink } from '../inspection/target-inspection.js';
 
@@ -26,23 +26,95 @@ export interface GatewayResponse {
   captured?: boolean;
 }
 export type CodexUpstream = (path: 'responses' | 'models', body: string | undefined,
-  signal: AbortSignal, sink?: InspectionEvidenceSink) => Promise<GatewayResponse>;
+  signal: AbortSignal, sink?: InspectionEvidenceSink, onActivity?: () => void) => Promise<GatewayResponse>;
 
-async function boundedResponse(response: Response, limit: number, sink?: InspectionEvidenceSink): Promise<string> {
+/** Content-free structural account of the most recent inference transport. */
+export interface CodexTransportReceipt {
+  stage: 'gateway-admission' | 'upstream-dispatch' | 'upstream-response' | 'response-validation' | 'terminal';
+  inferenceRequest: number;
+  requestBytes: number;
+  requestDispatched: boolean;
+  responseStarted: boolean;
+  responseBytes?: number;
+  httpStatus?: number;
+  terminalObserved: boolean;
+  failureKind?: ProviderFailureKind;
+}
+
+/**
+ * Hard inactivity cap for the upstream SSE transport. Long-lived codex
+ * streams can die silently (no bytes, no FIN/RST — a half-open connection),
+ * and without a transport-level cap each dead stream parks its attempt lane
+ * until the much longer attempt idle watchdog fires. Kimi already aborts
+ * silent streams at 120s; this gives codex the same property. A silent stream
+ * fails as typed `transport`, so the runner retries or falls back instead of
+ * parking. ARGUS_CODEX_STREAM_IDLE_MS overrides; 0 disables (not advised).
+ */
+export function codexStreamIdleMs(): number {
+  const raw = process.env.ARGUS_CODEX_STREAM_IDLE_MS;
+  if (raw === undefined) return 120_000;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return 120_000;
+  return value > 0 ? value : 0;
+}
+
+/** Reject with a typed transport failure if `operation` produces no settlement for the idle budget. */
+function raceWithStreamIdle<T>(
+  operation: Promise<T>,
+  idleMs: number,
+  what: string,
+  onTimeout?: (failure: Error) => void,
+): Promise<T> {
+  if (idleMs <= 0) return operation;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const failure = codexFailure('transport', `Codex upstream ${what} was inactive for ${idleMs}ms`);
+      onTimeout?.(failure);
+      reject(failure);
+    }, idleMs);
+    timer.unref?.();
+  });
+  return Promise.race([operation, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+async function boundedResponse(
+  response: Response,
+  limit: number,
+  transport: AbortController,
+  sink?: InspectionEvidenceSink,
+  onActivity?: () => void,
+): Promise<string> {
   if (!response.body) return '';
+  const idleMs = codexStreamIdleMs();
   const chunks: Uint8Array[] = [];
   let bytes = 0;
   const reader = response.body.getReader();
   try {
     while (true) {
-      const result = await reader.read();
+      const result = await raceWithStreamIdle(
+        reader.read(),
+        idleMs,
+        'response stream',
+        failure => transport.abort(failure),
+      );
       if (result.done) return Buffer.concat(chunks).toString('utf8');
+      onActivity?.();
       bytes += result.value.byteLength;
       if (sink && !sink.write(result.value)) throw codexFailure('transport', 'Codex upstream evidence output limit exceeded');
       if (bytes > limit) throw codexFailure('transport', 'Codex upstream output limit exceeded');
       chunks.push(result.value);
     }
-  } finally { await reader.cancel().catch(() => {}); }
+  } catch (error) {
+    throw attachProviderFailure(error, { ...classifyProviderError(error, 'codex', ''),
+      terminationStage: bytes > 0 ? 'after_partial_output' : 'before_output' });
+  } finally {
+    // Aborting the request controller is the physical cancellation. Reader
+    // cancellation is best-effort cleanup and must never reintroduce an
+    // unbounded wait after the transport has already been terminated.
+    transport.abort();
+    void reader.cancel().catch(() => {});
+  }
 }
 
 /** Fixed native surfaces only: callers cannot turn the gateway into an HTTP proxy. */
@@ -50,16 +122,25 @@ export function nativeCodexUpstream(credential: CodexCredential, limit: number, 
   const allowed = credential.surface === 'chatgpt'
     ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1';
   if (credential.baseUrl !== allowed) throw codexFailure('invalid_request', 'Unsupported Codex credential destination');
-  return async (path, body, signal, sink) => {
+  return async (path, body, signal, sink, onActivity) => {
     const query = path === 'models' && credential.surface === 'chatgpt' && clientVersion
       ? `?client_version=${encodeURIComponent(clientVersion)}` : '';
-    const response = await fetch(`${allowed}/${path}${query}`, {
-      method: path === 'responses' ? 'POST' : 'GET', redirect: 'error', signal,
+    let response: Response;
+    // Time-to-first-byte cap: a fetch whose upstream never sends headers is
+    // the same silent-stall shape as a dead mid-stream connection.
+    const idleMs = codexStreamIdleMs();
+    const transport = new AbortController();
+    try { response = await raceWithStreamIdle(fetch(`${allowed}/${path}${query}`, {
+      method: path === 'responses' ? 'POST' : 'GET', redirect: 'error',
+      signal: AbortSignal.any([signal, transport.signal]),
       headers: { ...credential.headers, 'Content-Type': 'application/json', Accept: path === 'responses' ? 'text/event-stream' : 'application/json',
         'User-Agent': 'argus', originator: 'argus' },
       ...(body === undefined ? {} : { body }),
-    });
-    return { status: response.status, body: await boundedResponse(response, limit, sink), captured: Boolean(sink),
+    }), idleMs, 'response headers', failure => transport.abort(failure)); } catch (error) {
+      throw attachProviderFailure(error, { ...classifyProviderError(error, 'codex', ''), terminationStage: 'before_output' });
+    }
+    onActivity?.();
+    return { status: response.status, body: await boundedResponse(response, limit, transport, sink, onActivity), captured: Boolean(sink),
       contentType: response.headers.get('content-type') ?? '', requestId: response.headers.get('x-request-id') ?? undefined };
   };
 }
@@ -130,7 +211,8 @@ function verifyResponse(response: GatewayResponse, tools: ReadonlyMap<string, To
       : response.status === 429 ? 'rate_limit' : response.status >= 500 ? 'transport' : 'invalid_request';
     let code: unknown;
     try { const error = JSON.parse(response.body).error; code = error?.code ?? error?.type; } catch { /* No response prose is copied. */ }
-    throw codexFailure(upstreamFailureKind(code, kind), `Codex upstream rejected the request (HTTP ${response.status})`);
+    const error = codexFailure(upstreamFailureKind(code, kind), `Codex upstream rejected the request (HTTP ${response.status})`);
+    throw attachProviderFailure(error, { ...extractProviderFailure(error)!, terminationStage: 'before_output' });
   }
   const expected = new Map<string, ExpectedTool>();
   let text = '';
@@ -237,6 +319,12 @@ export async function createCodexGateway(input: {
   const toolTasks = new Set<Promise<ToolResult>>();
   let toolEffectsCommitted = false;
   const pendingCorrections = new Set<string>();
+  let transportReceipt: CodexTransportReceipt | undefined;
+  // Updated by every upstream byte, request admission, and tool callback so the
+  // attempt layer can distinguish a stalled transport from slow legitimate work.
+  // The optional caller heartbeat is content-free liveness, never a payload.
+  let lastActivityMs = Date.now();
+  const noteActivity = (): void => { lastActivityMs = Date.now(); options.onActivity?.(); };
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
@@ -250,7 +338,8 @@ export async function createCodexGateway(input: {
       if (route === 'models') {
         // Native catalog lookups are not billed inference attempts and carry no prompt.
         if (++catalogRequests > 4) throw codexFailure('capability_mismatch', 'Codex repeated an unsupported catalog lookup');
-        const result = await upstream('models', undefined, controller.signal);
+        noteActivity();
+        const result = await upstream('models', undefined, controller.signal, undefined, noteActivity);
         if (Buffer.byteLength(result.body) > limits.responseBytes) throw new Error('Catalog overflow');
         res.writeHead(result.status, { 'Content-Type': 'application/json' }); res.end(result.body); return;
       }
@@ -264,6 +353,14 @@ export async function createCodexGateway(input: {
         chunks.push(chunk);
       }
       const body = record(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      transportReceipt = {
+        stage: 'gateway-admission',
+        inferenceRequest: inferenceRequests + 1,
+        requestBytes: bytes,
+        requestDispatched: false,
+        responseStarted: false,
+        terminalObserved: false,
+      };
       if (body.model !== options.model || body.stream !== true || body.previous_response_id || body.background || body.conversation) {
         throw codexFailure('capability_mismatch', 'Codex changed the admitted model or requested opaque continuation');
       }
@@ -289,23 +386,46 @@ export async function createCodexGateway(input: {
       const payload = JSON.stringify(body);
       const start = async (signal: AbortSignal): Promise<VerifiedResponse> => {
         inferenceRequests++;
+        transportReceipt = {
+          ...transportReceipt!,
+          stage: 'upstream-dispatch',
+          inferenceRequest: inferenceRequests,
+          requestDispatched: true,
+        };
         const sink = input.evidence?.broker.createEvidenceSink({ label: `${options.providerRequestContext!.attemptId}-response-${inferenceRequests}`,
           media: 'file', maxBytes: limits.responseBytes, secrets: input.evidence.secrets });
         let result: GatewayResponse;
         try {
-          result = await upstream('responses', payload, AbortSignal.any([signal, controller.signal]), sink);
+          noteActivity();
+          result = await upstream('responses', payload, AbortSignal.any([signal, controller.signal]), sink, noteActivity);
+          transportReceipt = {
+            ...transportReceipt!,
+            stage: 'upstream-response',
+            responseStarted: true,
+            responseBytes: Buffer.byteLength(result.body),
+            httpStatus: result.status,
+          };
           if (sink && !result.captured && !sink.write(result.body)) throw codexFailure('transport', 'Codex upstream evidence output limit exceeded');
+        } catch (error) {
+          const failure = classifyProviderError(error, 'codex', options.model);
+          throw attachProviderFailure(error, { ...failure, provider: 'codex', model: options.model,
+            ...(inferenceRequests > 1 ? { terminationStage: 'after_partial_output' } : {}) });
         } finally { if (sink) evidence.push(await sink.close()); }
         if (Buffer.byteLength(result.body) > limits.responseBytes) throw codexFailure('transport', 'Codex response body limit exceeded');
         try {
+          transportReceipt = { ...transportReceipt!, stage: 'response-validation' };
           const verified = verifyResponse(result, tools);
           if (verified.tools.size === 0 && pendingCorrections.size > 0) {
             throw codexFailure('tool_execution', 'Codex ended with unresolved inspection query errors');
           }
+          transportReceipt = { ...transportReceipt!, stage: 'terminal', terminalObserved: true };
           return verified;
         }
         catch (error) {
-          const failure = extractProviderFailure(error) ? error : codexFailure('schema_contract', 'Codex upstream returned malformed response data');
+          let failure = extractProviderFailure(error) ? error : codexFailure('schema_contract', 'Codex upstream returned malformed response data');
+          const classified = classifyProviderError(failure, 'codex', options.model);
+          failure = attachProviderFailure(failure, { ...classified, provider: 'codex', model: options.model,
+            ...(inferenceRequests > 1 ? { terminationStage: 'after_partial_output' as const } : {}) });
           throw attachDispatchFailureSummary(failure, { providerRequestId: result.requestId, usage: responseUsage(result),
             ...(input.marginalCostKnown ? { costUsd: 0 } : {}) });
         }
@@ -327,6 +447,8 @@ export async function createCodexGateway(input: {
       res.end(result.response.body);
     } catch (error) {
       failure = extractProviderFailure(error) && error instanceof Error ? error : codexFailure('transport', 'Codex gateway rejected malformed transport data');
+      const classified = classifyProviderError(failure, 'codex', options.model);
+      if (transportReceipt) transportReceipt = { ...transportReceipt, failureKind: classified.kind };
       controller.abort();
       if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: { message: 'Argus gateway rejected the request' } }));
@@ -350,10 +472,13 @@ export async function createCodexGateway(input: {
     get terminal() { return terminal; },
     get terminalText() { return terminalText; },
     get evidence() { return [...evidence]; },
+    get transportReceipt() { return transportReceipt ? { ...transportReceipt } : undefined; },
     get toolEffectsCommitted() { return toolEffectsCommitted; },
     get stats() { return { inferenceRequests, catalogRequests, usage: { ...usage }, usageKnown }; },
+    get lastActivityMs() { return lastActivityMs; },
     invokeTool(callId: string, name: string, args: Record<string, unknown>): Promise<ToolResult> {
       const task = (async () => {
+      noteActivity();
       if (controller.signal.aborted) throw codexFailure('cancelled', 'Codex tool callback arrived after cancellation');
       const call = expected.get(callId);
       const tool = tools.get(name);
@@ -367,7 +492,7 @@ export async function createCodexGateway(input: {
       call.state = 'running';
       if (tool.effect !== 'read-only' && tool.effect !== 'idempotent') toolEffectsCommitted = true;
       let result: ToolResult;
-      try { result = await tool.handler(args); }
+      try { result = await tool.handler(args); noteActivity(); }
       catch (error) {
         const failure = codexFailure('tool_execution', 'Argus tool handler failed during Codex inspection');
         if (tool.effect !== 'read-only' && tool.effect !== 'idempotent') Object.assign(failure, { toolEffectsCommitted: true });
@@ -403,9 +528,18 @@ export async function createCodexGateway(input: {
       controller.abort();
       options.signal?.removeEventListener('abort', abort);
       server.closeAllConnections();
-      await new Promise<void>(resolve => server.close(() => resolve()));
-      await Promise.allSettled(active);
-      await Promise.allSettled(toolTasks);
+      // Every teardown step is bounded: a hung tool handler or drained socket
+      // must not hold the attempt's cleanup open past the runner's grace.
+      const bounded = async (work: Promise<unknown>, ms: number): Promise<void> => {
+        let timer: NodeJS.Timeout | undefined;
+        try { await Promise.race([work, new Promise<void>(resolve => { timer = setTimeout(resolve, ms); })]); }
+        finally { if (timer) clearTimeout(timer); }
+      };
+      await Promise.all([
+        bounded(new Promise<void>(resolve => server.close(() => resolve())), 2_000),
+        bounded(Promise.allSettled(active), 1_500),
+        bounded(Promise.allSettled(toolTasks), 1_500),
+      ]);
     },
   };
 }

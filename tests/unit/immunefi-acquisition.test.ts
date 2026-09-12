@@ -1,7 +1,20 @@
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'os';
 import { basename, join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+type SyntheticLookup = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<Array<{ address: string; family: number }>>;
+const { lookupMock } = vi.hoisted(() => ({
+  lookupMock: vi.fn<SyntheticLookup>(),
+}));
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+lookupMock.mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
 
 import {
   normalizeAcquisitionRelativePath,
@@ -67,6 +80,8 @@ describe('immunefi acquisition', () => {
     }
     runtimeRoot = undefined;
     fetchMock = undefined;
+    lookupMock.mockReset();
+    lookupMock.mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
   });
 
   async function setupTempRepo(prefix: string): Promise<string> {
@@ -77,8 +92,37 @@ describe('immunefi acquisition', () => {
     return repo;
   }
 
-  function installFetchMock(impl: Parameters<typeof vi.fn>[0]): void {
-    fetchMock = vi.fn(impl);
+  function installFetchMock(
+    impl: (input: string | URL, init?: RequestInit) => Response | Promise<Response>,
+  ): void {
+    fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const isOfficialAssets = url === 'https://immunefi.com/api/programs/demo/assets';
+      const presentedInput = isOfficialAssets
+        ? 'https://cdn.jsdelivr.net/gh/immunefi-team/bug-bounty-data/project/demo.json'
+        : input;
+      const response = await impl(presentedInput, init) as Response;
+      if (isOfficialAssets) {
+        const payload = await response.json() as unknown;
+        const assets = Array.isArray(payload)
+          ? payload
+          : payload && typeof payload === 'object' && Array.isArray((payload as { assets?: unknown }).assets)
+            ? (payload as { assets: unknown[] }).assets
+            : payload;
+        return jsonResponse(assets);
+      }
+      if (url.includes('/api/v2/smart-contracts/')) {
+        const payload = await response.json() as unknown;
+        if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          return jsonResponse({
+            is_verified: true,
+            is_changed_bytecode: false,
+            ...payload,
+          });
+        }
+      }
+      return response;
+    });
     vi.stubGlobal('fetch', fetchMock);
   }
 
@@ -114,6 +158,10 @@ describe('immunefi acquisition', () => {
     expect(result.resolvedAssets).toHaveLength(2);
     expect(result.detectedScope.inScope).toContain('contracts/Foo.sol');
     expect(result.detectedScope.inScope).toContain('contracts/Bar.sol');
+    expect(result.resolvedAssets[0]?.localSourceSha256?.['contracts/Foo.sol'])
+      .toBe(createHash('sha256').update('contract Foo {}').digest('hex'));
+    expect(fetchMock?.mock.calls[0]?.[0]).toBe('https://immunefi.com/api/programs/demo/assets');
+    expect(fetchMock?.mock.calls.some(([url]) => String(url).includes('cdn.jsdelivr.net'))).toBe(false);
     const localIndex = JSON.parse(await readFile(
       join(result.manifestPath, '..', 'acquisition-index.json'),
       'utf-8',
@@ -231,6 +279,91 @@ describe('immunefi acquisition', () => {
     expect(acquisitionIndex.acquisitionRoot).toMatch(/audit-hybrid$/u);
     expect(acquisitionIndex.entries.every((entry) => entry.canonicalUrl.startsWith('https://'))).toBe(true);
     expect(acquisitionIndex.entries.every((entry) => entry.materializedPath === 'corpus')).toBe(true);
+  });
+
+  it('supports token explorer URLs and does not trust a same-named local file for a deployed asset', async () => {
+    const repo = await setupTempRepo('argus-immunefi-token-');
+    await mkdir(join(repo, 'contracts'), { recursive: true });
+    await writeFile(join(repo, 'contracts/Bar.sol'), 'contract Bar { uint256 localOnly; }');
+    const address = '0x00000000000000000000000000000000000000b0';
+    installFetchMock(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/project/demo.json')) return jsonResponse({ assets: [{
+        type: 'smart_contract', description: 'Bar.sol', url: `https://scan.example/token/${address}`,
+      }] });
+      if (url.includes('/api?module=contract&action=getsourcecode')) return jsonResponse({
+        result: [{ ContractName: 'Bar', Proxy: '0', SourceCode: 'contract Bar { uint256 deployed; }' }],
+      });
+      throw new Error(`unexpected URL ${url}`);
+    });
+
+    const result = await prepareImmunefiCodebase(
+      'https://immunefi.com/bug-bounty/demo/', repo, 'token-address',
+    );
+
+    expect(result.mode).toBe('remote-only');
+    expect(result.resolvedAssets[0]?.mode).toBe('verified-explorer');
+    const entry = result.detectedScope.inScope[0]!;
+    expect(await readFile(join(result.effectiveRepoPath, entry), 'utf8')).toContain('uint256 deployed');
+  });
+
+  it('follows Blockscout implementations[].address_hash to verified implementation source', async () => {
+    const repo = await setupTempRepo('argus-immunefi-blockscout-');
+    const proxy = '0x00000000000000000000000000000000000000a1';
+    const implementation = '0x00000000000000000000000000000000000000b2';
+    installFetchMock(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/project/demo.json')) return jsonResponse({ assets: [{
+        type: 'smart_contract', description: 'Vault.sol', url: `https://scan.example/address/${proxy}`,
+      }] });
+      if (url.includes('/api?')) return jsonResponse({ result: [] });
+      if (url.endsWith(`/api/v2/smart-contracts/${proxy}`)) {
+        return jsonResponse({ is_proxy: true, implementations: [{ address_hash: implementation }] });
+      }
+      if (url.endsWith(`/api/v2/smart-contracts/${implementation}`)) {
+        return jsonResponse({ name: 'Vault', file_path: 'contracts/Vault.sol', source_code: 'contract Vault {}' });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    });
+
+    const result = await prepareImmunefiCodebase(
+      'https://immunefi.com/bug-bounty/demo/', repo, 'blockscout-address-hash',
+    );
+
+    expect(result.resolvedAssets[0]?.implementationAddress).toBe(implementation);
+    expect(result.detectedScope.inScope[0]).toMatch(/Vault\.sol$/u);
+  });
+
+  it.each([
+    'http://scan.example/address/0x00000000000000000000000000000000000000b0',
+    'https://127.0.0.1/address/0x00000000000000000000000000000000000000b0',
+    'https://localhost/address/0x00000000000000000000000000000000000000b0',
+  ])('rejects unsafe deployed-source URL %s even when a local filename matches', async (assetUrl) => {
+    const repo = await setupTempRepo('argus-immunefi-unsafe-origin-');
+    await mkdir(join(repo, 'contracts'), { recursive: true });
+    await writeFile(join(repo, 'contracts/Bar.sol'), 'contract Bar {}');
+    installFetchMock(async () => jsonResponse({ assets: [{
+      type: 'smart_contract', description: 'Bar.sol', url: assetUrl,
+    }] }));
+
+    await expect(prepareImmunefiCodebase(
+      'https://immunefi.com/bug-bounty/demo/', repo, 'unsafe-origin',
+    )).rejects.toThrow(/acquisition is incomplete/u);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an explorer hostname that resolves to a private address before egress', async () => {
+    const repo = await setupTempRepo('argus-immunefi-private-dns-');
+    const address = '0x00000000000000000000000000000000000000b0';
+    lookupMock.mockResolvedValue([{ address: '127.0.0.1', family: 4 }]);
+    installFetchMock(async () => jsonResponse({ assets: [{
+      type: 'smart_contract', description: 'Bar.sol', url: `https://scan.example/address/${address}`,
+    }] }));
+
+    await expect(prepareImmunefiCodebase(
+      'https://immunefi.com/bug-bounty/demo/', repo, 'private-dns-origin',
+    )).rejects.toThrow(/acquisition is incomplete/u);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed on partial local coverage for a multi-name asset without remote recovery', async () => {

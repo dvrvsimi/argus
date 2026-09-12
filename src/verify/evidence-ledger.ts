@@ -19,13 +19,16 @@
  *     CounterexampleArtifact (§6.5 shape) can carry `refuted`;
  *   - validator/rule-based NEGATIVE judgments (false-positive verdicts,
  *     not_a_bug rule matches, out-of-scope classes, deployment-context
- *     heuristics, deterministic eligibility gates) are NOT §6.5
+ *     heuristics) are NOT §6.5
  *     counterexamples either — they record as `adjudicated` (polarity
  *     'negative'), negative evidence strictly WEAKER than an execution
  *     counterexample. The reducer still derives the legacy
- *     disproved/excluded_notabug/failed-validation buckets from them for
+ *     disproved/excluded_notabug buckets from them for
  *     report compatibility, but marks verdictBasis 'adjudicated-judgment'
  *     (vs 'execution-artifact') so the distinction is never lost;
+ *   - deterministic eligibility rejection is inconclusive, never negative
+ *     evidence. Legacy failed-validation and deterministic-gate adjudication
+ *     records are normalized to gate-rejected without mutating the ledger;
  *   - validator/legacy POSITIVE judgments without a real artifact record as
  *     `adjudicated` (polarity 'positive'), never `proved` — no record claims
  *     an execution artifact kind without the artifact's substantive fields,
@@ -72,7 +75,8 @@ import { probeBindingMatchesFinding } from '../invariants/probe-binding.js';
  * compatibility fields only when reducer output is absent.
  */
 export function effectiveFindingStatus(finding: FindingV2): FalsificationStatus | undefined {
-  return finding.derived?.status ?? finding.falsification?.status ?? finding.proofStatus;
+  const status = finding.derived?.status ?? finding.falsification?.status ?? finding.proofStatus;
+  return status === 'failed-validation' ? 'gate-rejected' : status;
 }
 
 export function effectiveFindingExcluded(finding: FindingV2): boolean {
@@ -198,7 +202,7 @@ export interface CounterexampleArtifact {
  * Reducer semantics:
  *   - polarity 'negative' is negative evidence WEAKER than a real
  *     counterexample: it still derives the legacy disproved /
- *     excluded_notabug / failed-validation bucket (report compatibility), but
+ *     excluded_notabug bucket (report compatibility), but
  *     the derived state marks verdictBasis 'adjudicated-judgment' and the
  *     record's proofLevel is capped at 'static';
  *   - polarity 'positive' (validator/legacy 'confirmed' without a verified
@@ -451,7 +455,6 @@ const VERDICT_OUTCOME_STATUSES: ReadonlySet<FalsificationStatus> = new Set([
   'confirmed',
   'disproved',
   'excluded_notabug',
-  'failed-validation',
 ]);
 
 /**
@@ -468,7 +471,6 @@ function nonVerdictOutcome(prior: FalsificationStatus | undefined, fallback: Fal
  * for honest labeling of adjudicated records — never for verdict logic.
  */
 function adjudicationBasisFor(result: FalsificationResult): AdjudicationBasis {
-  if (result.status === 'failed-validation') return 'deterministic-gate';
   if (result.status === 'excluded_notabug') return 'rule-match';
   const blocker = result.reportabilityBlocker ?? '';
   if (isOutOfScopeBlocker(blocker)) return 'out-of-scope-class';
@@ -483,6 +485,9 @@ function adjudicationBasisFor(result: FalsificationResult): AdjudicationBasis {
 
 function inconclusiveStageAndCode(result: FalsificationResult): { stage: AttemptStage; code: InconclusiveCode } {
   switch (result.status) {
+    case 'gate-rejected':
+    case 'failed-validation':
+      return { stage: 'eligibility', code: 'eligibility-failed' };
     case 'unassessed':
       return {
         stage: 'generation',
@@ -518,10 +523,8 @@ function inconclusiveStageAndCode(result: FalsificationResult): { stage: Attempt
  *   - 'disproved'/'excluded_notabug' → adjudicated NEGATIVE (validator
  *     judgment / rule match / out-of-scope class / deployment-context
  *     heuristic — NOT a §6.5 counterexample; proofLevel capped at 'static');
- *   - 'failed-validation' (deterministic source-read/citation/scope/static
- *     gates) → adjudicated NEGATIVE with basis 'deterministic-gate': real
- *     deterministic negative evidence, but still not an execution
- *     counterexample;
+ *   - 'gate-rejected' / legacy 'failed-validation' → inconclusive eligibility
+ *     failure, not a verdict on the validity of the candidate;
  *   - everything else — every validator-* issue and 'unassessed' (provider
  *     refusal/error, roadmap §2.4) — is inconclusive and can NEVER become a
  *     verdict of either polarity.
@@ -532,7 +535,7 @@ export function falsifierAttemptRecord(finding: FindingV2, result: Falsification
     id: nextRecordId(finding.id, 'falsifier'),
     producer: 'falsifier' as const,
     recordedAt: new Date().toISOString(),
-    outcomeStatus: result.status,
+    outcomeStatus: result.status === 'failed-validation' ? 'gate-rejected' as const : result.status,
     proofLevel: result.proofLevel ?? 'none',
     ...(result.reportabilityBlocker ? { reportabilityBlocker: result.reportabilityBlocker } : {}),
   };
@@ -561,7 +564,7 @@ export function falsifierAttemptRecord(finding: FindingV2, result: Falsification
     };
   }
 
-  if (result.status === 'disproved' || result.status === 'excluded_notabug' || result.status === 'failed-validation') {
+  if (result.status === 'disproved' || result.status === 'excluded_notabug') {
     const rationale = result.attempts.find((attempt) => attempt.result === 'disproved')?.description
       ?? result.attempts[0]?.description
       ?? result.reportabilityBlocker
@@ -594,6 +597,7 @@ export function falsifierAttemptRecord(finding: FindingV2, result: Falsification
   const { stage, code } = inconclusiveStageAndCode(result);
   return {
     ...base,
+    ...(code === 'eligibility-failed' ? { proofLevel: 'none' as const } : {}),
     result: {
       disposition: 'inconclusive',
       stage,
@@ -973,7 +977,24 @@ function partitionAttempts(
   const staleAttemptIds: string[] = [];
   const invalidArtifacts: InvalidArtifactDiagnostic[] = [];
 
-  for (const attempt of attempts) {
+  for (const original of attempts) {
+    // Old ledgers mislabeled eligibility failures as negative adjudications.
+    // Normalize only for reduction; the original append-only record is kept.
+    const legacyEligibilityRecord = (
+      original.outcomeStatus === 'failed-validation' &&
+      original.result.disposition !== 'proved' &&
+      original.result.disposition !== 'refuted'
+    ) || (
+      original.result.disposition === 'adjudicated' &&
+      original.result.artifact.basis === 'deterministic-gate'
+    );
+    const attempt: ProofAttemptRecord = legacyEligibilityRecord
+      ? { ...original, outcomeStatus: 'gate-rejected', proofLevel: 'none', result: {
+        disposition: 'inconclusive', stage: 'eligibility', code: 'eligibility-failed',
+        reason: original.reportabilityBlocker ?? 'Legacy deterministic eligibility rejection; no validity verdict was established.',
+        ...('binding' in original.result ? { binding: original.result.binding } : {}),
+      } }
+      : original;
     const result = attempt.result;
     if (result.disposition === 'triage-only') {
       // Deliberately unbound: diagnostics can be retained across reruns, but
@@ -1089,8 +1110,9 @@ export interface ReduceOptions {
  * falls back to a pending bucket, never to confirmed/disproved.
  */
 function clampPendingStatus(status: FalsificationStatus): FalsificationStatus {
+  if (status === 'failed-validation') return 'gate-rejected';
   if (status === 'confirmed') return 'needs-poc';
-  if (status === 'disproved' || status === 'excluded_notabug' || status === 'failed-validation') {
+  if (status === 'disproved' || status === 'excluded_notabug') {
     return 'triage';
   }
   return status;
@@ -1170,7 +1192,7 @@ export function reduceFindingEvidence(
   // substance-checked attempts
   // carry prior proof forward. Legacy fields may seed at most static strength
   // when no ledger exists; they cannot manufacture an execution-grade label.
-  const legacyLevel = attempts.length === 0
+  const legacyLevel = attempts.length === 0 && effectiveFindingStatus(finding) !== 'gate-rejected'
     ? (PROOF_RANK[finding.proofLevel ?? finding.falsification?.proofLevel ?? 'none'] > PROOF_RANK.static
         ? 'static'
         : (finding.proofLevel ?? finding.falsification?.proofLevel ?? 'none'))
@@ -1331,9 +1353,9 @@ function adjudicatedPositiveState(
 }
 
 /**
- * Judgment-backed negative (C1/M6): deterministic gates, rule matches, and
+ * Judgment-backed negative (C1/M6): rule matches and
  * validator negative judgments derive the legacy negative bucket (disproved /
- * excluded_notabug / failed-validation) but remain distinguishable from an
+ * excluded_notabug) but remain distinguishable from an
  * execution-refuted finding via verdictBasis 'adjudicated-judgment'.
  */
 function adjudicatedNegativeState(

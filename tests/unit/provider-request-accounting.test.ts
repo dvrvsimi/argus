@@ -19,6 +19,7 @@ import type {
   ModelProvider,
 } from '../../src/providers/types.js';
 import { Tracer } from '../../src/trace/tracer.js';
+import { attachProviderFailure, classifyProviderError } from '../../src/providers/outcomes.js';
 
 function result(text = 'ok'): ModelCallResult {
   return {
@@ -190,7 +191,10 @@ describe('provider request accounting', () => {
     const delays: number[] = [];
     const mock = provider(async () => {
       calls++;
-      if (calls < 2) throw new Error('429 rate limit');
+      if (calls < 2) {
+        const error = new Error('429 rate limit');
+        throw attachProviderFailure(error, { ...classifyProviderError(error, 'anthropic', 'synthetic'), terminationStage: 'before_output' });
+      }
       return result();
     });
     const completed = await new ProviderCallRunner(

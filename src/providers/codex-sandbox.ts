@@ -455,8 +455,31 @@ export async function launchCodexWorker(options: CodexWorkerOptions): Promise<Co
           stdoutBytes: 0, stderrBytes: 0, runtimeSha256: options.runtime.executablePin.sha256 }));
       });
     });
+    // Cleanup must settle even when the guardian cannot: a worker descendant
+    // that escaped the process group can hold the forwarded pipes open, which
+    // would otherwise leave `done` pending forever and poison the lane.
+    let closePromise: Promise<CodexWorkerResult> | undefined;
+    const waitSettled = async (ms: number): Promise<boolean> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([done.then(() => true),
+          new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), ms); })]);
+      } finally { if (timer) clearTimeout(timer); }
+    };
     return { stdin: child.stdin!, stdout, stderr, cwd, home, pid, done,
-      close: async () => { cancel(); return done; } };
+      close: () => {
+        if (!closePromise) closePromise = (async () => {
+          cancel();
+          if (await waitSettled(5_000)) return done;
+          // The guardian did not report after its own SIGTERM→SIGKILL window.
+          // Kill it so the 'close' handler above reaps the worker group.
+          try { child.kill('SIGKILL'); } catch { /* already terminated */ }
+          if (await waitSettled(2_000)) return done;
+          return { status: 'guardian-lost' as const, code: null, signal: null, stdoutBytes: 0, stderrBytes: 0,
+            runtimeSha256: options.runtime.executablePin.sha256 };
+        })();
+        return closePromise;
+      } };
   } catch (error) {
     await rm(root, { recursive: true, force: true });
     throw error;

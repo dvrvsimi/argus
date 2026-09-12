@@ -159,6 +159,10 @@ export interface ProviderExecutionSummary {
       providerDiagnostics?: RedactedProviderDiagnostics;
       durationMs: number;
       terminationStage?: import('./outcomes.js').ProviderFailure['terminationStage'];
+      decision: {
+        action: 'retry-same-provider' | 'fallback-selected' | 'completed' | 'refused-terminal' | 'failed-terminal' | 'cancelled-terminal';
+        cause?: ProviderFailureKind;
+      };
       requestIds: string[];
     }>;
   }>;
@@ -257,7 +261,15 @@ export function summarizeAttemptLedger(
       phase: inferCallPhase(record.callName, record.intent.role),
       role: record.intent.role,
       promptManifest: record.promptManifest,
-      attempts: outcome.attempts.map((attempt) => ({
+      attempts: outcome.attempts.map((attempt, index) => {
+        const next = outcome.attempts[index + 1];
+        const action = next
+          ? next.provider === attempt.provider ? 'retry-same-provider' as const : 'fallback-selected' as const
+          : attempt.outcome === 'completed' ? 'completed' as const
+            : attempt.outcome === 'refused' ? 'refused-terminal' as const
+              : attempt.outcome === 'cancelled' ? 'cancelled-terminal' as const
+                : 'failed-terminal' as const;
+        return {
         attemptId: attempt.attemptId,
         provider: attempt.provider,
         model: attempt.model,
@@ -270,8 +282,10 @@ export function summarizeAttemptLedger(
         }),
         durationMs: attempt.durationMs,
         terminationStage: attempt.failure?.terminationStage,
+        decision: { action, ...(attempt.failure ? { cause: attempt.failure.kind } : {}) },
         requestIds: (attempt.requests ?? []).map((request) => request.requestId),
-      })),
+        };
+      }),
     });
     summary.calls++;
     summary.attempts += outcome.attempts.length;

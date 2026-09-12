@@ -20,6 +20,14 @@ credential surface or provider implicitly.
 - A trusted guardian observes loss of its Argus control channel and terminates
   the worker. The guardian and OS are trusted infrastructure; killing both the
   supervisor and guardian simultaneously is outside this userspace guarantee.
+  Worker close is bounded: if the guardian does not report after its own
+  SIGTERM→SIGKILL escalation (for example a worker descendant holding a
+  forwarded pipe open), the supervisor kills the guardian, the worker group is
+  reaped, and the result is recorded as `guardian-lost` rather than hanging the
+  attempt's cleanup. Gateway teardown is likewise bounded per resource, and a
+  turn with no upstream stream or tool activity past the configured idle window
+  (`ARGUS_CODEX_IDLE_TIMEOUT_MS`, default 6 minutes) is failed as a stall
+  instead of burning the full attempt deadline.
   Native/guardian user-space runtime files are pinned. The sealed OS shared cache
   is a trusted platform baseline, not a separately hashed copy of every system
   library.
@@ -63,6 +71,13 @@ continuation grants, and request accounting. Native retries and opaque resume or
 compaction are not permitted. The existing exact-model budget registry supplies
 context policy; native context bounds may only tighten admission. Exhaustion or
 unavailable inspection is a typed coverage failure, never a clean empty lane.
+
+Provider parallelism is scheduled by the coordinator's audit wave, including
+the audit-scoped CLI concurrency override. The override caps calls by their
+initially selected provider; it is not a provider-wide semaphore for retries or
+fallbacks. The runner does not maintain a second global provider queue or
+cleanup lifecycle. There is no provider-wide cleanup quarantine or
+cleanup-timeout failure category.
 
 Catalog/auth activity is separate from inference requests. Unknown usage/cost is
 not reported as known zero. Subscription marginal request cost and subscription

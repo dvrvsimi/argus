@@ -60,6 +60,31 @@ function parseRequiredInteger(value: unknown, name: string, minimum: number): nu
   return parsed;
 }
 
+function parseProviderConcurrency(
+  value: unknown,
+): Partial<Record<ConcreteProviderName, number>> | undefined {
+  if (value === undefined) return undefined;
+  const entries = typeof value === 'string' ? [value] : value;
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new CliUsageError('--provider-concurrency requires at least one provider=count entry');
+  }
+
+  const limits: Partial<Record<ConcreteProviderName, number>> = {};
+  for (const rawEntry of entries) {
+    if (typeof rawEntry !== 'string') {
+      throw new CliUsageError('--provider-concurrency entries must use provider=count');
+    }
+    const match = /^([^=]+)=([^=]+)$/u.exec(rawEntry.trim());
+    if (!match) throw new CliUsageError('--provider-concurrency entries must use provider=count');
+    const provider = requiredChoice(match[1], '--provider-concurrency provider', CONCRETE_PROVIDER_NAMES) as ConcreteProviderName;
+    if (limits[provider] !== undefined) {
+      throw new CliUsageError(`--provider-concurrency specifies '${provider}' more than once`);
+    }
+    limits[provider] = parseRequiredInteger(match[2], `--provider-concurrency ${provider}`, 1);
+  }
+  return limits;
+}
+
 export function normalizeCommandOptions(
   options: unknown,
   command?: unknown,
@@ -83,12 +108,10 @@ export function buildAuditOptions(options: unknown): AuditOptions {
     auditOptions.provider = requiredChoice(opts.provider, '--provider', PROVIDER_NAMES) as ProviderName;
   }
 
-  if (typeof opts.scope === 'string' && opts.scope.length > 0) {
-    auditOptions.scopeFile = resolve(opts.scope);
-  }
-  if (typeof opts.immunefi === 'string' && opts.immunefi.length > 0) {
-    auditOptions.immunefiUrl = opts.immunefi;
-  }
+  const scopeFile = optionalString(opts.scope);
+  if (scopeFile) auditOptions.scopeFile = resolve(scopeFile);
+  const immunefiUrl = optionalString(opts.immunefi);
+  if (immunefiUrl) auditOptions.immunefiUrl = immunefiUrl;
   if (opts.effort !== undefined) {
     auditOptions.effortProfile = requiredChoice(opts.effort, '--effort', AUDIT_EFFORTS);
   }
@@ -156,12 +179,15 @@ export function buildAuditOptions(options: unknown): AuditOptions {
   if (providerFallbackProvider && opts.providerFallback === false) {
     throw new CliUsageError('--provider-fallback-provider cannot be combined with disabled provider fallback');
   }
+  const maxConcurrentAttemptsByProvider = parseProviderConcurrency(opts.providerConcurrency);
   if (
     opts.refusalFallback === true ||
     refusalFallbackProvider !== undefined ||
     opts.providerFallback === true ||
     providerFallbackProvider !== undefined ||
     opts.providerAttempts !== undefined ||
+    opts.fallbackAttempts !== undefined ||
+    maxConcurrentAttemptsByProvider !== undefined ||
     Object.keys(providerOverrides).length > 0
   ) {
     auditOptions.providerRouting = {
@@ -176,6 +202,10 @@ export function buildAuditOptions(options: unknown): AuditOptions {
       ...(opts.providerAttempts !== undefined
         ? { maxAttemptsPerProvider: parseRequiredInteger(opts.providerAttempts, '--provider-attempts', 1) }
         : {}),
+      ...(opts.fallbackAttempts !== undefined
+        ? { maxFallbackAttempts: parseRequiredInteger(opts.fallbackAttempts, '--fallback-attempts', 1) }
+        : {}),
+      ...(maxConcurrentAttemptsByProvider ? { maxConcurrentAttemptsByProvider } : {}),
       ...(Object.keys(providerOverrides).length > 0 ? { providerOverrides } : {}),
     };
   }

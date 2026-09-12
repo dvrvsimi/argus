@@ -82,7 +82,7 @@ describe('verification gates', () => {
       'trace',
     );
 
-    expect(result?.status).toBe('failed-validation');
+    expect(result?.status).toBe('gate-rejected');
     expect(result?.attempts[0].evidence).toContain('lacks exploit path');
   });
 
@@ -98,6 +98,62 @@ describe('verification gates', () => {
     );
 
     expect(result).toBeNull();
+  });
+
+  it('relocates the cited line range when the provenance-backed snippet matches elsewhere in the sealed file', () => {
+    const snippet = finding().codeSnippet;
+    const content = ['contract Vault {', 'function unrelated() external {}', '}', snippet, ''].join('\n');
+    const provenance = { path: 'Vault.sol', corpusRole: 'primary' as const,
+      contentHash: 'a'.repeat(64), scopeSource: 'synthetic-scope' };
+    const warnings: string[] = [];
+    const subject = finding({ lines: [1, 3], provenance });
+    const result = runStaticFindingChecks(
+      subject,
+      { fileContentMap: new Map([['Vault.sol', content]]) },
+      'trace',
+      warnings,
+    );
+    expect(result).toBeNull();
+    expect(subject.lines).toEqual([4, 4]);
+    expect(warnings.some(warning =>
+      warning.includes('cited line range 1-3 does not contain the quoted snippet') &&
+      warning.includes('relocated to the actual sealed span 4-4'))).toBe(true);
+  });
+
+  it('still gate-rejects a provenance-backed snippet absent from the sealed file entirely', () => {
+    const provenance = { path: 'Vault.sol', corpusRole: 'primary' as const,
+      contentHash: 'a'.repeat(64), scopeSource: 'synthetic-scope' };
+    const result = runStaticFindingChecks(
+      finding({ lines: [1, 3], provenance }),
+      { fileContentMap: new Map([['Vault.sol', ['contract Vault {', 'function unrelated() external {}', '}'].join('\n')]]) },
+      'trace',
+    );
+    expect(result?.status).toBe('gate-rejected');
+    expect(result?.reportabilityBlocker).toContain('sealed source range');
+  });
+
+  it('warns instead of rejecting an ordered abbreviated quotation from the sealed range', () => {
+    const content = `function withdraw(uint amount) public {
+      uint beforeBalance = balances[msg.sender];
+      balances[msg.sender] -= amount;
+      emit Withdrawal(msg.sender, amount);
+      token.transfer(msg.sender, amount);
+    }`;
+    const provenance = { path: 'Vault.sol', corpusRole: 'primary' as const,
+      contentHash: 'a'.repeat(64), scopeSource: 'synthetic-scope' };
+    const warnings: string[] = [];
+    const result = runStaticFindingChecks(
+      finding({ lines: [1, 6], provenance, codeSnippet: `function withdraw(uint amount) public {
+        ...
+        balances[msg.sender] -= amount;
+        token.transfer(msg.sender, amount);
+      }` }),
+      { fileContentMap: new Map([['Vault.sol', content]]) },
+      'trace',
+      warnings,
+    );
+    expect(result).toBeNull();
+    expect(warnings).toContain('code snippet is an ordered abbreviated quotation; falsification must review the full sealed source range');
   });
 
   it('emits deterministic taint/value-flow path-hint evidence from call graph data', () => {

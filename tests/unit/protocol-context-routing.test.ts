@@ -178,6 +178,37 @@ describe('protocol context routing', () => {
     expect(scopedLegacy.entry.specificChecks).toHaveLength(1);
   });
 
+  it('canonicalizes checkout-relative profile files against a unique multi-checkout scope suffix', () => {
+    const scoped = scopeProtocolContextCatalog(
+      buildProtocolContextCatalog(protocolMatch()),
+      ['origin-dollar/src/Vault.sol'],
+    );
+
+    expect(scoped.catalog.units.find((unit) => unit.id === 'search-area:1')).toMatchObject({
+      consumer: 'provider',
+      files: ['origin-dollar/src/Vault.sol'],
+    });
+    expect(scoped.catalog.units.find((unit) =>
+      unit.id === 'specific-check:SYN-CHECK-1'
+    )).toMatchObject({
+      consumer: 'provider',
+      files: ['origin-dollar/src/Vault.sol'],
+    });
+  });
+
+  it('fails closed when a checkout-relative profile file has multiple scoped suffix matches', () => {
+    const scoped = scopeProtocolContextCatalog(
+      buildProtocolContextCatalog(protocolMatch()),
+      ['origin-dollar/src/Vault.sol', 'arm-oeth/src/Vault.sol'],
+    );
+
+    expect(scoped.catalog.units.find((unit) => unit.id === 'search-area:1')?.consumer)
+      .toBe('manual');
+    expect(scoped.catalog.units.find((unit) =>
+      unit.id === 'specific-check:SYN-CHECK-1'
+    )?.consumer).toBe('manual');
+  });
+
   it('routes compact high-leverage invariants as mandatory stable context', () => {
     const catalog = buildProtocolContextCatalog(protocolMatch());
     const projection = projectProtocolContext(catalog, {

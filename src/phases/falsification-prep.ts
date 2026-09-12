@@ -12,8 +12,8 @@ import {
   extractExcludedAttackClasses,
   fetchImmunefiKnownIssues,
   type ExcludedAttackClass,
+  type ImmunefiPublicExclusions,
 } from '../context/scope-detector.js';
-import { isAuditCancellation, throwIfAuditCancelled } from '../runtime/cancellation.js';
 
 export interface BuildFalsificationContextInput {
   repoPath: string;
@@ -42,6 +42,8 @@ export interface BuildFalsificationContextInput {
    * attack-class filter is populated for the falsifier pre-filter.
    */
   immunefiUrl?: string;
+  /** The single official, hash-pinned policy snapshot acquired for this audit. */
+  immunefiExclusions?: ImmunefiPublicExclusions;
   /**
    * Scoped repository access policy (roadmap §1.3) + the loaded evidence
    * corpus. Forwarded into the falsification context so the static gate can
@@ -70,27 +72,23 @@ export async function buildFalsificationContext(
     fileContentMap.set(file.path, file.content);
   }
 
-  // Extract program-published out-of-scope attack classes for the
-  // categorical pre-filter. Best-effort — no network or no key = empty
-  // list, falsifier proceeds without class-level filtering.
+  // Extract program-published out-of-scope attack classes from the same
+  // official snapshot used during acquisition. Standalone callers with only
+  // a URL fetch once and fail closed instead of silently losing exclusions.
   let excludedAttackClasses: ExcludedAttackClass[] = [];
-  if (input.immunefiUrl) {
-    try {
-      const exclusions = await fetchImmunefiKnownIssues(input.immunefiUrl, input.signal);
-      excludedAttackClasses = extractExcludedAttackClasses(exclusions);
-      if (excludedAttackClasses.length > 0) {
-        input.logger?.(
-          `[FALSIFY] Loaded ${excludedAttackClasses.length} out-of-scope attack class(es) ` +
-          `for categorical pre-filter: ${excludedAttackClasses.map((c) => c.label).join(', ')}`
-        );
-      }
-    } catch (err) {
-      if (isAuditCancellation(err, input.signal)) {
-        throwIfAuditCancelled(input.signal);
-        throw err;
-      }
-      input.logger?.(`[FALSIFY] Out-of-scope class extraction failed (continuing): ${(err as Error).message}`);
-    }
+  const immunefiExclusions = input.immunefiExclusions ?? (
+    input.immunefiUrl
+      ? await fetchImmunefiKnownIssues(input.immunefiUrl, input.signal)
+      : undefined
+  );
+  if (immunefiExclusions) {
+    excludedAttackClasses = extractExcludedAttackClasses(immunefiExclusions);
+  }
+  if (excludedAttackClasses.length > 0) {
+    input.logger?.(
+      `[FALSIFY] Loaded ${excludedAttackClasses.length} out-of-scope attack class(es) ` +
+      `for categorical pre-filter: ${excludedAttackClasses.map((c) => c.label).join(', ')}`
+    );
   }
 
   const context: FalsificationContext = {

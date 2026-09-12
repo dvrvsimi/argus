@@ -156,6 +156,11 @@ export class Tracer {
     return this.spans.size;
   }
 
+  /** Number of provider-output artifacts currently retained for publication. */
+  getRawArtifactCount(): number {
+    return this.rawArtifacts.size;
+  }
+
   /**
    * Move target/provider prose out of queryable trace attributes. The trace
    * receives only this content-addressed reference; the raw bytes are written
